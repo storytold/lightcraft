@@ -281,6 +281,8 @@ Neither form of a full-image crop needs a frame probe by itself.
 Synchronize Folder probes sidecar geometry without hashing the source. Supported raw layouts read only
 header ranges; layouts whose dimensions depend on samples and other image formats retain a whole-file
 fallback. The session reuses a frame while the source size and modification time match.
+Before applying a prepared frame or reload, Synchronize Folder checks both values again. If they
+changed or cannot be verified, it skips that photo and reports that you can synchronize again.
 
 When Synchronize Folder skips a crop or mask, it can still apply other edits such as exposure.
 This partial read preserves the previous edit time so a later full scan can retry the same sidecar
@@ -466,7 +468,9 @@ image, including when a preview-only raw is shown through its embedded preview. 
 available, these masks replace the photo's masks. A mask made entirely of range selections needs no
 frame. If the original is unreadable, LightCraft skips each mask that depends on coordinates, including
 any range selections combined with a gradient or brush in that mask. It keeps the photo's existing
-masks and applies independent range masks from the same packet.
+masks and applies independent range masks from the same packet. While the original remains
+unreadable, a reread replaces or removes the ranges that the previous partial read added.
+A range you have edited in LightCraft is kept as a separate local mask.
 
 ## Local adjustment presets (mask effects)
 

@@ -90,6 +90,7 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         fuji_recipe: m.fuji_recipe.clone(),
         fuji_recipe_known: true,
         fuji_recipe_recheck: false,
+        sidecar_additive_masks: Vec::new(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }

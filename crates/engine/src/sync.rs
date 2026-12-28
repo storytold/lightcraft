@@ -37,7 +37,7 @@
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1081,7 +1081,12 @@ pub enum SyncStep {
     Reloads(Vec<(PhotoId, SidecarReload)>),
     /// Sidecars read ([`SidecarRead`]). Held geometry is acknowledged for the file's stamp they carry.
     Sidecars(Vec<SidecarRead>),
+    /// Final sidecar step after the source stamps have been checked off the UI thread.
+    Verified(VerifiedSidecars),
 }
+
+/// Sidecars ready to commit. Only the source check can construct this step.
+pub struct VerifiedSidecars(Vec<SidecarRead>);
 
 impl SyncJob {
     /// Ready a synchronize of `changes` as `choice` says. Reads no file.
@@ -1317,8 +1322,25 @@ fn preserve_edited(op: &mut Op, id: PhotoId, before: &Option<String>) {
 }
 
 impl SyncCommit {
-    /// Put a step into the catalog (no file is touched). A part that fails is reported in the
-    /// end, and the rest is still done.
+    /// Prepare a check for the final sidecar step. The window runs it on a worker once earlier
+    /// steps have been committed, since even a metadata lookup can block on a network share.
+    pub fn source_check(&self, mut read: Vec<SidecarRead>) -> impl FnOnce() -> VerifiedSidecars + use<> {
+        let reloads: HashSet<_> = self.reloads.keys().copied().collect();
+        move || {
+            for (id, path, stamp, packet) in &mut read {
+                if let Ok(sc) = packet
+                    && (sc.frame.is_some() || reloads.contains(id))
+                    && (stamp.is_none() || FileStamp::read(path) != *stamp)
+                {
+                    *packet = Err("the original changed or could not be verified. Synchronize the folder again".into());
+                }
+            }
+            VerifiedSidecars(read)
+        }
+    }
+
+    /// Put a step into the catalog. Unverified sidecars are checked here for synchronous callers.
+    /// A failed part is reported at the end and the rest still runs.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
@@ -1377,7 +1399,11 @@ impl SyncCommit {
                 }
             }
             SyncStep::Reloads(found) => self.reloads.extend(found),
-            SyncStep::Sidecars(read) => self.apply_sidecars(s, read),
+            SyncStep::Sidecars(read) => {
+                let VerifiedSidecars(checked) = self.source_check(read)();
+                self.apply_sidecars(s, checked);
+            }
+            SyncStep::Verified(VerifiedSidecars(read)) => self.apply_sidecars(s, read),
         }
     }
 

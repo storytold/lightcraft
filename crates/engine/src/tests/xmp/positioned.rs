@@ -215,8 +215,21 @@ fn mixed_masks_add_only_whole_coordinate_free_groups_when_the_original_is_unread
     assert_ne!(kept.id, range.id);
     assert!(matches!(range.components[0].shape, MaskShape::LuminanceRange { .. }));
 
+    let changed = corrections.replacen(r#"crs:LocalExposure2012="-0.38""#, r#"crs:LocalExposure2012="0.47""#, 1);
+    std::fs::write(&sidecar, packet_with_masks("", &changed)).unwrap();
+    let report = reread(&mut s, id, &sidecar);
+    let updated = s.catalog.photo(id).unwrap().develop.masks.clone();
+    let [kept, new_range] = updated.as_slice() else { panic!("expected the catalog mask and the updated range mask: {report}") };
+    assert_eq!(*kept, original);
+    assert_eq!(new_range.components, range.components);
+    assert!(new_range.adjust.exposure > range.adjust.exposure);
+
     reread(&mut s, id, &sidecar);
-    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, masks);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, updated);
+
+    std::fs::write(&sidecar, sidecar_packet("")).unwrap();
+    reread(&mut s, id, &sidecar);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, vec![original]);
 
     let _ = std::fs::remove_dir_all(dir);
 }

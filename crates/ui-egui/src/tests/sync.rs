@@ -835,7 +835,7 @@ fn synchronizing_warns_about_skipped_masks_even_when_metadata_is_read() {
     let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
     worker.send(SyncStep::Sidecars(vec![(id, path, None, Ok(read))])).unwrap();
     drop(worker);
-    h.step();
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
 
     assert_eq!(h.app.session.catalog.photo(id).unwrap().rating, 5);
     let (toast, ..) = h.app.ui.toast.as_ref().expect("synchronize completion");

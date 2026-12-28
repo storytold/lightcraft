@@ -290,8 +290,8 @@ pub struct SidecarData {
     pub upright: Option<crate::crs::SavedUpright>,
     /// Edits skipped because the original's frame was unavailable, for Synchronize Folder to acknowledge.
     pub unframed_geometry: Option<Value>,
-    /// Coordinate-free masks from a packet with held masks. They join the catalog's masks instead of replacing them.
-    pub additive_masks: Vec<Mask>,
+    /// Coordinate-free masks from a packet with held masks. `Some([])` means all groups were held.
+    pub additive_masks: Option<Vec<Mask>>,
     /// The stored image the packet's crop, masks and saved Upright refer to, when the caller knows it.
     /// A frame without a size (width and height 0) can place a crop that isn't straightened.
     pub frame: Option<StoredFrame>,
@@ -667,7 +667,10 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
 /// The develop half of [`merge_into`].
 fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
     let mut develop = match resolved_develop(sc, luts).as_ref() {
-        Some(DevelopPatch::Full(s)) => (**s).clone(),
+        Some(DevelopPatch::Full(s)) => {
+            p.meta.sidecar_additive_masks.clear();
+            (**s).clone()
+        }
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
             if let Some(f) = sc.frame {
@@ -689,11 +692,20 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
-            for mask in v.get_mut("masks").and_then(Value::as_array_mut).into_iter().flatten().filter(|mask| !mask_needs_frame(mask)) {
-                mask["on_photo"] = Value::Bool(true);
-            }
             let mut develop = lightcraft_develop::apply_partial(&p.develop, &v, 1.0);
-            append_masks(&mut develop, &sc.additive_masks);
+            if v.get("masks").is_some() {
+                // XMP positions already precede Upright and Transform. Attach through the lens
+                // correction alone so a later develop op cannot apply perspective a second time.
+                let geometry = std::mem::take(&mut develop.geometry);
+                let frame = crate::mask_frame_of(p, &develop);
+                develop.geometry = geometry;
+                for mask in &mut develop.masks {
+                    lightcraft_pipeline::mask_space::attach(mask, &frame);
+                }
+                p.meta.sidecar_additive_masks.clear();
+            } else if let Some(masks) = &sc.additive_masks {
+                append_masks(&mut develop, masks, &mut p.meta.sidecar_additive_masks);
+            }
             develop
         }
         None => return Merged::default(),
@@ -708,23 +720,46 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     Merged { develop: true, kept_own_profile }
 }
 
-/// Match each incoming mask against one catalog mask, regardless of the local ID or coordinate frame flag.
-fn append_masks(develop: &mut DevelopSettings, incoming: &[Mask]) {
-    let existing_count = develop.masks.len();
-    let mut matched = HashSet::new();
+/// Reconcile the coordinate-free groups of an incomplete read with the catalog's masks.
+fn append_masks(develop: &mut DevelopSettings, incoming: &[Mask], provenance: &mut Vec<String>) {
+    let mut matched = vec![false; develop.masks.len()];
+    let mut additions = Vec::new();
     for mask in incoming {
         let mut mask = mask.clone();
-        if develop.masks[..existing_count].iter().enumerate().any(|(i, existing)| {
+        // Match each incoming group once, regardless of the catalog ID or coordinate frame flag.
+        if let Some(i) = develop.masks.iter().zip(&matched).position(|(existing, &matched)| {
             mask.id = existing.id;
             mask.on_photo = existing.on_photo;
-            mask == *existing && matched.insert(i)
+            !matched && mask == *existing
         }) {
-            continue;
+            matched[i] = true;
+        } else {
+            additions.push(mask);
         }
+    }
+    if !provenance.is_empty() {
+        let previous: HashSet<_> = provenance.drain(..).collect();
+        let mut matched = matched.into_iter();
+        develop.masks.retain(|mask| {
+            let still_in_sidecar = matched.next() == Some(true);
+            // A local edit changes the fingerprint and makes the mask independent of the sidecar.
+            let Some(hash) = mask_fingerprint(mask).filter(|hash| previous.contains(hash)) else { return true };
+            if still_in_sidecar {
+                provenance.push(hash);
+            }
+            still_in_sidecar
+        });
+    }
+    for mut mask in additions {
         mask.id = develop.next_mask_id();
         mask.on_photo = true;
+        provenance.extend(mask_fingerprint(&mask));
         develop.masks.push(mask);
     }
+}
+
+fn mask_fingerprint(mask: &Mask) -> Option<String> {
+    serde_json::to_vec(mask).ok().map(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string())
 }
 
 /// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
@@ -798,7 +833,7 @@ impl SidecarData {
         self.frame = frame.map(|f| if f.sized() { f } else { StoredFrame { width: 0.0, height: 0.0, ..f } });
         self.placed_upright = None;
         self.unframed_geometry = None;
-        self.additive_masks.clear();
+        self.additive_masks = None;
         let (Some(saved), Some(f), Some(DevelopPatch::Partial(partial))) =
             (self.upright, self.frame.filter(StoredFrame::sized), self.develop.as_ref())
         else {
@@ -870,7 +905,7 @@ impl SidecarData {
         }
         let Some(Value::Array(masks)) = partial.as_object_mut().and_then(|partial| partial.remove("masks")) else { return };
         let (held, apply): (Vec<_>, Vec<_>) = masks.into_iter().partition(mask_needs_frame);
-        self.additive_masks = apply.into_iter().filter_map(|mask| serde_json::from_value(mask).ok()).collect();
+        self.additive_masks = Some(apply.into_iter().filter_map(|mask| serde_json::from_value(mask).ok()).collect());
         self.hold_unframed("masks", Value::Array(held), reason);
     }
 

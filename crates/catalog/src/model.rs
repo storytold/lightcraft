@@ -254,6 +254,9 @@ pub struct Meta {
     /// to different bytes. Allow a bounded recipe read despite that camera.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fuji_recipe_recheck: bool,
+    /// Fingerprints of masks added on a partial sidecar read, including their catalog IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecar_additive_masks: Vec<String>,
 }
 
 impl Meta {

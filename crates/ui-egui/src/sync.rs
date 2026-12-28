@@ -671,7 +671,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let mut steps = Vec::new();
-    let finished = loop {
+    let mut finished = loop {
         match run.rx.try_recv() {
             Ok(step) => steps.push(step),
             Err(std::sync::mpsc::TryRecvError::Empty) => break false,
@@ -682,6 +682,25 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let committed = !steps.is_empty();
     let mut not_saved = Vec::new();
     for step in steps {
+        // Sidecars are the last step. Recheck their sources after any wait for the UI or Trash.
+        if !cfg!(target_arch = "wasm32")
+            && !closed
+            && let SyncStep::Sidecars(read) = step
+        {
+            let check = commit.source_check(read);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let Some(run) = app.sync_run.as_mut() else { return };
+            run.rx = rx;
+            let crashed = run.crashed.clone();
+            std::thread::spawn(move || match lightcraft_engine::guard::catch("verify sidecar sources", check) {
+                Ok(verified) => {
+                    let _ = tx.send(SyncStep::Verified(verified));
+                }
+                Err(_) => crashed.store(true, Ordering::Relaxed),
+            });
+            finished = false;
+            continue;
+        }
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);

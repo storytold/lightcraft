@@ -1281,6 +1281,43 @@ fn review_synchronize_reuses_only_unchanged_photo_frame_probes() {
 }
 
 #[test]
+fn a_framed_sidecar_can_be_retried_if_its_original_changed_after_the_read() {
+    let dir = Scratch::new("stale-sidecar-frame");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let path = dir.path("trip/a.png");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Rating="5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.6" crs:CropTop="0.2" crs:CropBottom="0.9"/>
+</rdf:RDF></x:xmpmeta>"#;
+    let packet = Path::new(&path).with_extension("xmp");
+    std::fs::write(&packet, xmp).unwrap();
+    let saved = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options().write(true).open(packet).unwrap().set_modified(saved).unwrap();
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let before = s.catalog.to_snapshot();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    write_png(&path, 3);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + Duration::from_secs(2)).unwrap();
+
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(s.catalog.to_snapshot(), before);
+    assert_eq!((report.read, report.failed.len()), (0, 1), "{report:?}");
+    let (failed_path, reason) = &report.failed[0];
+    assert_eq!(failed_path, &path);
+    assert!(reason.contains("original changed") && reason.contains("again"), "{report:?}");
+
+    let retry = sync_in_halves(&mut s, &folder, choice);
+    assert_eq!(retry.read, 1, "{retry:?}");
+    assert!(retry.failed.is_empty(), "{retry:?}");
+    assert_eq!(s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().rating, 5);
+}
+
+#[test]
 fn review_pending_crop_scans_reuse_the_unchanged_file_frame() {
     use std::sync::{
         Arc,
