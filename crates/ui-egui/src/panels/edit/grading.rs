@@ -103,7 +103,7 @@ pub(crate) fn mask_grading(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: Ph
             value: ((dragged || step) && !values.is_empty()).then_some(0.0),
             drag_started: shown.drag_started() || step,
             drag_stopped: shown.drag_ended() || shown.drag_stopped() || step,
-            cancelled: false,
+            cancelled: shown.cancelled,
         };
         let spec = lightcraft_develop::ControlSpec { id: MASK_WHEEL_CONTROL, label: "Color Grading", ..*hue_spec };
         super::sliders::apply_slider_out(app, &spec, out, |app, _| app.run("mask.grading.set", json!({"id": mask.id, "values": values})));
@@ -111,11 +111,16 @@ pub(crate) fn mask_grading(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: Ph
             let pass = ui.ctx().cumulative_pass_nr();
             ui.data_mut(|m| m.insert_temp(egui::Id::unique(MASK_WHEEL_CONTROL), pass));
         }
-        let value = crate::i18n::tr_format!(
-            "Hue {hue}°, Saturation {sat}",
-            hue = next_hue.unwrap_or(h).round() as i64,
-            sat = next_sat.unwrap_or(s).round() as i64
-        );
+        let (h, s) = app
+            .session
+            .develop_of(photo)
+            .and_then(|d| d.masks.iter().find(|m| m.id == mask.id).map(|m| m.grading))
+            .and_then(|grading| {
+                let d = DevelopSettings { grading, ..Default::default() };
+                Some((controls::get(&d, &hue)?, controls::get(&d, &sat)?))
+            })
+            .unwrap_or((h, s));
+        let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = h.round() as i64, sat = s.round() as i64);
         ui.ctx().accesskit_node_builder(shown.id, |node| node.set_value(value));
     }
 
@@ -602,11 +607,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     wheel_eye(app, ui, photo, i, key, eye, hovering);
 }
 
-/// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
-/// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
-/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
-/// failed save shows its toast too, and the step stays.
-/// Returns the hue and saturation the wheel then has.
+/// Fold the arrow keys into the changed axes, wrapping hue and clamping saturation.
 fn wheel_key_steps((hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (Option<f64>, Option<f64>) {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
     let (mut new_hue, mut new_sat) = (None, None);
@@ -625,6 +626,11 @@ fn wheel_key_steps((hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (Option<
     (new_hue.filter(|v| *v != hue), new_sat.filter(|v| *v != sat))
 }
 
+/// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
+/// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
+/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
+/// failed save shows its toast too, and the step stays.
+/// Returns the hue and saturation the wheel then has.
 fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
     let (new_hue, new_sat) = wheel_key_steps((hue, sat), keys);
     let mut values = serde_json::Map::new();

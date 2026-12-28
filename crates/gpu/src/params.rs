@@ -356,13 +356,13 @@ fn append_grade(aux: &mut Vec<f32>, g: &lightcraft_pipeline::grading_stage::Grad
 }
 
 /// One offset per evaluated mask, then each active grade's wheel count and shared grading tables.
-fn mask_grade_table(aux: &mut Vec<f32>, fp: &FinishParams, mask_ids: &[u32]) -> Option<u32> {
+fn mask_grade_table(aux: &mut Vec<f32>, fp: &FinishParams, mask_count: usize) -> Option<u32> {
     let mut head = None;
-    for (i, &id) in mask_ids.iter().enumerate() {
-        let Some(g) = fp.mask_grade(id) else { continue };
+    for i in 0..mask_count {
+        let Some(g) = fp.mask_grade(i) else { continue };
         let start = *head.get_or_insert_with(|| {
             let start = aux.len();
-            aux.resize(start + mask_ids.len(), 0.0);
+            aux.resize(start + mask_count, 0.0);
             start
         });
         let off = aux.len();
@@ -457,7 +457,7 @@ pub fn finish_block(
     let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), &mask_points) else {
         return (Vec::new(), aux);
     };
-    let Some(mask_grade_off) = mask_grade_table(&mut aux, fp, mask_ids) else {
+    let Some(mask_grade_off) = mask_grade_table(&mut aux, fp, mask_ids.len()) else {
         return (Vec::new(), aux);
     };
     let light_off = aux.len();

@@ -188,3 +188,30 @@ fn a_focused_mask_wheel_edits_its_grade_and_announces_its_value() {
         assert!(all.contains(&format!("sliderField:maskLocal:{id}")), "typed value for {id}");
     }
 }
+
+#[test]
+fn escaping_a_mask_wheel_drag_restores_the_grade_without_an_undo_step() {
+    let mut h = mask_panel();
+    h.app.ui.toggle_mask_group("maskGrading");
+    h.step();
+    h.step();
+    let before = mask(&h).grading;
+    let undo = h.app.session.undo.len();
+    let wheel = crate::control::widget_rect(&h.app, "maskGradingWheel").expect("mask wheel");
+    let start = wheel.center();
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for fraction in [0.125, 0.25] {
+        h.events.push(egui::Event::PointerMoved(start + egui::vec2(wheel.width() * fraction, 0.0)));
+        h.step();
+    }
+    assert_ne!(mask(&h).grading, before);
+    assert!(h.app.session.interaction.is_some());
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), T)["ok"], true);
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!(mask(&h).grading, before);
+    assert_eq!(h.app.session.undo.len(), undo);
+}

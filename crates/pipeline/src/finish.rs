@@ -426,8 +426,8 @@ pub struct FinishParams {
     /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
     /// as before.
     pub mask_points: Vec<(u32, Vec<PointK>)>,
-    /// The visible masks' resolved color grades, keyed by mask ID.
-    mask_grades: Vec<(u32, crate::grading_stage::GradingStage)>,
+    /// Color grades in evaluated mask order.
+    mask_grades: Vec<Option<crate::grading_stage::GradingStage>>,
     pub vig: Option<Vig>,
     /// Linear Rec.2020 → linear output RGB, the output's luminance weights (gamut mapping) and its
     /// encoding curve (see [`crate::output`]).
@@ -592,8 +592,13 @@ impl FinishParams {
                     .collect()
             },
             mask_grades: crate::masks::evaluated(&s.masks, frame, w, h)
-                .filter(|m| m.adjust.amount > 0.0 && m.section_enabled("grading"))
-                .filter_map(|m| crate::grading_stage::GradingStage::for_grade(&m.grading).map(|g| (m.id, g)))
+                .map(|m| {
+                    if m.adjust.amount > 0.0 && m.section_enabled("grading") {
+                        crate::grading_stage::GradingStage::for_grade(&m.grading)
+                    } else {
+                        None
+                    }
+                })
                 .collect(),
             vig: if effects {
                 // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
@@ -645,8 +650,9 @@ impl FinishParams {
         }
     }
 
-    pub fn mask_grade(&self, id: u32) -> Option<&crate::grading_stage::GradingStage> {
-        self.mask_grades.iter().find(|(mask, _)| *mask == id).map(|(_, grade)| grade)
+    /// Grade at the given position in the evaluated masks.
+    pub fn mask_grade(&self, index: usize) -> Option<&crate::grading_stage::GradingStage> {
+        self.mask_grades.get(index).and_then(Option::as_ref)
     }
 
     /// Render into a display's primaries (sRGB curve) instead of the output space, soft proof
@@ -1047,7 +1053,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     if mask_points.iter().all(|k| k.is_empty()) {
         mask_points.clear();
     }
-    let mask_grades: Vec<_> = p.masks.iter().filter_map(|m| fp.mask_grade(m.id).map(|g| (m, g))).collect();
+    let mask_grades: Vec<_> = p.masks.iter().enumerate().filter_map(|(i, m)| fp.mask_grade(i).map(|g| (m, g))).collect();
     let [vx, vy, vw, vh] = fp.view;
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);

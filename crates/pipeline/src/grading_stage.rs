@@ -165,7 +165,7 @@ impl GradingStage {
         let mut out = Vec::new();
         for (w, wheel) in wheels.iter().enumerate() {
             if wheel.sat > 0.0 && wheel.sat.is_finite() && wheel.hue.is_finite() {
-                let tint = tint(w, wheel.hue.clamp(0.0, 360.0) as f32, wheel.sat as f32);
+                let tint = tint(w, wheel.hue.rem_euclid(360.0) as f32, wheel.sat as f32);
                 if tint != [0.0; 2] {
                     out.push(WheelStage { tint, profile: profile(w, blending, balance), damping: damping(w) });
                 }

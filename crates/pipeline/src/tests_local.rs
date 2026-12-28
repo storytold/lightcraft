@@ -81,6 +81,19 @@ fn a_mask_grade_follows_its_alpha_amount_and_eye() {
 }
 
 #[test]
+fn masks_with_the_same_id_keep_separate_grades() {
+    let src = Rgb32f::filled(W, H, [0.18; 3]);
+    let mut s = left_mask(LocalAdjustments::default());
+    s.masks[0].grading.global.lum = 45.0;
+    let expected = shot(&src, &s);
+    let mut other = s.masks[0].clone();
+    other.grading = Default::default();
+    other.components[0].invert = true;
+    s.masks.push(other);
+    assert_eq!(shot(&src, &s).data, expected.data, "the ungraded mask must not take the grade of the first mask");
+}
+
+#[test]
 fn local_clarity_changes_only_the_visible_mask() {
     // Two identical midtone edges, well inside and well outside the mask.
     let src = Rgb32f::from_fn(W, H, |x, _| [if x % (W / 2) < W / 4 { 0.10 } else { 0.28 }; 3]);
