@@ -1,12 +1,18 @@
 use super::{Dialog, LightcraftApp, Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+
 use lightcraft_catalog::Source;
-use lightcraft_engine::{DeletionReport, DiskOriginal};
+use lightcraft_engine::{CheckedDiskDeletion, DeletionReport, DiskDeletionCheck, DiskOriginal};
 
 use crate::i18n::{tr, tr_format};
 
-/// Ask before destroying the originals, capturing the selected catalog entries and file identities.
-pub(super) fn request_delete_from_disk(app: &mut LightcraftApp) -> Result<Value, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+const DELETE_CHECK_LABEL: &str = "Checking originals for deletion";
+
+/// Ask before destroying originals. The worker captures their file identities and checks aliases
+/// against the catalog paths taken at the time of the request.
+pub(crate) fn request_delete_from_disk(app: &mut LightcraftApp, reply: Option<Sender<Value>>) -> Result<Value, String> {
     use std::time::SystemTime;
 
     if cfg!(target_arch = "wasm32") {
@@ -17,7 +23,7 @@ pub(super) fn request_delete_from_disk(app: &mut LightcraftApp) -> Result<Value,
         return Err(tr("Select at least one photo to delete from disk").into());
     }
 
-    let mut originals = Vec::with_capacity(selected.len());
+    let mut targets = Vec::with_capacity(selected.len());
     let mut skipped_no_original = 0usize;
     for id in selected {
         let Some(photo) = app.session.catalog.photo(id) else {
@@ -27,29 +33,57 @@ pub(super) fn request_delete_from_disk(app: &mut LightcraftApp) -> Result<Value,
             skipped_no_original += 1;
             continue;
         };
-        originals.push(DiskOriginal::capture(id, path.clone()));
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(tr_format!("The original {path} does not have an absolute file path", path = path));
+        }
+        targets.push((id, path.clone()));
     }
 
-    let count = originals.len();
+    let count = targets.len();
     if count == 0 {
         return Err(tr("None of the selected photos has an original file on disk").into());
     }
-    app.session.check_originals(&originals).map_err(|e| e.to_string())?;
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    let timestamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let request_id = format!("{:x}-{timestamp:x}-{sequence:x}", std::process::id());
-    app.ui.dialog = Some(Dialog::ConfirmDeleteFromDisk {
-        originals: originals.into(),
-        library: app.session.library_generation(),
-        skipped_no_original,
-        request_id: request_id.clone(),
-    });
-    Ok(json!({"confirmationRequired": true, "requestId": request_id, "count": count, "skippedNoOriginal": skipped_no_original}))
+    let previous_dialog = app.ui.dialog.clone();
+    let library = app.session.library_generation();
+    let control = reply.is_some();
+    check_originals_in_background(
+        app,
+        reply,
+        move |check, cancel| check.capture(targets, || cancel.load(Ordering::Relaxed)),
+        move |app, ctx, result| {
+            let result = result.and_then(|checked| {
+                app.session.validate_checked_deletion(&checked).map_err(|e| e.to_string())?;
+                if app.ui.dialog != previous_dialog {
+                    return Err(tr("The open dialog changed while the originals were being checked").into());
+                }
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let timestamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                let request_id = format!("{:x}-{timestamp:x}-{sequence:x}", std::process::id());
+                app.ui.dialog = Some(Dialog::ConfirmDeleteFromDisk {
+                    originals: checked.into_originals(),
+                    library,
+                    skipped_no_original,
+                    request_id: request_id.clone(),
+                });
+                Ok(json!({"confirmationRequired": true, "requestId": request_id, "count": count, "skippedNoOriginal": skipped_no_original}))
+            });
+            if !control && let Err(error) = &result {
+                app.toast_error(ctx, error.clone());
+            }
+            result
+        },
+    )
 }
 
-/// Only the approved files can reach the irreversible engine operation.
-pub(crate) fn delete_from_disk(app: &mut LightcraftApp, originals: &[DiskOriginal], library: u64) -> Result<Value, String> {
+/// Recheck aliases off the UI thread. The engine then validates the catalog and checks the
+/// approved file identity immediately before each unlink with the file guards held.
+pub(crate) fn delete_from_disk(
+    app: &mut LightcraftApp,
+    originals: Arc<[DiskOriginal]>,
+    library: u64,
+    reply: Option<Sender<Value>>,
+) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err(tr("Deleting originals from disk is available only in the desktop app").into());
     }
@@ -59,8 +93,55 @@ pub(crate) fn delete_from_disk(app: &mut LightcraftApp, originals: &[DiskOrigina
     if originals.is_empty() {
         return Err(tr("There are no valid original files to delete").into());
     }
+    check_originals_in_background(
+        app,
+        reply,
+        move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
+        |app, ctx, result| {
+            let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
+            crate::dialogs::toast_disk_deletion(app, ctx, &result);
+            result
+        },
+    )
+}
 
-    let DeletionReport { deleted, failed, not_saved } = app.session.delete_originals(originals).map_err(|e| e.to_string())?;
+fn check_originals_in_background(
+    app: &mut LightcraftApp,
+    reply: Option<Sender<Value>>,
+    work: impl FnOnce(DiskDeletionCheck, &AtomicBool) -> lightcraft_engine::Result<CheckedDiskDeletion> + Send + 'static,
+    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<CheckedDiskDeletion, String>) -> Result<Value, String> + Send + 'static,
+) -> Result<Value, String> {
+    if app.tasks.is_running(DELETE_CHECK_LABEL) {
+        return Err(tr("Originals are already being checked for deletion").into());
+    }
+    let check = app.session.disk_deletion_check();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    crate::tasks::spawn_tracked(
+        app,
+        DELETE_CHECK_LABEL,
+        "deleteFromDiskCheck",
+        cancel.clone(),
+        move |_| {
+            lightcraft_engine::guard::catch(DELETE_CHECK_LABEL, || work(check, &worker_cancel)).and_then(|result| result.map_err(|e| e.to_string()))
+        },
+        move |app, ctx, checked| {
+            let result = if cancel.load(Ordering::Relaxed) { Err(tr("Checking originals for deletion was stopped").into()) } else { checked };
+            let result = done(app, ctx, result);
+            if let Some(reply) = reply {
+                let answer = match result {
+                    Ok(value) => crate::control::success(value),
+                    Err(error) => crate::control::failure(error),
+                };
+                let _ = reply.send(answer);
+            }
+        },
+    )?;
+    Ok(json!({"pending": true}))
+}
+
+fn finish_delete_from_disk(app: &mut LightcraftApp, checked: CheckedDiskDeletion) -> Result<Value, String> {
+    let DeletionReport { deleted, failed, not_saved } = app.session.delete_checked_originals(checked).map_err(|e| e.to_string())?;
     if deleted > 0 {
         app.full_demand_stale = true;
         app.selection_changes();

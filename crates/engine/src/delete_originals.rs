@@ -2,11 +2,16 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, Op, PhotoId, Source, StackId};
+use lightcraft_catalog::{Aspects, Catalog, Op, PhotoId, Source};
 
 use crate::trash_job::EraseIdentity;
-use crate::{EngineError, Result, Session, UndoEntry, changed_photos, cmd, single_photo};
+use crate::{EngineError, Result, Session, cmd};
+
+mod history;
+
+const COMMAND: &str = "photo.deleteFromDisk";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiskOriginal {
@@ -66,38 +71,134 @@ fn file_key(path: &Path) -> Option<std::path::PathBuf> {
     path.canonicalize().ok()
 }
 
+/// Catalog paths copied on the session thread for a background filesystem check.
+pub struct DiskDeletionCheck {
+    library: u64,
+    revision: u64,
+    paths: Vec<(PhotoId, String)>,
+}
+
+/// The originals and catalog revision covered by a completed alias check.
+pub struct CheckedDiskDeletion {
+    library: u64,
+    revision: u64,
+    originals: Arc<[DiskOriginal]>,
+}
+
+impl CheckedDiskDeletion {
+    pub fn into_originals(self) -> Arc<[DiskOriginal]> {
+        self.originals
+    }
+}
+
+impl DiskDeletionCheck {
+    /// Capture the originals to show in the confirmation and check for other references.
+    pub fn capture(self, targets: Vec<(PhotoId, String)>, cancelled: impl Fn() -> bool) -> Result<CheckedDiskDeletion> {
+        let originals = targets
+            .into_iter()
+            .map(|(id, path)| {
+                check_cancelled(&cancelled)?;
+                Ok(DiskOriginal::capture(id, path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.verify(originals.into(), cancelled)
+    }
+
+    /// Scan the current paths for aliases, preserving the identities approved with the prompt.
+    pub fn verify(self, originals: Arc<[DiskOriginal]>, cancelled: impl Fn() -> bool) -> Result<CheckedDiskDeletion> {
+        check_aliases(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), &cancelled)?;
+        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals })
+    }
+}
+
+fn file_paths(catalog: &Catalog) -> impl Iterator<Item = (PhotoId, &str)> {
+    catalog.photos().filter_map(|p| match &p.source {
+        Source::File { path } => Some((p.id, path.as_str())),
+        _ => None,
+    })
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(EngineError::Cancelled("Checking originals for deletion was stopped".into()));
+    }
+    Ok(())
+}
+
+fn check_aliases<'a>(originals: &[DiskOriginal], paths: impl Iterator<Item = (PhotoId, &'a str)>, cancelled: &impl Fn() -> bool) -> Result<()> {
+    let mut selected_paths = HashSet::new();
+    let mut files = HashSet::new();
+    let mut ids = HashSet::new();
+    let shared = |path: &str| cmd::bad(COMMAND, format!("The original {path} is referenced by another library photo"));
+    for DiskOriginal { id, path, .. } in originals {
+        check_cancelled(cancelled)?;
+        ids.insert(*id);
+        if !selected_paths.insert(path.as_str()) || file_key(Path::new(path)).is_some_and(|key| !files.insert(key)) {
+            return Err(shared(path));
+        }
+    }
+    for (_, path) in paths.filter(|(id, _)| !ids.contains(id)) {
+        check_cancelled(cancelled)?;
+        if selected_paths.contains(path) || file_key(Path::new(path)).is_some_and(|key| files.contains(&key)) {
+            return Err(shared(path));
+        }
+    }
+    check_cancelled(cancelled)
+}
+
 impl Session {
-    /// Check the entire batch in one catalog pass, both before asking and before erasing.
-    pub fn check_originals(&self, originals: &[DiskOriginal]) -> Result<()> {
-        let mut paths = HashSet::new();
-        let mut files = HashSet::new();
+    pub fn disk_deletion_check(&self) -> DiskDeletionCheck {
+        DiskDeletionCheck {
+            library: self.library_generation(),
+            revision: self.catalog.revision,
+            paths: file_paths(&self.catalog).map(|(id, path)| (id, path.to_owned())).collect(),
+        }
+    }
+
+    /// Compare live catalog references with the check made off the session thread.
+    pub fn validate_checked_deletion(&self, checked: &CheckedDiskDeletion) -> Result<()> {
+        if self.library_generation() != checked.library {
+            return Err(cmd::bad(COMMAND, "The library changed since the confirmation was opened. No files were deleted."));
+        }
+        if self.catalog.revision != checked.revision
+            && !self.catalog.photos_changed_since(checked.revision, Aspects::FILE.with(Aspects::PRESENCE)).is_some_and(|changed| changed.is_empty())
+        {
+            return Err(cmd::bad(COMMAND, "The library's file references changed during the check. No files were deleted."));
+        }
+        self.check_original_records(&checked.originals)
+    }
+
+    fn check_original_records(&self, originals: &[DiskOriginal]) -> Result<()> {
         let mut ids = HashSet::new();
-        let shared = |path: &str| cmd::bad("photo.deleteFromDisk", format!("The original {path} is referenced by another library photo"));
         for DiskOriginal { id, path, .. } in originals {
             if !Path::new(path).is_absolute()
                 || !ids.insert(*id)
                 || !self.catalog.photo(*id).is_some_and(|p| matches!(&p.source, Source::File { path: current } if current == path))
             {
-                return Err(cmd::bad("photo.deleteFromDisk", format!("{path}: invalid, duplicate or changed catalog original")));
-            }
-            if !paths.insert(path.as_str()) || file_key(Path::new(path)).is_some_and(|key| !files.insert(key)) {
-                return Err(shared(path));
-            }
-        }
-        for photo in self.catalog.photos().filter(|p| !ids.contains(&p.id)) {
-            if let Source::File { path } = &photo.source
-                && (paths.contains(path.as_str()) || file_key(Path::new(path)).is_some_and(|key| files.contains(&key)))
-            {
-                return Err(shared(path));
+                return Err(cmd::bad(COMMAND, format!("{path}: invalid, duplicate or changed catalog original")));
             }
         }
         self.catalog.check_removal_memberships(&ids)?;
         Ok(())
     }
 
-    /// Unlink confirmed originals and remove their catalog records under the same guards.
+    /// Synchronously check catalog records and filesystem aliases.
+    pub fn check_originals(&self, originals: &[DiskOriginal]) -> Result<()> {
+        self.check_original_records(originals)?;
+        check_aliases(originals, file_paths(&self.catalog), &|| false)
+    }
+
+    /// Synchronous engine entry point for callers without a window.
     pub fn delete_originals(&mut self, originals: &[DiskOriginal]) -> Result<DeletionReport> {
-        const COMMAND: &str = "photo.deleteFromDisk";
+        self.delete_originals_with(originals, |s| s.check_originals(originals))
+    }
+
+    /// Commit a background check while its catalog references and approved identities still match.
+    pub fn delete_checked_originals(&mut self, checked: CheckedDiskDeletion) -> Result<DeletionReport> {
+        self.delete_originals_with(&checked.originals, |s| s.validate_checked_deletion(&checked))
+    }
+
+    fn delete_originals_with(&mut self, originals: &[DiskOriginal], check: impl FnOnce(&Self) -> Result<()>) -> Result<DeletionReport> {
         if cfg!(target_arch = "wasm32") {
             return Err(cmd::bad(COMMAND, "deleting originals from disk requires the desktop app"));
         }
@@ -109,7 +210,7 @@ impl Session {
         let mut failures = Vec::new();
         let result = self.execute_fn(COMMAND, |s| {
             s.refuse_while_trashing(COMMAND)?;
-            s.check_originals(originals)?;
+            check(s)?;
             let before = s.visible_shared().1;
             s.end_interaction()?;
             let ids: Vec<_> = originals.iter().map(|o| o.id).collect();
@@ -158,6 +259,13 @@ impl Session {
                     return Ok(Op::Batch { ops: Vec::new() });
                 }
                 let gone: HashSet<_> = removed.iter().copied().collect();
+                let erased_paths: HashSet<String> = removed
+                    .iter()
+                    .filter_map(|id| match &catalog.photo(*id)?.source {
+                        Source::File { path } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 let mut ops = vec![catalog.delete_photos_permanently_ops(&removed)];
                 ops.extend(
                     catalog
@@ -167,126 +275,20 @@ impl Session {
                 );
                 let op = Op::Batch { ops };
                 let applied = Catalog::apply_new(catalog, op.clone());
-                committed = Some((op, gone));
+                committed = Some((op, gone, erased_paths));
                 applied
             },
             true,
             None,
         );
-        let Some((op, mut gone)) = committed else { return applied.map(|_| ()) };
+        let Some((op, mut gone, erased_paths)) = committed else { return applied.map(|_| ()) };
         match &applied {
             Ok(_) => {}
             Err(EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })) => gone.retain(|id| self.catalog.photo(*id).is_none()),
             Err(_) => return applied.map(|_| ()),
         }
-        self.forget_removed_history(&op, &gone);
+        self.forget_removed_history(&op, &gone, &erased_paths);
         self.pending_log.push(op);
         applied.map(|_| ())
-    }
-
-    fn forget_removed_history(&mut self, op: &Op, gone: &HashSet<PhotoId>) {
-        let mut affected_stacks = HashSet::new();
-        stack_history(op, gone, &mut affected_stacks);
-        let mut undo = std::mem::take(&mut self.undo);
-        let mut stack_ids = Vec::with_capacity(undo.len());
-        let mut drop_entry = Vec::with_capacity(undo.len());
-        for entry in &mut undo {
-            let mut ids = HashSet::new();
-            let mut affected = stack_history(&entry.op, gone, &mut ids);
-            for op in &entry.retry_inverse {
-                affected |= stack_history(op, gone, &mut ids) || !changed_photos(op).is_disjoint(gone);
-            }
-            affected |= !retain_surviving_photo_edits(entry, gone);
-            if affected {
-                affected_stacks.extend(ids.iter().copied());
-            }
-            stack_ids.push(ids);
-            drop_entry.push(affected);
-        }
-        // An earlier stack operation can name only its ID. Follow IDs across steps that
-        // merged or split stacks, including stacks no longer present in the catalog.
-        loop {
-            let count = affected_stacks.len();
-            for (ids, affected) in stack_ids.iter().zip(&mut drop_entry) {
-                if !*affected && !ids.is_disjoint(&affected_stacks) {
-                    *affected = true;
-                    affected_stacks.extend(ids.iter().copied());
-                }
-            }
-            if count == affected_stacks.len() {
-                break;
-            }
-        }
-        let mut recovery = Vec::new();
-        for (mut entry, affected) in undo.into_iter().zip(drop_entry) {
-            if affected {
-                self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
-                if let Some(step) = entry.trash {
-                    recovery.extend(step.into_recovery_groups());
-                }
-            } else {
-                remove_album_references(&mut entry.op, gone);
-                for op in &mut entry.retry_inverse {
-                    remove_album_references(op, gone);
-                }
-                self.undo.push(entry);
-            }
-        }
-        self.retain_trash_restores(recovery);
-        let redo = std::mem::take(&mut self.redo);
-        self.discard_redo(redo);
-    }
-}
-
-/// A batch of independent photo edits can still be undone for the photos left.
-fn retain_surviving_photo_edits(entry: &mut UndoEntry, gone: &HashSet<PhotoId>) -> bool {
-    if changed_photos(&entry.op).is_disjoint(gone) {
-        return true;
-    }
-    if entry.folder.is_none()
-        && entry.trash.is_none()
-        && entry.retry_inverse.is_empty()
-        && entry.retry_sidecars.is_empty()
-        && entry.preserve_faces.is_none()
-        && let Op::Batch { ops } = &mut entry.op
-        && ops.iter().all(|op| single_photo(op, 0).is_some())
-    {
-        ops.retain(|op| !single_photo(op, 0).is_some_and(|id| gone.contains(&id)));
-        return !ops.is_empty();
-    }
-    false
-}
-
-fn stack_history(op: &Op, gone: &HashSet<PhotoId>, ids: &mut HashSet<StackId>) -> bool {
-    let mut affects_removed = false;
-    let mut pending = vec![op];
-    while let Some(op) = pending.pop() {
-        let (id, photos) = match op {
-            Op::AddStack { stack } => (stack.id, stack.photos.as_slice()),
-            Op::SetStack { id, photos, .. } => (*id, photos.as_slice()),
-            Op::RemoveStack { id } => (*id, &[][..]),
-            Op::Batch { ops } => {
-                pending.extend(ops);
-                continue;
-            }
-            _ => continue,
-        };
-        ids.insert(id);
-        affects_removed |= photos.iter().any(|id| gone.contains(id));
-    }
-    affects_removed
-}
-
-fn remove_album_references(op: &mut Op, gone: &HashSet<PhotoId>) {
-    match op {
-        Op::AddAlbum { album } => {
-            album.photos.retain(|id| !gone.contains(id));
-            album.photo_order.retain(|id| !gone.contains(id));
-            album.cover = album.cover.filter(|id| !gone.contains(id));
-        }
-        Op::SetAlbumPhotos { photos, .. } | Op::SetAlbumPhotoOrder { order: photos, .. } => photos.retain(|id| !gone.contains(id)),
-        Op::SetAlbumCover { cover, .. } => *cover = cover.filter(|id| !gone.contains(id)),
-        Op::Batch { ops } => ops.iter_mut().for_each(|op| remove_album_references(op, gone)),
-        _ => {}
     }
 }

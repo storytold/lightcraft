@@ -707,6 +707,97 @@ fn undo_keeps_album_membership_and_order_only_for_surviving_photos() {
     assert_eq!(album.cover, None);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn add_history_original(s: &mut Session, dir: &std::path::Path, name: &str) -> crate::DiskOriginal {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let path = dir.join(name).to_string_lossy().into_owned();
+    std::fs::write(&path, b"original").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.clone() }, name, "JPG", 8, 8, "");
+    s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    crate::DiskOriginal::capture(id, path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn erasing_the_master_cannot_restore_a_removed_virtual_copy_or_block_older_undo() {
+    use lightcraft_catalog::PhotoId;
+
+    let dir = TestDir::new("erase-virtual-copy-history");
+    let mut s = Session::new();
+    let master = add_history_original(&mut s, &dir, "master.jpg");
+    let kept = add_history_original(&mut s, &dir, "other.jpg").id;
+    let rating = s.catalog.photo(kept).unwrap().rating;
+    s.execute("photo.rate", &json!({"ids": [kept], "rating": 3})).unwrap();
+    s.execute("library.select", &json!({"ids": [master.id]})).unwrap();
+    let copies = s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let copy = PhotoId(copies["ids"][0].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids": [copy], "rating": 4})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [copy]})).unwrap();
+
+    let erased = s.delete_originals(std::slice::from_ref(&master)).unwrap();
+    assert_eq!(erased.deleted, 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    assert_eq!(s.catalog.photo(kept).unwrap().rating, rating);
+    assert!(s.catalog.photo(master.id).is_none());
+    assert!(s.catalog.photo(copy).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn undo_skips_a_relink_to_an_erased_original_and_keeps_older_photo_edits() {
+    use lightcraft_catalog::{Op, Source};
+
+    let dir = TestDir::new("erase-relink-history");
+    let mut s = Session::new();
+    let original = add_history_original(&mut s, &dir, "original.jpg");
+    let kept = add_history_original(&mut s, &dir, "survivor.jpg");
+    let rating = s.catalog.photo(kept.id).unwrap().rating;
+    s.execute("photo.rate", &json!({"ids": [kept.id], "rating": 3})).unwrap();
+    let relink =
+        |name: &str, path: String| Op::Relink { id: kept.id, file_name: name.into(), source: Source::File { path }, format: None, kind: None };
+    s.apply_system(relink("original.jpg", original.path.clone())).unwrap();
+    s.commit("Relink", relink("survivor.jpg", kept.path.clone())).unwrap();
+
+    let erased = s.delete_originals(&[original]).unwrap();
+    assert_eq!(erased.deleted, 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let photo = s.catalog.photo(kept.id).unwrap();
+    assert_eq!(photo.rating, rating);
+    assert_eq!(photo.source, Source::File { path: kept.path });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn undo_and_redo_keep_the_surviving_recently_deleted_photo_and_its_date() {
+    let dir = TestDir::new("erase-recently-deleted-history");
+    let mut s = Session::new();
+    let gone = add_history_original(&mut s, &dir, "erase.jpg");
+    let kept = add_history_original(&mut s, &dir, "keep.jpg").id;
+    s.execute("library.select", &json!({"ids": [gone.id, kept], "active": gone.id})).unwrap();
+    s.execute("stack.group", &json!({"ids": [gone.id, kept], "top": gone.id})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [gone.id, kept]})).unwrap();
+    let deleted_at = s.catalog.photo(kept).unwrap().deleted_at.clone().unwrap();
+
+    let erased = s.delete_originals(std::slice::from_ref(&gone)).unwrap();
+    assert_eq!(erased.deleted, 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let photo = s.catalog.photo(kept).unwrap();
+    assert!(!photo.deleted);
+    assert_eq!(photo.deleted_at, None);
+    assert!(s.catalog.photo(gone.id).is_none());
+    assert!(s.catalog.stack_of(kept).is_none());
+
+    s.execute("edit.redo", &json!({})).unwrap();
+    let photo = s.catalog.photo(kept).unwrap();
+    assert!(photo.deleted);
+    assert_eq!(photo.deleted_at.as_deref(), Some(deleted_at.as_str()));
+    assert!(s.catalog.photo(gone.id).is_none());
+}
+
 /// `lensBlur.brushStroke` adds a stroke to the Focus or the Blur brush (clamped, undoable); hostile
 /// input is an error; `lensBlur.brushReset` clears one brush or both.
 #[test]

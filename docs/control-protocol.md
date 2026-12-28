@@ -354,11 +354,15 @@ before opening the dialog to see the full set. The command counts demo scenes in
 - `ui.dialog.cancel` closes the open dialog and leaves the originals in place.
 
 The request captures the selected photos, library, paths and file identities. Changing the current
-selection after the dialog opens still targets the captured photos. A different library, changed
-catalog references or shared originals cause the request to be refused before erasure. The
-shared-original check also detects aliases such as symlinked parent folders. A file that is
-missing, inaccessible or has a changed identity stays in the catalog, and deletion continues
-for other approved files. Only originals are erased. XMP sidecars and neighboring files stay.
+selection after the dialog opens still targets the captured photos. Before opening the confirmation
+and again after approval, LightCraft scans for shared originals, including aliases such as symlinked
+parent folders. A shared original stops the entire request before any file is erased.
+The scan runs in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
+stop the check. `engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work
+finishes. If the library or its file references change during a check, start a fresh deletion
+request. The engine checks each approved identity again immediately before erasing the file. A
+file that is missing, inaccessible or has a changed identity stays in the catalog, and deletion
+continues for other approved files. XMP sidecars and neighboring files stay.
 
 When all files are erased, the reply is `{"deletedFromDisk": N}`. If the catalog save fails
 after erasure, the reply also includes `notSaved` with the save error. The records are removed
@@ -367,8 +371,10 @@ number erased, the paths and reasons for the failures, and any catalog save erro
 toast reports the same outcomes.
 
 The erased files and their records cannot be restored through Undo. Undo history that depends
-on an erased photo or its stack is removed or updated. Earlier independent photo edits remain
-undoable for surviving photos, including edits in a batch. A new deletion also clears Redo.
+on an erased photo or its stack is removed or updated. This includes restoring a virtual copy
+or relinking a photo to the erased path. If several photos went to Recently Deleted together,
+Undo still restores the surviving photos and Redo preserves their deletion dates. A new
+deletion clears Redo.
 
 If LightCraft is interrupted before the catalog removal is durable, reopen the library. Run
 `library.missing` to list missing records and verify each affected original path with its drive

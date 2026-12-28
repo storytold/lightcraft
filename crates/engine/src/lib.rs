@@ -36,7 +36,7 @@ pub mod crs;
 pub mod crs_masks;
 mod delete_originals;
 pub mod demo;
-pub use delete_originals::{DeletionReport, DiskOriginal};
+pub use delete_originals::{CheckedDiskDeletion, DeletionReport, DiskDeletionCheck, DiskOriginal};
 pub mod denoise;
 pub mod devices;
 pub mod disk_space;

@@ -648,7 +648,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(r);
     }
     if id == "photo.deleteFromDisk" {
-        return Some(super::files::request_delete_from_disk(app));
+        return Some(super::files::request_delete_from_disk(app, None));
     }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)

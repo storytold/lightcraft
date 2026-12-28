@@ -1255,8 +1255,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             crate::panels::profiles::tell_group_deletion(app, ctx, r);
             closed = true;
         }
-        r if matches!(dlg, Dialog::ConfirmDeleteFromDisk { .. }) => {
-            toast_disk_deletion(app, ctx, &r);
+        Err(e) if matches!(dlg, Dialog::ConfirmDeleteFromDisk { .. }) => {
+            app.toast_error(ctx, e);
             closed = true;
         }
         // photos whose capture time doesn't read are left as they were: say so

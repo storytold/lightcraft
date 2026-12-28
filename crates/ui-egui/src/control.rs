@@ -653,6 +653,14 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     if let Some(started) = on_worker(app, ctx, id, &params, req) {
         return started;
     }
+    if id == "photo.deleteFromDisk" {
+        let started = crate::menus::request_delete_from_disk(app, Some(req.reply.clone()));
+        ctx.request_repaint();
+        return match started {
+            Ok(_) => Outcome::Later,
+            Err(e) => err(e),
+        };
+    }
     if id == "photo.smartPreview" {
         let started = smart_preview_status(app, &params, req.reply.clone());
         ctx.request_repaint();
@@ -675,10 +683,10 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
 }
 
 /// Press the open dialog's confirm button (`ui.dialog.confirm`).
-fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) -> Outcome {
+fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     use crate::{i18n::tr, state::Dialog};
 
-    let request_id = params.get("requestId");
+    let request_id = req.params.get("requestId");
     match (&app.ui.dialog, request_id.and_then(Value::as_str)) {
         (Some(Dialog::ConfirmDeleteFromDisk { request_id, .. }), Some(id)) if id == request_id.as_str() => {}
         (Some(Dialog::ConfirmDeleteFromDisk { .. }), None) => return err(tr("Confirming Delete from Disk requires its requestId")),
@@ -689,12 +697,22 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value) 
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
     }
     match app.ui.dialog.take() {
+        Some(Dialog::ConfirmDeleteFromDisk { originals, library, .. }) => {
+            let started = crate::menus::delete_from_disk(app, originals, library, Some(req.reply.clone()));
+            ctx.request_repaint();
+            match started {
+                Ok(_) => Outcome::Later,
+                Err(e) => {
+                    app.toast_error(ctx, e.clone());
+                    err(e)
+                }
+            }
+        }
         Some(mut d) => {
             let r = crate::dialogs::confirm_open_dialog(app, &mut d);
             // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
             // in another library (it closes); a folder made says where
             match (&r, &d) {
-                (_, Dialog::ConfirmDeleteFromDisk { .. }) => crate::dialogs::toast_disk_deletion(app, ctx, &r),
                 (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
                 (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
                 (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
@@ -922,7 +940,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(e) => err(e),
             }
         }
-        "ui.dialog.confirm" => confirm_dialog(app, ctx, p),
+        "ui.dialog.confirm" => confirm_dialog(app, ctx, req),
         "ui.dialog.cancel" => cancel_dialog(app, ctx),
         "ui.resize" => {
             for name in ["width", "height"] {

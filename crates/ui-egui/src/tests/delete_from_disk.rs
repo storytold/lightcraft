@@ -347,3 +347,74 @@ fn shared_original_through_a_parent_symlink_blocks_request_and_confirmation() {
     assert!(paths.iter().all(|path| exists(path)));
     assert!(ids.iter().all(|&id| in_library(&h, id)));
 }
+
+/// A new catalog reference added after the worker took its snapshot must invalidate its result.
+fn add_same_path(h: &mut Headless, path: &str) -> PhotoId {
+    let id = h.app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.to_owned() }, "shared.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+#[test]
+fn request_waits_for_background_check_and_rejects_stale_references() {
+    let dir = Scratch::new("stale-check-request");
+    let (mut h, _, paths) = app(&dir, &["original.jpg"]);
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("engine.execute", json!({"command": "photo.deleteFromDisk"}));
+
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    assert!(h.app.ui.dialog.is_none());
+    assert!(response.try_recv().is_err());
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    add_same_path(&mut h, &paths[0]);
+    crate::tasks::poll(&mut h.app, &ctx);
+
+    let reply = response.try_recv().expect("check replied through the original request");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("file references changed"), "{reply}");
+    assert!(h.app.ui.dialog.is_none());
+    assert!(exists(&paths[0]));
+}
+
+#[test]
+fn approval_waits_for_background_check_and_rejects_stale_references() {
+    let dir = Scratch::new("stale-check-confirm");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
+
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    assert!(exists(&paths[0]));
+    assert!(response.try_recv().is_err());
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    let alias = add_same_path(&mut h, &paths[0]);
+    crate::tasks::poll(&mut h.app, &ctx);
+
+    let reply = response.try_recv().expect("approval was refused through the original request");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("file references changed"), "{reply}");
+    assert!(exists(&paths[0]) && in_library(&h, ids[0]) && in_library(&h, alias.0));
+}
+
+#[test]
+fn cancelling_a_ready_approval_check_leaves_the_files_and_catalog_untouched() {
+    let dir = Scratch::new("cancel-check");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    let activity = h.app.session.activity.list();
+    let task = activity.iter().find(|task| task.kind == "deleteFromDiskCheck").expect("approval check activity");
+    h.app.session.activity.cancel(task.id).unwrap();
+    crate::tasks::poll(&mut h.app, &ctx);
+
+    let reply = response.try_recv().expect("cancellation replied through the original approval request");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("was stopped"), "{reply}");
+    assert!(exists(&paths[0]) && in_library(&h, ids[0]));
+}
