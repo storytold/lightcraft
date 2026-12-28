@@ -382,8 +382,8 @@
 
 ### Reading a crop from a sidecar when memory is short
 - To place a crop from an XMP sidecar, LightCraft sets aside memory as large as the photo's file, up to 512 MB. When
-  the system couldn't give it, the app could end. Now that photo's read fails with an error and the app goes on (issue
-  #7188).
+  the system couldn't give it, the app could end. Now the app goes on and tries the file's full reading. If that fails
+  too, the sidecar's other settings are read, with a warning that the crop was left out (issue #7188).
 
 ## 0.24.0 (2026-12-24)
 
