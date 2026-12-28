@@ -2656,6 +2656,8 @@ fn sony_arw(model: &str) -> Vec<u8> {
     raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
     raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
     raw.set(0x7037, Value::SShort(vec![16, 0, 2, 7, 16, 28, 43, 61, 83, 109, 139, 175, 217, 267, 325, 395, 479]));
+    // the as-shot balance (WB_RGGBLevels)
+    raw.set(0x7313, Value::SShort(vec![1024; 4]));
     raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![2000u16.to_le_bytes().repeat((w * h) as usize)] });
     let mut ifd0 = IfdBuilder::new();
     ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
@@ -2683,11 +2685,11 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V46): a photo saved on an
+/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V48): a photo saved on an
 /// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
 /// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
 #[test]
-fn the_a7cr_offset_waits_for_process_v46() {
+fn the_a7cr_offset_waits_for_process_v48() {
     use lightcraft_develop::{DevelopSettings, ProcessVersion};
     use lightcraft_pipeline::{RenderRequest, SourceInfo};
     use lightcraft_raw::dcp::DcpProfile;
@@ -2713,21 +2715,80 @@ fn the_a7cr_offset_waits_for_process_v46() {
     for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
         let before = SourceInfo { default_tone_later: 0.0, ..info.clone() };
         for exposure in [0.0, 0.5] {
-            // 42 to 45 name no process and render as V41
-            for process in [18, 37, 41, 45] {
+            // 42 to 47 name no process and render as V41
+            for process in [18, 37, 41, 47] {
                 assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
             }
-            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 46));
+            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 48));
             let mid = old.len() / 2;
             assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
         }
     }
-    // the same camera's DNG through the same kind of profile
-    let metadata = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7CR".into()), ..Default::default() };
-    let dng = crate::tests_xmp::synthetic_dng_with(None, metadata);
-    let raw = lightcraft_raw::decode(&dng).unwrap();
+    // LightCraft's own DNG of it, through the same profile
+    let dng = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
     let info = super::load_bytes_with(&dng, 96, Some(&dcp(&raw))).unwrap().1;
     assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.0));
+}
+
+/// Convert to DNG relinks a photo and its virtual copies, and a DNG doesn't get the α7CR's exposure offset: a photo that
+/// renders with it, or has a copy that does, is skipped with the reason and keeps its file and its pixels. On an earlier
+/// process, or without such a profile, it converts, and renders as before.
+#[test]
+fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("lc-a7cr-dng-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.arw");
+    std::fs::write(&path, sony_arw("ILCE-7CR")).unwrap();
+    let xyz_to_cam = lightcraft_raw::Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]]);
+    let profile = lightcraft_raw::dcp::DcpProfile {
+        name: "No curve".into(),
+        camera_model: "Sony ILCE-7CR".into(),
+        color: lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_cam), None], ..Default::default() },
+        default_black_render: 0,
+    };
+    std::fs::write(dir.join("p.dcp"), lightcraft_raw::dcp::write_dcp(&profile).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(&dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let r = s.execute("profile.import", &json!({"paths": [dir.join("p.dcp").to_string_lossy()]})).unwrap();
+    let dcp = r["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": dcp})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let edit = |s: &mut crate::Session, id: PhotoId, process: Process| {
+        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+        (d.light.exposure, d.process) = (0.3, process.version());
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+    };
+    let render = |s: &mut crate::Session, id: PhotoId| s.render_job(id, 48, 48, false, true).unwrap().run().rendered.unwrap().image.data;
+    let formats = |s: &crate::Session| [id, copy].map(|p| s.catalog.photo(p).unwrap().format.clone());
+    // the photo itself, then only its copy, on the process with the offset
+    for (master, other, named) in [(Process::V48, Process::V41, id), (Process::V41, Process::V48, copy)] {
+        edit(&mut s, id, master);
+        edit(&mut s, copy, other);
+        let before = [id, copy].map(|p| render(&mut s, p));
+        assert!(before[0] != before[1], "the offset shows");
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+        assert_eq!(r["converted"], json!([]), "{r}");
+        let reason = r["skipped"][0][1].as_str().unwrap();
+        assert!(reason.contains("exposure offset") && reason.contains(&format!("(photo {})", named.0)), "{reason}");
+        assert_eq!(formats(&s), ["ARW", "ARW"]);
+        assert!([id, copy].map(|p| render(&mut s, p)) == before);
+        assert!(!dir.join("a.dng").exists(), "nothing is written");
+    }
+    edit(&mut s, copy, Process::V41);
+    let before = [id, copy].map(|p| render(&mut s, p));
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!((r["converted"].as_array().unwrap().len(), &r["skipped"]), (1, &json!([])), "{r}");
+    assert_eq!(formats(&s), ["DNG", "DNG"]);
+    assert!([id, copy].map(|p| render(&mut s, p)) == before);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// RW2 and DNG keep their default: the correction is on when the file carries one (RW2 distortion, a DNG's

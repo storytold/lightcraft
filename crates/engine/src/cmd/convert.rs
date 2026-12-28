@@ -349,6 +349,17 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
             continue;
         }
+        if let Some(p) = group.clone().find(|p| loses_exposure_offset(s, p, path)) {
+            let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+            skipped.push(json!([
+                id.0,
+                format!(
+                    "DNG cannot preserve the exposure offset {name} (photo {}) gets with its imported camera profile, so the photo would get darker. Keep the original raw, or choose another profile before converting.",
+                    p.id.0
+                )
+            ]));
+            continue;
+        }
         if !prepared {
             s.prepare_dng_save()?;
             prepared = true;
@@ -511,6 +522,24 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
         s.denoise_carry_over(old, &new);
     }
     warnings
+}
+
+/// Whether `p` renders its raw at `path` with an exposure offset a DNG of it would not get
+/// ([`lightcraft_pipeline::default_tone::lost_in_dng`]): its imported camera profile has no tone curve, and the file (not
+/// the catalog, whose camera can be empty or old) names a camera with one.
+fn loses_exposure_offset(s: &Session, p: &Photo, path: &str) -> bool {
+    use lightcraft_pipeline::default_tone::lost_in_dng;
+    // (cheap checks first: the file is read only for a photo they leave open)
+    if p.develop.process.process() < lightcraft_develop::Process::V48
+        || !s.media.camera_profile_of(p).is_some_and(|(_, dcp)| dcp.color.profile.tone_curve.is_none())
+    {
+        return false;
+    }
+    // (an unreadable file is reported by the conversion itself)
+    raw_input(s.media.file_bytes.as_ref(), path).is_ok_and(|(bytes, _)| {
+        let m = lightcraft_meta::extract(&bytes);
+        lost_in_dng(&p.develop, m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or("")) != 0.0
+    })
 }
 
 fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
