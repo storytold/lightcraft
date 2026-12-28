@@ -1236,7 +1236,7 @@ fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() 
     assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
     let r = h.app.ui.last_find_missing_result.clone();
     assert_eq!(r, Some(Err("This folder is not on disk".to_string())));
-    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone());
+    let toast = h.app.ui.toast.as_ref().map(|(t, _, _, _)| t.clone());
     assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
 }
 
@@ -1266,7 +1266,7 @@ fn find_missing_photos_says_when_part_of_the_folder_couldnt_be_searched() {
     let said = |h: &mut Headless| {
         let r = h.request("engine.execute", p.clone(), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default().contains("Part of the folder couldn't be searched")
+        h.app.ui.toast.as_ref().map(|(t, _, _, _)| t.clone()).unwrap_or_default().contains("Part of the folder couldn't be searched")
     };
     assert!(!said(&mut h), "all of it was searched");
     let _unlock = Unlock(locked.clone());
@@ -1306,7 +1306,7 @@ fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
         let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
-        let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+        let toast = h.app.ui.toast.as_ref().map(|(t, _, _, _)| t.clone()).unwrap_or_default();
         assert!(toast.starts_with("This folder couldn't be checked:"), "{lock_parent}: {toast}");
     }
 }
