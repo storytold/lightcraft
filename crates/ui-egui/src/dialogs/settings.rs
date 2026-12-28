@@ -28,6 +28,8 @@ pub(crate) mod controls;
 mod display;
 mod general;
 pub(crate) use general::{program_field_focused, program_field_targeted};
+#[cfg(not(target_arch = "wasm32"))]
+mod apple_photos;
 mod import;
 mod libraries;
 mod map;
@@ -85,6 +87,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "display" => display_tab(app, ui, &t),
         "interface" => interface_tab(app, ui, &t),
         "integrations" => {
+            // Apple Photos sync and the Immich client are native-only; the web build says so
+            #[cfg(not(target_arch = "wasm32"))]
+            apple_photos::section(app, ui, &t);
             // the Immich client and its workers are native-only; the web build says so
             #[cfg(not(target_arch = "wasm32"))]
             crate::immich::settings_tab(app, ui, &t);

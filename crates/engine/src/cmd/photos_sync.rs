@@ -38,7 +38,7 @@ mod run {
         Ok(json!({"available": false, "active": false}))
     }
     pub(super) fn pump(_: &mut Session, _: &Value) -> Result<Value> {
-        Ok(json!({"active": false}))
+        Ok(json!({"active": false, "finished": 0, "automatic": false}))
     }
 }
 
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync with Apple Photos in the Background",
             [],
             None,
-            "{} → {active, done?, total?, revision, last?} — cheap to call every frame (the app does): takes in what the Apple Photos sync has done, hands it its next photos and, when the settings say `automatic`, starts a run for photos that are waiting. `revision` changes whenever a photo's status may have",
+            "{} → {active, done?, total?, revision, finished, automatic, last?} — cheap to call every frame (the app does): takes in what the Apple Photos sync has done, hands it its next photos and, when the settings say `automatic`, starts a run for photos that are waiting. `revision` changes whenever a photo's status may have",
             super::always,
             pump
         ),

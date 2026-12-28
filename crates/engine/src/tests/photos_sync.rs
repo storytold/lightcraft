@@ -46,6 +46,9 @@ impl Library for Fake {
             Ok(if p.allowed { Access::Allowed } else { Access::Denied })
         })
     }
+    fn present(&self, ids: &[String]) -> Result<Vec<bool>, PhotosError> {
+        self.look(|p| Ok(ids.iter().map(|id| p.pictures.contains_key(id)).collect()))
+    }
     fn album(&self, known: Option<&str>, title: &str) -> Result<String, PhotosError> {
         self.look(|p| {
             if let Some(a) = p.albums.iter().find(|a| Some(a.0.as_str()) == known || a.1 == title) {
@@ -241,22 +244,24 @@ fn a_run_without_access_stops_and_says_why() {
     assert_eq!((f.status(a), f.pictures()), (Status::Waiting, 0));
 }
 
-/// A copy deleted in Photos is made again at the next run, as a new picture.
+/// A copy deleted in Photos is found out by the next run and made again, as a new picture, without the photo being
+/// edited; until then the photo still counts as up to date.
 #[test]
 fn a_copy_deleted_in_photos_is_made_again() {
     let mut f = fixture("gone", true);
-    let (a, _) = f.two();
-    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    let (a, b) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
     let first = f.photos.look(|p| {
         let id = p.pictures.keys().next().unwrap().clone();
-        p.pictures.clear();
+        p.pictures.remove(&id);
         id
     });
-    f.edit(a, 0.7);
+    // a run with nothing else to do: asked for by hand for the other photo
+    f.edit(b, 0.7);
     let r = f.run("applePhotos.sync", json!({"wait": true}));
-    assert_eq!(r["last"]["added"], 1, "{r}");
-    assert_eq!(f.status(a), Status::Current);
-    f.photos.look(|p| assert!(p.pictures.len() == 1 && !p.pictures.contains_key(&first)));
+    assert_eq!((r["last"]["added"].as_u64(), r["last"]["updated"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((f.status(a), f.status(b)), (Status::Current, Status::Current));
+    f.photos.look(|p| assert!(p.pictures.len() == 2 && !p.pictures.contains_key(&first)));
 }
 
 /// The copies are remembered beside the library: after reopening it, a synced photo is still up to date and is not

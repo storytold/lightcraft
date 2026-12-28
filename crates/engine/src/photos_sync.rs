@@ -12,8 +12,10 @@
 //!   date ([`Status::Outdated`]); metadata alone does not make it so, as Photos reads a picture's metadata only when it
 //!   is added.
 //! - **Where it is kept.** `apple-photos.json` beside the library ([`RECORD_FILE`]), not in the catalog: the ids are
-//!   those of this Mac's Photos library and mean nothing anywhere else. A copy deleted in Photos is made again at the
-//!   next sync, unless the photo was removed here first.
+//!   those of this Mac's Photos library and mean nothing anywhere else. Each run first asks Photos which copies are
+//!   still there: one deleted in Photos is forgotten, and made again in the same run while its photo is still part of
+//!   the sync (LightCraft decides what is in Photos; `applePhotos.remove` is how a photo leaves).
+//! - **Offline originals** are left waiting, without an error, until their drive is back.
 //! - **Runs** off the caller's thread, one photo after another, with a row in the activity stack ("Syncing with Apple
 //!   Photos", n of N, ✕ stops it). The per-frame `applePhotos.pump` takes in what the worker has done, hands it the
 //!   next photos (each prepared from the photo as it is then) and, with [`Settings::automatic`], starts a run when
@@ -52,8 +54,6 @@ pub const SETTLE_SECS: i64 = 120;
 const AUTO_EVERY: Duration = Duration::from_secs(15);
 /// Photos handed to the worker ahead of the one it is on.
 const AHEAD: usize = 2;
-/// The record is written at least this often while a run goes on.
-const SAVE_AFTER: Duration = Duration::from_secs(3);
 /// Changes when a render of the same settings would come out differently for sync's own reasons (how it names or tags
 /// the file): every copy is then out of date once.
 const RENDER_VERSION: u8 = 1;
@@ -62,6 +62,8 @@ const RENDER_VERSION: u8 = 1;
 pub trait Library: Send + Sync {
     /// Whether the app may use the library; `ask` lets macOS put its question to the user (the first time only).
     fn access(&self, ask: bool) -> Result<Access, PhotosError>;
+    /// For each picture id, whether the picture is still in the library.
+    fn present(&self, ids: &[String]) -> Result<Vec<bool>, PhotosError>;
     /// The id of the album named `title` (`known`: the id it had last time), made when there is none.
     fn album(&self, known: Option<&str>, title: &str) -> Result<String, PhotosError>;
     /// Add the picture in `file`, into the album with that id; returns the picture's id.
@@ -78,6 +80,9 @@ pub struct System;
 impl Library for System {
     fn access(&self, ask: bool) -> Result<Access, PhotosError> {
         if ask { lightcraft_applephotos::request_access() } else { lightcraft_applephotos::access() }
+    }
+    fn present(&self, ids: &[String]) -> Result<Vec<bool>, PhotosError> {
+        lightcraft_applephotos::present(ids)
     }
     fn album(&self, known: Option<&str>, title: &str) -> Result<String, PhotosError> {
         lightcraft_applephotos::album(known, title)
@@ -391,6 +396,8 @@ enum Work {
 
 /// What the worker says.
 enum Outcome {
+    /// These photos' copies are no longer in Photos.
+    Missing(Vec<PhotoId>),
     /// The album new copies go into.
     Album(String),
     Added {
@@ -427,7 +434,6 @@ struct Job {
     queue: VecDeque<PhotoId>,
     /// Handed over and not answered yet.
     out: usize,
-    saved_at: Instant,
     started: Instant,
     summary: Summary,
 }
@@ -440,6 +446,7 @@ impl Drop for Job {
 }
 
 /// The sync's state in the session.
+#[derive(Default)]
 pub(crate) struct PhotosSync {
     pub(crate) settings: Settings,
     /// The library opening the record belongs to.
@@ -449,6 +456,8 @@ pub(crate) struct PhotosSync {
     unsaved: bool,
     job: Option<Job>,
     last: Option<Summary>,
+    /// Runs that have ended in this library opening (a front end says how each went when this moves on).
+    finished: u64,
     /// Why each photo's last try failed (this session's; a success or a removal clears it).
     failures: HashMap<PhotoId, String>,
     /// Each photo's [`look_key`], with the settings and the content hash it was worked out from.
@@ -465,28 +474,6 @@ pub(crate) struct PhotosSync {
     auto_next: Option<Instant>,
     /// Whether the last look at the Photos library's permission allowed automatic runs.
     allowed: Option<bool>,
-}
-
-impl Default for PhotosSync {
-    fn default() -> Self {
-        PhotosSync {
-            settings: Settings::default(),
-            library: None,
-            path: None,
-            record: Record::default(),
-            unsaved: false,
-            job: None,
-            last: None,
-            failures: HashMap::new(),
-            looks: HashMap::new(),
-            revision: 0,
-            again: false,
-            remove_next: Vec::new(),
-            auto_idle: None,
-            auto_next: None,
-            allowed: None,
-        }
-    }
 }
 
 impl PhotosSync {
@@ -575,6 +562,7 @@ fn follow_library(s: &mut Session) {
     let st = &mut s.photos_sync;
     st.job = None;
     st.last = None;
+    st.finished = 0;
     st.failures.clear();
     st.looks.clear();
     st.again = false;
@@ -625,9 +613,10 @@ fn seconds_since(now: &str, then: &str) -> Option<i64> {
 fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId> {
     let now = (s.clock)();
     let st = &mut s.photos_sync;
+    let offline = &s.media.availability;
     let mut out = Vec::new();
     let mut look = |p: &Arc<Photo>| {
-        if !st.wanted(p) {
+        if !st.wanted(p) || is_offline(offline, p) {
             return;
         }
         let current = st.record.copies.get(&p.id.0).map(|c| c.stamp.clone()).is_some_and(|have| have == st.stamp(p));
@@ -643,6 +632,11 @@ fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId>
     }
     out.dedup();
     out
+}
+
+/// Whether `p`'s original is known to be offline (a cached answer; unknown counts as online): it waits for its drive.
+fn is_offline(availability: &crate::availability::Availability, p: &Photo) -> bool {
+    matches!(&p.source, Source::File { path } if availability.is_offline(path))
 }
 
 /// How many photos stand how.
@@ -681,9 +675,19 @@ fn fatal(e: &PhotosError) -> bool {
     matches!(e, PhotosError::NoAccess(_) | PhotosError::NotPackaged | PhotosError::Unsupported)
 }
 
-/// The worker: looks whether the library may be used (with `ask`, macOS may put its question to the user), then does
-/// each piece of work it is handed until the session hangs up or stops it.
-fn work(lib: Arc<dyn Library>, ask: bool, album: Option<AlbumRecord>, cancel: Arc<AtomicBool>, rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Outcome>) {
+/// What a run's worker starts with.
+struct Plan {
+    /// macOS may put its question about the Photos library to the user.
+    ask: bool,
+    album: Option<AlbumRecord>,
+    /// Every copy on record: the photo and its picture's id.
+    copies: Vec<(PhotoId, String)>,
+}
+
+/// The worker: looks whether the library may be used and which copies are still in it, then does each piece of work it
+/// is handed until the session hangs up or stops it.
+fn work(lib: Arc<dyn Library>, plan: Plan, cancel: Arc<AtomicBool>, rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Outcome>) {
+    let Plan { ask, album, copies } = plan;
     let say = |o: Outcome| tx.send(o).is_ok();
     match lib.access(ask) {
         Ok(Access::Allowed) => {}
@@ -695,6 +699,22 @@ fn work(lib: Arc<dyn Library>, ask: bool, album: Option<AlbumRecord>, cancel: Ar
             say(Outcome::Stopped(e.to_string()));
             return;
         }
+    }
+    // copies deleted in Photos since they were made: the session forgets them, and plans them again where they are due
+    let (photos, assets): (Vec<PhotoId>, Vec<String>) = copies.into_iter().unzip();
+    match lib.present(&assets) {
+        Ok(there) => {
+            let missing: Vec<PhotoId> = photos.into_iter().zip(there).filter(|(_, there)| !there).map(|(photo, _)| photo).collect();
+            if !missing.is_empty() && !say(Outcome::Missing(missing)) {
+                return;
+            }
+        }
+        Err(e) if fatal(&e) => {
+            say(Outcome::Stopped(e.to_string()));
+            return;
+        }
+        // (not knowing is no reason to stop: a copy that is gone is found out when it is replaced)
+        Err(e) => log::warn!("Apple Photos sync: could not look for the copies: {e}"),
     }
     let dir = staging_dir();
     // looked up when the first photo is added: a run that only replaces or removes needs no album
@@ -793,13 +813,15 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
         AlbumRecord { id, title }
     });
     let removals: Vec<(PhotoId, String)> = remove.iter().filter_map(|id| st.record.copies.get(&id.0).map(|c| (*id, c.asset.clone()))).collect();
+    let copies = st.record.copies.iter().map(|(id, c)| (PhotoId(*id), c.asset.clone())).collect();
+    let plan = Plan { ask: !automatic, album, copies };
     let cancel = Arc::new(AtomicBool::new(false));
     let (work_tx, work_rx) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     let worker_cancel = cancel.clone();
     std::thread::Builder::new()
         .name("apple-photos-sync".into())
-        .spawn(move || work(lib, !automatic, album, worker_cancel, work_rx, tx))
+        .spawn(move || work(lib, plan, worker_cancel, work_rx, tx))
         .map_err(|e| format!("could not start the Apple Photos sync: {e}"))?;
     let guard = s.activity.start("applePhotosSync", "Syncing with Apple Photos", Cancel::Flag(cancel.clone()));
     if automatic {
@@ -813,7 +835,6 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
         // (the worker is alive: it was just started)
         let _ = work_tx.send(Work::Remove(removals));
     }
-    let now = Instant::now();
     s.photos_sync.job = Some(Job {
         identity: Arc::clone(&s.library_identity),
         cancel,
@@ -822,8 +843,7 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
         guard,
         queue: photos.into(),
         out,
-        saved_at: now,
-        started: now,
+        started: Instant::now(),
         summary: Summary { total, automatic, ..Default::default() },
     });
     Ok(())
@@ -846,10 +866,9 @@ fn feed(s: &mut Session, job: &mut Job) {
             job.summary.done += 1;
             continue;
         }
-        if let Source::File { path } = &p.source
-            && s.media.availability.is_offline(path)
-        {
-            fail(s, job, id, "the original is offline".into());
+        // (gone offline since the run was planned: it waits, as if it had not been planned)
+        if is_offline(&s.media.availability, &p) {
+            job.summary.done += 1;
             continue;
         }
         match crate::export::prepare_export(s, id, &options, 1) {
@@ -883,6 +902,18 @@ fn take(s: &mut Session, job: &mut Job, outcome: Outcome) {
     let now = (s.clock)();
     let st = &mut s.photos_sync;
     match outcome {
+        Outcome::Missing(photos) => {
+            for photo in photos {
+                st.record.copies.remove(&photo.0);
+                // (planned again when it is still part of the sync; `feed` leaves out what is not)
+                if !job.queue.contains(&photo) {
+                    job.queue.push_back(photo);
+                    job.summary.total += 1;
+                }
+            }
+            st.unsaved = true;
+            st.touched();
+        }
         Outcome::Album(id) => {
             let title = st.settings.album.clone();
             st.record.album = Some(AlbumRecord { id, title });
@@ -974,10 +1005,8 @@ fn step(s: &mut Session) -> bool {
         }
     }
     job.guard.progress(job.summary.done, job.summary.total);
-    if over || job.saved_at.elapsed() >= SAVE_AFTER {
-        s.photos_sync.save();
-        job.saved_at = Instant::now();
-    }
+    // (after every change: a copy made and not written down would be made twice)
+    s.photos_sync.save();
     if !over {
         s.photos_sync.job = Some(job);
         return true;
@@ -1001,6 +1030,7 @@ fn step(s: &mut Session) -> bool {
         s.photos_sync.allowed = Some(true);
     }
     s.photos_sync.last = Some(summary);
+    s.photos_sync.finished += 1;
     drop(job);
     follow_up(s);
     s.photos_sync.job.is_some()
@@ -1093,6 +1123,8 @@ pub(crate) fn pump(s: &mut Session, _: &Value) -> crate::Result<Value> {
         "done": job.map(|j| j.summary.done),
         "total": job.map(|j| j.summary.total),
         "revision": st.revision,
+        "finished": st.finished,
+        "automatic": st.settings.automatic,
         "last": st.last.as_ref().map(Summary::json),
     }))
 }

@@ -199,6 +199,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
+            "applePhotos.sync",
             "---",
             "dialog.print",
             "dialog.contactSheet",
@@ -317,6 +318,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "dialog.createPreset",
             "---",
             "@Metadata",
+            "@Apple Photos",
             "app.showInFinder",
             "app.showInFolders",
             "photo.showInMap",
@@ -508,6 +510,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "library.emptyRecentlyDeleted" => app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted,
         // (not where there is no Trash to move files to: Windows and the browser)
         "dialog.trashFiles" => trash_files::available() && !trash_files::in_local_folder(app),
+        // (only where there is a Photos library to sync with: the Mac app)
+        "applePhotos.sync" | "applePhotos.keep" | "applePhotos.remove" => crate::photos_sync::available(app),
         _ => true,
     }
 }
