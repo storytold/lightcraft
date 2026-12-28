@@ -240,15 +240,17 @@ Pinching keeps the image point under the pointer steady and zooms between Fit an
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 With a tool active in Detail, hold Space over the photo to drag the view or scroll vertically
 to zoom at the pointer. A mostly horizontal trackpad swipe pans. After release, the hand
-keeps labelled momentum. Over the photo, a reported wheel input (including a smooth
-mouse wheel in points) or new gesture goes straight to the tool.
+keeps labelled trackpad momentum even when a wheel turn intervenes. Over the photo,
+a reported wheel input (including a smooth mouse wheel in points) or new gesture
+goes straight to the tool.
 The tool combines wheel adjustments captured on release in one frame at the last
 captured notch's position. Moving the pointer afterwards cannot redirect them.
 An ordinary turn before Space-down uses the pointer's position over the photo
 at the end of the frame, even if Space stays down. If the frame also contains
 a captured turn after Space-up, its position takes precedence for the combined
 adjustment. The Navigator is excluded. A turn over a panel cannot transfer to
-the photo when the pointer returns in the same Space transition.
+the photo when the pointer returns in the same frame during a Space hold or
+transition. Such a turn is discarded and does not count as navigation for a tap.
 If the active photo changes or the user switches between Remove and Masking
 before the tool can apply the adjustment, the adjustment is discarded. Remove also discards a captured
 adjustment if another edit has changed the photo's develop settings since the

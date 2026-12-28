@@ -40,6 +40,7 @@ fn released_notches() -> egui::Id {
 
 #[derive(Clone, Copy, Default)]
 struct ReleasedNotches {
+    pass: u64,
     photo: Option<PhotoId>,
     panel: RightPanel,
     at: Pos2,
@@ -50,13 +51,21 @@ struct ReleasedNotches {
 // egui smooths all notches together before drawing the photo. Keep brush notches
 // before Space-down and after Space-up out of the hand's delta, even when they cancel it.
 fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
-    ctx.data_mut(|d| d.remove::<ReleasedNotches>(released_notches()));
-    if !brush_in_use(app, app.ui.right) || app.ui.fullscreen || app.mask_effects_hidden() || !crate::space_hand::tool_owns_pointer(app) {
+    // A native logic-only tick replays the remaining raw events without a UI pass.
+    // Keep what we already split out until that pass, never into another one.
+    let pass = ctx.cumulative_pass_nr();
+    let pending = ctx
+        .data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches()))
+        .filter(|r| r.pass == pass && r.photo == app.session.active() && r.panel == app.ui.right);
+    if !crate::space_hand::tool_owns_pointer(app) || (pending.is_none() && !raw.events.iter().any(crate::space_hand::fresh_scroll)) {
         return;
     }
-    // This hook runs before shortcuts. On the first press the loupe still owns
-    // hover, and on the frame after release the hand may still be drawn.
-    if !raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e))) {
+    let brush = brush_in_use(app, app.ui.right) && !app.ui.fullscreen && !app.mask_effects_hidden();
+    // A wheel turn can interrupt a trackpad zoom even several frames after
+    // release. Keep it separate so the trackpad's labelled tail still navigates.
+    let transition = raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e)));
+    let glide = brush && super::geometry::hand_glide(ctx);
+    if !transition && app.space_hand.is_none() && !glide {
         return;
     }
     let (previous, dragging) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
@@ -84,7 +93,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     // anchors the adjustment at the pointer position of the turn itself.
     let hover = raw.events.iter().rev().find_map(motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
-    let mut change = ReleasedNotches { photo: app.session.active(), panel: app.ui.right, ..Default::default() };
+    let mut change = pending.unwrap_or(ReleasedNotches { pass, photo: app.session.active(), panel: app.ui.right, ..Default::default() });
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
@@ -97,9 +106,16 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             space_held = *pressed;
             released |= !space_held;
         }
+        // egui routes by final hover. A turn outside the photo cannot become
+        // hand navigation (or spend a tap) just because the pointer came back.
+        if space_held && hover.is_some() && crate::space_hand::fresh_scroll(e) && pointer.filter(on_photo).is_none() {
+            return false;
+        }
         let continuing = Contact::advance(&mut contact, e, now);
-        if !space_held
+        if brush
+            && !space_held
             && !continuing
+            && (transition || glide)
             && matches!(
                 e,
                 egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. }

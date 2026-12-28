@@ -1818,3 +1818,99 @@ fn the_next_notch_uses_the_visible_spots_at_their_new_positions() {
         }
     }
 }
+
+#[test]
+fn a_wheel_notch_after_release_leaves_labelled_momentum_with_the_hand() {
+    use egui::{
+        MouseWheelSource::{Momentum, Trackpad, Wheel},
+        TouchPhase::{End, Move, Start},
+    };
+    for later in [false, true] {
+        for spot in [false, true] {
+            let mut h = over_brush();
+            if spot {
+                h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+                h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+                h.step();
+            }
+            space(&mut h, "down");
+            h.events.extend([scroll(0.0, Start, Trackpad), scroll(32.0, Move, Trackpad)]);
+            h.step();
+            h.events.extend([scroll(0.0, End, Trackpad), space_key(false)]);
+            h.step();
+            let size = |h: &Headless| if spot { develop(h).spots[0].size } else { f64::from(h.app.ui.remove_size) };
+            let (before, zoom, pan) = (size(&h), h.app.ui.zoom, h.app.ui.pan);
+            h.events.push(scroll(-1.0, Move, Wheel));
+            if later {
+                h.step();
+                assert!(size(&h) < before);
+            }
+            h.events.extend([scroll(0.0, Start, Momentum), scroll(24.0, Move, Momentum)]);
+            h.step();
+            assert!((size(&h) - before / 1.1).abs() < f64::from(f32::EPSILON), "spot={spot}, later={later}");
+            assert!(matches!((zoom, h.app.ui.zoom), (Zoom::Percent(a), Zoom::Percent(b)) if b > a));
+            assert_eq!(h.app.ui.pan, pan);
+            let edited = size(&h);
+            h.events.extend([scroll(12.0, Move, Momentum), scroll(0.0, End, Momentum)]);
+            h.step();
+            assert_eq!(size(&h), edited);
+            h.events.extend([scroll(0.0, Start, Trackpad), scroll(16.0, Move, Trackpad)]);
+            h.step();
+            assert!(size(&h) > edited, "a fresh swipe must reach the tool");
+        }
+    }
+}
+
+#[test]
+fn a_sidebar_notch_during_the_hold_neither_navigates_nor_spends_a_tap() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for panel in ["panel.remove", "panel.crop"] {
+        for tap in [false, true] {
+            for release_in_batch in [true, false] {
+                let mut h = detail(Some(panel));
+                zoom_in(&mut h);
+                let center = h.app.canvas_rect.unwrap().center();
+                let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+                h.events.push(PointerMoved(center));
+                h.step();
+                space(&mut h, "down");
+                if !tap {
+                    h.time += 0.5;
+                }
+                let (size, zoom) = (h.app.ui.remove_size, h.app.ui.zoom);
+                h.events.extend([PointerMoved(sidebar), scroll(1.0, Move, Wheel), PointerMoved(center)]);
+                if !release_in_batch {
+                    h.step();
+                    assert_eq!(h.app.ui.zoom, zoom);
+                }
+                h.events.push(space_key(false));
+                h.step();
+                h.step();
+                assert_eq!(h.app.ui.zoom, if tap { Zoom::Fit } else { zoom }, "{panel}, tap={tap}, release_in_batch={release_in_batch}");
+                assert_eq!(h.app.ui.remove_size, size);
+            }
+        }
+    }
+}
+
+#[test]
+fn logic_only_replay_applies_a_captured_notch_once() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = over_brush();
+    space(&mut h, "down");
+    h.time += 0.5;
+    let size = h.app.ui.remove_size;
+    let mut raw = egui::RawInput { events: vec![space_key(false), scroll(1.0, Move, Wheel)], ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+    for _ in 0..2 {
+        h.app.raw_input_hook(&h.view.ctx, &mut raw);
+        let _ = h.view.ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+        assert_eq!(h.app.ui.remove_size, size);
+    }
+    h.events.extend(raw.events);
+    h.step();
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+    let resized = h.app.ui.remove_size;
+    h.step();
+    assert_eq!(h.app.ui.remove_size, resized);
+}

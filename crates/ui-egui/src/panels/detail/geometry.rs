@@ -214,6 +214,8 @@ struct Scroll {
     target: egui::Id,
     mode: WheelMode,
     contact: Option<Contact>,
+    // A trackpad can send momentum after finger lift and intervening wheel turns.
+    trackpad: bool,
 }
 
 fn scroll_id() -> egui::Id {
@@ -247,6 +249,10 @@ pub(super) struct Contact {
 
 pub(super) fn hand_contact(ctx: &egui::Context) -> Option<Contact> {
     ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == egui::Id::unique("loupe")).and_then(|s| s.contact)
+}
+
+pub(super) fn hand_glide(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).is_some_and(|s| s.target == egui::Id::unique("loupe") && s.trackpad)
 }
 
 impl Contact {
@@ -326,7 +332,7 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             if fresh.is_some() {
                 forget_scroll(ui.ctx());
             } else if scroll.contact.is_some() {
-                ui.data_mut(|d| d.insert_temp(scroll_id(), Scroll { target, mode: Outside, contact }));
+                ui.data_mut(|d| d.insert_temp(scroll_id(), Scroll { target, mode: Outside, contact, trackpad: false }));
             }
         }
         return None;
@@ -337,7 +343,14 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
     let next = ui.input(|i| {
         i.raw.events.iter().find(|e| matches!(e, MouseWheel { .. }))?;
         let (first, contact) = hand_motion(prior, &i.raw.events, i.time);
-        let Some(first) = first else { return Some(Scroll { target, mode: previous, contact }) };
+        let trackpad = i.raw.events.iter().rev().find_map(|e| match e {
+            MouseWheel { source: egui::MouseWheelSource::Momentum, phase: TouchPhase::End | TouchPhase::Cancel, .. } => Some(false),
+            MouseWheel { source: egui::MouseWheelSource::Trackpad, .. } if crate::space_hand::fresh_scroll(e) => Some(true),
+            _ => None,
+        });
+        let Some(first) = first else {
+            return Some(Scroll { target, mode: previous, contact, trackpad: old.is_some_and(|s| s.trackpad) && trackpad != Some(false) });
+        };
         // A single frame can end one swipe and start the next. Only the
         // new gesture's first movement may choose its axis.
         let start = i
@@ -383,7 +396,7 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         } else {
             Pan
         };
-        Some(Scroll { target, mode, contact: if hand { contact } else { None } })
+        Some(Scroll { target, mode, contact: if hand { contact } else { None }, trackpad: hand && trackpad == Some(true) })
     });
     if let Some(next) = next {
         let stored = if matches!(next.mode, Brush(_)) { Scroll { mode: Brush(0), ..next } } else { next };
