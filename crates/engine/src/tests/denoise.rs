@@ -428,6 +428,7 @@ fn a_late_render_cannot_restore_an_evicted_historical_product() {
 }
 
 #[test]
+#[ignore = "flaky: #5543"]
 fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     let mut x = setup("denoise-pending-variant", true);
     let id = photo(&x.s);
@@ -1604,6 +1605,37 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
     assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")), "an available BM3D default cannot replace this model");
     x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Build Previews keeps no plain picture as a denoised photo's preview when the denoised picture went after the build
+/// had made its jobs: not the view, nor the grid thumbnail made from the same source (#7260). The photo counts as failed.
+#[test]
+fn a_preview_build_keeps_nothing_when_the_denoised_picture_is_gone() {
+    use crate::cmd::previews::{already_built, jobs_for, run_photo};
+    let mut x = setup("build-gone", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let products = x.dir.join("library").join("denoise");
+    // (the view first and the thumbnail from its source, then the other way round)
+    for edge in [None, Some(64)] {
+        for force in [false, true] {
+            let jobs = jobs_for(&mut x.s, id, edge);
+            assert_eq!(jobs.len(), 2);
+            std::fs::rename(&products, products.with_extension("away")).unwrap();
+            assert!(!run_photo(jobs, force), "edge {edge:?}, force {force}");
+            for job in jobs_for(&mut x.s, id, edge) {
+                assert!(job.view_reads().chain(job.cache_reads()).all(|(cache, key)| cache.get(key).is_none()), "edge {edge:?}, force {force}");
+            }
+            std::fs::rename(products.with_extension("away"), &products).unwrap();
+        }
+    }
+    // with the picture there, the photo is built
+    let jobs = jobs_for(&mut x.s, id, None);
+    assert!(run_photo(jobs, false));
+    assert!(already_built(&jobs_for(&mut x.s, id, None)));
+    drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
 

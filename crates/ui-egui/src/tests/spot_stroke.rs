@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
+use crate::state::RightPanel;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -264,4 +265,311 @@ fn a_spot_the_wheel_has_grown_is_grabbed_out_to_its_new_edge() {
     wheel(&mut h, 1.0, egui::Modifiers::NONE);
     assert!((spots(&h)[0].size / grown - 1.1).abs() < 0.01, "the grown spot is still under the pointer: {}", spots(&h)[0].size);
     assert_eq!(h.app.session.active_spot, Some(0), "and stays selected (the brush isn't resized instead)");
+}
+
+/// An undo while a pin is dragged can put another spot in the dragged one's place in the list (issue #7122). The drag is
+/// over then: the rest of it moves nothing, paints no spot and adds no undo step. A script that deletes a spot does the same.
+#[test]
+fn a_pin_drag_ends_when_the_spots_change_under_it() {
+    for undo in [true, false] {
+        let mut h = remove_tool();
+        let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+            let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            h.step();
+        };
+        for x in [0.2, 0.4, 0.6] {
+            run(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, 0.4]], "size": 0.03}));
+        }
+        let all = spots(&h);
+        if undo {
+            run(&mut h, "spot.delete", json!({"index": 0}));
+        }
+        // the second spot of the list, which is the last one after the deletion
+        let (second, x) = if undo { (&all[2], 0.6) } else { (&all[1], 0.4) };
+        pointer(&mut h, "down", x, 0.4);
+        pointer(&mut h, "drag", x, 0.5);
+        pointer(&mut h, "drag", x, 0.6);
+        let moved = spots(&h);
+        assert!(moved[1].points[0].y > second.points[0].y + 0.1, "the drag moves its spot: {:?}", moved[1]);
+        let expected = if undo {
+            // the move so far, then the deletion
+            run(&mut h, "edit.undo", json!({}));
+            run(&mut h, "edit.undo", json!({}));
+            all.clone()
+        } else {
+            run(&mut h, "spot.delete", json!({"index": 0}));
+            moved[1..].to_vec()
+        };
+        assert_eq!(spots(&h), expected, "undo: {undo}");
+        pointer(&mut h, "drag", x, 0.7);
+        let steps = h.app.session.undo.len();
+        pointer(&mut h, "drag", x, 0.8);
+        pointer(&mut h, "up", x, 0.8);
+        assert_eq!(spots(&h), expected, "undo: {undo}");
+        assert_eq!(h.app.session.undo.len(), steps, "undo: {undo}");
+        // the next press drags again
+        let q = expected[0].points[0];
+        pointer(&mut h, "down", q.x, q.y);
+        pointer(&mut h, "drag", q.x, q.y - 0.05);
+        pointer(&mut h, "drag", q.x, q.y - 0.1);
+        pointer(&mut h, "up", q.x, q.y - 0.1);
+        assert!(spots(&h)[0].points[0].y < q.y - 0.05, "undo: {undo}");
+    }
+}
+
+/// The spot that takes the dragged one's place in the list can lie where that one was, with another size: the drag and the
+/// wheel leave it alone.
+#[test]
+fn a_pin_drag_leaves_a_larger_spot_at_the_same_place_alone() {
+    let mut h = remove_tool();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.step();
+    };
+    for size in [0.03, 0.06] {
+        run(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.4, 0.4]], "size": size}));
+    }
+    run(&mut h, "spot.select", json!({"index": 0}));
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    // both are at one place again, but for the size, when the dragged one goes
+    let mut d = (*h.app.session.develop_of(h.app.session.active().unwrap()).unwrap()).clone();
+    let dragged = d.spots[0].clone();
+    d.spots[1] = lightcraft_develop::Spot { size: d.spots[1].size, ..dragged };
+    d.spots.remove(0);
+    let left = d.spots.clone();
+    h.app.session.set_develop(h.app.session.active().unwrap(), d, "spot").unwrap();
+    assert!(h.app.session.interaction.is_some(), "the drag's undo step is still open");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    turn(&mut h);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert_eq!(spots(&h), left);
+}
+
+/// Another tool chosen while a pin is held ends the drag: the wheel sizes that tool's brush, and no spot.
+#[test]
+fn a_tool_chosen_while_a_pin_is_held_gets_the_wheel() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let held = spots(&h);
+    h.app.run("tool.brush", json!({})).expect("the Masking brush");
+    h.step();
+    assert!(h.app.ui.right == RightPanel::Masking && h.app.ui.tool == "brush");
+    let brush = h.app.ui.brush_size;
+    turn(&mut h);
+    assert!(h.app.ui.brush_size > brush, "the wheel is the brush's");
+    // back before the release: the rest of the drag moves nothing
+    h.app.run("panel.remove", json!({})).expect("the Remove tool");
+    h.step();
+    pointer(&mut h, "drag", 0.4, 0.6);
+    turn(&mut h);
+    pointer(&mut h, "up", 0.4, 0.6);
+    assert_eq!(spots(&h), held);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "the drag up to the other tool");
+}
+
+/// Turning the wheel while a pin is dragged resizes the spot, and the drag goes on, all as one undo step.
+#[test]
+fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let (before, steps) = (spots(&h)[0].clone(), h.app.session.undo.len());
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.step();
+    h.step();
+    let turned = spots(&h)[0].clone();
+    assert!(turned.size > before.size, "{turned:?}");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    let after = spots(&h)[0].clone();
+    assert!(after.points[0].y > turned.points[0].y + 0.1, "{turned:?} {after:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
+/// The wheel turned while a pin is dragged is for the dragged spot, also when another one is selected and in the way.
+#[test]
+fn the_wheel_in_a_pin_drag_leaves_another_spot_alone() {
+    let mut h = remove_tool();
+    for x in [0.3, 0.6] {
+        let r = h.request("engine.execute", json!({"command": "spot.add", "params": {"mode": "heal", "points": [[x, 0.4]], "size": 0.04}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.step();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.45, 0.4);
+    pointer(&mut h, "drag", 0.6, 0.4);
+    let r = h.request("engine.execute", json!({"command": "spot.select", "params": {"index": 1}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let before = spots(&h);
+    wheel(&mut h, 1.0, egui::Modifiers::NONE);
+    let after = spots(&h);
+    assert!(after[0].size > before[0].size, "{before:?} {after:?}");
+    assert_eq!(after[1], before[1]);
+    pointer(&mut h, "up", 0.6, 0.4);
+}
+
+/// A pin drag that begins in the frame of a wheel turn goes on: the turn's undo step ends, not the drag's.
+#[test]
+fn a_wheel_turn_as_a_pin_drag_begins_does_not_end_it() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let (before, steps) = (spots(&h)[0].clone(), h.app.session.undo.len());
+    pointer(&mut h, "down", 0.4, 0.4);
+    // the turn and the first movement in one frame
+    let photo = h.app.image_rect.expect("the photo is shown");
+    h.events.push(egui::Event::PointerMoved(photo.lerp_inside(egui::vec2(0.4, 0.42))));
+    wheel(&mut h, 1.0, egui::Modifiers::NONE);
+    assert!(spots(&h)[0].size > before.size, "the wheel turned in that frame");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert!(spots(&h)[0].points[0].y > before.points[0].y + 0.2, "{:?}", spots(&h)[0]);
+    assert_eq!(h.app.session.undo.len(), steps + 2, "the turn and the drag");
+}
+
+/// One notch of the wheel where the pointer is.
+fn turn(h: &mut Headless) {
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.step();
+    h.step();
+}
+
+/// A drag let go of in the full-screen preview, where the Remove tool doesn't see the release, is over: the wheel and
+/// the brush work at once.
+#[test]
+fn a_pin_drag_let_go_of_in_the_full_screen_preview_is_over() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    h.app.run("view.fullScreenPreview", json!({})).expect("preview");
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: egui::Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.app.run("view.fullScreenPreview", json!({})).expect("preview");
+    h.settle(T);
+    let before = spots(&h);
+    pointer(&mut h, "move", 0.4, 0.5);
+    turn(&mut h);
+    assert!(spots(&h)[0].size > before[0].size, "{before:?}");
+    // (the full-screen preview puts the brush away)
+    h.app.ui.tool = "remove".into();
+    pointer(&mut h, "down", 0.7, 0.3);
+    pointer(&mut h, "drag", 0.72, 0.3);
+    pointer(&mut h, "drag", 0.75, 0.3);
+    pointer(&mut h, "up", 0.75, 0.3);
+    assert_eq!(spots(&h).len(), before.len() + 1, "the first stroke paints");
+}
+
+/// A headless screenshot is drawn without a pointer: it ends neither a pin drag nor the wheel's step on a spot.
+#[test]
+fn a_screenshot_leaves_a_pin_drag_and_a_wheel_step_alone() {
+    let mut h = remove_tool();
+    let ctx = h.view.ctx.clone();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let held = spots(&h);
+    h.app.headless_screenshot(&ctx, false);
+    pointer(&mut h, "drag", 0.4, 0.6);
+    assert_ne!(spots(&h), held, "the drag goes on");
+    pointer(&mut h, "up", 0.4, 0.6);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the drag");
+    turn(&mut h);
+    let step = h.app.session.interaction_serial();
+    assert!(step.is_some(), "the wheel's step is open");
+    h.app.headless_screenshot(&ctx, false);
+    assert_eq!(h.app.session.interaction_serial(), step);
+}
+
+/// Once something else has ended a drag, the wheel leaves the spots and the brush alone until the button is up.
+#[test]
+fn the_wheel_waits_for_the_release_of_an_ended_drag() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let r = h.request("engine.execute", json!({"command": "develop.endInteraction", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let (ended, steps) = (spots(&h), h.app.session.undo.len());
+    turn(&mut h);
+    turn(&mut h);
+    // away from every spot too, where the wheel sizes the brush
+    let brush = h.app.ui.remove_size;
+    pointer(&mut h, "drag", 0.8, 0.5);
+    turn(&mut h);
+    assert_eq!((h.app.ui.remove_size, h.app.session.active_spot), (brush, Some(0)));
+    pointer(&mut h, "drag", 0.4, 0.5);
+    assert_eq!(spots(&h), ended);
+    assert_eq!(h.app.session.undo.len(), steps);
+    pointer(&mut h, "up", 0.4, 0.5);
+    turn(&mut h);
+    assert!(spots(&h)[0].size > ended[0].size, "{ended:?}");
+}
+
+/// A drag belongs to the photo it began on: another one made active meanwhile keeps its spots, also when one of them is
+/// where the dragged one was.
+#[test]
+fn a_pin_drag_leaves_another_photos_equal_spot_alone() {
+    let mut h = remove_tool();
+    let a = h.app.session.active().expect("active photo");
+    let b = h.app.session.visible_cloned().into_iter().find(|&id| id != a).expect("a second photo");
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let dragged = spots(&h);
+    let mut d = (*h.app.session.develop_of(b).expect("settings")).clone();
+    d.spots = dragged.clone();
+    h.app.session.set_develop(b, d, "spot").expect("set");
+    assert!(h.app.session.interaction.is_some(), "the drag goes on");
+    h.app.session.selection = lightcraft_engine::Selection::single(b);
+    h.step();
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert_eq!(h.app.session.active(), Some(b));
+    assert_eq!(spots(&h), dragged);
+    assert_eq!(h.app.session.develop_of(a).expect("settings").spots, dragged);
 }
