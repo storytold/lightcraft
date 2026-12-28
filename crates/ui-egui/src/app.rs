@@ -844,6 +844,10 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        if r.is_ok() && id == "mask.add" && params.get("kind").and_then(Value::as_str) == Some("wholePhoto") {
+            // nothing in it is drawn or picked: a tool armed before would act on the next press on the photo
+            self.ui.tool.clear();
+        }
         self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)

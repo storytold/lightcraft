@@ -4582,12 +4582,15 @@ fn a_gradient_is_drawn_by_dragging_on_the_photo() {
     assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn ellipse");
 }
 
-/// The Whole Photo tile makes its mask at once: there is nothing to draw or pick, and no tool is left armed.
+/// The Whole Photo tile makes its mask at once: there is nothing to draw or pick, and a brush in use is put down.
 #[test]
 fn the_whole_photo_tile_makes_its_mask_at_once() {
     let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    assert_eq!(h.app.ui.tool, "brush");
     click(&mut h, "maskNew:wholePhoto");
-    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::WholePhoto);
+    let masks = develop(&h).masks;
+    assert_eq!(masks.last().unwrap().components[0].shape, MaskShape::WholePhoto);
     assert!(h.app.ui.tool.is_empty());
 }
 
