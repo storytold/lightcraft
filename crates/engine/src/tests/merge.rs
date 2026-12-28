@@ -1536,8 +1536,8 @@ fn a_panorama_memory_now_holds_below_the_size_agreed_to_is_refused() {
 }
 
 /// A panorama agreed to from photos decoded smaller is made at that size with more memory as well,
-/// though that decodes them at full size, which would leave the stitch less room; and with less, as
-/// long as the photos decoded as its forecast had them still fit beside it.
+/// where decoding them at full size, now that they fit, would leave the stitch less room; and with
+/// less, as long as the photos decoded as its forecast had them still fit beside it.
 #[test]
 fn a_panorama_agreed_to_from_smaller_photos_is_made_with_other_memory_too() {
     for (photos, canvas, before, rooms) in [(5, 100.0, 1.7e9, [0.98, 1.0, 1.25, 10.0]), (40, 25.0, 4.5e9, [0.8, 1.0, 1.25, 10.0])] {
