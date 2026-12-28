@@ -56,13 +56,19 @@ impl MatteKind {
 /// Segmentation mattes that came with the source: 0..255 alpha planes, each covering the whole
 /// (EXIF-oriented) source image at its own resolution. Several mattes of one kind (e.g. one per
 /// person) are combined with max. A render may add the photo's depth map ([`with_depth`]).
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct Mattes {
     // (shared planes: a copy with a depth map added is cheap)
     mattes: Vec<(MatteKind, Arc<Image<u8>>)>,
-    /// The photo's depth map, 0 the nearest and 255 the farthest, over the same frame as the mattes. Not a matte of
-    /// any [`MatteKind`]: it comes from the develop settings, so it is never stored with a smart preview.
-    depth: Option<Arc<Image<u8>>>,
+    /// Depth in 0..1 over the same frame as the mattes. Smart previews store only segmentation mattes.
+    depth: Option<Arc<Plane>>,
+    source: Option<Weak<Mattes>>,
+}
+
+impl PartialEq for Mattes {
+    fn eq(&self, other: &Self) -> bool {
+        self.mattes == other.mattes && self.depth == other.depth
+    }
 }
 
 impl std::fmt::Debug for Mattes {
@@ -76,6 +82,7 @@ impl Mattes {
     pub fn push(&mut self, kind: MatteKind, matte: Image<u8>) {
         if matte.width > 0 && matte.height > 0 && matte.data.len() == matte.width * matte.height {
             self.mattes.push((kind, Arc::new(matte)));
+            self.source = None;
         }
     }
 
@@ -85,11 +92,11 @@ impl Mattes {
 
     /// Memory held (bytes).
     pub fn bytes(&self) -> usize {
-        self.mattes.iter().map(|(_, m)| m.data.len()).sum::<usize>() + self.depth.as_ref().map_or(0, |d| d.data.len())
+        self.mattes.iter().map(|(_, m)| m.data.len()).sum::<usize>() + self.depth.as_ref().map_or(0, |d| std::mem::size_of_val(d.data.as_slice()))
     }
 
     /// The photo's depth map, when [`with_depth`] added it.
-    pub fn depth(&self) -> Option<&Image<u8>> {
+    pub fn depth(&self) -> Option<&Plane> {
         self.depth.as_deref()
     }
 
@@ -141,19 +148,14 @@ impl Mattes {
     }
 }
 
-/// Most photos' source mattes with a depth map added that [`with_depth`] remembers.
-const DEPTH_MEMO: usize = 4;
-
-/// One result of [`with_depth`], and what it was made from.
-struct WithDepth {
-    /// Identifies the source's mattes without keeping them alive (`None`: it has none).
-    source: Option<Weak<Mattes>>,
+/// One decoded depth grid, independent of any source's segmentation planes.
+struct DecodedDepth {
     side: u32,
     data: Arc<str>,
-    out: Arc<Mattes>,
+    plane: Arc<Plane>,
 }
 
-static WITH_DEPTH: Mutex<Vec<WithDepth>> = Mutex::new(Vec::new());
+static DEPTH_MEMO: Mutex<Vec<DecodedDepth>> = Mutex::new(Vec::new());
 
 fn selects_by_depth(m: &Mask) -> bool {
     m.components.iter().any(|c| matches!(c.shape, MaskShape::DepthRange { .. }))
@@ -162,36 +164,28 @@ fn selects_by_depth(m: &Mask) -> bool {
 /// The mattes a render of `s` evaluates its masks against: the source's `mattes`, with the photo's depth map
 /// ([`DevelopSettings::depth_map`]) added when a mask selects by depth and the map is sound.
 ///
-/// An [`AlphaCache`] is tied to the returned value's identity, so the same source and map give the same [`Arc`].
+/// The alpha cache identifies the source and the decoded grid separately.
 pub fn with_depth(mattes: Option<&Arc<Mattes>>, s: &DevelopSettings) -> Option<Arc<Mattes>> {
     let Some(map) = s.depth_map.as_ref().filter(|m| m.rect.is_none() && s.masks.iter().any(selects_by_depth)) else {
         return mattes.cloned();
     };
-    let mut memo = WITH_DEPTH.lock().unwrap_or_else(PoisonError::into_inner);
-    // (a source that is gone takes its planes with it)
-    memo.retain(|e| e.source.as_ref().is_none_or(|w| w.strong_count() > 0));
-    let same = |e: &&WithDepth| {
-        let source = match (&e.source, mattes) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
-            _ => false,
-        };
-        source && e.side == map.side && e.data == map.data
+    let mut memo = DEPTH_MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+    let depth = if let Some(e) = memo.iter().find(|e| e.side == map.side && e.data == map.data) {
+        e.plane.clone()
+    } else {
+        let Some(data) = map.depth() else { return mattes.cloned() };
+        let side = map.side as usize;
+        let plane = Arc::new(Image { width: side, height: side, data });
+        if memo.len() >= 4 {
+            memo.remove(0);
+        }
+        memo.push(DecodedDepth { side: map.side, data: map.data.clone(), plane: plane.clone() });
+        plane
     };
-    if let Some(e) = memo.iter().find(same) {
-        return Some(e.out.clone());
-    }
-    let Some(depth) = map.depth() else { return mattes.cloned() };
-    let side = map.side as usize;
-    let data = depth.iter().map(|d| (d * 255.0).round() as u8).collect();
     let mut out = mattes.map_or_else(Mattes::default, |m| (**m).clone());
-    out.depth = Some(Arc::new(Image { width: side, height: side, data }));
-    let out = Arc::new(out);
-    if memo.len() >= DEPTH_MEMO {
-        memo.remove(0);
-    }
-    memo.push(WithDepth { source: mattes.map(Arc::downgrade), side: map.side, data: map.data.clone(), out: out.clone() });
-    Some(out)
+    out.source = mattes.map(Arc::downgrade);
+    out.depth = Some(depth);
+    Some(Arc::new(out))
 }
 
 pub struct Evaluated {
@@ -282,18 +276,19 @@ pub struct AlphaCache<P = Plane> {
     /// Identifies the mattes without keeping them alive (they belong to the photo's source, whose
     /// owner counts their bytes and frees them with it).
     mattes: Option<Weak<Mattes>>,
+    depth: Option<Weak<Plane>>,
     slots: Vec<(u64, Arc<P>)>,
 }
 
 impl<P> Clone for AlphaCache<P> {
     fn clone(&self) -> Self {
-        AlphaCache { mattes: self.mattes.clone(), slots: self.slots.clone() }
+        AlphaCache { mattes: self.mattes.clone(), depth: self.depth.clone(), slots: self.slots.clone() }
     }
 }
 
 impl<P> Default for AlphaCache<P> {
     fn default() -> Self {
-        AlphaCache { mattes: None, slots: Vec::new() }
+        AlphaCache { mattes: None, depth: None, slots: Vec::new() }
     }
 }
 
@@ -301,18 +296,16 @@ impl<P> AlphaCache<P> {
     /// The alphas held for a render with `mattes` (none when the mattes changed), taken out of
     /// the cache: hand back the ones the render used with [`Self::keep`].
     pub fn take(&mut self, mattes: Option<&Arc<Mattes>>) -> Vec<(u64, Arc<P>)> {
-        let same = match (self.mattes.take(), mattes) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
-            _ => false,
-        };
+        let (source, depth) = matte_identity(mattes);
+        let same_source = same_weak(self.mattes.take(), source);
+        let same_depth = same_weak(self.depth.take(), depth);
         let slots = std::mem::take(&mut self.slots);
-        if same { slots } else { Vec::new() }
+        if same_source && same_depth { slots } else { Vec::new() }
     }
 
     /// Hold `slots` (the alphas a render with `mattes` used), dropping everything else.
     pub fn keep(&mut self, mattes: Option<&Arc<Mattes>>, slots: Vec<(u64, Arc<P>)>) {
-        self.mattes = mattes.map(Arc::downgrade);
+        (self.mattes, self.depth) = matte_identity(mattes);
         self.slots = slots;
     }
 
@@ -327,6 +320,20 @@ impl<P> AlphaCache<P> {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+}
+
+fn matte_identity(mattes: Option<&Arc<Mattes>>) -> (Option<Weak<Mattes>>, Option<Weak<Plane>>) {
+    let Some(m) = mattes else { return (None, None) };
+    let source = m.source.clone().or_else(|| (m.depth.is_none() || !m.mattes.is_empty()).then(|| Arc::downgrade(m)));
+    (source, m.depth.as_ref().map(Arc::downgrade))
+}
+
+fn same_weak<T>(a: Option<Weak<T>>, b: Option<Weak<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.ptr_eq(&b),
+        _ => false,
     }
 }
 
@@ -583,7 +590,7 @@ pub(crate) fn evaluate_one_with(
     for comp in &m.components {
         let mut c = shape_alpha_with(&comp.shape, frame, w, h, guide, ev, mattes)?;
         if component_inverts(comp, first, has_depth) {
-            map_rows(&mut c, |v| *v = 1.0 - *v);
+            invert_component_alpha(&mut c, &comp.shape, frame, has_depth);
         }
         if first {
             alpha = c;
@@ -801,9 +808,10 @@ pub(crate) fn shape_alpha_with(
                 && lo.is_finite()
                 && hi.is_finite()
             {
-                out = matte_alpha(&[depth], frame, w, h);
+                out = depth_samples(depth, frame, w, h);
                 let cell = depth_cell_px(depth, frame, w);
-                if cell >= 1.0 {
+                // Blank warp pixels have no depth and cannot participate in the guided filter.
+                if cell >= 1.0 && out.data.iter().all(|v| v.is_finite()) {
                     let (_, log_l) = guide?;
                     guided_cross_fast(log_l, &mut out, (SEG_WINDOW * cell) as f32, SEG_EPS, |_| 1.0);
                 }
@@ -813,7 +821,7 @@ pub(crate) fn shape_alpha_with(
                 map_rows(&mut out, |v| {
                     // (the guided filter can overshoot the map's range)
                     let d = v.clamp(0.0, 1.0);
-                    *v = smooth(lo - f, lo, d) * (1.0 - smooth(hi, hi + f, d));
+                    *v = if d.is_finite() { smooth(lo - f, lo, d) * (1.0 - smooth(hi, hi + f, d)) } else { 0.0 };
                 });
             }
         }
@@ -920,8 +928,63 @@ fn smooth_plane(p: &mut Plane, sigma: f32) {
 }
 
 /// Output pixels per cell of the depth map `depth`, along the photo's long edge.
-fn depth_cell_px(depth: &Image<u8>, frame: &Frame, w: usize) -> f64 {
+fn depth_cell_px(depth: &Plane, frame: &Frame, w: usize) -> f64 {
     frame.px_per_long(w) / depth.width.max(1) as f64
+}
+
+/// Depth ranges that need a full image guide for loupe rendering.
+pub fn depth_reads_context(s: &DevelopSettings, frame: &Frame, w: usize, h: usize) -> bool {
+    s.depth_map.as_ref().is_some_and(|map| {
+        map.rect.is_none() && map.side > 0 && frame.px_per_long(w) >= f64::from(map.side) && evaluated(&s.masks, frame, w, h).any(selects_by_depth)
+    })
+}
+
+fn depth_samples(depth: &Plane, frame: &Frame, w: usize, h: usize) -> Plane {
+    use lightcraft_raster::resample::{Filter, resize};
+
+    let oriented =
+        if frame.orient == Orientation::Normal { std::borrow::Cow::Borrowed(depth) } else { std::borrow::Cow::Owned(depth.oriented(frame.orient)) };
+    let ppl = frame.px_per_long(w).max(1e-9);
+    let box_factor = |samples: usize, edge: f64| (samples as f64 / edge * frame.ow.max(frame.oh) / ppl).floor().clamp(1.0, 64.0) as usize;
+    let bx = box_factor(oriented.width, frame.ow);
+    let by = box_factor(oriented.height, frame.oh);
+    let reduced;
+    let base = if bx == 1 && by == 1 {
+        oriented.as_ref()
+    } else {
+        reduced = resize(&oriented, oriented.width.div_ceil(bx), oriented.height.div_ceil(by), Filter::Box);
+        &reduced
+    };
+    let (sx, sy) = ((base.width as f64 / frame.ow) as f32, (base.height as f64 / frame.oh) as f32);
+    let o2t = frame.out_to_oriented(w, h);
+    let mut out = Plane::new(w, h);
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let source = match &frame.warp {
+                Some(warp) => warp.frame(&o2t, x, y).map(|(_, source)| source),
+                None => Some(o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5))),
+            };
+            *v = source.map_or(f32::NAN, |s| bilinear(base, s.x as f32 * sx, s.y as f32 * sy));
+        }
+    });
+    out
+}
+
+/// Invert a component over its valid support. Blank warp pixels have no depth in either selection.
+pub fn invert_component_alpha(alpha: &mut Plane, shape: &MaskShape, frame: &Frame, has_depth: bool) {
+    if has_depth
+        && matches!(shape, MaskShape::DepthRange { .. })
+        && let Some(warp) = &frame.warp
+    {
+        let o2t = frame.out_to_oriented(alpha.width, alpha.height);
+        for_rows(&mut alpha.data, alpha.width, |y, row| {
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = if warp.covers(&o2t, x, y) { 1.0 - *v } else { 0.0 };
+            }
+        });
+    } else {
+        map_rows(alpha, |v| *v = 1.0 - *v);
+    }
 }
 
 /// The union (max) of `mattes` (0..255, over the EXIF-oriented source) at output resolution,

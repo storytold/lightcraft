@@ -2442,7 +2442,7 @@ fn masks(
                         cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
                     });
                     if invert {
-                        v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
+                        cpu_masks::invert_component_alpha(&mut v, &comp.shape, frame, has_depth);
                     }
                     Some(cx.gpu.upload(&v.data))
                 }

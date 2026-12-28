@@ -285,7 +285,6 @@ fn component(m: &XmpValue, container: &str, aspect: f64) -> Result<Value, String
 
 /// Masks in `values` (JSON for `DevelopSettings::masks`), plus the kinds of component that
 /// couldn't be carried over. `aspect` = width / height of the target (presets: assume 3:2).
-/// Depth ranges are kept in their masks but also reported, as there is no depth data to render them with.
 pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
@@ -299,12 +298,7 @@ pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
             let mut parts = Vec::new();
             for m in comps {
                 match component(m, container, aspect) {
-                    Ok(v) => {
-                        if v["shape"]["kind"] == "depthRange" {
-                            skipped.push("depth range".into());
-                        }
-                        parts.push(v);
-                    }
+                    Ok(v) => parts.push(v),
                     Err(kind) => skipped.push(kind),
                 }
             }

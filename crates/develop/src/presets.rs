@@ -305,6 +305,16 @@ const REPAIR_KEYS: [&str; 3] = ["masks", "spots", "red_eye"];
 /// always have.
 /// When the settings do not merge, `current` is kept as it is, and the second value is `true`.
 fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings: &Value, amount: f64) -> (DevelopSettings, bool) {
+    let mut cleaned;
+    let settings = if settings.get("depth_map").is_some() {
+        cleaned = settings.clone();
+        if let Some(fields) = cleaned.as_object_mut() {
+            fields.remove("depth_map");
+        }
+        &cleaned
+    } else {
+        settings
+    };
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
     // panel calls this for every visible row on every frame, so the scaling base is built below only
     // and nothing here logs.

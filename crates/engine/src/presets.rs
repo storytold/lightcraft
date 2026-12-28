@@ -215,9 +215,10 @@ pub fn parse_preset_file(name: &str, bytes: &[u8]) -> Result<Vec<Preset>, String
     };
     let mut out = Vec::new();
     for mut p in list {
-        if !p.settings.is_object() {
+        let Some(settings) = p.settings.as_object_mut() else {
             return Err(format!("preset `{}` has no settings object", p.name));
-        }
+        };
+        settings.remove("depth_map");
         p.builtin = false;
         p.favorite = false;
         if p.name.trim().is_empty() {
@@ -1219,6 +1220,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn an_imported_preset_preserves_the_target_depth_map() {
+        let current = DevelopSettings { depth_map: Some(lightcraft_develop::SegMask::from_depth(4, &[0.5; 16])), ..DevelopSettings::default() };
+        let replacement = lightcraft_develop::SegMask::from_depth(4, &[1.0; 16]);
+        for depth in [Value::Null, json!(replacement)] {
+            let untrusted = Preset {
+                id: "look".into(),
+                name: "Look".into(),
+                group: "Test".into(),
+                settings: json!({"depth_map": depth, "light": {"exposure": 1.0}}),
+                favorite: false,
+                builtin: false,
+            };
+            let bytes = serde_json::to_vec(&untrusted).unwrap();
+            let imported = parse_preset_file("look.lcpreset", &bytes).unwrap().remove(0);
+            assert!(imported.settings.get("depth_map").is_none());
+            for preset in [untrusted, imported] {
+                let applied = preset.apply(&current, 1.0);
+                assert_eq!(applied.depth_map, current.depth_map);
+                assert_eq!(applied.light.exposure, 1.0);
+            }
+        }
     }
 
     #[test]
