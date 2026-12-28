@@ -845,7 +845,9 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
 /// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
 /// there (never fetched from here: scripts and tests stay offline).
 fn file_session() -> Session {
-    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database();
+    s.load_immich();
+    s
 }
 
 /// The export options that say where files go and what they are called: `render` has its `-o` for that.
@@ -1011,6 +1013,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }
+    session.load_immich();
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -1134,6 +1137,8 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A Smart Preview worker can finish after the last scripted command or frame.
+    h.app.session.finish_headless_previews().map_err(|e| e.to_string())?;
     eprintln!("lightcraft-cli snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
     if failed > 0 { Err(format!("{failed} scripted request(s) failed")) } else { Ok(()) }
 }

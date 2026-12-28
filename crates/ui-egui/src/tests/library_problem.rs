@@ -92,7 +92,7 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     std::fs::write(&photo, png).unwrap();
 
     // another program has the library open: the launch fails like the desktop host's would
-    let held = lightcraft_catalog::LibraryLock::acquire(&lib, "another LightCraft").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&lib, "another LightCraft");
     let mut session = lightcraft_engine::Session::new().with_fs();
     let err = session.open_library(&lib, true).unwrap_err().to_string();
     let png = |img: &lightcraft_raster::Rgba8| {

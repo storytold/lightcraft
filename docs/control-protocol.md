@@ -122,6 +122,7 @@ filmstrip is visible.
 | `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.executeWithColorArea` | `{command, params}` | Same as `engine.execute`, only for `mask.sampleColor` with `x2` or `y2` (the opposite corner of an area); an older app refuses the method instead of sampling the first corner alone. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
+| `engine.executeWithClippingEnd` | `{command, params}` | Same as `engine.execute`, only for `view.clipping` with `which`; an older app refuses the method instead of switching the warnings of both ends. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -137,12 +138,13 @@ filmstrip is visible.
 | `ui.scroll` | `{dx, dy, source?, unit?, phase?, cmd?, ctrl?, shift?, alt?}` | Wheel / two-finger scroll at the current pointer; pans over the image, modifier-scroll zooms. `source` is `unknown` (default), `wheel`, `trackpad` or `momentum`; `unit` is `point` (default), `line` or `page`; `phase` is `move` (default), `start`, `end` or `cancel`. Wheel/line events drive the grid/filmstrip one-third wheel step and the loupe's notch zoom; trackpad/momentum phases drive kinetic scrolling and rubber-band boundaries. Invalid values are refused and queue nothing |
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
 | `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state. Refused when it would change `settings.externalEditor` or `settings.photocraftPath`, the programs Edit In starts: only the user sets those, in Settings ▸ External Editing. Also refused: a `maskOverlayCustomColor` that is given, is not `null` and is not one of the five preset colours, while it differs from a `maskOverlayColor` that is not a preset either, since the colour in use is then the custom colour (`null` and a preset-valued one are accepted). A `maskOverlayColor` that is not a preset becomes the custom colour, and one given without `maskOverlayCustomColor` keeps the custom colour in use, as `view.maskOverlayColor` does |
-| `ui.dialog.confirm` / `ui.dialog.cancel` | — | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
+| `ui.dialog.confirm` / `ui.dialog.cancel` | `{requestId: string}` for Delete from Disk confirmation | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
 | `ui.screenshot` | `{path?, headless?}` | `{path, width, height}` once the frame (with finished renders) is captured. A `path` that did not exist when the request was admitted is written with create-new semantics and is never replaced if a file (including a newly imported original) appears there while the capture is queued; an existing ordinary file may be refreshed. `headless: true` draws the UI on the CPU (no compositor needed); a windowed capture that gets no frame within 2 s falls back to headless automatically. While the loupe still waits for a render, `ui.widgets {filter: "loupe:rendering"}` lists its "Rendering…" pill; `loupe:renderFailed` is the pill saying a render failed behind a stand-in; Compare and Reference panes have their own (`compare:rendering:<pane>`, `compare:renderFailed:<pane>`) |
 | `engine.execute {command: "app.export", params}` | export params (see `docs/mcp.md`), plus `preset`, `dir` / `path`, `ids`, `background`; `destinationMode: "sameAsOriginal"` writes each photo into its original's folder (+ `subfolder`) instead of `dir` | Writes the files and returns `{files}` (one `{path, width, height, bytes, sidecars}` per file, plus `gpuFallback` — why that render fell back from the GPU to the CPU — when it did; see `docs/gpu-pipeline.md` — and `locationRemoved` — why the location was taken out of that file when the saved locations may be missing entries, so which are private isn't known; see `docs/map.md`), `quality` — the JPEG quality a `limitKb` size limit settled on — on each JPEG written with one, `transparencyWarning` on an SDR PNG, TIFF or WebP written from a Smart Preview when the original could carry transparency, and `warning` when the subfolder's `{album}` comes out empty (no album is shown, or the album's name has nothing usable in a folder name; not for one photo to an exact `path`), saying where the files go instead. A batch continues after a photo that fails while it is exported (a missing original, for one) and lists it as `{photo, file, error}` in `files`, and a batch where every photo fails is an error; a photo that can't be prepared (a generated demo photo exported as Original, an export too large for the computer's memory) makes the whole request an error before anything is written; a failed single-photo export is an error. With `background: true` (what the Export dialog and menus use) it returns `{background: true, total}` (plus that `warning`) at once and the batch runs on a worker thread — poll `ui.inspect` → `export`, whose `last` repeats the `warning` and whose finish toast shows it. There a photo that fails while it is exported (even the only one, or every one) does not make the request fail: `export.last.files` lists each as `{photo, file, error}`. Asked for while another export runs or waits, it waits its turn (a "Waiting to export" row; ✕ drops it) and returns `{background: true, total, queued}` (plus that `warning`), `queued` being the exports now waiting, this one included (`ui.inspect` → `export.queued`); at most 100 wait, and one more is refused. One that can't start when its turn comes says why in `export.last` (`error`) |
+| `engine.execute {command: "app.exportPrevious"}` | — | Exports the selection with the last export's settings, as `app.export` with those settings (so `background: true` when they came from the Export dialog). When those settings export to a specific folder and there is a photo to export, the desktop app first checks that folder on a worker thread and answers once the check is done (with no photo it answers with the error at once, a "same as original" destination has no folder to check, and a headless host checks in the same call: none of these waits for a worker, and a foreground export is answered when it has finished): with what `app.export` then returns, with `{dialog: "export"}` when the folder is gone and the Export dialog opened to choose another, or with the error (the folder is not a folder or can't be read, the folder is gone while another dialog is open, so close that dialog and ask again, the export settings or library changed during the check, or what `app.export` itself refuses; the window toasts it too). What `app.export` returns is either its result, `{files}`, when the settings export in the foreground, or, for a background export, only its acceptance: `{background: true, total}` (plus `warning`) without waiting for the files, with `queued` when another export runs or waits, so it waits its turn. That export then reports like any background export: `ui.inspect` → `export` shows it running or queued, and `export.last` describes the most recent export to finish (or a waiting export that could not start), which is not necessarily this one when exports overlap. A check that takes longer than the 60 s reply limit is answered `timeout` although the export may still run afterwards. Asked again while the check runs, it is refused |
 | `engine.execute {command: "activity.list"}` | — | The long-running tasks in flight (imports, exports, preview builds, downloads, the face scan…), oldest first: `{tasks: [{id, kind, label, done, total, unit, detail, cancellable, cancelling, ageMs, waiting, place, lane}]}`, then the tasks waiting in line for one of their lane (`waiting: true`, `place` 1 = next in its lane, `lane: "previews"`, `done` and `total` 0; `queue: true` on `library.buildPreviews` / `library.smartPreviews` puts a build there instead of refusing it); `total` 0 = not known yet; `unit` is `count`, `bytes` or `percent`; `label` is English (the app shows it translated). An image export waiting its turn is not in a lane: it is an ordinary row (`kind: "export"`, label "Waiting to export", `waiting: false`, `done` 0 of its photo count) that the activity stack shows with ✕ (see `docs/background-tasks.md`) |
 | `engine.execute {command: "map.tileSource"}` | `{}`, `{id: "osm"\|"opentopomap"\|"esri-streets"\|"esri-topo"\|"offline"}`, `{offline: true\|false}` or `{urlTemplate, attribution, maxZoom?, id?}` | The map's tile source (OpenStreetMap by default; custom `https://` templates with `{z}/{x}/{y}` only; the Esri styles need an ArcGIS API key (`map.setEsriKey`) and are refused without one, see `docs/map.md`), saved with the library preferences → `{id, label, urlTemplate, attribution, maxZoom, userAgent, offline, custom, saved, notice, esriKeySet}`; `saved`/`notice` name a stored source the map can't use (it shows OpenStreetMap) |
 | `engine.execute {command: "map.setEsriKey"}` | `{key}` (`""` or null removes it) | The ArcGIS Location Platform API key for the Esri map styles, kept in the config folder (`map-keys.json`), never journaled; shape-checked only (no network call) → `{esriKeySet, notice}`. The key itself is never reported, by this or any command |
@@ -297,6 +299,12 @@ Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) a
 Both reply `{mode, darkTheme, lightTheme}`; the same values are `settings.appearanceMode`,
 `settings.darkTheme` and `settings.lightTheme` in `ui.set`. Auto follows the system (on Linux the
 XDG desktop portal, watched for changes rather than polled) and is dark when the system says nothing.
+The colour around the photo in the Detail view (View ▸ Appearance ▸ Loupe Background, also on a right-click around
+the photo) is `view.loupeBackground {color?: "theme" | "black" | "darkGray" | "mediumGray" |
+"lightGray" | "white"}`. Theme (the default) keeps the theme's canvas colour; Medium Gray is L\* 50
+(`#777777`), White is `#FFFFFF`. Full Screen Preview uses the same colour (black for Theme). No
+`color` reads the value; a value that is not one of these is refused and changes nothing. It replies
+`{color}`; the choice is kept with the app settings (`loupeBackground`).
 Mask brushing uses the UI command `tool.brush` through `engine.execute`. With `{}` it activates
 painting on the current mask. `{"new": true}` creates a separate brush mask; `{"op": "add"}` or
 `{"op": "subtract"}` appends a brush component to the selected mask. Creating either starts in
@@ -334,24 +342,40 @@ they are still available. Permanent erasure cannot be undone.
 
 ### Deleting originals from disk
 
-`photo.deleteFromDisk` (a UI command, desktop app only; Shift+Delete, also in the Photo menu
-and the photo context menu) never deletes a file by itself. It answers
-`{"confirmationRequired": true, "count": N, "skippedNoOriginal": M}` and opens a confirmation
-naming the original files it would erase; demo scenes, which have no original, are skipped and
-counted in `skippedNoOriginal`. Answer that dialog through the dialog channel:
+`photo.deleteFromDisk` (desktop only, Shift+Delete, also in the Photo menu and photo context menu)
+opens a confirmation and returns
+`{"confirmationRequired": true, "requestId": "<id>", "count": N, "skippedNoOriginal": M}`.
+The dialog shows the first original path and, for a batch, “and N more.” Review the selection
+before opening the dialog to see the full set. The command counts demo scenes in
+`skippedNoOriginal`. An empty or all-demo selection returns an error without opening a confirmation.
 
-- `ui.dialog.confirm` erases those original files and removes their catalog records, answering
-  `{"deletedFromDisk": N}` (the dialog's own button also shows a toast). A photo whose file could
-  not be erased stays in the library; the reply is then an error naming the files that failed.
-- `ui.dialog.cancel` declines and leaves every file and record as it was.
+- `ui.dialog.confirm` with `{"requestId": "<id>"}` approves that specific deletion. A missing or stale
+  ID is refused and leaves the open dialog in place. Canceling or replacing a request expires its ID.
+- `ui.dialog.cancel` closes the open dialog and leaves the originals in place.
 
-The selection, original paths and library are frozen when the question opens and checked again
-on confirm: if any of them changed meanwhile, nothing is deleted. Only the selected original
-files are erased; XMP sidecars and neighboring files are kept. A confirmed deletion is final:
-the record removal is `photo.deletePermanently` with `"undo": false`, which adds no undo step
-and drops undo and redo steps naming those photos, so `edit.undo` cannot bring back a record
-whose original is gone. `photo.deletePermanently` with `"undo": false` is also available
-directly to automation, and removes catalog records only (it touches no files).
+The request captures the selected photos, library, paths and file identities. Changing the current
+selection after the dialog opens still targets the captured photos. A different library, changed
+catalog references or shared originals cause the request to be refused before erasure. The
+shared-original check also detects aliases such as symlinked parent folders. A file that is
+missing, inaccessible or has a changed identity stays in the catalog, and deletion continues
+for other approved files. Only originals are erased. XMP sidecars and neighboring files stay.
+
+When all files are erased, the reply is `{"deletedFromDisk": N}`. If the catalog save fails
+after erasure, the reply also includes `notSaved` with the save error. The records are removed
+in memory and the catalog write is retried. If any files fail, the reply is an error with the
+number erased, the paths and reasons for the failures, and any catalog save error. The desktop
+toast reports the same outcomes.
+
+The erased files and their records cannot be restored through Undo. Undo history that depends
+on an erased photo or its stack is removed or updated. Earlier independent photo edits remain
+undoable for surviving photos, including edits in a batch. A new deletion also clears Redo.
+
+If LightCraft is interrupted before the catalog removal is durable, reopen the library. Run
+`library.missing` to list missing records and verify each affected original path with its drive
+connected. When a file was erased and its record is still present, remove that verified record
+with `photo.deletePermanently` and `{"ids": [ID], "undo": false}`, using the photo's ID. That
+command removes only catalog records. If an original is still present, review the current file
+and request confirmation again before erasing it.
 
 ### When the library can't be saved
 
@@ -365,6 +389,7 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
+So do `mask.importEffects` and `preset.import` when the mask effects they added could not be written: their rows come back.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -481,6 +506,11 @@ has its own scale. The checkboxes choose which rows to show. The distribution
 uses the edited scope preview as it appears in sRGB, with D65 white, like
 Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
 tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+`view.clipping` turns both clipping warnings on, or all off when any are shown.
+With `which` (`"shadows"` or `"highlights"`) it switches those of one end, as its
+corner button does; connected clients send that through `engine.executeWithClippingEnd`, so an
+older app refuses it instead of switching both ends. It replies with the new `showClipping`, which is `true`,
+`false`, `"shadows"` or `"highlights"`, as in `ui.inspect` and `ui.set`.
 Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
 as one undo step. If saving fails, the command reports the error and keeps the
 RGB plot visible. The edit remains in memory.
@@ -702,8 +732,8 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved`, and
-  an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  run — but the exit status is non-zero when any request failed (an Edit In, erased-files, preset import or mask effect
+  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
@@ -745,8 +775,9 @@ If the chosen album is deleted while the review is open, the destination returns
 confirmation instead of submitting the deleted ID.
 
 `importAlbum:none` clears the destination and any pending new album name. `importAlbum:new` keeps
-or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
-the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
+or initializes that name, edited through `field:importAlbumName`. An emptied name keeps the choice,
+and `ui.dialog.confirm` fails until a name is given. Choosing an existing album clears the pending
+name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
 ## Add to Album menus

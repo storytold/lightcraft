@@ -3,7 +3,7 @@
 //!
 //! Scenarios:
 //! - Asking never deletes anything: the command answers `confirmationRequired` and opens a
-//!   confirmation naming the files. An automation client answers it through the dialog channel:
+//!   confirmation showing the first path and how many more it covers. An automation client answers it through the dialog channel:
 //!   `ui.dialog.cancel` declines and leaves every file and record; `ui.dialog.confirm` erases
 //!   the original files and removes their catalog records.
 //! - A confirmed deletion is final: it leaves no undo step, and older undo steps that name the
@@ -63,6 +63,10 @@ fn run(h: &mut Headless, command: &str, params: Value) -> Value {
 
 fn invoke(h: &mut Headless, id: &str) -> Value {
     ask(h, "ui.menu.invoke", json!({"id": id}))
+}
+
+fn approve(asked: &Value) -> Value {
+    json!({"requestId": asked["result"]["requestId"].as_str().expect("delete request ID")})
 }
 
 fn in_library(h: &Headless, id: u64) -> bool {
@@ -125,18 +129,27 @@ fn asks_first_and_automation_confirms_or_declines_through_the_dialog() {
     assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.deleteFromDisk"), Some("Shift+Delete"));
 
     let asked = invoke(&mut h, "photo.deleteFromDisk");
-    assert_eq!(asked["result"], json!({"confirmationRequired": true, "count": 1, "skippedNoOriginal": 0}));
-    let Some(Dialog::ConfirmDeleteFromDisk { ids: asked_ids, paths: asked_paths, .. }) = &h.app.ui.dialog else {
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    assert_eq!(asked["result"]["count"], 1);
+    assert_eq!(asked["result"]["skippedNoOriginal"], 0);
+    let Some(Dialog::ConfirmDeleteFromDisk { originals, .. }) = &h.app.ui.dialog else {
         panic!("no disk deletion confirmation: {:?}", h.app.ui.dialog);
     };
-    assert_eq!(asked_ids, &ids[..1]);
-    assert_eq!(asked_paths, &vec![paths[0].clone()]);
+    assert_eq!(originals.len(), 1);
+    assert_eq!(originals[0].id.0, ids[0]);
+    assert_eq!(originals[0].path, paths[0]);
     assert!(in_library(&h, ids[0]) && exists(&paths[0]), "asking deletes nothing");
 
     if let Some(p) = std::env::var_os("LIGHTCRAFT_TEST_SHOTS") {
+        h.view.ctx.enable_accesskit();
         let r =
             h.request("ui.screenshot", json!({"path": Path::new(&p).join("delete-from-disk-confirm.png").to_string_lossy(), "headless": true}), T);
         assert_eq!(r["ok"], true, "{r}");
+        let tree = h.view.accesskit.as_ref().expect("dialog accessibility tree");
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            matches!(node.role(), egui::accesskit::Role::Dialog | egui::accesskit::Role::AlertDialog)
+                && node.label() == Some("Permanently Delete Originals")
+        }));
     }
 
     // Automation declines with ui.dialog.cancel: every file and record stays.
@@ -147,7 +160,7 @@ fn asks_first_and_automation_confirms_or_declines_through_the_dialog() {
     // Asking again and confirming with ui.dialog.confirm erases the file and its record.
     let asked = invoke(&mut h, "photo.deleteFromDisk");
     assert_eq!(asked["result"]["confirmationRequired"], true);
-    let confirmed = ask(&mut h, "ui.dialog.confirm", json!({}));
+    let confirmed = ask(&mut h, "ui.dialog.confirm", approve(&asked));
     assert_eq!(confirmed["result"], json!({"deletedFromDisk": 1}));
     assert_eq!(h.app.ui.dialog, None);
     assert!(!exists(&paths[0]) && !in_library(&h, ids[0]), "confirm erases the original and removes its record");
@@ -177,7 +190,7 @@ fn undo_cannot_bring_back_a_photo_whose_original_was_deleted_from_disk() {
     run(&mut h, "library.select", json!({"ids": [ids[0]]}));
     let asked = invoke(&mut h, "photo.deleteFromDisk");
     assert_eq!(asked["result"]["confirmationRequired"], true);
-    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", approve(&asked))["result"], json!({"deletedFromDisk": 1}));
     assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
 
     // No undo step of its own and none left naming the gone photo: Undo cannot bring the record back.
@@ -203,7 +216,7 @@ fn recently_deleted_photo_can_delete_its_original_from_disk() {
     let asked = invoke(&mut h, "photo.deleteFromDisk");
     assert_eq!(asked["result"]["confirmationRequired"], true);
     assert!(exists(&paths[0]), "choosing the menu item only opens a confirmation");
-    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", approve(&asked))["result"], json!({"deletedFromDisk": 1}));
     assert!(!exists(&paths[0]), "the original on disk is gone");
     assert!(!in_library(&h, ids[0]), "its catalog record is gone too");
 }
@@ -218,15 +231,27 @@ fn mixed_selection_skips_demo_scenes_and_deletes_real_files_only() {
     run(&mut h, "library.select", json!({"ids": ids}));
     assert!(crate::menus::ui_enabled(&h.app, "photo.deleteFromDisk"));
     let asked = invoke(&mut h, "photo.deleteFromDisk");
-    assert_eq!(asked["result"], json!({"confirmationRequired": true, "count": 1, "skippedNoOriginal": 1}));
+    assert_eq!(asked["result"]["confirmationRequired"], true);
+    assert_eq!(asked["result"]["count"], 1);
+    assert_eq!(asked["result"]["skippedNoOriginal"], 1);
     assert!(exists(&paths[0]));
-    let Some(Dialog::ConfirmDeleteFromDisk { ids: asked_ids, .. }) = &h.app.ui.dialog else {
+    let Some(Dialog::ConfirmDeleteFromDisk { originals, .. }) = &h.app.ui.dialog else {
         panic!("no confirmation for the single real original");
     };
-    assert_eq!(asked_ids, &vec![ids[0]]);
-    assert_eq!(ask(&mut h, "ui.dialog.confirm", json!({}))["result"], json!({"deletedFromDisk": 1}));
+    assert_eq!(originals.len(), 1);
+    assert_eq!(originals[0].id.0, ids[0]);
+    assert_eq!(ask(&mut h, "ui.dialog.confirm", approve(&asked))["result"], json!({"deletedFromDisk": 1}));
     assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
     assert!(in_library(&h, ids[1]), "demo scenes have no disk original and remain untouched");
+}
+
+#[test]
+fn demo_only_selection_does_not_open_a_confirmation() {
+    let dir = Scratch::new("demo");
+    let (mut h, _, _) = app_with(&dir, &[], 1);
+    let refused = h.request("ui.menu.invoke", json!({"id": "photo.deleteFromDisk"}), T);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(h.app.ui.dialog.is_none());
 }
 
 #[test]
@@ -238,8 +263,87 @@ fn failed_file_removal_keeps_photo_in_catalog() {
     // The original disappears before confirmation: there is nothing left to erase, so the
     // photo stays in the library with an explanation instead of a dangling record.
     std::fs::remove_file(&paths[0]).unwrap();
-    let confirmed = h.request("ui.dialog.confirm", json!({}), T);
+    let confirmed = h.request("ui.dialog.confirm", approve(&asked), T);
     assert_eq!(confirmed["ok"], false, "the failed removal is reported: {confirmed}");
     assert!(confirmed["error"].as_str().unwrap_or_default().contains("remain in the library"), "{confirmed}");
     assert!(in_library(&h, ids[0]), "a photo whose file could not be removed stays in the library");
+}
+
+#[test]
+fn stale_and_parameterless_confirmations_cannot_erase_a_replacement_request() {
+    let dir = Scratch::new("stale");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
+    let first = invoke(&mut h, "photo.deleteFromDisk");
+    run(&mut h, "library.select", json!({"ids": [ids[1]]}));
+    let second = invoke(&mut h, "photo.deleteFromDisk");
+
+    let missing = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert!(missing["error"].as_str().unwrap_or_default().contains("requestId"), "{missing}");
+    let stale = h.request("ui.dialog.confirm", approve(&first), T);
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert!(stale["error"].as_str().unwrap_or_default().contains("no longer open"), "{stale}");
+    assert!(paths.iter().all(|path| exists(path)));
+
+    // Selection can change without redirecting the approved request.
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    let actual = ask(&mut h, "ui.dialog.confirm", approve(&second));
+    assert_eq!(actual["result"]["deletedFromDisk"], 1);
+    assert!(exists(&paths[0]) && in_library(&h, ids[0]));
+    assert!(!exists(&paths[1]) && !in_library(&h, ids[1]));
+
+    h.app.ui.dialog = Some(Dialog::ConfirmDelete { count: 1 });
+    let replayed = h.request("ui.dialog.confirm", approve(&second), T);
+    assert_eq!(replayed["ok"], false, "{replayed}");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { .. })));
+}
+
+#[test]
+fn replaced_original_is_kept_and_other_approved_files_are_erased() {
+    let dir = Scratch::new("replaced");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    assert_eq!(asked["result"]["count"], 2);
+
+    // Keep the old inode alive while putting a different file of the same length at its path.
+    let old = dir.0.join("parked.jpg");
+    std::fs::rename(&paths[0], &old).unwrap();
+    std::fs::write(&paths[0], b"replaced").unwrap();
+
+    h.view.ctx.enable_accesskit();
+    let confirmed = h.request("ui.dialog.confirm", approve(&asked), T);
+    assert_eq!(confirmed["ok"], false, "{confirmed}");
+    let error = confirmed["error"].as_str().expect("partial failure");
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("result accessibility tree");
+    assert!(tree.nodes.iter().any(|(_, node)| node.live() == Some(egui::accesskit::Live::Polite) && node.value() == Some(error)));
+    assert!(error.contains("Deleted 1 original"), "{error}");
+    assert!(error.contains(&paths[0]) && error.contains("changed"), "{error}");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"replaced");
+    assert!(in_library(&h, ids[0]));
+    assert!(!exists(&paths[1]) && !in_library(&h, ids[1]));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_original_through_a_parent_symlink_blocks_request_and_confirmation() {
+    let dir = Scratch::new("shared");
+    let (mut h, ids, paths) = app(&dir, &["real/a.jpg", "alias/a.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+
+    std::fs::remove_file(&paths[1]).unwrap();
+    std::fs::remove_dir(dir.0.join("alias")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("real"), dir.0.join("alias")).unwrap();
+
+    let confirmed = h.request("ui.dialog.confirm", approve(&asked), T);
+    assert_eq!(confirmed["ok"], false, "{confirmed}");
+    assert!(confirmed["error"].as_str().unwrap_or_default().contains("referenced by another library photo"), "{confirmed}");
+    let refused = h.request("ui.menu.invoke", json!({"id": "photo.deleteFromDisk"}), T);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("referenced by another library photo"), "{refused}");
+    assert!(h.app.ui.dialog.is_none());
+    assert!(paths.iter().all(|path| exists(path)));
+    assert!(ids.iter().all(|&id| in_library(&h, id)));
 }

@@ -4,6 +4,7 @@ use crate::{Selection, Session, changed_photos, command_specs};
 
 #[cfg(feature = "denoise")]
 mod aidefringe;
+mod album_folder_source;
 mod album_loops;
 mod album_missing;
 mod album_order;
@@ -12,6 +13,7 @@ mod albums_local;
 mod autosync_wb;
 mod batch_sidebar;
 mod bursts;
+mod camera_looks;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -42,6 +44,8 @@ mod grading_wheel;
 mod history_cursor;
 mod hold_view;
 mod ids_params;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import;
 mod import_move;
 mod interaction;
@@ -54,7 +58,7 @@ mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod location;
-mod look_profiles;
+pub(crate) mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
@@ -75,6 +79,7 @@ mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
+mod recently_deleted;
 mod recheck;
 mod relocate;
 mod saved_locations;
@@ -656,6 +661,52 @@ fn permanently_deleting_without_undo_leaves_no_undo_step_and_drops_history_about
     assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing is left to undo about the deleted photo");
 }
 
+#[test]
+fn irreversible_removal_keeps_undo_past_a_dissolved_stack() {
+    for ungroup_first in [false, true] {
+        let mut s = demo();
+        let visible = s.visible_cloned();
+        let (gone, other_member, kept) = (visible[0], visible[1], visible[2]);
+        let rating = s.catalog.photo(kept).unwrap().rating;
+        s.execute("photo.rate", &json!({"ids": [gone, kept], "rating": if rating == 5 { 1 } else { 5 }})).unwrap();
+        s.execute("stack.group", &json!({"ids": [gone, other_member], "top": gone})).unwrap();
+        if ungroup_first {
+            s.execute("stack.ungroup", &json!({"ids": [gone]})).unwrap();
+        }
+
+        s.execute("photo.deletePermanently", &json!({"ids": [gone], "undo": false})).unwrap();
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(gone).is_none());
+        assert!(s.catalog.stack_of(other_member).is_none());
+        assert_eq!(s.catalog.photo(kept).unwrap().rating, rating);
+    }
+}
+
+#[test]
+fn undo_keeps_album_membership_and_order_only_for_surviving_photos() {
+    use lightcraft_catalog::{Album, Op};
+
+    let mut s = demo();
+    let visible = s.visible_cloned();
+    let (gone, kept) = (visible[0], visible[1]);
+    let id = s.catalog.alloc_album_id();
+    let mut album = Album::new(id, "Photos");
+    album.photos = vec![gone, kept];
+    album.photo_order = vec![kept, gone];
+    album.cover = Some(gone);
+    s.apply_system(Op::AddAlbum { album }).unwrap();
+    s.commit("Empty Album", Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: vec![] }, Op::SetAlbumCover { id, cover: None }] }).unwrap();
+
+    s.execute("photo.deletePermanently", &json!({"ids": [gone], "undo": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let album = s.catalog.album(id).unwrap();
+    assert_eq!(album.photos, vec![kept]);
+    assert_eq!(album.photo_order, vec![kept]);
+    assert_eq!(album.cover, None);
+}
+
 /// `lensBlur.brushStroke` adds a stroke to the Focus or the Blur brush (clamped, undoable); hostile
 /// input is an error; `lensBlur.brushReset` clears one brush or both.
 #[test]
@@ -690,6 +741,27 @@ fn lens_blur_brush_strokes_and_reset() {
     assert!(s.execute("lensBlur.brushReset", &json!({"mode": "nope"})).is_err());
     s.execute("lensBlur.brushReset", &json!({})).unwrap();
     assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
+}
+
+/// `lensBlur.bokeh` sets every shape by its JSON name (one undo step each); an unknown or missing
+/// name is an error and changes nothing.
+#[test]
+fn lens_blur_bokeh_sets_each_shape() {
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    for (name, b) in
+        [("bubble", Bokeh::Bubble), ("blades5", Bokeh::Blades5), ("ring", Bokeh::Ring), ("catEye", Bokeh::CatEye), ("circle", Bokeh::Circle)]
+    {
+        s.execute("lensBlur.bokeh", &json!({"bokeh": name})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, b, "{name}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye, "a shape is one undo step");
+    for bad in [json!({"bokeh": "heart"}), json!({"bokeh": 3}), json!({})] {
+        assert!(s.execute("lensBlur.bokeh", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye);
 }
 
 /// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
@@ -2218,6 +2290,26 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
+}
+
+#[test]
+fn auto_sync_carries_a_ring_bokeh_back_to_a_circle() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.bokeh = Bokeh::Ring;
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // a circle is omitted from the stored JSON: going back to it is still a change Auto Sync carries
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.bokeh = Bokeh::Circle;
+    s.set_develop(ids[0], d, "Bokeh").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.bokeh, Bokeh::Circle);
 }
 
 #[test]
