@@ -430,6 +430,10 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Build Previews no longer keeps the plain picture of a denoised photo
+- When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
+  its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
