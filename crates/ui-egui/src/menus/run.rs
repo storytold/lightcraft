@@ -1490,8 +1490,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"zoom": zoom, "pan": pan}))
         }
         "view.clipping" => {
-            app.ui.show_clipping = !app.ui.show_clipping;
-            Ok(Value::Null)
+            // {which?: shadows|highlights}: the warnings of that end alone; else all off when any are shown, or both on
+            let shown = app.ui.show_clipping;
+            app.ui.show_clipping = match p.get("which") {
+                None | Some(Value::Null) => crate::state::ClippingWarnings::Both(!shown.any()),
+                Some(which) => match serde_json::from_value(which.clone()) {
+                    Ok(end) => shown.toggled(end),
+                    Err(_) => return Some(Err(format!("view.clipping: `which` must be shadows or highlights, not {which}"))),
+                },
+            };
+            Ok(json!({"showClipping": app.ui.show_clipping}))
         }
         "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.composition_grid);
@@ -2800,50 +2808,55 @@ fn view_soft_proof_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> Res
     // {on?, space?, profile?: ICC path | null, intent?: perceptual|relative, paperInk?,
     // destWarning?, displayWarning?}; no params toggles
     let has = |k: &str| p.get(k).is_some();
+    // (kept apart until nothing can fail any more: a refused call changes nothing)
+    let (mut proof, mut device) = (app.ui.proof, app.ui.proof_profile.clone());
+    let (mut intent, mut paper_ink) = (app.ui.proof_intent, app.ui.proof_paper_ink);
     if let Some(s) = p.get("space").and_then(Value::as_str) {
         match lightcraft_engine::pipeline::OutputSpace::parse(s) {
             Some(sp) => {
-                app.ui.proof.space = sp;
+                proof.space = sp;
                 // a standard space replaces a device profile (unless one is given too)
-                app.ui.proof_profile = None;
+                device = None;
             }
             None => return Err(format!("view.softProof: unknown space {s:?} (srgb|displayP3|adobeRgb|proPhoto|rec2020)")),
         }
     }
     if let Some(i) = p.get("intent") {
         match i.as_str().and_then(lightcraft_engine::proof::ProofIntent::parse) {
-            Some(i) => app.ui.proof_intent = i,
+            Some(i) => intent = i,
             None => return Err("view.softProof: intent must be perceptual or relative".into()),
         }
     }
     if let Some(b) = p.get("paperInk").and_then(Value::as_bool) {
-        app.ui.proof_paper_ink = b;
+        paper_ink = b;
     }
     let path = match p.get("profile") {
         Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Null) => {
-            app.ui.proof_profile = None;
-            None
-        }
+        Some(Value::Null) => None,
         Some(_) => return Err("view.softProof: profile must be an ICC file path or null".into()),
-        None => app.ui.proof_profile.as_ref().map(|(f, _)| f.clone()),
+        None => device.as_ref().map(|(f, _)| f.clone()),
     };
     match path {
-        Some(path) => match lightcraft_engine::proof::load(&path, app.ui.proof_intent, app.ui.proof_paper_ink) {
-            Ok(pp) => {
-                app.ui.proof.profile = pp.id;
-                app.ui.proof_profile = Some((path, pp.name));
-            }
-            Err(e) => return Err(format!("view.softProof: {e}")),
-        },
-        None => app.ui.proof.profile = 0,
+        // read again only for another profile or other options: its file can be gone by the time proofing is switched off
+        Some(path) if has("profile") || (intent, paper_ink) != (app.ui.proof_intent, app.ui.proof_paper_ink) => {
+            let pp = lightcraft_engine::proof::load(&path, intent, paper_ink).map_err(|e| format!("view.softProof: {e}"))?;
+            proof.profile = pp.id;
+            device = Some((path, pp.name));
+        }
+        Some(_) => {}
+        None => {
+            proof.profile = 0;
+            device = None;
+        }
     }
     if let Some(b) = p.get("destWarning").and_then(Value::as_bool) {
-        app.ui.proof.dest_warning = b;
+        proof.dest_warning = b;
     }
     if let Some(b) = p.get("displayWarning").and_then(Value::as_bool) {
-        app.ui.proof.display_warning = b;
+        proof.display_warning = b;
     }
+    (app.ui.proof, app.ui.proof_profile) = (proof, device);
+    (app.ui.proof_intent, app.ui.proof_paper_ink) = (intent, paper_ink);
     app.ui.soft_proof = match p.get("on").and_then(Value::as_bool) {
         Some(b) => b,
         None if ["space", "destWarning", "displayWarning", "profile", "intent", "paperInk"].iter().any(|k| has(k)) => app.ui.soft_proof,
