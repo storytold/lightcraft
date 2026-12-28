@@ -1750,6 +1750,30 @@ fn a_live_stroke_after_an_undo_is_added_as_new() {
     }
 }
 
+/// Review of #5582 (w1): a brush a stroke started and the user then renamed is the user's. Sending the same stroke
+/// again (paint, or turned into an erase) takes back only its earlier preview: the named brush stays, holding the
+/// stroke once, and no unnamed brush appears. An erase then goes into it as into any brush the user chose.
+#[test]
+fn a_brush_renamed_in_mid_stroke_keeps_its_name() {
+    for erase_after in [false, true] {
+        let mut s = big_radial(false);
+        let n = send_stroke(&mut s, json!({"points": [[0.4, 0.5], [0.45, 0.5]], "size": 0.1, "feather": 0}));
+        assert!(active_dev(&s).masks[0].components[1].from_stroke, "the stroke started a brush of its own");
+        s.execute("mask.component", &json!({"component": 1, "action": "rename", "name": "Edge"})).unwrap();
+        let grown = json!({"points": [[0.4, 0.5], [0.45, 0.5], [0.5, 0.5]], "size": 0.1, "feather": 0, "erase": erase_after, "continue": n});
+        s.execute("mask.brushStroke", &grown).unwrap();
+        let mask = mask_of(&s, 1);
+        let what = format!("erase after rename {erase_after}: {mask:?}");
+        assert_eq!(mask.components.len(), 2, "{what}");
+        assert_eq!(mask.components[1].name.as_deref(), Some("Edge"), "{what}");
+        // the same brush, not one made again with the name: it keeps the operation the user saw when naming it
+        assert_eq!(mask.components[1].op, MaskOp::Add, "{what}");
+        let strokes = strokes_of(&mask);
+        assert_eq!(strokes.len(), 1, "{what}");
+        assert_eq!(strokes[0].points.len(), 3, "{what}");
+    }
+}
+
 /// Every brush stroke of mask `m`, in order.
 fn strokes_of(m: &Mask) -> Vec<lightcraft_develop::BrushStroke> {
     m.components

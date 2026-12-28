@@ -1825,7 +1825,7 @@ pub struct MaskComponent {
     /// has shapes or is inverted; [`Mask::new_stroke_brush`]), its operation following what the
     /// stroke meant to do to the visible selection (Add to paint, Subtract to erase) rather than a
     /// choice the user made. Strokes go into it only while they mean the same, see
-    /// [`Mask::brush_for_stroke_mut`]. Choosing its operation (even the one it has) or inversion makes it the user's.
+    /// [`Mask::brush_for_stroke_mut`]. Choosing its operation (even the one it has), inversion or name makes it the user's.
     #[serde(default, skip_serializing_if = "is_false")]
     pub from_stroke: bool,
 }

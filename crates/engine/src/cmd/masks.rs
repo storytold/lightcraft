@@ -1171,15 +1171,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     let comps = &mut masks[i].components;
                     let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
                     match action.as_str() {
-                        // choosing a brush's inversion or operation makes it the user's: strokes then follow it
-                        // (`Mask::brush_for_stroke_mut`)
-                        "invert" => {
-                            comp.invert = !comp.invert;
-                            comp.from_stroke = false;
-                        }
-                        "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
-                        "op" => {
-                            comp.op = op.ok_or_else(|| bad(c, "missing op"))?;
+                        "invert" | "rename" | "op" => {
+                            match action.as_str() {
+                                "invert" => comp.invert = !comp.invert,
+                                "rename" => comp.name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+                                _ => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
+                            }
+                            // a choice the user made about this component (its inversion, name or operation) makes a
+                            // brush a stroke started theirs: strokes then follow it, and taking back a live stroke's
+                            // preview never removes it (`Mask::brush_for_stroke_mut`, `Mask::take_back_live`)
                             comp.from_stroke = false;
                         }
                         "duplicate" => masks[i].duplicate_component(k),
