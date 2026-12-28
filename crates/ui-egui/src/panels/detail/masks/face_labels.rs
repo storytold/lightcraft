@@ -4,6 +4,8 @@
 //! line. The names are arranged together: the one with the fewest good places first, then each moves to a better place
 //! the others leave free, or that others make room for by moving a little themselves.
 
+use std::cell::Cell;
+
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 
 /// The side of its face a label is against.
@@ -90,9 +92,15 @@ fn nearness(label: Rect, face: Rect) -> f32 {
     apart(label, face) + 0.35 * label.center().distance(face.center())
 }
 
+/// Whether the box `outer` holds most of the smaller `inner`: a person's box holds the face in it, and a face's box a
+/// smaller face in front of it. Every place against `inner` is on or by `outer`, so neither tells its places apart.
+fn holds(outer: Rect, inner: Rect) -> bool {
+    outer.intersects(inner) && outer.area() > inner.area() && outer.intersect(inner).area() >= 0.75 * inner.area()
+}
+
 /// What a place costs the label of face `own` among `faces`: a side other than above, a slide off the face's middle,
 /// lying over a face, lying nearer another face than its own (unless a line joins it to its own), and lying away from
-/// its face.
+/// its face. A box that [`holds`] the face costs nothing.
 fn cost(spot: &Spot, own: usize, faces: &[Rect]) -> f32 {
     let (l, face) = (spot.rect, faces[own]);
     let mut cost = match spot.side {
@@ -108,7 +116,7 @@ fn cost(spot: &Spot, own: usize, faces: &[Rect]) -> f32 {
             None => 0.0,
         };
     let mine = nearness(l, face);
-    for (j, f) in faces.iter().enumerate() {
+    for (j, f) in faces.iter().enumerate().filter(|(_, f)| !holds(**f, face)) {
         if l.intersects(*f) {
             cost += 1000.0 + 1000.0 * l.intersect(*f).area() / f.area().max(1.0);
         } else if j != own && spot.side.is_some() {
@@ -174,7 +182,7 @@ fn away(face: Rect, size: Vec2, clip: Rect, taken: &[Rect], faces: &[Rect], care
     let free = |l: &Rect| !taken.iter().any(|o| o.intersects(*l));
     // (moved into view first, so the labels in its way are the ones where it will be)
     let into_view = |l: Rect| l.translate(vec2(0.0, l.top().clamp(clip.top(), (clip.bottom() - size.y).max(clip.top())) - l.top()));
-    let with_faces: Vec<Rect> = taken.iter().chain(faces).copied().collect();
+    let with_faces: Vec<Rect> = taken.iter().chain(faces.iter().filter(|f| !holds(**f, face))).copied().collect();
     let shift = |start: Rect, down: bool, past: &[Rect]| {
         let mut label = into_view(start);
         for _ in 0..past.len() {
@@ -219,6 +227,11 @@ pub(in crate::panels::detail) fn place_label(face: Rect, size: Vec2, clip: Rect,
     best(0, size, &[face], clip, taken, caret).0
 }
 
+/// The most work the names may do in all to make room for each other, in names compared with faces: enough for any
+/// group whose names fit by their faces, and little enough that a denser crowd keeps up with a pan or zoom, which
+/// arranges the names each frame. Names still in a poor place then stay there, clear of the others.
+const ROOM_WORK: usize = 2_000_000;
+
 /// The names being arranged: (face index, label size) among `faces`, in view in `clip` and clear of `fixed`.
 struct Names<'a> {
     faces: &'a [Rect],
@@ -226,6 +239,8 @@ struct Names<'a> {
     clip: Rect,
     fixed: &'a [Rect],
     caret: f32,
+    /// How much more work [`Self::made_room`] may do (see [`ROOM_WORK`]).
+    room_work: Cell<usize>,
 }
 
 impl Names<'_> {
@@ -243,15 +258,27 @@ impl Names<'_> {
 
     /// What the name `k`'s place costs, lying over another name counting as much as anything can.
     fn cost_in(&self, spots: &[Option<Spot>], k: usize) -> f32 {
-        let Some(now) = spots[k] else { return f32::INFINITY };
-        let over = self.taken(spots, k).iter().any(|o| o.intersects(now.rect));
-        cost(&now, self.names[k].0, self.faces) + if over { 10_000.0 } else { 0.0 }
+        spots[k].map_or(f32::INFINITY, |now| cost(&now, self.names[k].0, self.faces) + self.cost_over(spots, k, now.rect))
     }
 
-    /// What the placed names' places cost. A name not placed yet (a second name in the way while the first makes room)
-    /// counts the same before and after a move, so it is left out rather than making both totals infinite.
-    fn total(&self, spots: &[Option<Spot>]) -> f32 {
-        (0..spots.len()).filter(|&k| spots[k].is_some()).map(|k| self.cost_in(spots, k)).sum()
+    /// What it costs the name `k` at `rect` to lie over a fixed place or another name.
+    fn cost_over(&self, spots: &[Option<Spot>], k: usize, rect: Rect) -> f32 {
+        let over = self.fixed.iter().any(|o| o.intersects(rect))
+            || spots.iter().enumerate().any(|(j, s)| j != k && s.is_some_and(|s| s.rect.intersects(rect)));
+        if over { 10_000.0 } else { 0.0 }
+    }
+
+    /// What the placed names' places cost, those that are where they are in `known` at the cost given there. A name not
+    /// placed yet (a second name in the way while the first makes room) counts the same before and after a move, so it
+    /// is left out rather than making both totals infinite.
+    fn total(&self, spots: &[Option<Spot>], known: &[(Option<Spot>, f32)]) -> f32 {
+        let placed = spots.iter().zip(known).enumerate().filter_map(|(k, (s, known))| s.map(|s| (k, s, known)));
+        placed
+            .map(|(k, s, (was, cost_was))| {
+                let c = if *was == Some(s) { *cost_was } else { cost(&s, self.names[k].0, self.faces) };
+                c + self.cost_over(spots, k, s.rect)
+            })
+            .sum()
     }
 
     /// For the name `k` in a poor place: the names arranged with it in a better place where up to two others are, those
@@ -269,13 +296,18 @@ impl Names<'_> {
             .filter(|(_, c)| c + 0.5 < before)
             .collect();
         tries.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let was = self.total(spots);
+        // (what the names cost where they are, as a trial moves only a few of them)
+        let known: Vec<(Option<Spot>, f32)> =
+            spots.iter().zip(self.names).map(|(s, (own, _))| (*s, s.map_or(0.0, |s| cost(&s, *own, self.faces)))).collect();
+        let was = self.total(spots, &known);
         let mut found: Option<(Vec<Option<Spot>>, f32)> = None;
         for (spot, _) in tries {
             let blockers: Vec<usize> = (0..spots.len()).filter(|&j| j != k && spots[j].is_some_and(|o| o.rect.intersects(spot.rect))).collect();
             if blockers.is_empty() || blockers.len() > 2 {
                 continue;
             }
+            let Some(left) = self.room_work.get().checked_sub(self.names.len() * self.faces.len()) else { break };
+            self.room_work.set(left);
             let mut trial = spots.to_vec();
             trial[k] = Some(spot);
             blockers.iter().for_each(|&j| trial[j] = None);
@@ -288,7 +320,7 @@ impl Names<'_> {
                     trial = further;
                 }
             }
-            let now = self.total(&trial);
+            let now = self.total(&trial, &known);
             if now + 0.5 < was && found.as_ref().is_none_or(|(_, f)| now < *f) {
                 found = Some((trial, now));
             }
@@ -299,7 +331,7 @@ impl Names<'_> {
 
 /// Where the names go: `names` are (face index, label size) among `faces`, each clear of `fixed` and of the others.
 pub(in crate::panels::detail) fn arrange(faces: &[Rect], names: &[(usize, Vec2)], clip: Rect, fixed: &[Rect], caret: f32) -> Vec<Spot> {
-    let n = Names { faces, names, clip, fixed, caret };
+    let n = Names { faces, names, clip, fixed, caret, room_work: Cell::new(ROOM_WORK) };
     // the names with the fewest good places by their faces go first, so the others don't take them
     let good = |k: usize| {
         let (own, size) = names[k];
@@ -460,6 +492,22 @@ mod tests {
         }
     }
 
+    /// A face inside a bigger box (a person's, or a bigger face's behind it) keeps its name against it, though every
+    /// place there is on the bigger box, also when it sticks out of that box a little; the bigger box's own name is
+    /// off the face.
+    #[test]
+    fn a_face_inside_a_bigger_box_keeps_its_name() {
+        let bigger = Rect::from_min_max(pos2(300.0, 200.0), pos2(600.0, 600.0));
+        for top in [380.0, 215.0, 190.0] {
+            let face = Rect::from_min_size(pos2(420.0, top), vec2(56.0, 64.0));
+            let faces = [bigger, face];
+            let names = [(0, vec2(120.0, 30.0)), (1, vec2(120.0, 30.0))];
+            let spots = arrange(&faces, &names, CLIP, &[], 5.0);
+            assert!(meets_all(&faces, &names, &spots), "face at {top}: {spots:?}");
+            assert!(!spots[0].rect.intersects(spots[1].rect) && !spots[0].rect.intersects(face), "face at {top}: {spots:?}");
+        }
+    }
+
     /// A name that can't go against its face goes to the nearest free place, below the names in its way when that is
     /// nearer than above them.
     #[test]
@@ -511,7 +559,7 @@ mod tests {
         let fixed = [Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 298.0)), Rect::from_min_max(pos2(520.0, 298.0), pos2(1000.0, 500.0))];
         // (Patrik's name as it is alone, centred under his face, leaves too little room under Jimmy's)
         let names = [(0, vec2(160.0, 30.0)), (1, vec2(120.0, 30.0)), (2, vec2(120.0, 30.0))];
-        let n = Names { faces: &faces, names: &names, clip: CLIP, fixed: &fixed, caret: 5.0 };
+        let n = Names { faces: &faces, names: &names, clip: CLIP, fixed: &fixed, caret: 5.0, room_work: Cell::new(ROOM_WORK) };
         // Patrik's name where it does best alone, Jimmy's where it then can go, and the third not placed yet
         let mut spots: Vec<Option<Spot>> = vec![None; 3];
         spots[0] = Some(n.best(0, &n.taken(&spots, 0)).0);

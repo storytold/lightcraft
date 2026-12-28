@@ -306,7 +306,7 @@ fn layout_labels(
         if let Some(l) = label.as_mut().filter(|l| l.invitation && !l.shown) {
             let face = boxes[index].1;
             Spot { rect: l.rect, side: l.side } = place_label(face, l.galley.size() + pad * 2.0, clip, &placed, caret);
-            if pointed.is_none_or(|i| i == index) && pointer.is_some_and(|h| face.expand(3.0).contains(h)) {
+            if face.intersects(clip) && pointed.is_none_or(|i| i == index) && pointer.is_some_and(|h| face.expand(3.0).contains(h)) {
                 l.shown = true;
                 placed.push(l.rect);
                 showing.push(Invitation { photo, index, face, label: l.rect, side: l.side });
@@ -349,13 +349,22 @@ fn arrange_names(
     }
 }
 
-/// A label's plate at `spot`, with its caret to the face, or, away from the face, a line to it: light with a dark keyline,
-/// so it shows on any photo.
-fn paint_plate(p: &egui::Painter, spot: Spot, face: Rect, fill: Color32, caret: f32) {
-    if let Some(line) = spot.leader(face) {
-        p.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(170)));
-        p.line_segment(line, Stroke::new(1.2, Color32::from_gray(215)));
+/// The lines from the labels away from their faces to the faces: light with a dark keyline, so they show on any photo.
+/// They are painted before any label, so none lies over another face's name. The label of the face being `edited` shows
+/// also when it is an invitation away from the pointer.
+fn paint_leaders(p: &egui::Painter, boxes: &[(lightcraft_geom::Rect, Rect)], labels: &[Option<Label>], clip: Rect, edited: Option<usize>) {
+    for (index, (label, (_, face))) in labels.iter().zip(boxes).enumerate() {
+        if let Some(l) = label.as_ref().filter(|l| (l.shown || edited == Some(index)) && face.intersects(clip))
+            && let Some(line) = (Spot { rect: l.rect, side: l.side }).leader(*face)
+        {
+            p.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(170)));
+            p.line_segment(line, Stroke::new(1.2, Color32::from_gray(215)));
+        }
     }
+}
+
+/// A label's plate at `spot`, with its caret to the face when it is against it.
+fn paint_plate(p: &egui::Painter, spot: Spot, face: Rect, fill: Color32, caret: f32) {
     p.rect_filled(spot.rect, 3.0, fill);
     p.rect_stroke(spot.rect, 3.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Inside);
     if let Some(tri) = spot.caret(face, caret) {
@@ -400,6 +409,7 @@ pub(super) fn region_overlay(
     let (pad, caret) = (vec2(14.0, 7.0), 5.0);
     let labels = layout_labels(p, regions, &boxes, (live.is_some(), pointer), clip, (pad, caret));
     let mut edit = None;
+    paint_leaders(p, &boxes, &labels, clip, editing.as_ref().filter(|e| e.photo == photo.id.0).map(|e| e.index));
     for index in (0..all.len()).filter(|i| Some(*i) != hot).chain(hot) {
         let r = &all[index];
         let dragging = live.filter(|(i, _)| *i == index);
@@ -1536,11 +1546,12 @@ mod region_drag_tests {
         (ctx, move |events: &[egui::Event]| frame(events).0)
     }
 
-    /// [`loupe`] with every face named `name`; a frame also gives the index of the face whose name box is open.
+    /// [`loupe`] with every face named `name`; a frame also gives the index of the face whose name box is open,
+    /// and what is painted, in order.
     fn loupe_of(
         regions: Vec<lightcraft_geom::Rect>,
         name: Option<&str>,
-    ) -> (egui::Context, impl FnMut(&[egui::Event]) -> (Option<RegionEdit>, Option<usize>)) {
+    ) -> (egui::Context, impl FnMut(&[egui::Event]) -> (Option<RegionEdit>, Option<usize>, Vec<egui::Shape>)) {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
@@ -1580,7 +1591,7 @@ mod region_drag_tests {
                 });
             });
             output.textures_delta.clear();
-            (edit, editing.as_ref().map(|e| e.index))
+            (edit, editing.as_ref().map(|e| e.index), output.shapes.into_iter().map(|s| s.shape).collect())
         };
         (runner, frame)
     }
@@ -1734,8 +1745,8 @@ mod region_drag_tests {
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx);
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
-        // (rect, shown) of each named face's label among these screen boxes
-        let labels_of = |screen: &[Rect]| -> Vec<(Rect, bool)> {
+        // (rect, shown) of each face's label among these screen boxes, all with this name, with the pointer where it is
+        let labels_of = |screen: &[Rect], name: Option<&str>, pointer: Option<Pos2>| -> Vec<(Rect, bool)> {
             let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
                 .iter()
                 .map(|s| {
@@ -1757,7 +1768,7 @@ mod region_drag_tests {
                 .map(|(rect, _)| lightcraft_meta::Region {
                     rect: *rect,
                     kind: lightcraft_meta::RegionKind::Face,
-                    name: Some("Jane Doe".into()),
+                    name: name.map(Into::into),
                     description: None,
                 })
                 .collect();
@@ -1771,7 +1782,7 @@ mod region_drag_tests {
                     setup: crate::panels::faces::Setup::Running,
                     movable: true,
                 };
-                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, pointer), canvas, (vec2(14.0, 7.0), 5.0));
                 out = labels.iter().map(|l| l.as_ref().map_or((Rect::NOTHING, false), |l| (l.rect, l.shown))).collect();
             });
             output.textures_delta.clear();
@@ -1779,7 +1790,7 @@ mod region_drag_tests {
         };
         // a face in view near the right edge, and its name alone
         let seen = Rect::from_min_max(pos2(320.0, 150.0), pos2(370.0, 200.0));
-        let alone = labels_of(&[seen])[0];
+        let alone = labels_of(&[seen], Some("Jane Doe"), None)[0];
         // one just past the right edge, one just below the view (whose name
         // above it would be in view), and one far away
         let off = [
@@ -1789,11 +1800,34 @@ mod region_drag_tests {
         ];
         let mut screen = vec![seen];
         screen.extend(off);
-        let labels = labels_of(&screen);
+        let labels = labels_of(&screen, Some("Jane Doe"), None);
         assert_eq!(labels[0], alone, "the names out of view take no room from the one in view");
         for ((rect, shown), b) in labels.iter().zip(&screen).skip(1) {
             assert!(!(*shown && rect.intersects(canvas)), "the name of the face at {b:?} shows in view, at {rect:?}");
         }
+        // nameless: with the pointer in view, near a face on each side of the view's edge, only the one in view invites
+        // a name, where it would alone
+        let (seen, off) = (Rect::from_min_max(pos2(350.0, 150.0), pos2(399.0, 200.0)), Rect::from_min_max(pos2(401.0, 150.0), pos2(450.0, 200.0)));
+        let pointer = Some(pos2(399.5, 175.0));
+        let alone = labels_of(&[seen], None, pointer)[0];
+        assert!(alone.1, "the face in view invites a name");
+        let labels = labels_of(&[off, seen], None, pointer);
+        assert!(!labels[0].1, "the face out of view invites none");
+        assert_eq!(labels[1], alone, "and takes no room from the one in view");
+    }
+
+    /// The line from a name away from its face is painted under every name, so it can't cross one out.
+    #[test]
+    fn a_line_to_a_face_lies_under_the_names() {
+        // two faces as wide as the view, one right under the other: the upper one, last in the list, has no room
+        // against it for its name
+        let row = |y0: f64, y1: f64| lightcraft_geom::Rect { x0: 0.0, y0, x1: 1.0, y1 };
+        let (_, mut frame) = loupe_of(vec![row(0.26, 0.4), row(0.02, 0.25)], Some("Jane"));
+        frame(&[]);
+        let shapes = frame(&[]).2;
+        let lines = shapes.iter().rposition(|s| matches!(s, egui::Shape::LineSegment { .. })).expect("a line joins a name to its face");
+        let names = shapes.iter().position(|s| matches!(s, egui::Shape::Text(_))).expect("the names are painted");
+        assert!(lines < names, "the last line is shape {lines}, the first name shape {names}");
     }
 
     /// A face panned wholly out of view while its name is edited keeps its name box, with what is in it, but not its
