@@ -188,8 +188,9 @@ fn vig_frame(frame: &Frame, s: &DevelopSettings, (w, h): (usize, usize), vig: Op
 ///   ULP) errs by about ten unit roundoffs (2^-24) of `S`, also where they cancel, as for a tiny
 ///   crop far from the origin: `S / vw ≤ 2^16` keeps that within 1/25 of `vw`, and 1/12 for a
 ///   window, whose own translation can bring its sums to up to twice the whole output's. An
-///   unturned crop of 2 pixels or more passes on any photo up to 65535 pixels; a smaller one far
-///   from the origin of a large photo falls back.
+///   unturned crop of 2 pixels or more passes on any photo up to 65535 pixels at Roundness 0 or
+///   above (power 2); at lower Roundness (a higher power), or for a smaller crop far from the
+///   origin of a large photo, it may fall back.
 ///
 /// Each overflow bound must stay 16× below `f32::MAX`, which covers the kernels' rounding, fused
 /// multiply-adds and the GPU's approximate `pow`.
