@@ -1848,10 +1848,12 @@ impl Session {
         }
         let snapshot = if !saved || !flushed || lib.journal.wants_snapshot_on_close() {
             // a snapshot wanted only to restate the header's defaults saves nothing the log doesn't
-            // hold (whole records, all flushed): its failure doesn't fail the close or a switch
+            // hold (whole records, all flushed): its failure doesn't fail the close or a switch. Only
+            // a failure to write the snapshot is let go: one that landed (the header is whole) and
+            // then couldn't empty the log is still an error.
             let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
             match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
-                Err(e) if optional => {
+                Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
                     log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
                     Ok(())
                 }
