@@ -30,7 +30,10 @@ pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
 };
-pub use estimate::{NO_MEMORY, SizeBasis, SizeEstimate, SizeJob, prepare_size_estimate};
+pub use estimate::{
+    NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
+    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, size_inputs,
+};
 pub use options::{
     Conflict, DestinationMode, ExportFormat, ExportPreset, HdrCurve, MAX_ENLARGED_PIXELS, MetadataPolicy, Resize, ResizeMode, RightsOverride,
     SharpenAmount, SharpenFor, TIGHT_LIMIT_BITS_PER_PIXEL, builtin_presets, size_limit_is_tight,

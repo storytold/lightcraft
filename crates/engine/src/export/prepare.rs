@@ -298,31 +298,23 @@ pub fn prepare_export(
 }
 
 /// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
-/// originals, which only a file written to disk is checked against, and refused when it would run a model and keep what
-/// that makes in the library (a denoised picture, an AI Defringe correction).
+/// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
+/// in the library (a denoised picture, an AI Defringe correction).
 pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
-    let mut export = prepare_guarded(session, id, o, 1, Default::default(), None, None)?;
+    let mut export = session.aidefringe_held_only(|session| prepare_guarded(session, id, o, 1, Default::default(), None, None))?;
     if let Work::Render(r) = &mut export.work {
-        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(makes_nothing)?;
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
     }
     Ok(export)
 }
 
-/// `job` with what it needs there already, and unable to make it should it go before the job runs.
-fn makes_nothing(job: &mut crate::media::RenderJob) -> Result<(), String> {
-    if matches!(job.ai_defringe, Some(crate::aidefringe::ForRender::Make(..))) {
-        return Err("AI Defringe has not run on the first photo yet".into());
-    }
+/// `job` unable to make its denoised picture: whether it needs one only the file says, so a missing one is refused
+/// when it runs. (Its AI Defringe correction was set up that way already.)
+fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job: &mut crate::media::RenderJob) -> Result<(), String> {
     if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
         && spec.make.is_some()
     {
-        let (product, key) = (spec.product.clone(), spec.key.clone());
-        let there = move || {
-            let there = lightcraft_denoise::product::is_current(&product, &key);
-            there.then_some(true).ok_or_else(|| "the first photo is not denoised yet".to_string())
-        };
-        there()?;
-        spec.make = Some(std::sync::Arc::new(there));
+        spec.make = Some(session.denoise_without_making(id, &job.settings).ok_or(super::NOT_DENOISED)?);
     }
     Ok(())
 }
@@ -544,6 +536,17 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The original file this export reads; `None` when it renders from what is in memory or from a smart preview.
+    pub(super) fn original_read(&self) -> Option<&str> {
+        match &self.work {
+            Work::Render(r) => std::iter::once(&r.job).chain(&r.hdr_job).find_map(|job| match &job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+            Work::File { path, .. } => Some(path),
+        }
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't

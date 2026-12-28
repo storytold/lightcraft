@@ -5,7 +5,8 @@
 ### Export shows the file size before you export
 - The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
   settings chosen. For several it is projected from the first photo. It is worked out in the background a moment after
-  the settings change, and nothing is written. A photo with AI Denoise or AI Defringe on gets its size once that has run.
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
 
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its

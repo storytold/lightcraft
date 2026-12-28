@@ -56,6 +56,84 @@ fn a_retry_replaces_the_refusal_with_a_size() {
     assert_eq!(bytes(&mut h), first);
 }
 
+/// Memory that doesn't come free is not waited for forever.
+#[test]
+fn an_estimate_there_is_never_memory_for_stops_being_tried() {
+    let mut h = dialog();
+    bytes(&mut h);
+    h.app.export_size.refuse();
+    assert!(h.app.export_size.retries_pending());
+    for _ in 0..20 {
+        h.app.export_size.refuse();
+    }
+    assert!(!h.app.export_size.retries_pending());
+}
+
+/// Changes to other photos, such as background work makes all the time, leave the size alone.
+#[test]
+fn only_a_change_to_the_exported_photos_starts_over() {
+    let mut h = dialog();
+    bytes(&mut h);
+    let exported = h.app.session.active().unwrap();
+    let other = h.app.session.visible().iter().copied().find(|id| *id != exported).unwrap();
+    h.app.session.catalog.apply(lightcraft_catalog::Op::SetRating { id: other, rating: 4 }).unwrap();
+    h.step();
+    assert!(h.app.export_size.shown().is_some(), "another photo's rating");
+    h.app.session.catalog.apply(lightcraft_catalog::Op::SetRating { id: exported, rating: 4 }).unwrap();
+    h.step();
+    assert!(h.app.export_size.shown().is_none(), "the rating is written into this file");
+}
+
+/// An original that comes back, as when a drive is plugged in again, gets its size without any change to the photo.
+#[test]
+fn a_reconnected_original_gets_its_size() {
+    let dir = std::env::temp_dir().join(format!("lc-export-size-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("original.jpg");
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let id = session.active().unwrap();
+    let jpeg = lightcraft_engine::export::export_photo(&mut session, id, &Default::default(), 1).unwrap().bytes;
+    session
+        .catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id,
+            file_name: "original.jpg".into(),
+            source: lightcraft_catalog::Source::File { path: file.to_string_lossy().into_owned() },
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
+    h.settle(T);
+    h.app.run("dialog.export", json!({})).unwrap();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "no file, no size");
+    std::fs::write(&file, jpeg).unwrap();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A screen reader gets the reason the tooltip gives.
+#[test]
+fn the_reason_is_read_with_the_size() {
+    let mut h = dialog();
+    set(&mut h, |o| o.format = lightcraft_engine::export::ExportFormat::Original);
+    bytes(&mut h);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+    let read = |n: &egui::accesskit::Node| n.value().is_some_and(|v| v.contains("1 photo · about") && v.contains("XMP sidecars"));
+    assert!(tree.nodes.iter().any(|(_, n)| read(n)));
+}
+
+/// A size the MB figure would round up to 1024 reads in GB.
+#[test]
+fn no_size_reads_as_1024_mb() {
+    for bytes in [(1 << 30) - 1, (1 << 30) - 40_000] {
+        assert!(crate::panels::right::human_size(bytes).ends_with(" GB"), "{bytes}");
+    }
+}
+
 /// Closing the dialog drops the estimate with its render, in the full-screen preview too.
 #[test]
 fn closing_the_dialog_drops_the_estimate() {

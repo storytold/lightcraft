@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::export::{ExportOptions, NO_MEMORY, SizeBasis, SizeEstimate, prepare_size_estimate};
+use lightcraft_engine::export::{
+    ExportOptions, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, TOO_LARGE,
+    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, size_inputs,
+};
 use serde_json::Value;
 
 use super::{LightcraftApp, Tokens};
@@ -16,6 +19,12 @@ const SETTLE: f64 = 0.6;
 
 /// How long an estimate there was no memory for waits before it is tried again (seconds).
 const RETRY: f64 = 5.0;
+
+/// How many times it is tried again: memory that hasn't come free by then is not about to.
+const RETRIES: u32 = 6;
+
+/// The estimate's own failure to finish.
+const STOPPED: &str = "the estimate stopped";
 
 /// The params that name and place files, and so don't change their size.
 const NOT_SIZE: [&str; 7] = ["naming", "startNumber", "destinationMode", "subfolder", "conflict", "addToPhotos", "photosAlbum"];
@@ -38,8 +47,11 @@ pub(crate) struct Sizing {
     of: Option<(u64, f64)>,
     run: Option<Run>,
     done: Option<Result<SizeEstimate, String>>,
-    /// When to try again (seconds of app time), after there was no memory for it.
+    /// When to try again (seconds of app time), after there was no memory for it, and how often it has been.
     again: Option<f64>,
+    tries: u32,
+    /// The last [`size_inputs`], and what it was worked out for.
+    inputs: Option<(u64, u64)>,
 }
 
 impl Sizing {
@@ -48,10 +60,22 @@ impl Sizing {
         self.done.as_ref()
     }
 
+    /// Take `result` at `now`: what is shown, and whether it is tried again.
+    fn take(&mut self, result: Result<SizeEstimate, String>, now: f64) {
+        let retry = self.tries < RETRIES && matches!(&result, Err(e) if e == NO_MEMORY);
+        self.tries += u32::from(retry);
+        (self.again, self.done, self.run) = (retry.then_some(now + RETRY), Some(result), None);
+    }
+
     /// As if there had been no memory for the estimate shown, and it was time to try again.
     #[cfg(test)]
     pub(crate) fn refuse(&mut self) {
-        (self.done, self.again) = (Some(Err(NO_MEMORY.to_owned())), Some(0.0));
+        self.take(Err(NO_MEMORY.to_owned()), -RETRY);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retries_pending(&self) -> bool {
+        self.again.is_some()
     }
 }
 
@@ -64,13 +88,35 @@ fn key(app: &mut LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
         o.retain(|k, _| !NOT_SIZE.contains(&k.as_str()));
     }
     params.to_string().hash(&mut h);
-    // (a private saved location takes a photo's location out of its file)
-    (app.session.catalog.revision, app.session.map.locations.revision()).hash(&mut h);
     ids.hash(&mut h);
-    // (the first photo is not rendered before its denoised picture and its AI Defringe correction are made)
-    ids.first().map(|id| app.session.denoise_photo_state(*id) == lightcraft_engine::denoise::PhotoState::Ready).hash(&mut h);
-    let defringed = ids.first().map(|id| matches!(app.session.aidefringe_state(*id), lightcraft_engine::aidefringe::PhotoState::Ready { .. }));
-    defringed.hash(&mut h);
+    // what of the catalog decides the size, read again only after a change: background work changes it all the time
+    let changed = {
+        let mut c = h.clone();
+        app.session.catalog.revision.hash(&mut c);
+        c.finish()
+    };
+    let inputs = match app.export_size.inputs {
+        Some((of, inputs)) if of == changed => inputs,
+        _ => size_inputs(&app.session, ids, &ExportOptions::from_json(&params)),
+    };
+    app.export_size.inputs = Some((changed, inputs));
+    inputs.hash(&mut h);
+    // (a private saved location takes a photo's location out of its file)
+    app.session.map.locations.revision().hash(&mut h);
+    if let Some(id) = ids.first() {
+        // (a rendered first photo waits for its denoised picture and its AI Defringe correction)
+        if ExportOptions::from_json(&params).format.is_rendered() {
+            (app.session.denoise_photo_state(*id) == lightcraft_engine::denoise::PhotoState::Ready).hash(&mut h);
+            app.session.aidefringe_held(*id).hash(&mut h);
+        }
+        // and its original or smart preview may come back (cached answers: nothing here waits on a disk)
+        let media = &app.session.media;
+        if let Some(p) = app.session.catalog.photo(*id)
+            && p.library_file().is_some_and(|f| media.availability.is_offline(f))
+        {
+            media.smart_dir.as_ref().is_some_and(|dir| media.smart_availability.exists(dir, p)).hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -103,7 +149,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
     }
     let (text, why) = match &app.export_size.done {
         None => (crate::i18n::tr("calculating the file size…").to_owned(), None),
-        Some(Err(e)) => (crate::i18n::tr("file size not available").to_owned(), Some(e.clone())),
+        Some(Err(e)) => (crate::i18n::tr("file size not available").to_owned(), Some(reason(e))),
         Some(Ok(size)) => {
             let bytes = crate::panels::right::human_size(size.bytes);
             let why = match size.basis {
@@ -115,14 +161,37 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
             (text, why.map(|why| crate::i18n::tr(why).to_owned()))
         }
     };
-    let mut shown = ui.label(egui::RichText::new(format!("{count} · {text}")).color(t.text_dim));
-    if let Some(why) = why {
-        shown = shown.on_hover_text(why);
-    }
+    let visible = format!("{count} · {text}");
+    let mut shown = ui.label(egui::RichText::new(&visible).color(t.text_dim));
     if !measuring {
         crate::widgets::register_response("label:exportFileSize", shown.rect, &shown);
         crate::widgets::announce_live(&shown);
+        // the reason in the tooltip is read and announced with the text
+        if let Some(why) = &why {
+            shown.ctx.accesskit_node_builder(shown.id, |node| node.set_value(format!("{visible}. {why}")));
+        }
     }
+    if let Some(why) = why {
+        shown = shown.on_hover_text(why);
+    }
+}
+
+/// Why there is no size, in the interface's language. An error of the export's own is shown as it is.
+fn reason(e: &str) -> String {
+    use crate::i18n::tr;
+    match e {
+        NO_MEMORY => tr("there is not enough free memory to work it out"),
+        TOO_LARGE => tr("the photo is too large to work it out"),
+        NOT_DENOISED => tr("AI Denoise has not run on the first photo yet: open that photo to run it"),
+        NOT_DEFRINGED => tr("AI Defringe has not run on the first photo yet: open that photo to run it"),
+        ONLINE_ONLY => tr("the first photo's original is online only: download it to see the size"),
+        NO_PHOTOS => tr("no photos to export"),
+        NO_SUCH_PHOTO => tr("no such photo"),
+        UNKNOWN_ORIGINAL_SIZE => tr("the size of an original is not known"),
+        STOPPED => tr("the estimate stopped"),
+        other => other,
+    }
+    .to_owned()
 }
 
 /// Every frame, whatever is drawn: forget the estimate once the dialog is closed. A render for it that waits is of no use,
@@ -138,7 +207,8 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
     let ids = photos.map_or_else(|| crate::control::export_selection(app), <[PhotoId]>::to_vec);
     let (now, key) = (app.tick_now(), key(app, params, &ids));
     if app.export_size.of.is_none_or(|(of, _)| of != key) {
-        app.export_size = Sizing { of: Some((key, now)), ..Default::default() };
+        let inputs = app.export_size.inputs;
+        app.export_size = Sizing { of: Some((key, now)), inputs, ..Default::default() };
     }
     // (what it said stays while another try is under way)
     if app.export_size.done.is_some() && app.export_size.run.is_none() {
@@ -151,13 +221,12 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
     let result = match app.export_size.run.as_ref().map(|run| run.rx.try_recv()) {
         Some(Err(TryRecvError::Empty)) => return,
         Some(Ok(Ok(Some(size)))) => Some(Ok(size)),
-        Some(Ok(Ok(None)) | Err(TryRecvError::Disconnected)) => Some(Err("the estimate stopped".to_owned())),
+        Some(Ok(Ok(None)) | Err(TryRecvError::Disconnected)) => Some(Err(STOPPED.to_owned())),
         Some(Ok(Err(e))) => Some(Err(e)),
         None => None,
     };
-    if result.is_some() {
-        app.export_size.again = matches!(&result, Some(Err(e)) if e == NO_MEMORY).then_some(now + RETRY);
-        (app.export_size.done, app.export_size.run) = (result, None);
+    if let Some(result) = result {
+        app.export_size.take(result, now);
         if app.export_size.again.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY));
         }
@@ -170,6 +239,6 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
     }
     match start(app, ctx, params, &ids) {
         Ok(run) => app.export_size.run = Some(run),
-        Err(e) => app.export_size.done = Some(Err(e)),
+        Err(e) => app.export_size.take(Err(e), now),
     }
 }
