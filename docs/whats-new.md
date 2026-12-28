@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Rename and Move to Folder keep a photo's metadata with it
+- Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
+  in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
+  other file. LightCraft now refuses, names both files and changes nothing. Choose a different name or folder and
+  try again. Undo and redo check too; their names and folders are fixed, so move the file in the way to a safe
+  place outside the folder, without replacing any file, and try again (issue #4718).
+
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
   and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”
