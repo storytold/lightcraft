@@ -759,13 +759,15 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     // What failed to save on the way is saved by now when nothing is left unsaved (the drive came back while the run
     // went on): said at the end, it would tell of a library that is not as it is. A save that fails still is said here
-    // too: this message takes the place of the window's own notice of it. (Another library opened since answers for
-    // nothing of the old one's.)
+    // too: this message takes the place of the window's own notice of it. Only the catalog's unsaved changes count for
+    // that: a settings file (prefs.json, presets.json, locations.json) that can't be written is told once by the window's
+    // notice, and the run saved its photos all the same. (Another library opened since answers for nothing of the
+    // old one's.)
     if !closed && !r.library_changed {
-        match app.session.unsaved() {
-            None => not_saved.clear(),
-            Some((_, e)) if not_saved.is_empty() && !answered => not_saved.push(EngineError::NotSaved(e.to_string()).to_string()),
-            Some(_) => {}
+        match (app.session.unsaved(), app.session.unsaved_catalog()) {
+            (None, _) => not_saved.clear(),
+            (Some(_), Some((_, e))) if not_saved.is_empty() && !answered => not_saved.push(EngineError::NotSaved(e.to_string()).to_string()),
+            _ => {}
         }
     }
     // (the person at the window is told of an agent's run too when something went wrong)

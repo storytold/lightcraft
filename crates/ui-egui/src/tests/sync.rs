@@ -886,6 +886,43 @@ fn a_synchronize_that_ends_while_a_save_fails_says_so() {
     assert!(toast.contains("Not saved") && toast.contains("drive unplugged") && toast.contains("CropAngle"), "{toast:?}");
 }
 
+/// A settings file that can't be written is not a photo that wasn't saved: the window told of it when it came up, and the
+/// run's message, with all its photos on disk, has the counts and the warnings without "Not saved".
+#[test]
+fn a_synchronize_does_not_say_not_saved_when_only_a_settings_file_cannot_be_written() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let dir = Scratch::new("settings-not-saved");
+    let files = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: dir.0.join("lib"),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let path = dir.path("trip/a.png");
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.clone() }, "a.png", "PNG", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    // presets.json can't be written: unsaved, and the window says so once
+    files.unplug();
+    h.app.run("library.select", json!({"ids": [id], "active": id})).unwrap();
+    h.app.run("preset.create", json!({"name": "Mine"})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the window's notice came");
+    assert!(h.app.session.unsaved_catalog().is_none(), "the catalog is saved");
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_some(), "the preset is still not saved");
+    let toast = toast_text(&h);
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+    assert!(!toast.contains("Not saved"), "{toast:?}");
+}
+
 /// An agent is answered once, so a save that failed on the way stays in its answer: the retry may not be on disk yet.
 #[test]
 fn an_agents_synchronize_tells_of_a_failed_save_that_was_retried() {
