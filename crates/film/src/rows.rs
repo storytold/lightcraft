@@ -50,17 +50,20 @@ impl Converter {
 
     /// The levels of channel `ch` on linear scan samples: the table where it holds, the power where it does not.
     fn levelled_lane(&self, t: &Tables, ch: usize, lane: &mut Lane) {
+        let black = t.black[ch];
         if t.exact[ch] {
             let (t_black, exponent, scale) = (self.t_black[ch], self.exponent[ch], self.scale);
+            let first_black = least_with_root(black);
             for x in lane.iter_mut() {
                 let e = pow2(log2(t_black / x.max(film::MIN_TRANSMITTANCE)) * exponent);
-                // Past the black point the power is under 1, so this is 0 there, as in the table. Non-finite input reads as the
-                // black point, as in `film::exposure_encoded`: `max` alone would take it for the densest film.
-                *x = if x.is_finite() { ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP) } else { 0.0 };
+                // Black starts at the same square root as in `convert_with`, not where the power reaches 1: the two are a rounding
+                // apart, and a low gamma makes that visible. Non-finite input reads as the black point, as in
+                // `film::exposure_encoded`: `max` alone would take it for the densest film.
+                let lit = x.is_finite() & (*x < first_black);
+                *x = if lit { ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP) } else { 0.0 };
             }
             return;
         }
-        let black = t.black[ch];
         for x in lane.iter_mut() {
             let u = libm::sqrtf(x.max(0.0));
             *x = if u >= black || u.is_nan() {
@@ -72,6 +75,19 @@ impl Converter {
             };
         }
     }
+}
+
+/// The least `x` whose rounded square root reaches `root`, so that `x < least_with_root(root)` is `sqrtf(x) < root` without
+/// the root of every sample.
+fn least_with_root(root: f32) -> f32 {
+    let mut x = root * root;
+    while libm::sqrtf(x) >= root {
+        x = x.next_down();
+    }
+    while libm::sqrtf(x) < root {
+        x = x.next_up();
+    }
+    x
 }
 
 /// [`color::srgb_decode`] on values already in 0..1.
@@ -162,16 +178,54 @@ mod tests {
                     let mut lanes: [Lane; 3] = [0, 1, 2].map(|ch| core::array::from_fn(|i| run[i][ch]));
                     c.convert_lanes(&t, &mut lanes);
                     for (i, neg) in run.iter().enumerate() {
-                        // A hair above the black point no path is stable (see `tables_match_the_exact_conversion`).
-                        if (0..3).any(|ch| c.levelled(neg[ch], ch) > 0.0 && c.levelled(neg[ch], ch) < 1e-5) {
-                            continue;
-                        }
                         let alone = c.convert_with(&t, *neg);
                         let got = [lanes[0][i], lanes[1][i], lanes[2][i]];
                         let close = |ch: usize| (shown(alone[ch]) - shown(got[ch])).abs() < 1e-5;
                         assert!((0..3).all(close), "{enc:?} {p:?}, exact {:?}: {neg:?} gives {got:?}, alone {alone:?}", t.exact);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lanes_and_convert_with_turn_black_at_the_same_sample() {
+        // Low gammas on a flat film, where a rounding error in the levels shows most; no channel has a levels table.
+        let low = Params { brightness: 50.0, balance: [0.4; 3], tone: Tone::Linear, ..Params::default() };
+        let (black, white) = ([0.5f32, 0.47, 0.43], [0.44, 0.41, 0.38]);
+        let a = Analysis::from_scan_values(black, black, white, Encoding::Linear).unwrap();
+        let mut t = Box::new(Tables::blank());
+        for p in [Params::default(), low, Params { exposure: 5.0, ..low }] {
+            let c = Converter::new(&a, &p, Encoding::Linear, None);
+            c.tables(&mut t);
+            assert_eq!(t.exact, [true; 3]);
+            for ch in 0..3 {
+                let mut lanes: [Lane; 3] = white.map(|w| [1.05 * w; LANES]);
+                // The black point, the 31 samples past it and the 32 before it, one float after another.
+                lanes[ch] = core::array::from_fn(|i| f32::from_bits(c.t_black[ch].to_bits() + 31 - i as u32));
+                let scan = lanes;
+                c.convert_lanes(&t, &mut lanes);
+                for i in 0..LANES {
+                    let alone = c.convert_with(&t, [scan[0][i], scan[1][i], scan[2][i]]);
+                    let got = [lanes[0][i], lanes[1][i], lanes[2][i]];
+                    let close = |ch: usize| (color::srgb_encode(alone[ch]) - color::srgb_encode(got[ch])).abs() < 1e-5;
+                    assert!((0..3).all(close), "{p:?}, channel {ch} at {:?}: {got:?}, alone {alone:?}", scan[ch][i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn least_with_root_splits_samples_where_their_square_root_does() {
+        for i in 1..=4000 {
+            let root = i as f32 / 3001.0;
+            let first = least_with_root(root);
+            let (mut below, mut above) = (first, first);
+            for _ in 0..8 {
+                assert!(libm::sqrtf(above) >= root, "{above:?} is past {root:?}");
+                below = below.next_down();
+                above = above.next_up();
+                assert!(libm::sqrtf(below) < root, "{below:?} is before {root:?}");
             }
         }
     }
