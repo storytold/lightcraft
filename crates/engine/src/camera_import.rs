@@ -528,7 +528,8 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         }
     }
     let manifest = read_manifest(dir);
-    let used: Vec<&StagedFile> = manifest.values().filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
+    let used: Vec<&StagedFile> =
+        manifest.values().take_while(|_| !cancel.load(Ordering::Relaxed)).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
     let (mut wanted, copies) = place(dir, camera, new, known, &used, &cancel);
     out.copies = copies;
     // a ✕ while a slow drive was asked about the library's photos: not every answer is in
@@ -743,6 +744,8 @@ fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known, cancel: &At
         .into_iter()
         .map(PathBuf::from)
         .chain(parts)
+        // (each file can mean asking a slow drive)
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
         .filter(|f| f.starts_with(dir) && reached_without_links(dir, f) && !keep.contains(f) && !known.in_use(f, cancel))
         .collect();
     if cancel.load(Ordering::Relaxed) {
