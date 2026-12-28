@@ -36,25 +36,29 @@ fn stored_json(r: &Record) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
+/// The settings of a record.
+fn all_settings(r: &Record) -> Vec<&Arc<DevelopSettings>> {
+    vec![&r.develop, &r.step.settings, &r.history[0].settings, &r.versions[0].settings]
+}
+
 /// The record saved and read again, plainly and over the defaults a library states (the path a
 /// library written with other defaults takes). The settings must read back with the same public
-/// JSON, which tells apart what `==` doesn't (-0.0 and 0.0), and the same hash.
+/// JSON, which tells apart what `==` doesn't (-0.0 and 0.0), and the same hash, on both paths.
 fn reopened(r: &Record) -> Record {
     let text = serde_json::to_string(r).unwrap();
     let back: Record = serde_json::from_str(&text).unwrap();
-    {
+    let over: Record = {
         let _over = stored::reading_over(Some(Arc::new(stored::base().1.clone())));
-        let over: Record = serde_json::from_str(&text).unwrap();
-        assert_eq!(over, back, "read over the library's defaults");
-    }
-    for (a, b) in [
-        (&r.develop, &back.develop),
-        (&r.step.settings, &back.step.settings),
-        (&r.history[0].settings, &back.history[0].settings),
-        (&r.versions[0].settings, &back.versions[0].settings),
-    ] {
-        assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
-        assert_eq!(a.hash64(), b.hash64());
+        serde_json::from_str(&text).unwrap()
+    };
+    assert_eq!(over, back, "read over the library's defaults");
+    for read in [&back, &over] {
+        let (a, b) = (all_settings(r), all_settings(read));
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.into_iter().zip(b) {
+            assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
+            assert_eq!(a.hash64(), b.hash64());
+        }
     }
     back
 }
@@ -248,4 +252,35 @@ fn a_library_states_every_setting_or_does_not() {
     let mut more = ours;
     more["a_setting_a_later_build_has"] = json!(1);
     assert!(stored::states_every_setting(&more));
+}
+
+/// Given guards that overlap and are dropped in any order, when settings are stored, then they
+/// are whole while any guard lives and a difference again once the last is gone.
+#[test]
+fn settings_are_stored_whole_until_the_last_guard_is_gone() {
+    let r = record_of(edited(|s| s.light.exposure = 0.3));
+    let compact = json!({"light": {"exposure": 0.3}});
+    let whole = serde_json::to_value(r.develop.as_ref()).unwrap();
+    let outer = stored::writing_full();
+    let inner = stored::writing_full();
+    drop(outer);
+    assert_eq!(stored_json(&r)["develop"], whole, "while the inner guard lives");
+    drop(inner);
+    assert_eq!(stored_json(&r)["develop"], compact, "after the last guard");
+}
+
+/// Given settings that were written outside a snapshot (and so kept for the next equal ones),
+/// when they are written while a snapshot's grid table holds their masks, then the masks are
+/// references into the table, as they are for settings never written before.
+#[test]
+fn a_snapshots_grid_table_is_used_whatever_was_written_before() {
+    use std::collections::HashMap;
+    let r = record_of(Arc::new(rich()));
+    let before = serde_json::to_string(&r).unwrap();
+    assert!(before.contains("eJxjYAAAAAEAAQ=="), "{before}");
+    let table = HashMap::from([("eJxjYAAAAAEAAQ==".to_string(), 0)]);
+    let inside = lightcraft_develop::with_grid_interner(table, || serde_json::to_string(&r).unwrap()).unwrap();
+    assert!(inside.contains(r#""grid":0"#) && !inside.contains("eJxjYAAAAAEAAQ=="), "{inside}");
+    // and what follows is as it was
+    assert_eq!(serde_json::to_string(&r).unwrap(), before);
 }
