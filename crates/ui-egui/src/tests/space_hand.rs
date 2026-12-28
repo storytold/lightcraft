@@ -2022,3 +2022,32 @@ fn a_moving_horizontal_swipe_does_not_swallow_an_ordinary_brush_notch() {
     assert_eq!(h.app.ui.zoom, zoom);
     assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON, "size {} before {size}", h.app.ui.remove_size);
 }
+
+#[test]
+fn a_sidebar_wheel_turn_does_not_give_pending_hand_momentum_to_the_brush() {
+    use egui::{
+        Event::PointerMoved,
+        MouseWheelSource::{Momentum, Trackpad, Wheel},
+        TouchPhase::{End, Move, Start},
+    };
+    let mut h = trackpad_zoom("panel.remove");
+    let canvas = h.app.canvas_rect.unwrap().center();
+    let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+    h.events.extend([scroll(0.0, End, Trackpad), space_key(false)]);
+    h.step();
+    let (size, zoom, pan) = (h.app.ui.remove_size, h.app.ui.zoom, h.app.ui.pan);
+    h.events.extend([PointerMoved(sidebar), scroll(1.0, Move, Wheel)]);
+    h.step();
+    assert_eq!(h.app.ui.remove_size, size);
+    h.events.extend([PointerMoved(canvas), scroll(-1.0, Move, Wheel), scroll(24.0, Move, Momentum)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON, "size {} before {size}", h.app.ui.remove_size);
+    h.events.extend([scroll(8.0, Move, Momentum), scroll(-1.0, Move, Wheel), scroll(0.0, End, Momentum)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size / 1.1_f32.powi(2)).abs() < f32::EPSILON);
+    assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan));
+    let resized = h.app.ui.remove_size;
+    h.events.extend([scroll(0.0, Start, Trackpad), scroll(18.0, Move, Trackpad)]);
+    h.step();
+    assert!(h.app.ui.remove_size > resized);
+}

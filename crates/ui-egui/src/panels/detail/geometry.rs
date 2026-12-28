@@ -288,9 +288,9 @@ impl Contact {
 
 // Return the first input after the old glide, plus contact at the end of the frame.
 // A trailing End/Cancel clears contact without giving the last Move to the brush.
-fn hand_motion(mut contact: Option<Contact>, events: &[egui::Event], now: f64) -> (Option<usize>, Option<Contact>) {
+fn hand_motion<'a>(mut contact: Option<Contact>, events: impl IntoIterator<Item = &'a egui::Event>, now: f64) -> (Option<usize>, Option<Contact>) {
     let mut first = None;
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events.into_iter().enumerate() {
         if !Contact::advance(&mut contact, event, now) && crate::space_hand::fresh_scroll(event) {
             first.get_or_insert(index);
         }
@@ -343,7 +343,13 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         {
             // A glide can cross a panel and return. Keep its clock running without
             // carrying panel movement back into the photo or the brush.
-            let (fresh, contact) = ui.input(|i| hand_motion(scroll.contact, &i.raw.events, i.time));
+            // An independent wheel turn belongs to the panel. It cannot end
+            // the hand's trackpad contact or its pending momentum.
+            let (fresh, contact) = ui.input(|i| {
+                let events =
+                    i.raw.events.iter().filter(|e| !scroll.trackpad || !matches!(e, MouseWheel { source: egui::MouseWheelSource::Wheel, .. }));
+                hand_motion(scroll.contact, events, i.time)
+            });
             if fresh.is_some() {
                 forget_scroll(ui.ctx());
             } else if scroll.contact.is_some() || scroll.trackpad {
