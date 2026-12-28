@@ -887,6 +887,23 @@ mod tests {
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
     }
 
+    /// Released versions merge with only `lc` as their own namespace: their save replaces `lc:` and leaves `lcKeep:`.
+    #[test]
+    fn a_released_versions_save_leaves_the_keep_namespace() {
+        let kept = "<lcKeep:maskCurves>[{\"id\":1}]</lcKeep:maskCurves>";
+        let ours = write_xmp_lc(&Metadata::default(), &[("settings", "{\"a\":1}")])
+            .replacen("<rdf:Description", &format!("<rdf:Description xmlns:lcKeep=\"{LC_KEEP_NS}\""), 1)
+            .replacen("</rdf:Description>", &format!("{kept}</rdf:Description>"), 1);
+        let theirs = write_xmp_lc(&Metadata { rating: Some(2), ..Default::default() }, &[("settings", "{}")]);
+        let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+        let rules = craft_metadata::MergeRules { owned: &["xmp:Rating", "lc:*"], owned_if_present: &[], namespaces: &namespaces };
+        let saved = craft_metadata::merge_xmp(&ours, &theirs, rules).unwrap();
+        assert!(saved.contains(kept), "{saved}");
+        let read = parse_xmp(&saved).unwrap();
+        assert_eq!((read.lc_settings.as_deref(), read.metadata.rating), (Some("{}"), Some(2)));
+        assert_eq!(read.properties["lcKeep:maskCurves"], ["[{\"id\":1}]"]);
+    }
+
     /// Film notes in a file's embedded XMP come back from `extract`, each filling a member the file's other
     /// metadata leaves unset.
     #[test]
