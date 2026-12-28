@@ -777,7 +777,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Model Status",
             [],
             None,
-            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, objects (the installed model also selects the object at a point; the public download selects from descriptions only; null when not known: a remote worker, or weights that can't be read), runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (of the download), diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
+            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, unreadable (the files are there but empty, cut off or damaged: download again or remove), objects (the installed model also selects the object at a point; the public download selects from descriptions only; null when not known: a remote worker, or weights that can't be read), runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (of the download), diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
             super::always,
             |s, _| {
                 let g = &s.segmenter;
@@ -793,6 +793,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "runOn": g.run_on().name(),
                     "backend": g.backend(),
                     "objects": g.objects(),
+                    "unreadable": g.unreadable(),
                     "sizeBytes": g.download_bytes(),
                     "diskBytes": g.disk_bytes(),
                     "license": crate::segment::LICENSE_NAME,
@@ -838,7 +839,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         ),
                     ));
                 }
-                let started = s.segmenter.start_download(&s.activity, p.get("sizeBytes").and_then(Value::as_u64)).map_err(ai_err)?;
+                let agreed = match p.get("sizeBytes") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| bad(c, "`sizeBytes` must be a whole number of bytes"))?),
+                };
+                let started = s.segmenter.start_download(&s.activity, agreed).map_err(ai_err)?;
                 Ok(json!({"started": started, "installed": s.segmenter.installed(), "downloading": s.segmenter.download_status().running}))
             }
         ),

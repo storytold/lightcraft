@@ -869,6 +869,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (session state: "said once per session" must survive a ui.set)
                     u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
                     u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
+                    u.nobody_subject_noticed = app.ui.nobody_subject_noticed;
                     // Lens lookups and the startup download check live only in the running session.
                     u.lens_download_checked = app.ui.lens_download_checked;
                     u.lens_refreshed = app.ui.lens_refreshed;

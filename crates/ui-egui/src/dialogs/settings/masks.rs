@@ -31,13 +31,17 @@ fn model(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ("Downloading…", Some("Show Download…"))
     } else if !g.installed() {
         ("Not installed", Some(if g.downloadable(false) { "Download…" } else { "Install…" }))
+    } else if g.unreadable() {
+        ("Installed, but it can't be read.", Some(if g.downloadable(false) { "Download Again…" } else { "Install Again…" }))
     } else if g.only_descriptions() {
         ("Installed. Object masks need the whole model.", Some("Get the Whole Model…"))
     } else {
         ("Installed", None)
     };
     let bytes = g.disk_bytes();
-    let in_use = g.busy() || g.detail_busy() || download.running;
+    // (empty files take no room and still have to go)
+    let removable = bytes > 0 || g.installed();
+    let in_use = g.in_use();
     row(ui, t, "SAM 3", |ui| {
         let r = ui.label(RichText::new(crate::i18n::tr(state)).color(t.text));
         register(ui, "settings:aiMasksModel", r.rect);
@@ -46,7 +50,7 @@ fn model(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         {
             app.open_sam_setup();
         }
-        if bytes > 0 {
+        if removable {
             let label = crate::i18n::tr_format!("Remove ({size})", size = crate::panels::denoise::mb(Some(bytes)));
             if button(ui, "settingsAiMasksRemove", &label, !in_use)
                 && let Err(e) = app.run("segment.model.remove", json!({"id": "sam3"}))
@@ -55,7 +59,7 @@ fn model(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         }
     });
-    if bytes > 0 {
+    if removable {
         hint(ui, t, "Masks already made stay when the model is removed.");
     }
 }

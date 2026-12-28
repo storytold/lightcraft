@@ -858,7 +858,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Subject",
             [],
             None,
-            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?, activeMask, appliedMasks, maxMasks} (the last three as mask.add)",
+            "{} — selects the photo's subject with an Object mask (SAM 3) clicked where the camera focused, when the file records it, else at the likeliest subject; Lens Blur is switched on and keeps that mask in focus → {mask, point: [x,y], from: \"camera\"|\"photo\", pending?, legacySubject? (waited for, and made as without a model: nobody in the photo and the model only selects from descriptions), activeMask, appliedMasks, maxMasks} (the last three as mask.add)",
             has_active,
             |s, _| {
                 const C: &str = "lensBlur.findSubject";
@@ -880,10 +880,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| bad(C, "the subject mask was not created"))?;
                 let focus = (from == "camera").then_some(point);
-                if let Err(e) = s.segment_subject_later(id, mask, 0, point, focus, None) {
-                    // nothing half-made: the empty mask goes again
-                    let _ = s.execute("edit.undo", &json!({}));
-                    return Err(crate::EngineError::Other(e));
+                match s.segment_subject_later(id, mask, 0, point, focus, None) {
+                    Ok(false) => {}
+                    // waited for, and made as without a model
+                    Ok(true) => out["legacySubject"] = json!(true),
+                    Err(e) => {
+                        // nothing half-made: the empty mask goes again
+                        let _ = s.execute("edit.undo", &json!({}));
+                        return Err(crate::EngineError::Other(e));
+                    }
                 }
                 out["pending"] = json!(s.segmenter.background);
                 edit(s, C, "Lens Blur Subject", |d| {

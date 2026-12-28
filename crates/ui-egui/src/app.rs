@@ -1181,7 +1181,7 @@ impl LightcraftApp {
 
     /// Says once per session when a mask selection fell back to legacy detection.
     fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
-        if !matches!(id, "mask.add" | "mask.addComponent") {
+        if !matches!(id, "mask.add" | "mask.addComponent" | "lensBlur.findSubject") {
             return;
         }
         let legacy = |key: &str| r.as_ref().is_ok_and(|v| v.get(key) == Some(&Value::Bool(true)));
@@ -1213,14 +1213,18 @@ impl LightcraftApp {
         self.ui.toast = Some((text, until, None));
     }
 
-    /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
+    /// As [`Self::legacy_sky_notice`], for Subject and Background: once per session without a model, and once for nobody
+    /// found by a model that can't select at a point.
     fn legacy_subject_notice(&mut self) {
         use lightcraft_engine::segment::Segmenter;
-        if self.ui.legacy_subject_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+        let remote = self.session.segmenter.remote_endpoint().is_some();
+        let nobody = remote || self.session.segmenter.installed();
+        let noticed = if nobody { &mut self.ui.nobody_subject_noticed } else { &mut self.ui.legacy_subject_noticed };
+        if *noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
             return;
         }
-        self.ui.legacy_subject_noticed = true;
-        if self.session.segmenter.remote_endpoint().is_some() {
+        *noticed = true;
+        if remote {
             // (nothing to install here: the masks are made there)
             let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
             let text = i18n::tr(
@@ -1229,7 +1233,7 @@ impl LightcraftApp {
             self.ui.toast = Some((text.to_string(), until, None));
             return;
         }
-        self.sam_notice(if self.session.segmenter.installed() {
+        self.sam_notice(if nobody {
             "Nobody was found, so Subject used basic detection. The whole SAM 3 model can select other subjects."
         } else {
             "Subject used basic detection. Install the SAM 3 model for better results."

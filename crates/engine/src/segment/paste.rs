@@ -81,6 +81,11 @@ impl Session {
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
         }
         self.segmenter.require_model()?;
+        // (an Object selection is computed at a point: refused here, where the error keeps its kind, not after a photo's
+        // analysis)
+        if paste.settings.iter().flat_map(|(_, d)| &d.masks).flat_map(|m| &m.components).any(|c| matches!(c.shape, MaskShape::Object { .. })) {
+            self.segmenter.require_objects()?;
+        }
         #[cfg(feature = "sam")]
         {
             let listed = paste.failed.listed.clone();

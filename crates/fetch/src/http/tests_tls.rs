@@ -256,7 +256,13 @@ fn a_truncated_https_body_is_fetched_again_from_the_same_mirror() {
     let _ = std::fs::remove_dir_all(&dir);
     // unpinned: neither a size nor a hash would catch the short file afterwards
     let file = crate::FileSpec { name: "model.bin", size: None, sha256: None, max: body.len() as u64 };
-    let opts = crate::Options { connect_timeout: Duration::from_secs(5), stall_timeout: Duration::from_secs(5), attempts: 3, token_env: None };
+    let opts = crate::Options {
+        connect_timeout: Duration::from_secs(5),
+        stall_timeout: Duration::from_secs(5),
+        attempts: 3,
+        token_env: None,
+        ..crate::Options::default()
+    };
     let r = crate::download(&[file], &[mirror], &dir, &opts, &AtomicBool::new(false), &mut |_| {});
     // joined whether or not the download worked; the download result and the file are asserted before this result
     let served_ok = server.join();

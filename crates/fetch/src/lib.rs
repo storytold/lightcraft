@@ -90,11 +90,14 @@ pub struct Options {
     /// The environment variable holding a bearer token, sent to each configured mirror's own host (only over https,
     /// never to a host a redirect leads to), so list only mirrors that may see it. `None`: nothing is ever sent, so one model's token cannot leak to another's server.
     pub token_env: Option<&'static str>,
+    /// File `f` arrives as `f.<part>`. Downloads of different files under one name need their own, so that neither
+    /// resumes what the other left.
+    pub part: &'static str,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { connect_timeout: Duration::from_secs(15), stall_timeout: Duration::from_secs(30), attempts: 3, token_env: None }
+        Options { connect_timeout: Duration::from_secs(15), stall_timeout: Duration::from_secs(30), attempts: 3, token_env: None, part: "part" }
     }
 }
 
@@ -353,8 +356,8 @@ fn open_append(part: &Path) -> std::io::Result<File> {
     options.open(part)
 }
 
-fn part_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("{name}.part"))
+fn part_path(dir: &Path, name: &str, part: &str) -> PathBuf {
+    dir.join(format!("{name}.{part}"))
 }
 
 /// A file's size and time, to tell whether it is still the same one; `None` when there is none.
@@ -375,7 +378,7 @@ fn fetch_file(
     cancel: &AtomicBool,
     report: &mut dyn FnMut(u64, u64),
 ) -> Result<(), Fail> {
-    let part = part_path(dir, f.name);
+    let part = part_path(dir, f.name, opts.part);
     let limit = f.size.unwrap_or(f.max);
     let disk = |e: std::io::Error| Fail::Disk(format!("{}: {e}", part.display()));
     // resume only a pinned file (an unpinned one can't be checked after resuming), and only a plain file: anything

@@ -190,7 +190,7 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: O
         sam_size(app, ui, bytes);
         sam_license(app, ui);
     } else {
-        let smaller = seg.downloadable(false) && !seg.installed();
+        let smaller = seg.downloadable(false) && !seg.ready(false);
         ui.label(crate::i18n::tr("Object masks need the whole SAM 3 model, Meta's segmentation model. LightCraft can't download it for you: Meta gives access to each person."));
         sam_size(app, ui, MODEL_BYTES);
         sam_license(app, ui);

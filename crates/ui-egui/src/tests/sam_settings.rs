@@ -173,3 +173,88 @@ fn a_mirror_for_the_whole_model_replaces_the_public_download() {
     click(&mut h, "button:settingsAiMasksGet");
     assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"), "a download, not the steps by hand");
 }
+
+/// The height of the box behind the toast whose text holds `text`.
+fn toast_height(h: &Headless, text: &str) -> f32 {
+    use egui::epaint::Shape;
+    let shapes = h.view.painted_shapes();
+    let at = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Text(t) if t.galley.job.text.contains(text) => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("`{text}` is not painted: {:?} {:?}", h.painted_text(), h.app.ui.toast));
+    // (the smallest box around the text: the others are the window's and the dialog's)
+    let boxes = shapes.iter().filter_map(|s| match s {
+        Shape::Rect(r) if r.rect.contains(at) => Some(r.rect.height()),
+        _ => None,
+    });
+    boxes.fold(f32::INFINITY, f32::min)
+}
+
+/// Under a dialog the notice has no button, and no empty row where it would be.
+#[test]
+fn the_notice_under_a_dialog_leaves_no_row_for_the_button() {
+    let (mut h, _dir) = without_model("under");
+    if !applies(&h) {
+        return;
+    }
+    h.app.run("mask.add", json!({"kind": "subject"})).unwrap();
+    h.step();
+    h.step();
+    let with_button = toast_height(&h, "basic detection");
+    h.app.ui.dialog = Some(Dialog::SamModel { then: None, error: None });
+    // (a new area's first frame only measures)
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!has(&h, "toast:install"));
+    let under = toast_height(&h, "basic detection");
+    assert!(under < with_button, "{under} vs {with_button}");
+}
+
+/// The notice that no model was there does not use up the one that the installed model found nobody.
+#[test]
+fn nobody_found_is_said_after_the_basic_detection_notice() {
+    let (mut h, dir) = without_model("twice");
+    if !applies(&h) {
+        return;
+    }
+    h.app.run("mask.add", json!({"kind": "subject"})).unwrap();
+    assert!(h.app.ui.toast.take().is_some_and(|(t, _, _)| t.contains("Install the SAM 3 model")));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("model.safetensors"), lightcraft_engine::segment::detector_stand_in()).unwrap();
+    for name in ["vocab.json", "merges.txt"] {
+        std::fs::write(dir.0.join(name), "{}").unwrap();
+    }
+    let polled = lightcraft_engine::segment::Polled { estimated_subject: true, ..Default::default() };
+    let ctx = h.view.ctx.clone();
+    h.app.apply_ai_mask_results(&ctx, 0.0, polled);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("Nobody was found")), "{:?}", h.app.ui.toast);
+}
+
+/// Files that are there and can't be read are said to be, with the way back: download them again, or remove them.
+#[test]
+fn settings_offers_a_way_out_of_a_model_that_cannot_be_read() {
+    let truncated = br#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+    let truncated = [&(truncated.len() as u64).to_le_bytes()[..], truncated].concat();
+    let empty: &[u8] = b"";
+    for (name, weights, tokenizer) in [("truncated", truncated.as_slice(), b"{}".as_slice()), ("empty", empty, empty)] {
+        let (mut h, dir) = without_model(name);
+        if !applies(&h) {
+            return;
+        }
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join("model.safetensors"), weights).unwrap();
+        for file in ["vocab.json", "merges.txt"] {
+            std::fs::write(dir.0.join(file), tokenizer).unwrap();
+        }
+        h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "masks"}}), T);
+        h.settle(T);
+        assert!(h.painted_text().iter().any(|t| t.contains("can't be read")), "{name}: {:?}", h.painted_text());
+        assert!(has(&h, "button:settingsAiMasksRemove"), "{name}");
+        click(&mut h, "button:settingsAiMasksGet");
+        assert!(has(&h, "button:dialogOk"), "{name}: a download to replace it");
+    }
+}

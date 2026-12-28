@@ -289,15 +289,19 @@ Object without the whole model shows how to get it, step by step ([By hand](#by-
 in the model folder, and LightCraft loads it at the next mask.
 
 The download runs in the background (close the dialog and keep working; the Masking panel shows its progress), can be
-cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` and
+cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` (the text detector's as
+`<name>.detector.part`, so neither download resumes the other) and
 moved into the model folder only when complete and verified against its pinned size and SHA-256; a file that doesn't
 match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
 
 **Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
+If a file is empty, or the weights are cut off or damaged, the tab says the model can't be read and offers to download
+it again or remove it.
 
 Agents and scripts use the same commands (control channel, `lightcraft-cli mcp --connect`):
-`segment.model.status`, `segment.model.download {"acknowledged": true}` (refused without the
-explicit `acknowledged`: pass it only after the user agreed to the download and the licence),
+`segment.model.status`, `segment.model.download {"acknowledged": true, "sizeBytes": …}` (refused without the
+explicit `acknowledged`: pass it only after the user agreed to the download and the licence; `sizeBytes` is the size
+they were shown, from the status, and refuses the download when another model would come),
 `segment.model.cancel`, `segment.model.remove {"id": "sam3"}` (deletes the model's files and partial downloads
 from the model folder, nothing else (a link is removed, not what it points to); a model that is loaded but idle is
 unloaded first, so LightCraft's worker no longer holds its files open, and if it does not unload within a few seconds
@@ -389,9 +393,9 @@ Therefore:
 | `mask.objectPoint` | `{x, y, exclude?: bool, id?}` | one click on the selected mask's Object selection (≤ 64 clicks) |
 | `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}` |
 | `segment.prepare` | `{}` | load the model and analyze the active photo → `{busy}` |
-| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}` |
+| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, unreadable, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}` |
 | `segment.settings` | `{runOn?: "auto" \| "cpu"}` | where SAM 3 runs ([Where it runs](#where-it-runs)) → `{runOn}` |
-| `segment.model.download` | `{acknowledged: true}` | start the download in the background → `{started}` |
+| `segment.model.download` | `{acknowledged: true, sizeBytes?}` | start the download in the background; `sizeBytes`, a whole number (the size the user was shown), refuses it when another model would come → `{started, installed, downloading}` |
 | `segment.model.cancel` | `{}` | stop it (it resumes next time) → `{cancelled}` |
 | `segment.model.remove` | `{id: "sam3"}` | delete the model's files and partial downloads from the model folder, nothing else; refused while it downloads or computes a mask (a zoomed-in detail pass counts); a loaded but idle model is unloaded first, and if that cannot be confirmed within a few seconds nothing is deleted → `{removed, bytes}`. Removal is not atomic: a file that cannot be deleted (e.g. another program holds it open) makes the command fail with an error naming it, after the other files are already deleted, and no `{removed, bytes}` is returned; check `segment.model.status` (`installed`, `diskBytes`) for what is left |
 

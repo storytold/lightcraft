@@ -166,10 +166,11 @@ fn removing_the_model_deletes_its_files_and_nothing_else() {
     assert!(e.contains("no folder"), "{e}");
     let dir = damaged_model("remove");
     std::fs::write(dir.join("model.safetensors.part"), b"half").unwrap();
+    std::fs::write(dir.join("model.safetensors.detector.part"), b"of the other").unwrap();
     std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
     s.segmenter.dir = Some(dir.clone());
     let size = |names: &[&str]| names.iter().map(|n| std::fs::metadata(dir.join(n)).unwrap().len()).sum::<u64>();
-    let mine = size(&["model.safetensors", "vocab.json", "merges.txt", "model.safetensors.part"]);
+    let mine = size(&["model.safetensors", "vocab.json", "merges.txt", "model.safetensors.part", "model.safetensors.detector.part"]);
     assert_eq!(s.execute("segment.model.status", &json!({})).unwrap()["diskBytes"], mine);
     for p in [json!({}), json!({"id": "x"}), json!({"id": ["sam3"]})] {
         let e = s.execute("segment.model.remove", &p).unwrap_err().to_string();
@@ -177,7 +178,7 @@ fn removing_the_model_deletes_its_files_and_nothing_else() {
     }
     assert!(dir.join("model.safetensors").is_file(), "a refused call removes nothing");
     let r = s.execute("segment.model.remove", &json!({"id": "sam3"})).unwrap();
-    assert_eq!(r["removed"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["removed"].as_array().unwrap().len(), 5, "{r}");
     assert_eq!(r["bytes"], mine);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only notes.txt is left");
     assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine");
@@ -678,5 +679,10 @@ fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
     g.dir = Some(dir.join("model"));
     let e = s.execute("segment.model.download", &json!({"acknowledged": true, "sizeBytes": DETECTOR_BYTES})).unwrap_err().to_string();
     assert!(e.contains("changed") && !s.segmenter.download_status().running, "{e}");
+    // a size that isn't a whole number is refused, not ignored
+    for size in [json!("1680935372"), json!(1.68e9), json!(-1)] {
+        let e = s.execute("segment.model.download", &json!({"acknowledged": true, "sizeBytes": size})).unwrap_err().to_string();
+        assert!(e.contains("sizeBytes") && !s.segmenter.download_status().running, "{size}: {e}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

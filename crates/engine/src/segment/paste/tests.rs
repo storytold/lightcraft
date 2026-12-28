@@ -106,6 +106,31 @@ fn paste_ai_masks_requires_a_model_without_changing_any_destination() {
     }
 }
 
+/// With the text detector alone, pasting an Object selection is refused before any photo is analyzed, as the other
+/// Object commands refuse it, so the app can offer the whole model.
+#[cfg(feature = "sam")]
+#[test]
+fn paste_of_an_object_selection_asks_for_the_whole_model() {
+    let dir = std::env::temp_dir().join(format!("lc-sam3-paste-detector-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), crate::segment::detector_stand_in()).unwrap();
+    std::fs::write(dir.join("vocab.json"), b"{}").unwrap();
+    std::fs::write(dir.join("merges.txt"), b"#version: 0.2\n").unwrap();
+    let (mut s, _, target) = copied();
+    s.segmenter.background = true;
+    s.segmenter.dir = Some(dir.clone());
+    if s.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE is set");
+        return;
+    }
+    let before = s.develop_of(target).unwrap();
+    let e = s.execute("develop.paste", &json!({"ids": [target.0], "groups": ["masks"]})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, .. }), "{e}");
+    assert_eq!(s.develop_of(target).unwrap(), before);
+    assert!(s.activity.list().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn paste_without_masking_preserves_the_destinations_masks_without_needing_a_model() {
     let (mut s, _, target) = copied();

@@ -906,6 +906,9 @@ pub struct UiState {
     /// Subject / Background said once this session that they ran without SAM 3.
     #[serde(skip)]
     pub legacy_subject_noticed: bool,
+    /// As `legacy_subject_noticed`, for a Subject the installed model found nobody for.
+    #[serde(skip)]
+    pub nobody_subject_noticed: bool,
     /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
@@ -1318,6 +1321,7 @@ impl Default for UiState {
             toast: None,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
+            nobody_subject_noticed: false,
             sam_notice: None,
             kept_wb_toast: None,
             metadata_failed_toast: None,

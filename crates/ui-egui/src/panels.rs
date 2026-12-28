@@ -172,10 +172,11 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
     let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
     let install = app.ui.toast.as_ref().is_some_and(|(t, _, _)| app.ui.sam_notice.as_ref().is_some_and(|n| t.contains(n.as_str())));
-    let below = if install { TOAST_ACTION_HEIGHT } else { 0.0 };
-    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y, below);
     use craft::ui::runtime::overlay::{OpenFilter, any_open};
     let under = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
+    // (under a dialog or popup the toast takes no press: no button, and no row left for one)
+    let below = if install && !under { TOAST_ACTION_HEIGHT } else { 0.0 };
+    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y, below);
     if under {
         let area = egui::Area::new(toast_id())
             .order(egui::Order::Middle)

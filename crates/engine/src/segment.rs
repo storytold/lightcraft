@@ -38,9 +38,18 @@ pub const DETECTOR_BYTES: u64 = 1_680_935_372;
 /// The model's licence (not LightCraft's): shown before downloading.
 pub const LICENSE_NAME: &str = "SAM License (Meta)";
 pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/main/LICENSE";
-/// The files a download puts in the model folder (`facebook/sam3`; a download in progress is `<name>.part`). Named here
-/// so builds without `sam` can still report and remove a downloaded model.
+/// The files a download puts in the model folder (`facebook/sam3`). Named here so builds without `sam` can still report
+/// and remove a downloaded model.
 pub const MODEL_FILES: [&str; 3] = ["model.safetensors", "vocab.json", "merges.txt"];
+/// What a download in progress is called, `<name>.<suffix>`: the whole model's, and the text detector's own, so that
+/// neither resumes the other's weights.
+const WHOLE_PART: &str = "part";
+const DETECTOR_PART: &str = "detector.part";
+
+/// The names a download in progress of `name` can have.
+fn partials(name: &str) -> [String; 2] {
+    [WHOLE_PART, DETECTOR_PART].map(|part| format!("{name}.{part}"))
+}
 /// How errors about a missing model start (frontends decide on [`crate::ErrorKind::ModelMissing`], not on this text).
 pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
 /// Why the text detector alone can't make an Object selection, and what to do.
@@ -352,9 +361,15 @@ impl Segmenter {
         Some(false)
     }
 
-    /// The model can do what is asked: it is there, and selects at a point when `objects` is wanted.
+    /// The model's files are there but can't be used: one is empty, or the weights are cut off, damaged or not SAM 3's.
+    pub fn unreadable(&self) -> bool {
+        let empty = |dir: &PathBuf| MODEL_FILES.iter().any(|n| std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() == 0));
+        self.remote_endpoint().is_none() && self.installed() && (self.objects().is_none() || self.dir.as_ref().is_some_and(empty))
+    }
+
+    /// The model can do what is asked: it is there, can be read, and selects at a point when `objects` is wanted.
     pub fn ready(&self, objects: bool) -> bool {
-        self.installed() && !(objects && self.only_descriptions())
+        self.installed() && !self.unreadable() && !(objects && self.only_descriptions())
     }
 
     /// Bytes the model's files and partial downloads take in the model folder (0 when there is no folder or nothing in it).
@@ -362,11 +377,21 @@ impl Segmenter {
         let Some(dir) = &self.dir else { return 0 };
         MODEL_FILES
             .iter()
-            .flat_map(|n| [dir.join(n), dir.join(format!("{n}.part"))])
+            .flat_map(|n| std::iter::once(dir.join(n)).chain(partials(n).map(|p| dir.join(p))))
             .filter_map(|p| std::fs::symlink_metadata(p).ok())
             // (the scope of remove_files: a file or a link, counted by its own size and never followed; a folder is left alone)
             .filter(|m| !m.is_dir())
             .fold(0u64, |sum, m| sum.saturating_add(m.len()))
+    }
+
+    /// Whether the model's files are needed now, so they can't be removed: it downloads, computes a mask or a detail
+    /// pass, or a Find Subject is unfinished (after its first answer it may still ask for the object at a point).
+    pub fn in_use(&self) -> bool {
+        #[cfg(feature = "sam")]
+        let unfinished = !self.subjects.is_empty();
+        #[cfg(not(feature = "sam"))]
+        let unfinished = false;
+        self.busy() || self.detail_busy() || unfinished || self.download_status().running
     }
 
     /// Delete the model's files and partial downloads from the model folder, nothing else (`segment.model.remove`):
@@ -377,12 +402,7 @@ impl Segmenter {
     /// link's target stays, and another program that has a file open can keep its space.
     /// While a stop that timed out is still running, new requests are refused (see `Worker::submit`).
     pub fn remove_files(&mut self) -> Result<(Vec<String>, u64), String> {
-        // (a Find Subject whose first answer is in may still need the model for the object at a point)
-        #[cfg(feature = "sam")]
-        let unfinished = !self.subjects.is_empty();
-        #[cfg(not(feature = "sam"))]
-        let unfinished = false;
-        if self.busy() || self.detail_busy() || unfinished || self.download_status().running {
+        if self.in_use() {
             return Err(
                 "the SAM 3 model is in use (a download or an AI mask is running); wait for it to finish (or stop the download), then remove it"
                     .into(),
@@ -392,7 +412,7 @@ impl Segmenter {
         self.worker.unload(std::time::Duration::from_secs(5))?;
         let dir = self.dir.as_ref().ok_or("no folder is set for the SAM 3 model")?;
         let (mut removed, mut bytes, mut failed) = (Vec::new(), 0u64, Vec::new());
-        for name in MODEL_FILES.iter().flat_map(|n| [n.to_string(), format!("{n}.part")]) {
+        for name in MODEL_FILES.iter().flat_map(|n| std::iter::once(n.to_string()).chain(partials(n))) {
             let path = dir.join(&name);
             // (a link is removed itself, never what it points to; a folder of that name is left alone)
             let meta = match std::fs::symlink_metadata(&path) {
@@ -596,10 +616,12 @@ impl Segmenter {
             // for their own mirror, never for the public repository
             let whole = self.whole_mirrors();
             let (mirrors, files, options) = if !whole.is_empty() {
-                (whole, lightcraft_segment::fetch::SAM3_FILES, lightcraft_segment::fetch::options())
+                let options = lightcraft_segment::fetch::Options { part: WHOLE_PART, ..lightcraft_segment::fetch::options() };
+                (whole, lightcraft_segment::fetch::SAM3_FILES, options)
             } else if self.public_download {
                 let public = lightcraft_segment::fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
-                (public, lightcraft_segment::fetch::DETECTOR_FILES, lightcraft_segment::fetch::Options::default())
+                let options = lightcraft_segment::fetch::Options { part: DETECTOR_PART, ..Default::default() };
+                (public, lightcraft_segment::fetch::DETECTOR_FILES, options)
             } else {
                 return Err(lightcraft_segment::fetch::no_mirrors_message());
             };
@@ -1032,8 +1054,13 @@ impl Session {
         let Some(d) = self.develop_of(photo) else { return };
         let mut d = (*d).clone();
         let Some(c) = d.masks.iter_mut().find(|m| m.id == mask).and_then(|m| m.components.get_mut(comp)) else { return };
-        c.shape = MaskShape::Subject;
-        c.invert = fill.invert.unwrap_or(c.invert);
+        // (stored as the model-free tiles store it, so an inverted selection is listed as Background; Lens Blur's keeps
+        // its component's `invert`)
+        (c.shape, c.invert) = match fill.invert {
+            Some(true) => (MaskShape::Background, false),
+            Some(false) => (MaskShape::Subject, false),
+            None => (MaskShape::Subject, c.invert),
+        };
         match self.set_develop(photo, d, "Find Subject") {
             Ok(()) => (polled.changed, polled.estimated_subject) = (true, true),
             Err(e) => polled.messages.push(e.to_string()),
@@ -1752,6 +1779,7 @@ mod tests {
         let mask = s.develop_of(id).unwrap().masks[0].id;
         let at = Point::new(0.5, 0.5);
         s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: Some(at) });
+        assert!(s.segmenter.in_use());
         assert!(s.segmenter.remove_files().is_err() && dir.join("vocab.json").exists());
         s.segmenter.pending.push(PendingClicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![], sent_as: 0 });
         let tag = Tag::Clicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![] };
@@ -1759,7 +1787,7 @@ mod tests {
         let mut polled = Polled::default();
         s.apply_outcome(worker::Outcome { tag, result: refused, superseded: false, notice: None, weights: None }, &mut polled);
         let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
-        assert_eq!((c.shape, c.invert), (MaskShape::Subject, true));
+        assert_eq!((c.shape, c.invert), (MaskShape::Background, false));
         assert!(polled.estimated_subject && polled.messages.is_empty(), "{:?}", polled.messages);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1818,14 +1846,14 @@ mod tests {
         }
     }
 
-    /// Nobody in the photo and no click decoder: Subject becomes the estimate made without a model, Background its
-    /// inverse, and the poll says so.
+    /// Nobody in the photo and no click decoder: Subject and Background become the estimates made without a model, under
+    /// their own names, and the poll says so.
     #[cfg(feature = "sam")]
     #[test]
     fn a_subject_that_is_nobody_falls_back_to_the_estimate_without_the_click_decoder() {
         let dir = looks_installed("estimate");
         std::fs::write(dir.join("model.safetensors"), detector_stand_in()).unwrap();
-        for (kind, invert) in [("subject", false), ("background", true)] {
+        for (kind, invert, shape) in [("subject", false, MaskShape::Subject), ("background", true, MaskShape::Background)] {
             let mut s = Session::with_demo();
             s.segmenter.background = true;
             s.segmenter.dir = Some(dir.clone());
@@ -1838,7 +1866,7 @@ mod tests {
             let mut polled = Polled::default();
             s.apply_outcome(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, weights: None }, &mut polled);
             let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
-            assert_eq!((c.shape, c.invert), (MaskShape::Subject, invert), "{kind}");
+            assert_eq!((c.shape, c.invert), (shape, false), "{kind}");
             assert!(polled.estimated_subject && polled.messages.is_empty(), "{kind}: {:?}", polled.messages);
         }
         let _ = std::fs::remove_dir_all(dir);
