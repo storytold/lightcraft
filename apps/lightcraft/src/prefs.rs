@@ -1,5 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
-use lightcraft_engine::catalog::safe_file::write_atomic;
+use lightcraft_engine::catalog::safe_file::{write_atomic, write_atomic_if_unchanged};
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
@@ -216,6 +216,7 @@ impl PrefsWriter {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
         let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
+        // (the file as read for a migration, and the bytes made from it)
         let migration = if bytes == self.written {
             if !self.migration {
                 return Ok(());
@@ -230,13 +231,21 @@ impl PrefsWriter {
                 self.migration = false;
                 return Ok(());
             }
-            migration
+            migration.map(|migrated| (current, migrated))
         } else {
             None
         };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| write_atomic(&path, migration.as_deref().unwrap_or(&bytes)))
+            .and_then(|()| match &migration {
+                // A migration is made from that read: a save that waits for another program's open file goes on only
+                // while the file still is what was read. If another instance saved meanwhile, this one stops, keeps
+                // `self.migration` and reads the file again at the next save.
+                Some((current, migrated)) => {
+                    write_atomic_if_unchanged(&path, migrated, &mut || std::fs::read(&path).is_ok_and(|now| now == *current))
+                }
+                None => write_atomic(&path, &bytes),
+            })
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
         self.migration = false;
         self.written = bytes;
