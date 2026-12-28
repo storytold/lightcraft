@@ -63,6 +63,8 @@ It also checks all names before publishing the first slide. If you cancel or the
 tries to remove new slides and restore the previous files. If you have imported a slide in place,
 LightCraft leaves it in the library and keeps any previous version in the hidden folder.
 If you import or relink a photo while LightCraft is replacing or restoring a slide, you may need to retry that action.
+An in-place import prepared before a slide was withdrawn may fail even if another file of the
+same size now has its name. Check the file at that location before retrying the import.
 If a library link now points to a slide
 or LightCraft cannot check the link, it leaves the published file in place. If the name is vacant
 but now reserved or unverifiable, it stays vacant. In either case, check the error for the location
@@ -71,7 +73,10 @@ A link can change while a slide moves into the hidden folder. If LightCraft then
 reservation or cannot verify the name, it keeps the moved file for recovery. The link may temporarily
 point to a missing file. Check the numbered `001.part` (published slide) or `001.prev` (previous entry)
 for the first slide and the corresponding number for later slides. Another program may have replaced
-the file during the move, so check its contents before restoring it.
+the file during the move, so check its contents before restoring it. If a library link points
+to a backup, LightCraft keeps the backup and warns you. A link change detected during final
+cleanup can leave the file under a name such as `001.discard`. Keep that file and `slides.json`
+until you have checked which version the library needs.
 If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
 the last eight exports in this session. A successful export warns if a backup could not be removed.
@@ -92,6 +97,10 @@ unchanged file information. A substituted or unidentifiable backup is left for m
 On Unix, LightCraft checks that the destination still names the open folder before moving a slide.
 If the folder has moved, check the recovery message for the hidden folder's location. A rename
 after that check can still happen. The move then uses the original folder under its new name.
+A library link to a missing file there can start showing the published or restored slide.
+Avoid moving the destination or changing library links during export and recovery. LightCraft
+cannot prevent another program from changing a link after the last check. If a folder moved,
+check both locations and the library links before moving or deleting anything.
 On Windows, if the drive cannot identify a JPEG immediately after publishing it, the export fails
 and leaves that JPEG in place. Check it before restoring any previous version from the hidden folder.
 

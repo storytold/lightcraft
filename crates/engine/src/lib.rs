@@ -943,6 +943,8 @@ pub struct Session {
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
+    /// File changes a JPEG sequence can make between probing an Add and committing it.
+    slideshow_revision: Arc<std::sync::RwLock<u64>>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -1170,6 +1172,7 @@ impl Session {
             import_probes: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
+            slideshow_revision: Arc::default(),
             folder_changes: None,
             folder_scans: Default::default(),
             detector_region_edits: Default::default(),

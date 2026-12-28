@@ -27,6 +27,7 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
 /// duplicates are found across batches); each batch is then [`commit_prepared`] on the session.
 pub struct ImportJob {
     pub opts: ImportOptions,
+    slideshow_revision: std::sync::Arc<std::sync::RwLock<u64>>,
     /// The mode in effect (Copy / Move become Add in a library without its own folder).
     mode: ImportMode,
     lib_dir: Option<PathBuf>,
@@ -1016,6 +1017,7 @@ impl ImportJob {
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
         let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         Ok(ImportJob {
+            slideshow_revision: s.slideshow_revision.clone(),
             seq: Some(opts.rename_start.max(1)),
             opts,
             mode,
@@ -1299,11 +1301,15 @@ impl ImportJob {
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
+        // A busy publisher advances the revision before releasing its lock.
+        // Zero then forces verification at commit, even for a cached probe.
+        let slideshow_revision = self.slideshow_revision.try_read().map_or(0, |revision| *revision);
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32")
+                || (info.slideshow_revision == slideshow_revision && matches!(seen, Seen::At { is_file: true, len } if len == info.file_size))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1356,6 +1362,7 @@ impl ImportJob {
                     continue;
                 }
             };
+            info.slideshow_revision = slideshow_revision;
             // (this file's place in the lookups above: files that failed to probe have none)
             let found_sidecar = found.next().flatten();
             if !opts.local

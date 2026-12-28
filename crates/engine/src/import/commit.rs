@@ -966,6 +966,28 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
     prepared.items = items;
 }
 
+// A slide can be withdrawn or replaced after the worker probed it, even
+// through a link. Re-read only in-place additions in an overlapping batch,
+// outside both locks. Copies and moves rely on their own destination.
+fn check_add_sources(s: &Session, prepared: &mut Prepared) -> Option<u64> {
+    let revision = s.slideshow_revision.try_read().ok().map(|n| *n);
+    let mut checked = None;
+    for item in &mut prepared.items {
+        let PreparedItem::Ready(file) = item else { continue };
+        if file.path != file.stored {
+            continue;
+        }
+        if let Some(now) = revision
+            && (now == file.info.slideshow_revision || has_verified_content(&file.stored, file.info.content_hash.as_deref(), None))
+        {
+            checked = Some(now);
+        } else {
+            *item = PreparedItem::Failed(file.path.clone(), "Could not verify the file during slideshow export. Try importing it again.".into());
+        }
+    }
+    checked
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
@@ -987,6 +1009,7 @@ pub fn commit_batch(
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
 ) -> crate::Result<ImportReport> {
+    let checked = check_add_sources(s, &mut prepared);
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1189,7 +1212,19 @@ pub fn commit_batch(
         ("Add", report.imported.len().max(1))
     };
     if !ops.is_empty()
-        && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
+        && let Err(e) = upgraded.and_then(|()| {
+            let revision = s.slideshow_revision.clone();
+            let _claim = checked
+                .map(|before| {
+                    revision
+                        .try_read()
+                        .ok()
+                        .filter(|now| **now == before)
+                        .ok_or_else(|| crate::EngineError::Other("Slideshow export changed files during import. Try importing again.".into()))
+                })
+                .transpose()?;
+            s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
+        })
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));

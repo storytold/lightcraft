@@ -290,6 +290,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             stated_orientation: Some(raw.orientation),
             preview_only: None,
             generated_dng,
+            slideshow_revision: 0,
         });
     }
     let fmt = lightcraft_codecs::sniff(bytes).ok_or("unrecognized file format")?;
@@ -347,6 +348,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
         generated_dng: false,
+        slideshow_revision: 0,
     })
 }
 

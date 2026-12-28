@@ -7,6 +7,7 @@ use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Se
 /// What a [`scan`] needs from the session, so it can run on another thread (a folder on a network
 /// share can take minutes to read).
 pub struct ScanInput {
+    slideshow_revision: u64,
     probe: Option<crate::media::FileProbe>,
     skip: Option<PathBuf>,
     /// The library as it is now (photos are shared with the session, not copied): looked up for
@@ -111,6 +112,7 @@ impl ScanInput {
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
         let input = ScanInput {
+            slideshow_revision: s.slideshow_revision.try_read().map_or(0, |revision| *revision),
             probe: s.media.file_probe.clone(),
             skip,
             library,
@@ -408,10 +410,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
     // disk; what is not reached counts as not probed, like the files after it)
-    let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, .. } => len == info.file_size,
-        Seen::Gone => true,
-        Seen::Unchecked => false,
+    let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| {
+        info.slideshow_revision == input.slideshow_revision
+            && match seen {
+                Seen::At { len, .. } => len == info.file_size,
+                Seen::Gone => true,
+                Seen::Unchecked => false,
+            }
     });
     let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
     progress.done.store(todo.len() - missing.len(), Relaxed);
@@ -525,6 +530,9 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             None => c.error = Some("not probed".into()),
         }
         out.push(c);
+    }
+    for info in kept.values_mut() {
+        info.slideshow_revision = input.slideshow_revision;
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
     ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
