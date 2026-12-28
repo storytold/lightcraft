@@ -121,12 +121,13 @@ fn apply(app: &mut LightcraftApp, completed: Completed) -> Result<usize, String>
     Ok(completed.skipped)
 }
 pub(crate) fn command(app: &mut LightcraftApp, params: &Value, fix: bool) -> Result<Value, String> {
-    let (label, _, _) = names(fix);
+    let (label, _, id) = names(fix);
     if app.tasks.is_running(label) {
         return Err(format!("{label} is already running"));
     }
     let prepared = prepare(app, params, fix)?;
     let count = prepared.inputs.len();
+    let params = params.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     crate::tasks::spawn_tracked(
         app,
@@ -134,10 +135,17 @@ pub(crate) fn command(app: &mut LightcraftApp, params: &Value, fix: bool) -> Res
         "auto",
         cancel,
         move |progress| prepared.run(Some(&progress)),
-        |app, ctx, result| match result.and_then(|done| apply(app, done)) {
-            Ok(0) => app.toast(ctx, crate::i18n::tr(label).to_owned()),
-            Ok(skipped) => app.toast(ctx, format!("{}: {skipped} photo(s) could not be read", crate::i18n::tr(label))),
-            Err(error) => app.toast(ctx, error),
+        move |app, ctx, result| {
+            let applied = result.and_then(|done| {
+                // the interaction the call named may have ended while the photos were read (issue #7246)
+                app.session.check_interaction_param(id, &params).map_err(|e| e.to_string())?;
+                apply(app, done)
+            });
+            match applied {
+                Ok(0) => app.toast(ctx, crate::i18n::tr(label).to_owned()),
+                Ok(skipped) => app.toast(ctx, format!("{}: {skipped} photo(s) could not be read", crate::i18n::tr(label))),
+                Err(error) => app.toast(ctx, error),
+            }
         },
     )?;
     Ok(json!({"pending": true, "photos": count}))

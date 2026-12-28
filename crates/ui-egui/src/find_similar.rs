@@ -37,6 +37,7 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
     let (search, reads) = similar::plan(&mut app.session, p).map_err(|e| e.to_string())?;
     let count = reads.len();
     let library = app.session.library_generation();
+    let params = p.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (flag, stopped) = (cancel.clone(), cancel.clone());
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
@@ -53,7 +54,12 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
                 if stopped.load(Ordering::Relaxed) {
                     End::Dropped("the search was stopped")
                 } else {
-                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
+                    let answer = app.session.execute_fn("library.findSimilar", |s| {
+                        // the interaction the call named may have ended while the photos were read (issue #7246)
+                        s.check_interaction_param("library.findSimilar", &params)?;
+                        similar::apply(s, &search)
+                    });
+                    match answer {
                         Ok(answer) => End::Found(answer),
                         Err(e) => End::Failed(e.to_string()),
                     }

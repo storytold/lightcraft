@@ -470,6 +470,13 @@
   Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
   every other command is (issue #7190).
 
+### A background command stops with the edit it belongs to
+
+- **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
+  Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
+  Similar Photos still applied their result when the `interaction` the call named ended while the files were being
+  read. Nothing is applied now, and a message says why (issue #7246).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
