@@ -27,7 +27,7 @@ mod lens_blur;
 mod look_ahead;
 mod masks;
 mod point_pick;
-pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
+pub(crate) use masks::{end_handle_drag, forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod wb_loupe;
 mod window;
@@ -155,6 +155,9 @@ pub enum Gesture {
         comp: usize,
         handle: u8,
         original_shape: MaskShape,
+        /// `None` once something else (an undo, a redo, a script) ended the drag's undo step: the rest of the drag
+        /// moves nothing.
+        held: Option<masks::HeldMask>,
     },
     /// Guided Upright: a guide being drawn from `a` (normalized transformed coordinates).
     Guide {
@@ -1996,7 +1999,7 @@ pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
 /// stroke.
 pub(crate) fn mask_gesture(app: &LightcraftApp) -> bool {
-    matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::Brush { .. }))
+    matches!(app.gesture, Some(Gesture::MaskHandle { held: Some(_), .. } | Gesture::Brush { .. }))
 }
 
 /// Whether the selected mask `m` has an AI selection (an Object click or a description) still

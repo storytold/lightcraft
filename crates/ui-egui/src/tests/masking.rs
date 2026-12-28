@@ -5285,6 +5285,37 @@ fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
     h.settle(SETTLE);
 }
 
+/// Redo while a gradient's handle is held ends its drag as a step of its own. The rest of the movement moves nothing
+/// and adds no undo step, and the next press drags again.
+#[test]
+fn a_handle_drag_ended_by_redo_moves_no_mask() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    exec(&mut h, "photo.rate", json!({"rating": 4}));
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    let shape = |h: &Headless| develop(h).masks[0].components[0].shape.clone();
+    let before = shape(&h);
+    // (anywhere on the photo drags the selected linear gradient)
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "drag", "x": 0.4, "y": 0.5}]));
+    let moved = shape(&h);
+    assert_ne!(moved, before, "the drag moved it");
+    exec(&mut h, "edit.redo", json!({}));
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.45, "y": 0.5}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.55, "y": 0.5}]));
+    assert_eq!(shape(&h), moved, "the rest of the drag moves nothing");
+    assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the release lets go");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), moved, "undo takes the redone rating back");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), before, "and then the drag");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "up", "x": 0.4, "y": 0.5}]));
+    assert_ne!(shape(&h), before, "the next press drags again");
+    h.settle(SETTLE);
+}
+
 /// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
 /// goes on.
 #[test]

@@ -1725,14 +1725,16 @@ fn grip_gestures(
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
             {
-                app.gesture = Some(Gesture::MaskHandle { mask, comp, handle, original_shape });
+                app.gesture = Some(Gesture::MaskHandle { mask, comp, handle, original_shape, held: HeldMask::of(app) });
             }
         }
     }
+    drop_lost_handle(app);
     // (the frame of the release moves it too: the pointer can move on before it lets go, in that same frame)
     let stopped = resp.drag_stopped() && matches!(app.gesture, Some(Gesture::MaskHandle { .. }));
     if (resp.dragged() || stopped)
-        && let (Some(Gesture::MaskHandle { mask, comp, handle, original_shape }), Some(q)) = (app.gesture.clone(), resp.interact_pointer_pos())
+        && let (Some(Gesture::MaskHandle { mask, comp, handle, original_shape, held: Some(_) }), Some(q)) =
+            (app.gesture.clone(), resp.interact_pointer_pos())
     {
         // (the live flag: the drag's first frame began the interaction, which put an old mask on the photo)
         let map = &current_on_photo(app, mask).map_or_else(|| map.for_mask_id(d, Some(mask)), |on| map.for_mask(on));
@@ -1746,7 +1748,40 @@ fn grip_gestures(
         let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
     }
     if stopped {
-        app.gesture = None;
+        end_handle_drag(app);
+    }
+}
+
+/// The undo step and the photo a mask handle's drag belongs to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldMask {
+    interaction: u64,
+    photo: PhotoId,
+}
+
+impl HeldMask {
+    /// The running interaction on the active photo.
+    fn of(app: &LightcraftApp) -> Option<Self> {
+        Some(Self { interaction: app.session.interaction_serial()?, photo: app.session.active()? })
+    }
+}
+
+/// A handle's drag whose undo step something else has ended, or whose photo is no longer the active one, is over,
+/// though the button is still down: each move after that would be an undo step of its own, or another photo's.
+fn drop_lost_handle(app: &mut LightcraftApp) {
+    let now = HeldMask::of(app);
+    let Some(Gesture::MaskHandle { held, .. }) = &mut app.gesture else { return };
+    if let Some(lost) = held.take_if(|h| now != Some(*h))
+        && app.session.interaction_serial() == Some(lost.interaction)
+    {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
+/// Lets go of a mask's handle: its drag is one undo step, unless something else ended that before.
+pub(crate) fn end_handle_drag(app: &mut LightcraftApp) {
+    drop_lost_handle(app);
+    if let Some(Gesture::MaskHandle { held: Some(_), .. }) = app.gesture.take() {
         let _ = app.run("develop.endInteraction", json!({}));
     }
 }
@@ -1903,7 +1938,9 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         Some((mid, m.components.len().checked_sub(1)?, m.components.last()?.shape.clone()))
     });
     match made {
-        Some((mask, comp, original_shape)) if !stopped => app.gesture = Some(Gesture::MaskHandle { mask, comp, handle, original_shape }),
+        Some((mask, comp, original_shape)) if !stopped => {
+            app.gesture = Some(Gesture::MaskHandle { mask, comp, handle, original_shape, held: HeldMask::of(app) });
+        }
         _ => {
             let _ = app.run("develop.endInteraction", json!({}));
         }
