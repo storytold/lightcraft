@@ -269,6 +269,7 @@ const MAX_SPIKE_WIDTH: f64 = std::f64::consts::LN_2;
 const SPIKE_NEIGHBOURHOOD: f64 = MAX_SPIKE_WIDTH / 2.0;
 const MIN_NEIGHBOURHOOD_EXCESS: f64 = 0.75;
 const MIN_NEIGHBOURHOOD_RATIO: f64 = 1.5;
+const MIN_SHOULDER_DROP: f64 = 0.25;
 
 /// Spread sharp rises of elasticity over the segment on either side, then soften rises that stand
 /// out only across a wider brightness neighbourhood. Each repair moves toward the log-log line
@@ -334,7 +335,10 @@ fn flatten_spikes(knots: [[f32; 2]; 32], wider: bool) -> ([[f32; 2]; 32], [[f32;
                 let (lo, hi) = (left[a]?, right[b]?);
                 let run = slope(a, b);
                 let flank = slope(lo, a).max(slope(b, hi));
-                (run - flank > MIN_NEIGHBOURHOOD_EXCESS && run > MIN_NEIGHBOURHOOD_RATIO * flank).then_some((lo, hi, run - flank))
+                let immediate = slope(a - 1, a).max(slope(b, b + 1));
+                // The wider test is for a rise concealed by steep adjacent segments.
+                (immediate - flank > MIN_SHOULDER_DROP && run - flank > MIN_NEIGHBOURHOOD_EXCESS && run > MIN_NEIGHBOURHOOD_RATIO * flank)
+                    .then_some((lo, hi, run - flank))
             })
             .max_by(|x, y| x.2.total_cmp(&y.2));
         let Some((lo, hi, _)) = spike else { break };

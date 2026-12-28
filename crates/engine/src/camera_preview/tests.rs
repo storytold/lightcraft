@@ -2882,6 +2882,21 @@ fn fitted_tone_ordinary_quantile_curve_is_unchanged() {
     assert_eq!(rendered, fitted, "a curve with ordinary steeper and flatter stretches passes unchanged");
 }
 
+#[test]
+fn wider_tone_repair_leaves_a_moderate_peak_on_sustained_shoulders() {
+    let mut output = 0.004f64.ln();
+    let knots = std::array::from_fn(|i| {
+        if i > 0 {
+            output += 0.08 * if i == 16 { 3.0 } else { 1.8 };
+        }
+        [(0.008 * (i as f64 * 0.08).exp()) as f32, (output.exp() - ELASTICITY_BLACK) as f32]
+    });
+    let tone = CameraTone::new(knots).unwrap();
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    let repaired = super::colour::repair_look_with(look, Some(|_: &CameraLook, proposal: &CameraTone| Some(*proposal)));
+    assert_eq!(repaired.tone, tone);
+}
+
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
 /// neutral, as fitted looks often don't, and renders at As Shot as the source does. Real ARW merges declared their
 /// colour matrix from the look: As Shot about 7000 K / +115 where the ARWs show 4800 K / +8.

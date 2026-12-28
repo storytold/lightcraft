@@ -19,6 +19,13 @@ fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
     }
 }
 
+/// Invalidate renders that can use the corrected camera tone fit (#3865).
+fn salt_camera_tone(k: &mut Hasher128, photo: &Photo) {
+    if photo.develops_raw() {
+        k.str("camera-tone-repair");
+    }
+}
+
 /// What the measured camera profiles add to the key of a picture on screen: a raw developed with others is another
 /// picture, so a view that stays open renders it again.
 fn profiles_on_screen(p: &Photo) -> u64 {
@@ -237,6 +244,7 @@ impl crate::Session {
         let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
+            salt_camera_tone(&mut k, &p);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
             // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
             if salt != 0 {
@@ -362,6 +370,7 @@ impl crate::Session {
             .u64(settings.hash64() ^ crate::files::hot_pixel_key(settings))
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION);
+        salt_camera_tone(&mut k, p);
         with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
         salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
@@ -568,6 +577,7 @@ impl crate::Session {
         let profile_salt = self.media.camera_profile_salt(p, &p.develop.profile.id);
         let mut k = Hasher128::new();
         k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
+        salt_camera_tone(&mut k, p);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
         if salt != 0 {
             k.u64(salt);
