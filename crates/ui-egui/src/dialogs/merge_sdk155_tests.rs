@@ -277,7 +277,6 @@ fn sdk155_merge_track_pointer_keyboard_and_label_reset_preserve_value_contract()
 /// run, even under a click on the box, leaves the user's answer as it was.
 #[test]
 fn sdk155_merge_a_measuring_run_cannot_agree_to_a_smaller_panorama() {
-    let _budget = crate::test_budget::BudgetGuard::hold();
     let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
     let mut frames = Frames::new();
     app.install_framework(&frames.ctx);
@@ -285,7 +284,6 @@ fn sdk155_merge_a_measuring_run_cannot_agree_to_a_smaller_panorama() {
     let tex = frames.ctx.load_texture("merge-preview", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
     let forecast = json!({"megapixels": 2.4, "nativeMegapixels": 6.1, "limit": "memory", "fitMemory": true});
     app.merge.preview = Some((tex, [1, 1], opts.clone(), json!({ "forecast": forecast })));
-    app.merge.preview_budget = lightcraft_engine::memory::budget();
     let ctx = frames.ctx.clone();
     let run = |frames: &mut Frames, app: &mut LightcraftApp, measure: bool, events: Vec<Event>| {
         frames.frame(events, |ui| {

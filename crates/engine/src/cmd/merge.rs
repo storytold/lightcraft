@@ -8,7 +8,7 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, str_param};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 fn can_merge(s: &Session) -> std::result::Result<(), String> {
     if cfg!(target_arch = "wasm32") && s.media.file_bytes.is_none() {
@@ -21,12 +21,15 @@ fn can_merge(s: &Session) -> std::result::Result<(), String> {
 fn run(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     let (kind, finish) = crate::merge::parse(id, p)?;
     let ids: Vec<PhotoId> = s.targets(p)?;
-    if !bool_or(p, "preview", false) {
-        // a panorama made smaller than 40 MP to fit memory only when asked (a preview's `forecast`
-        // says when it would be)
-        return s.merge_now(kind, finish, &ids, bool_or(p, "fitMemory", false));
+    let preview = bool_or(p, "preview", false);
+    let mut job = s.plan_merge(kind, finish, &ids, preview)?;
+    job.fit_memory = bool_or(p, "fitMemory", false);
+    if !preview {
+        // held to the size its preview named, when that is passed back
+        job.agree(p.get("forecast").unwrap_or(&Value::Null)).map_err(|e| bad(id, e))?;
+        let out = job.run(&|_, _| true).map_err(EngineError::Other)?;
+        return s.finish_merge(&job, out);
     }
-    let job = s.plan_merge(kind, finish, &ids, true)?;
     let out = job.run(&|_, _| true).map_err(|e| bad(id, e))?;
     let mut info = out.info;
     if let (Some(path), Some(img)) = (str_param(p, "previewPath"), &out.preview) {
@@ -54,7 +57,9 @@ fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (mut merged, mut failed) = (Vec::new(), Vec::new());
     for set in sets {
-        match s.merge_now(kind.clone(), finish.clone(), &set, false) {
+        // the sets keep one photo per file: a virtual copy asked for in its photo's place still counts for the check
+        let asked = s.catalog.asked_as_frames(&set, &ids);
+        match s.merge_now_asked(kind.clone(), finish.clone(), &set, &asked) {
             Ok(v) => merged.push(v),
             Err(e) => failed.push(json!({"photos": set.iter().map(|p| p.0).collect::<Vec<_>>(), "error": e.to_string()})),
         }
@@ -78,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Panorama Merge",
             [],
             None,
-            "{ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, stack=false, maxMegapixels=full size (≤ 512, held to memory), fitMemory=false (may be made under 40 MP, down to 1 MP, to fit memory; a preview's forecast says when), preview=false, previewPath?}",
+            "{ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, stack=false, maxMegapixels=full size (≤ 512, held to memory), fitMemory=false (may be made under 40 MP, down to 1 MP, to fit memory; a preview's forecast says when), forecast? (a preview's: refused when memory now holds it below that size), preview=false, previewPath?}",
             can_merge,
             |s, p| run(s, "merge.panorama", p)
         ),
@@ -87,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "HDR Panorama Merge",
             [],
             None,
-            "{ids?, bracket=0 (auto from EXIF), align, deghost, projection, boundaryWarp, autoCrop, fillEdges, autoSettings, stack, maxMegapixels, fitMemory=false, preview, previewPath?}",
+            "{ids?, bracket=0 (auto from EXIF), align, deghost, projection, boundaryWarp, autoCrop, fillEdges, autoSettings, stack, maxMegapixels, fitMemory=false, forecast?, preview, previewPath?}",
             can_merge,
             |s, p| run(s, "merge.hdrPanorama", p)
         ),

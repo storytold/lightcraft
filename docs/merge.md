@@ -21,15 +21,18 @@ All algorithms are our own implementations from published papers (cited in the m
   `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set*
   merges many brackets in one go with the last HDR options: one HDR per stack among the selected photos, then per
   bracket (photos taken less than a second apart, after the shutter time, at exposures at least ½ EV apart; a burst at
-  one exposure is skipped), one after the other in the activity stack.
+  one exposure is skipped), one after the other in the activity stack. Switching libraries during a preview closes the
+  merge dialog and cancels that preview.
+  Once you start a final merge or batch, you can switch again after it finishes or cancellation completes.
 - **Commands** (CLI, MCP, control channel):
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
-  - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels=512 (also the most: a larger one, or 0 or less, is taken as 512; the output keeps the photos' own resolution up to it), fitMemory=false, preview, previewPath?}`.
+  - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels=512 (also the most: a larger one, or 0 or less, is taken as 512; the output keeps the photos' own resolution up to it), fitMemory=false, forecast?, preview, previewPath?}`.
     A preview (`preview: true`) answers with `forecast`, what the full merge makes: `{megapixels, nativeMegapixels,
-    limit, fitMemory}` (`limit: "memory"` when memory makes it smaller than the photos' resolution; `fitMemory: true`
+    limit, photoEdge, fitMemory}` (`limit: "memory"` when memory makes it smaller than the photos' resolution; `fitMemory: true`
     when the merge makes that only with `fitMemory`), `{refused}` when not even 1 MP fits, or `null` when it can't be
     told (the photos' sizes or the computer's memory unknown). `fitMemory: true` agrees to a panorama made under its
-    40 MP floor to fit memory, down to 1 MP; without it such a merge is refused.
+    40 MP floor to fit memory, down to 1 MP; without it such a merge is refused. A merge passed its preview's
+    `forecast` is refused when memory no longer allows that size.
   - `merge.hdrPanorama {ids?, bracket=0 (from EXIF), …both sets of options}`
   - `merge.hdrBatch {ids?, align, deghost, autoSettings, stack}` → `{merged: [{id, path, …}], failed: [{photos, error}]}`
 - **CLI:** `lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [options] FILES…` (`hdr-batch` finds the brackets
@@ -160,69 +163,84 @@ RGB space.
   caption also lists them.
 - Memory is planned before a merge decodes anything (`crates/engine/src/merge/plan.rs`), from each photo's size and
   file size in the catalog (when it has none, its file's header; when that can't be read either, the largest known),
-  against the merge's memory: three-quarters of the RAM, less the cache budget. Each phase is followed in the order it
-  runs. Photos are decoded one at a time, always at full size, then made smaller: each holds its file and ~36 bytes a
-  pixel (48 when it is made smaller; a raw whose sensor has many more samples than its picture has pixels, 8 bytes a
-  sample instead when that is more; and one that demosaics its whole active area before cropping it, 12 bytes a pixel
-  of that area besides: every raw) beside the
-  frames already held (12 bytes a pixel each). Issue #3708: until then a merge was sized only after every photo was
-  decoded, which could run out of memory first. A merge that fits runs as it always did; one with no size known at all
-  runs unplanned. When the computer's memory can't be read (Windows, for now) the merge's memory is a guess (that of 8
-  GB of RAM): the plan follows it but refuses nothing on it, and what it would refuse runs as it did before, one
-  photo at a time: a full merge at full size, a preview at its 1024 px frames. Just before each photo is decoded its header is read again and the plan checked with it
+  using the available measurements. Three quarters of measured total RAM less the cache budget and three quarters
+  of measured available memory can each cap the merge. When both are measured, the smaller bound applies.
+  On Linux, available memory includes free and reclaimable memory within the cgroup's limit. The remaining quarter
+  leaves headroom for changes in memory use, including cache growth.
+  The final merge waits for a running preview to finish and discards its result before sampling available memory
+  (issue #6237). The planner checks each phase in the order it runs. Photos are decoded at full size and then resampled
+  when smaller frames are needed. Each decode holds the file and about 36 bytes per pixel, or 48 with resampling, beside
+  frames already held (12 bytes per pixel each). For raw files, the planner also accounts for sensor samples (8 bytes
+  per sample) and for demosaicing the whole active area before cropping (12 bytes per active pixel). If no photo size
+  is known, the merge runs unplanned. When neither RAM measurement is available, the planner uses 8 GiB of total RAM
+  as sizing guidance. That guess can still make a panorama's photos smaller, as a measured allowance would. A merge it
+  would refuse runs anyway: a final merge decodes one photo at a time at full size, a preview with 1024 px frames.
+  Cancelling stops further header reads during planning. Just before
+  each photo is decoded, the planner reads its header again and checks the estimate with it
   (the catalog doesn't keep a raw's sensor size, and a file can have changed since it was imported): when the plan no
   longer holds the merge stops before decoding it, naming the file (and, when its header differs from the catalog, saying it
   looks changed since import, so its folder needs synchronizing).
-- A preview's photos are planned at full size too (a JPEG other than a lossless one may decode at a smaller DCT scale;
-  the plan keeps the full size as a margin), and decoded several at once: one at a time when several don't fit, and the
+- A preview's photos are planned at full size too (every format, a JPEG included, is decoded at full size and then
+  resampled to the preview's frame: the JPEG decoder this app uses has no DCT-domain scaling), and decoded several at once: one at a time when several don't fit, and the
   preview is refused when not even that, or the merge of its small frames after it, fits. A preview's panorama is
   made down to 1 MP (or its frames' size, when less), not to the floor of the panorama it previews; its stitch checks
   that floor.
-- HDR memory: every frame is held as 32-bit float RGB (~0.86 GB per 67 MP frame at the peak, plus ~1.2 GB); full-size
-  photos are decoded one at a time. Measured on 67 MP raws: 3 frames 3.8 GB, 4 frames 4.7 GB, 5 frames 5.5 GB (was
-  4.8 / 6.3 GB for 3 / 4). Planned as 17 bytes a pixel of every frame and 12 of the largest, plus deghosting's 2048 px
-  maps (20 bytes a pixel) and its full-size overlay (4 bytes a pixel of the largest frame), or the frames and two
-  saturation maps of each (20 bytes a pixel, measured for every frame at once) when that is more: 3.9 / 5.0 / 6.1 GB
-  for those without deghosting, 3–10 % above the measurements. An HDR
-  keeps its photos' resolution: one that doesn't fit is refused with the memory it needs and the merge's budget. Half-float frames
-  would halve the per-frame share.
+- HDR memory: the planner starts with 12 bytes per decoded pixel for RGB and adds one byte per pixel of each
+  aligned non-reference frame for retained validity masks. It then takes the largest working peak. Saturation can
+  use two full-size float maps per frame, with reduced ghost maps still held when deghosting is on. Generating ghost
+  maps runs on frames with a long edge of at most 2048 px, holding their reduced RGB, weights and maps, predicted
+  reference RGB, and up to three extra float maps per non-reference frame during parallel filtering. The output
+  holds saturation maps and RGB radiance, plus a full-size float overlay when deghosting is on. The planner keeps
+  its earlier conservative allowance for reduced RGB and weights alongside the maps at output. Earlier measurements
+  on 67 MP raws found peaks of 3.8 GB for three frames, 4.7 GB for four, and 5.5 GB for five. An HDR keeps its photos'
+  resolution. A refusal reports the estimated peak and the applicable memory allowance.
 - Panorama output keeps the photos' resolution, up to `maxMegapixels` (default and most 512: a larger one, or 0 or
   less, is taken as 512), a longest edge of 65,000 px, and what fits in the merge's memory: the blend peaks at ~68
   bytes per output pixel, and projecting needs ~36 beside the photos' 12. When the result comes out smaller than the
   photos' resolution, `limit` says why: `"memory"` when what fits in memory is below both the `maxMegapixels` asked
   for and the photos' resolution; otherwise `"asked"` when a `maxMegapixels` below 512 is below the photos'
   resolution (so `maxMegapixels: 20` with 50 MP fitting in memory and 100 MP of photos says `"asked"`); otherwise
-  `"size"`, the 512 MP or 65,000 px cap. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
+  `"size"`, the 512 MP or 65,000 px cap. When `limit` is `"memory"`, `memoryBound` says which figure set the merge's
+  memory: `"available"` (three quarters of the memory free when the merge started; closing other apps can raise it) or
+  `"total"` (the share of this computer's measured total memory); it is `null` otherwise, also when only the 8 GiB
+  estimate held it (nothing measured). The completion message and the result dialog tell the two measured cases apart. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive `maxMegapixels` below 0.1 is refused:
   the stitch keeps no smaller size limit), or the panorama's own size when that is less (its canvas at the photos'
-  resolution, known once the stitch has laid it out: overlapping photos make it smaller than the sum of their pixels),
-  even under 0.1 MP (the stitch never scales photos up). A
-  merge whose memory can't hold the floor is refused with the memory it needs and the merge's budget (that share of the
-  RAM: closing other apps doesn't raise it), and, when a smaller `maxMegapixels` would fit, the largest that does
-  (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it). Unless the user
-  agreed to a smaller panorama before the merge started (`fitMemory: true`, which the dialog passes when the preview's
-  forecast needs it and, for a panorama smaller than its photos' resolution, *Merge at the smaller size* is ticked):
-  the floor is then 1 MP, as a preview's, and a merge whose memory can't hold even that is refused. A panorama is
-  never made under 40 MP to fit memory unasked: the dialog asks, and Merge with Last Settings and the commands without
-  `fitMemory` refuse. The preview's `forecast` takes the panorama's own size (its canvas at the photos' resolution)
-  from the preview's stitch, scaled to the photos' pixels, and runs the full merge's plan and the checks its stitch
-  makes against that canvas (the floor, then a panorama of smaller frames under it): at the 40 MP floor, and only when
-  the stitch would refuse that, at 1 MP (`fitMemory: true`). So it names no size the merge then refuses, and no
-  refusal the merge wouldn't make; the size is an estimate: the full-size frames' overlap may differ a little from the
-  preview's, and the result's `megapixels` is the size made.
+  resolution, known once the stitch has laid it out from the registered photos), even under 0.1 MP. The memory
+  check before projection includes every decoded frame still held. A refusal reports the peak and the applicable
+  allowance. It suggests freeing memory when measured availability limits the merge and the measured total RAM
+  ceiling can accommodate the peak. It also gives the largest smaller `maxMegapixels` that fits, if any
+  (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it).
+- A panorama is never made under 40 MP to fit memory unasked: Merge with Last Settings and the commands refuse it.
+  `fitMemory: true` lowers the floor to 1 MP, as a preview's, and a merge whose memory can't hold even that is refused.
+- A panorama preview's `forecast` says what the full-size merge is expected to make: `megapixels`,
+  `nativeMegapixels`, `limit` (as in the result), `photoEdge` (the long edge its photos are decoded at, `null` for
+  full size) and `fitMemory` (the merge makes that only with it), or `refused` with the reason when it can't be made at
+  all. It takes the panorama's canvas from the preview's stitch, scaled to the photos' pixels, and runs the full
+  merge's own plan and checks against it, at the 40 MP floor and, only when that is refused, at 1 MP. So it announces a
+  smaller size, or a refusal, where the merge would make or refuse one. It is an estimate: full-size photos may overlap
+  a little differently, and the free memory changes. It is `null` when the photos' sizes or the computer's memory
+  aren't known.
+- The dialog's Merge waits for the forecast. When memory makes the panorama smaller, the dialog names the size and
+  waits for *Merge at the smaller size* to be ticked. The merge is then held to the size the dialog showed, a full
+  size too: memory is measured again when it starts, and when that holds the panorama more than 10% below the size
+  shown, the merge is refused, naming the size that would fit now and asking to open the merge again. A panorama
+  smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
+  passed the preview's `forecast`; without one it is held only to its floor.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.
   A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
-  frames make a smaller canvas, and when overlap puts the canvas under 40 MP its floor is the canvas's own size, which
-  any smaller frames fall under, so at full size the stitch decides as it did before merges were planned. (Such a
+  frames make a smaller canvas, so at full size the stitch decides as it did before merges were planned. (Such a
   panorama isn't made from smaller frames to leave room for a larger one.) Photos whose decode and merges don't fit
   at full size are decoded smaller, never under 1024 px on the long side (the preview's frames), and while the stitch
   still reaches its floor as the plan estimates it, from the sum of the photos' own pixels (not the smaller frames'),
   which overlap makes larger than the panorama's own size; when that estimate fits at no size, as large as their
   decode and merges fit. The estimate decides how small the frames are made, never a refusal. Frames made smaller for
   it keep at least twice the floor's pixels (a panorama is taken to keep half its frames' pixels, their overlap aside;
-  for an HDR panorama, in whichever bracket makes the fewest), and a panorama of smaller frames that still comes out
-  under its floor (the overlap is known only after the stitch) is refused then, when the memory is known; on a
-  guessed memory it is kept, below its floor. They are decoded as large as fits and still leaves the panorama as large
+  for an HDR panorama, in whichever bracket makes the fewest). Their overlap is known only after the stitch, and a
+  panorama of smaller frames is never refused then for coming out under its floor: it is as large as its frames give,
+  which is smaller than the same photos at full size would have made by as much as the frames are smaller (the
+  stitch still refuses a canvas whose floor doesn't fit in memory beside its frames). They are decoded as large as
+  fits and still leaves the panorama as large
   as memory allows (frames above about 1/25 of the memory in pixels leave less room for projecting it): the result
   says `limit: "memory"` (or `"asked"`, when a smaller `maxMegapixels` holds it below what memory allows), and
   `nativeMegapixels` is still the photos' own resolution. On a guessed memory a panorama the stitch would refuse is
