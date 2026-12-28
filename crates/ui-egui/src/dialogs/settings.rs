@@ -87,14 +87,14 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "display" => display_tab(app, ui, &t),
         "interface" => interface_tab(app, ui, &t),
         "integrations" => {
-            // Apple Photos sync and the Immich client are native-only; the web build says so
-            #[cfg(not(target_arch = "wasm32"))]
-            apple_photos::section(app, ui, &t);
             // the Immich client and its workers are native-only; the web build says so
             #[cfg(not(target_arch = "wasm32"))]
             crate::immich::settings_tab(app, ui, &t);
             #[cfg(target_arch = "wasm32")]
             ui.label(crate::i18n::tr("Immich import is available in the desktop app."));
+            // Apple Photos sync (the Mac app), after the section that was here first: its controls stay where they were
+            #[cfg(not(target_arch = "wasm32"))]
+            apple_photos::section(app, ui, &t);
         }
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),
