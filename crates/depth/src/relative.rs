@@ -71,8 +71,8 @@ mod tests {
     #[test]
     fn tiny_disparities_keep_their_ordering() {
         let d = relative_depth(&scene(1, 4, |_, y| y as f32 * 1e-8), 4);
-        let rows: Vec<_> = d.chunks_exact(4).map(|row| row[0]).collect();
-        assert!(rows.windows(2).all(|p| p[0] > p[1]));
+        let (rows, _) = d.as_chunks::<4>();
+        assert!(rows.windows(2).all(|p| p[0][0] > p[1][0]));
     }
 
     #[test]
