@@ -421,25 +421,40 @@ fn panel_tab_id() -> egui::Id {
     egui::Id::unique("lightcraft-shortcuts-panel-tab")
 }
 
+fn tab_down_id() -> egui::Id {
+    egui::Id::unique("lightcraft-shortcuts-tab-down")
+}
+
 /// An unfocused Shift+Tab is the app's panel shortcut (or a saved binding); the framework
 /// would otherwise move focus before app shortcuts run. A focused widget or open layer keeps
-/// ordinary traversal. Save the press for the same dispatcher as all other app shortcuts.
+/// ordinary traversal. Save the press for the same dispatcher as all other app shortcuts, once
+/// however long it is held: egui never sees this press, so Tab's state is followed here.
 pub(crate) fn reserve_panel_tab(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let available = ctx.memory(|m| m.focused().is_none())
         && craft::ui::runtime::focus::focused_rec(ctx).is_none()
         && !egui::Popup::is_any_open(ctx)
         && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+    let mut down = ctx.data(|data| data.get_temp::<bool>(tab_down_id())).unwrap_or_default();
     let mut pressed = false;
-    if available {
-        raw.events.retain(|event| match event {
-            egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } if *modifiers == Modifiers::SHIFT => {
-                pressed |= !repeat;
-                false
+    raw.events.retain(|event| match event {
+        egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } => {
+            let repeat = std::mem::replace(&mut down, true) || *repeat;
+            if !available || *modifiers != Modifiers::SHIFT {
+                return true;
             }
-            _ => true,
-        });
-    }
-    ctx.data_mut(|data| data.insert_temp(panel_tab_id(), pressed));
+            pressed |= !repeat;
+            false
+        }
+        egui::Event::Key { key: Key::Tab, pressed: false, .. } | egui::Event::WindowFocused(false) => {
+            down = false;
+            true
+        }
+        _ => true,
+    });
+    ctx.data_mut(|data| {
+        data.insert_temp(tab_down_id(), down);
+        data.insert_temp(panel_tab_id(), pressed);
+    });
 }
 
 /// Where [`note_clipboard`] keeps the host's clipboard events until the shortcut pass reads them.
@@ -753,6 +768,33 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Where [`take_alt_digits`] keeps the digit keys that were still down after the last shortcut pass.
+fn alt_digits_down_id() -> egui::Id {
+    egui::Id::unique("lc-alt-digits-down")
+}
+
+/// Puts the Alt+digit presses the runtime held back for the app (see [`hold_alt_digits`]) into the input as key events.
+/// A claimed chord says nothing of repeats and egui never saw its key go down, so a press of a digit that was still down
+/// after the last pass, with no release before it in this one, is marked a repeat.
+fn take_alt_digits(ctx: &egui::Context) {
+    use craft::ui::runtime::keys::{key_down, pass_events, take_first_claimed_placed};
+    let down_before = ctx.data(|data| data.get_temp::<Vec<Key>>(alt_digits_down_id())).unwrap_or_default();
+    for (key, text) in ALT_DIGITS {
+        let Ok(chord) = craft::keymap::Chord::parse(text) else { continue };
+        let Some((_, place)) = take_first_claimed_placed(ctx, alt_digit_owner(), &[chord]) else { continue };
+        let released = pass_events(ctx).iter().any(|(at, event)| {
+            place.is_some_and(|place| *at < place)
+                && matches!(event, egui::Event::Key { key: up, physical_key, pressed: false, .. } if physical_key.unwrap_or(*up) == key)
+        });
+        let repeat = down_before.contains(&key) && !released;
+        let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
+        ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }));
+    }
+    let down: Vec<Key> =
+        ALT_DIGITS.into_iter().map(|(key, _)| key).filter(|key| craft::keymap::Key::from_egui(*key).is_some_and(|key| key_down(ctx, key))).collect();
+    ctx.data_mut(|data| data.insert_temp(alt_digits_down_id(), down));
+}
+
 /// Commands that expand or collapse an entire folder branch in the Library sidebar (#3629).
 const FOLDER_BRANCH_COMMANDS: [&str; 2] = ["folder.expandAll", "folder.collapseAll"];
 
@@ -859,16 +901,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
-    // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
-    // so the bindings below read them like any other key.
-    for (key, text) in ALT_DIGITS {
-        if let Ok(chord) = craft::keymap::Chord::parse(text)
-            && craft::ui::runtime::keys::take_claimed(ctx, alt_digit_owner(), chord)
-        {
-            let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
-            ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
-        }
-    }
+    // Alt+digit presses the runtime held back for the app come back as ordinary key events, so the bindings below
+    // read them like any other key.
+    take_alt_digits(ctx);
     let branch_bindings: Vec<_> = FOLDER_BRANCH_COMMANDS
         .into_iter()
         .filter_map(|id| {

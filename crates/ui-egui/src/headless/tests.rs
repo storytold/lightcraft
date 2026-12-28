@@ -1661,6 +1661,37 @@ fn alt_shift_p_ignores_key_repeat() {
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a second press toggles back to Edit when Tools is exposed");
 }
 
+/// The app rebuilds Alt+digit and Shift+Tab presses itself (egui never sees them), so it has to
+/// tell their repeats apart: held, a rebound one must not flicker the browser either.
+#[test]
+fn held_rebuilt_chords_toggle_the_profile_browser_once() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let cases = [("Alt+3", json!({"key": "3", "alt": true})), ("Shift+Tab", json!({"key": "tab", "shift": true}))];
+    for (shortcut, chord) in cases {
+        h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+        h.settle(SETTLE);
+        h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": shortcut})).unwrap();
+        h.settle(SETTLE);
+        let mut down = chord.clone();
+        down["action"] = json!("down");
+        for i in 0..4 {
+            h.request("ui.key", down.clone(), t);
+            h.settle(SETTLE);
+            h.step();
+            assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "{shortcut}: held press {i}");
+        }
+        let mut up = chord.clone();
+        up["action"] = json!("up");
+        h.request("ui.key", up, t);
+        h.settle(SETTLE);
+        h.request("ui.key", chord, t);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "{shortcut}: a second press toggles back");
+    }
+}
+
 /// Rebinding `panel.profiles` to a clipboard chord must work even though the host routes
 /// Cmd+C / Cmd+X / Cmd+V as clipboard events rather than key presses.
 #[test]
