@@ -378,6 +378,9 @@ fn env_disabled() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 static GPU: std::sync::OnceLock<Result<ctx::Gpu, String>> = std::sync::OnceLock::new();
+/// Makes the callers that create [`GPU`] take turns (`init::once`).
+#[cfg(not(target_arch = "wasm32"))]
+static GPU_TURN: Mutex<()> = Mutex::new(());
 
 /// A [`warm_up`] thread in flight. [`warm_up`] enters it before the thread exists, so
 /// [`wait_warm_up`] sees the warm-up from the moment [`warm_up`] returns.
@@ -442,32 +445,31 @@ pub(crate) fn device() -> Option<&'static ctx::Gpu> {
 
 /// Create the device (once; later calls return the first outcome), or `None` when creating it
 /// failed or the process is ending. Also `None`, without creating or remembering anything, while
-/// another device's creation that was given up on is still in the driver ([`init::refused`]).
+/// another device's creation that was given up on is still in the driver ([`init::once`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn create_device() -> Option<&'static ctx::Gpu> {
     // creating the device is a long call into the driver: not once the process is ending
     let _work = exit::enter()?;
-    // another device's creation, given up on, is still in the driver: not tried now, and not cached
-    // either (the refusal ends with that creation; the render device may be created after it)
-    if GPU.get().is_none()
-        && let Some(why) = init::refused()
-    {
-        log::debug!("gpu: not creating the render device now: {why}");
-        return None;
-    }
-    GPU.get_or_init(|| {
-        let Some(backends) = backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
+    // (`init::once`: a creation refused because another device's, given up on, is still in the
+    // driver is not remembered either; the render device may be created after it)
+    let g = init::once(&GPU, &GPU_TURN, || {
+        let Some(backends) = backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
         // on a thread of its own (under the crash sentinel, counted as GPU work), waited for at most
         // `init::limit()`: a driver or display server that never answers leaves the GPU unavailable
         // instead of every render waiting forever (#3068)
-        let r = init::create(backends, move || ctx::Gpu::new(backends));
+        let r = init::try_create(backends, move || ctx::Gpu::new(backends))?;
         if let Err(why) = &r {
             log::warn!("gpu: rendering on the CPU: {why}");
         }
-        r
-    })
-    .as_ref()
-    .ok()
+        Ok(r)
+    });
+    match g {
+        Ok(g) => g.as_ref().ok(),
+        Err(why) => {
+            log::debug!("gpu: not creating the render device now: {why}");
+            None
+        }
+    }
 }
 
 /// The device if it has been created (never creates it).
@@ -568,8 +570,16 @@ pub fn warm_up() {
                     repaint();
                 }
                 let _ = device();
-                if GPU.get().is_some() || shutting_down() || env_disabled() {
-                    break;
+                match init::warm_up_next(GPU.get().is_some(), shutting_down(), env_disabled(), init::refused().is_some()) {
+                    init::WarmUpNext::Done => break,
+                    // another device's creation, given up on, is still in the driver: trying again
+                    // now would only be refused again, without end. Renders create the device
+                    // (`device()`) once that creation has left; a later `warm_up` starts a thread again.
+                    init::WarmUpNext::GiveWay => {
+                        STARTED.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    init::WarmUpNext::Again => {}
                 }
                 // turned off before the thread ran (nothing created): a later call may start
                 // again. Released first, then the preference read again: a call made while this
@@ -889,16 +899,11 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         return Err("GPU rendering is off".into());
     }
     let _work = exit::enter().ok_or("LightCraft is closing")?;
-    // another device's creation, given up on, is still in the driver: neither the window's device nor
-    // one of our own is tried now, and the refusal is not cached (renders may create the device
-    // once that creation has left)
-    if GPU.get().is_none()
-        && let Some(why) = init::refused()
-    {
-        return Err(why);
-    }
     let mut declined = None;
-    let g = GPU.get_or_init(|| {
+    // (`init::once`: refused while another device's creation, given up on, is still in the driver, so
+    // that neither the window's device nor one of our own is tried now, and the refusal is not
+    // remembered: renders may create the device once that creation has left)
+    let g = init::once(&GPU, &GPU_TURN, || {
         let adopted = if info.device_type == wgpu::DeviceType::Cpu {
             Err(format!("software adapter ({}) skipped: the CPU pipeline is faster", info.name))
         } else if !backend::may_adopt_window_device(&info.name) {
@@ -907,15 +912,18 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         } else {
             // (building the kernels is a long call into the driver: like a device of its own, on a
             // thread of its own, under the crash sentinel, with a time limit, #3068)
-            init::create(wgpu::Backends::from(info.backend), move || ctx::Gpu::adopt(device, queue, info))
+            init::try_create(wgpu::Backends::from(info.backend), move || ctx::Gpu::adopt(device, queue, info))?
         };
-        adopted.or_else(|e| {
-            log::warn!("gpu: not rendering on the window's device ({e}); creating one");
-            declined = Some(e);
-            let Some(backends) = backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-            init::create(backends, move || ctx::Gpu::new(backends))
-        })
-    });
+        match adopted {
+            Ok(g) => Ok(Ok(g)),
+            Err(e) => {
+                log::warn!("gpu: not rendering on the window's device ({e}); creating one");
+                declined = Some(e);
+                let Some(backends) = backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+                init::try_create(backends, move || ctx::Gpu::new(backends))
+            }
+        }
+    })?;
     match (g, declined) {
         (Ok(g), None) if g.window => Ok(()),
         (_, Some(e)) => Err(e),

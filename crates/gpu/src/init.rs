@@ -6,7 +6,7 @@
 //! those calls never return, and wgpu's native calls are synchronous (`pollster::block_on` gets an
 //! already-finished future), so there is nothing to time out from the calling thread.
 //!
-//! So every device (rendering, denoise, faces, SAM 3) is made by [`create`] on a thread of its own, and
+//! So every device (rendering, denoise, faces, SAM 3) is made by [`try_create`] on a thread of its own, and
 //! the caller waits at most [`limit`] (`LIGHTCRAFT_GPU_INIT_TIMEOUT`). Past it the caller gets an
 //! `Err` that it caches like any other creation failure — the GPU is unavailable for the process —
 //! and the blocked thread is left behind. That thread keeps what has to last as long as the driver
@@ -14,7 +14,7 @@
 //! If the process exits while that work is still in flight, the marker stays and the next launch
 //! starts on the CPU. While an abandoned creation is still working, requests for other devices
 //! fail immediately with the same reason. The block lasts until all admitted creation threads
-//! have left the driver, and callers must not cache it ([`refused`]): only the device whose own
+//! have left the driver, and callers must not cache it ([`once`]): only the device whose own
 //! creation passed the limit stays unavailable. A worker that returns after its caller times out leaks the late device.
 //!
 //! The error scopes popped after creation (`scope.pop()`) need no limit: on native wgpu they
@@ -124,12 +124,31 @@ impl StuckState {
 static STUCK: Stuck = Stuck::new();
 
 /// Why a device creation would be refused now without being tried (another creation, given up on,
-/// is still in the driver), or `None`. That refusal is temporary: a caller that keeps its device
-/// (or its failure) in a `OnceLock` must return it before `get_or_init`, so that it is not cached
-/// and the creation is tried again once the stuck one has left. (A creation given up on fails its
-/// own caller with the same reason; that failure is that device's own and is cached.)
+/// is still in the driver), or `None`. That refusal is temporary: it ends with that creation, and a
+/// device kept in a `OnceLock` must not remember it (see [`once`]). A creation given up on fails its
+/// own caller with the same reason; that failure is that device's own and is cached.
 pub(crate) fn refused() -> Option<String> {
     STUCK.lock().reason.clone()
+}
+
+/// `cell`'s value, made by `make` the first time (one caller at a time, under `lock`, as with
+/// `OnceLock::get_or_init`). `make` returns `Err(why)` when its creation was refused ([`try_create`]):
+/// that is passed on and nothing is stored, so the next request tries again once the creation that
+/// was given up on has left the driver. Any other outcome, a failure too, is stored.
+pub(crate) fn once<'a, T>(
+    cell: &'a OnceLock<Result<T, String>>,
+    lock: &Mutex<()>,
+    make: impl FnOnce() -> Result<Result<T, String>, String>,
+) -> Result<&'a Result<T, String>, String> {
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(v) = cell.get() {
+        return Ok(v);
+    }
+    let made = make()?;
+    Ok(cell.get_or_init(|| made))
 }
 
 /// An attempt's state, changed only under the [`Stuck`] lock.
@@ -151,20 +170,38 @@ struct Scope {
 }
 
 /// Create a device on `backends` with `make` on a thread of its own and wait at most [`limit`] for
-/// it. A panic in it, or a deadline that passes, is an `Err` saying so.
+/// it. A panic in it, or a deadline that passes, is an inner `Err` saying so. The outer `Err` is a
+/// refusal: another creation that was given up on is still in the driver, so nothing was tried (and
+/// the caller must not remember it, [`once`]).
 ///
 /// The thread, not the caller, holds what must last as long as the driver work does: it counts as
 /// GPU work in flight ([`crate::wait_idle`] is not idle until it ends, issue #620) and runs under
 /// the crash sentinel ([`crate::backend::set_init_marker`]). Both stay active while the driver
 /// work continues. If the process exits first, the marker makes the next launch start on the CPU.
-pub(crate) fn create<T: Send + 'static>(backends: wgpu::Backends, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+pub(crate) fn try_create<T: Send + 'static>(
+    backends: wgpu::Backends,
+    make: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<Result<T, String>, String> {
     let scope = Scope { stuck: &STUCK, gate: crate::exit::gate(), marker: InitMarker::current() };
-    create_on(scope, limit(), backends, make)
+    attempt_on(scope, limit(), backends, make)
 }
 
-/// [`create`] with an explicit limit and scope (the tests use their own, so that a test's stuck
+/// [`try_create`] with an explicit limit and scope (the tests use their own, so that a test's stuck
 /// creation cannot stop the real devices, or hold up the shutdown, of other tests in the process).
-fn create_on<T: Send + 'static>(
+fn attempt_on<T: Send + 'static>(
+    scope: Scope,
+    limit: Duration,
+    backends: wgpu::Backends,
+    make: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<Result<T, String>, String> {
+    // counted from here until the thread's driver work ends, so that a creation given up on meanwhile
+    // keeps new ones out until this one is out too
+    scope.stuck.admit()?;
+    Ok(run_admitted(scope, limit, backends, make))
+}
+
+/// The creation of [`attempt_on`] once it is counted in [`Stuck`].
+fn run_admitted<T: Send + 'static>(
     scope: Scope,
     limit: Duration,
     backends: wgpu::Backends,
@@ -172,9 +209,6 @@ fn create_on<T: Send + 'static>(
 ) -> Result<T, String> {
     const WHAT: &str = "device creation";
     let Scope { stuck, gate, marker } = scope;
-    // counted from here until the thread's driver work ends, so that a creation given up on meanwhile
-    // keeps new ones out until this one is out too
-    stuck.admit()?;
     // the thread's own share of "GPU work in flight", released when the driver work really ends
     let Some(work) = gate.enter() else {
         stuck.lock().leave();
@@ -224,6 +258,28 @@ fn create_on<T: Send + 'static>(
     }
 }
 
+/// What the [`crate::warm_up`] thread does after one try at the device.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WarmUpNext {
+    /// The device exists, or none will be created now (the process is ending, the GPU is off).
+    Done,
+    /// The try was refused because another device's creation, given up on, is still in the driver:
+    /// stop and leave the next try to a render, instead of trying again at once.
+    GiveWay,
+    /// Nothing was created: look at the flags again.
+    Again,
+}
+
+pub(crate) fn warm_up_next(created: bool, closing: bool, env_off: bool, refused: bool) -> WarmUpNext {
+    if created || closing || env_off {
+        WarmUpNext::Done
+    } else if refused {
+        WarmUpNext::GiveWay
+    } else {
+        WarmUpNext::Again
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +288,16 @@ mod tests {
     use std::time::Instant;
 
     const B: wgpu::Backends = wgpu::Backends::VULKAN;
+
+    /// [`attempt_on`] with a refusal as the `Err` too: most tests only ask what the caller gets.
+    fn create_on<T: Send + 'static>(
+        scope: Scope,
+        limit: Duration,
+        backends: wgpu::Backends,
+        make: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        attempt_on(scope, limit, backends, make).unwrap_or_else(Err)
+    }
 
     /// A test's own stuck-state, gate and marker (a file in a fresh folder of its own).
     struct Local {
@@ -326,6 +392,60 @@ mod tests {
         eventually("the released thread never finished", || STUCK.reason().is_none());
         let scope = local.scope();
         assert_eq!(within_20_s(move || create_on(scope, Duration::from_secs(30), B, || Ok(3))), Ok(3));
+    }
+
+    // Given a device kept in a cell, a creation refused because another one is stuck in the driver
+    // leaves the cell empty, so the device is created on a later request once the stuck one has
+    // left; a failure of its own creation is kept like a device
+    #[test]
+    fn a_refused_device_is_created_once_the_stuck_creation_has_left() {
+        static STUCK: Stuck = Stuck::new();
+        static GATE: Gate = Gate::new();
+        static ACTIVE: Mutex<u32> = Mutex::new(0);
+        static CELL: OnceLock<Result<u32, String>> = OnceLock::new();
+        static OTHER: OnceLock<Result<u32, String>> = OnceLock::new();
+        static TURN: Mutex<()> = Mutex::new(());
+        let local = Local::new("refused-kind", &STUCK, &GATE, &ACTIVE);
+        // another kind of device is given up on and stays in the driver
+        let (release, blocked) = mpsc::channel::<()>();
+        let scope = local.scope();
+        let why = within_20_s(move || {
+            create_on(scope, Duration::from_millis(100), B, move || -> Result<u32, String> {
+                let _ = blocked.recv();
+                Ok(1)
+            })
+        })
+        .expect_err("given up on");
+
+        // this kind is refused, nothing is tried, and nothing is kept
+        let tried = Arc::new(AtomicBool::new(false));
+        let t = Arc::clone(&tried);
+        let scope = local.scope();
+        let r = once(&CELL, &TURN, move || {
+            attempt_on(scope, Duration::from_secs(30), B, move || {
+                t.store(true, Ordering::Relaxed);
+                Ok(2)
+            })
+        });
+        assert_eq!(r.err(), Some(why), "refused with the other creation's reason");
+        assert!(CELL.get().is_none(), "the refusal is not remembered");
+        assert!(!tried.load(Ordering::Relaxed), "nothing went into the driver");
+
+        // the stuck creation leaves: the same request now creates the device, and it is kept
+        drop(release);
+        eventually("the released thread never finished", || STUCK.reason().is_none());
+        let scope = local.scope();
+        let made = once(&CELL, &TURN, move || attempt_on(scope, Duration::from_secs(30), B, || Ok(3)));
+        assert_eq!(made.ok(), Some(&Ok(3)));
+        let scope = local.scope();
+        let again = once(&CELL, &TURN, move || attempt_on(scope, Duration::from_secs(30), B, || Ok(4)));
+        assert_eq!(again.ok(), Some(&Ok(3)), "created once");
+
+        // a creation that fails by itself is kept too
+        let scope = local.scope();
+        let failed = once(&OTHER, &TURN, move || attempt_on(scope, Duration::from_secs(30), B, || Err::<u32, _>("no GPU adapter".into())));
+        assert_eq!(failed.ok(), Some(&Err("no GPU adapter".to_string())));
+        assert!(OTHER.get().is_some());
     }
 
     // Given a creation given up on that finishes after all, its late device is leaked, never
@@ -555,5 +675,18 @@ mod tests {
         }
         assert_eq!(show(Duration::from_secs(30)), "30 s");
         assert_eq!(show(Duration::from_millis(250)), "250 ms");
+    }
+
+    // Given a try at the device that was refused (another device's creation, given up on, is still
+    // in the driver), the warm-up thread stops instead of trying again at once, which spun one core
+    // for as long as that creation stayed in the driver; any other outcome ends it or goes on as before
+    #[test]
+    fn the_warm_up_thread_gives_way_while_a_creation_is_refused() {
+        assert_eq!(warm_up_next(false, false, false, true), WarmUpNext::GiveWay);
+        assert_eq!(warm_up_next(false, false, false, false), WarmUpNext::Again);
+        // a device that exists, a closing process or the environment's switch end it whatever the refusal
+        assert_eq!(warm_up_next(true, false, false, true), WarmUpNext::Done);
+        assert_eq!(warm_up_next(false, true, false, true), WarmUpNext::Done);
+        assert_eq!(warm_up_next(false, false, true, true), WarmUpNext::Done);
     }
 }
