@@ -385,6 +385,11 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### A Photo Server without encryption says so
+- **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
+  servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
+  loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
+
 ### Importing mask effects when the disk is full
 - Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
   been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
