@@ -139,7 +139,7 @@ pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Services, headless::Headless, state::Dialog};
+    use crate::{Services, headless::Headless, state::Dialog, tests_fixtures::SyntheticLibrary};
     use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(30);
@@ -147,6 +147,14 @@ mod tests {
     fn setup() -> Headless {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
         Headless::new(app, [1300.0, 900.0], 1.0)
+    }
+
+    fn finish_copy(h: &mut Headless) -> egui::ColorImage {
+        assert!(h.step_until(WAIT, |h| !is_copying(&h.app)), "clipboard render did not finish");
+        let status = h.request("ui.inspect", json!({}), WAIT);
+        let copy = &status["result"]["clipboardPhoto"];
+        assert_eq!(copy["status"], "sent", "{status}");
+        h.view.clipboard_image.take().expect("the host received the copied image")
     }
 
     #[test]
@@ -186,7 +194,9 @@ mod tests {
 
     #[test]
     fn clipboard_photo_gets_active_edits_and_dialog_watermark_without_changing_file_export() {
-        let mut h = setup();
+        // Small gradient originals keep the render independent of the shared procedural demo scene cache.
+        let library = SyntheticLibrary::with_dimensions("clipboard-photo", 2, [480, 320]);
+        let mut h = Headless::new(library.app(), [1300.0, 900.0], 1.0);
         h.view.ctx.enable_accesskit();
         let ids = h.app.session.visible_cloned();
         h.app.run("library.select", json!({"ids": [ids[0].0, ids[1].0], "active": ids[1].0})).unwrap();
@@ -194,10 +204,7 @@ mod tests {
         let copy = |h: &mut Headless| {
             let r = h.request("engine.execute", json!({"command": "app.copyPhoto", "params": {"longEdge": 400}}), WAIT);
             assert_eq!(r["result"]["id"], ids[1].0, "{r}");
-            h.settle(WAIT);
-            let status = h.request("ui.inspect", json!({}), WAIT);
-            assert_eq!(status["result"]["clipboardPhoto"]["status"], "sent");
-            h.view.clipboard_image.take().unwrap()
+            finish_copy(h)
         };
         let before = copy(&mut h);
         assert_eq!(*before.size.iter().max().unwrap(), 400);
@@ -211,17 +218,19 @@ mod tests {
         *resize = Resize { value: 400.0, ..Default::default() };
         opts.watermark = Some(export::Watermark { text: "Proof".into(), ..Default::default() });
         // The asynchronous preview changes the height of the export form.
-        assert!(h.step_until(WAIT, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
-        h.settle(WAIT);
-        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
-        h.request("ui.move", json!({"x":dialog.center().x, "y":dialog.center().y}), WAIT);
-        h.request("ui.scroll", json!({"dy": -2.0 * dialog.height()}), WAIT);
-        h.settle(WAIT);
+        assert!(h.step_until(WAIT, |h| crate::control::widget_rect(&h.app, "image:exportWatermarkPreview").is_some()));
+        assert!(h.settle(WAIT), "the export dialog did not settle");
         assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Copy Active Photo")));
-        let reply = h.request("ui.clickWidget", json!({"id": "button:exportClipboard"}), WAIT);
+        // The footer is outside the scrolling form. Check the actual button hit before clicking it.
+        let id = "button:exportClipboard";
+        let rect = crate::control::widget_rect(&h.app, id).expect("the export dialog has a copy button");
+        let hit = crate::control::widget_hit(&h.app, id).expect("the copy button owns a hit area");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), rect.center()), "the copy button is clickable");
+        h.app.clipboard_photo = None;
+        let reply = h.request("ui.clickWidget", json!({"id": id}), WAIT);
         assert_eq!(reply["ok"], true, "{reply}");
-        h.settle(WAIT);
-        let marked = h.view.clipboard_image.take().unwrap();
+        assert!(h.app.clipboard_photo.is_some(), "the footer click did not start a copy: {:?}", h.app.ui.toast);
+        let marked = finish_copy(&mut h);
         assert_eq!(marked.size, edited.size);
         assert!(marked.pixels != edited.pixels, "the file dialog's watermark is applied");
         assert!(matches!(h.app.ui.dialog, Some(Dialog::Export { .. })));

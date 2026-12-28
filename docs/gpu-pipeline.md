@@ -340,9 +340,10 @@ walks the drive.
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
 - Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
-  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
-  than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
-  on the CPU.
+  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) are evaluated on the
+  CPU and uploaded, as are Auto Mask brushes of more than 4096 dabs and other brushes past 262,144 dabs, or past
+  4096 dabs and 2^35 pixel tests (they go to the device in dispatches of at most 4096 dabs, a longer stroke in
+  parts); sources over the buffer limit are resampled on the CPU.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
@@ -353,6 +354,10 @@ walks the drive.
   Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
   window changes geometry and needs its own planes. Both caches count retained alpha planes
   in their memory budgets.
+  While a mask is being edited, the GPU cache also keeps what each brush without Auto Mask has
+  painted (all its strokes, and all but the last), so a growing stroke is the only one
+  rasterized again. Each output size keeps at most two such planes a brush component and
+  256 MB in all, counted in the stage bytes.
 - From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
   guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
 - One command encoder per render. The only mid-render readback is the airlight samples for earlier
@@ -480,7 +485,7 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ran out'   # no output: only the two below skipped
 ```
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
@@ -492,9 +497,8 @@ grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran o
 
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
-adapter the only ones left should be the device-loss test (`no GPU device, or one that can't be lost on
-purpose here`) and the device-memory test (`no GPU device, or its memory never ran out`: on lavapipe its
-allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
+adapter the only ones left should be the device-loss test (`not a Metal device`: the real loss needs Metal) and the device-memory test
+(`its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
 llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
 0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
 minutes on WARP.

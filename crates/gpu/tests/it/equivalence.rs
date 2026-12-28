@@ -922,6 +922,16 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 m(linear, L { noise: -60.0, moire: -40.0, ..Default::default() }),
             ];
         }),
+        // V31 blurs every pixel's chromaticity alike, V37 weighs it by its luminance (#2866)
+        ("masks (local noise, moiré, process V31)", |s| {
+            s.process = Process::V31.version();
+            let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+                adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
         // local grain: the global grain, a radial mask adding to it and a linear one grain-only (crystals, then V6's value noise)
         ("masks (local grain)", local_grain),
         ("masks (local grain, process V6)", |s| {
@@ -1252,6 +1262,135 @@ fn cached_renders_with_masks_match_uncached() {
     let fresh = StageCache::default();
     lightcraft_gpu::render(&src, &info, &s, &req, Some(&fresh)).expect("gpu");
     assert!(with >= lightcraft_gpu::stage_bytes(&fresh) + 3 * 4 * n, "{with}");
+}
+
+/// A stroke zigzagging across the frame from height `y0` to `y1`, `passes` times.
+fn zigzag(passes: usize, y0: f64, y1: f64) -> BrushStroke {
+    let points = (0..=passes).map(|k| Point::new(if k % 2 == 0 { 0.05 } else { 0.95 }, y0 + (y1 - y0) * k as f64 / passes as f64)).collect();
+    BrushStroke { points, size: 0.02, feather: 60.0, flow: 40.0, ..Default::default() }
+}
+
+/// `s` with pen pressure that changes along it.
+fn pressed(s: BrushStroke) -> BrushStroke {
+    BrushStroke { pressure: (0..s.points.len()).map(|k| if k % 2 == 0 { 0.4 } else { 1.0 }).collect(), ..s }
+}
+
+fn brush_mask(strokes: Vec<BrushStroke>) -> Mask {
+    Mask {
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 1.5, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn strokes_of(s: &mut DevelopSettings) -> &mut Vec<BrushStroke> {
+    match &mut s.masks[0].components[0].shape {
+        MaskShape::Brush { strokes } => strokes,
+        _ => panic!("a brush"),
+    }
+}
+
+/// What brushes have painted is kept on the device while a mask is edited: a warm render equals a
+/// fresh one after every edit, and a stroke that grows is the only one rasterized again.
+#[test]
+fn painting_goes_on_from_the_strokes_already_painted() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 360, 240);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(240, 160);
+    let erase = BrushStroke { erase: true, flow: 100.0, ..zigzag(1, 0.2, 0.7) };
+    let strokes = vec![zigzag(3, 0.1, 0.4), pressed(zigzag(4, 0.3, 0.6)), erase, zigzag(1, 0.7, 0.8)];
+    let mut s = DevelopSettings { masks: vec![brush_mask(strokes)], ..Default::default() };
+    let step = |name: &str, s: &DevelopSettings| {
+        let before = lightcraft_gpu::strokes_painted(&cache);
+        let warm = lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("gpu");
+        let fresh = lightcraft_gpu::render(&src, &info, s, &req, None).expect("gpu");
+        assert_eq!(warm.image, fresh.image, "{name}");
+        lightcraft_gpu::strokes_painted(&cache) - before
+    };
+    let grow = |s: &mut DevelopSettings, x: f64| {
+        if let Some(last) = strokes_of(s).last_mut() {
+            last.points.push(Point::new(x, 0.9));
+        }
+    };
+    step("first", &s);
+    grow(&mut s, 0.2);
+    step("first growth", &s);
+    let bytes = lightcraft_gpu::stage_bytes(&cache);
+    for x in [0.5, 0.8] {
+        grow(&mut s, x);
+        assert_eq!(step("growth", &s), 1, "only the growing stroke");
+        assert_eq!(lightcraft_gpu::stage_bytes(&cache), bytes, "a growing stroke keeps no more planes");
+    }
+    strokes_of(&mut s).push(zigzag(1, 0.5, 0.55));
+    assert_eq!(step("new stroke", &s), 1, "only the new stroke");
+    strokes_of(&mut s).pop();
+    assert_eq!(step("undo", &s), 0, "kept");
+    s.masks[0].components[0].invert = true;
+    step("invert", &s);
+    s.light.exposure = 0.5;
+    step("exposure", &s);
+    strokes_of(&mut s)[0].flow = 80.0;
+    step("an earlier stroke edited", &s);
+    grow(&mut s, 0.3);
+    step("growth after it", &s);
+    s.masks[0].on_photo = !s.masks[0].on_photo;
+    step("on photo", &s);
+    strokes_of(&mut s).swap(1, 2);
+    step("reorder", &s);
+    grow(&mut s, 0.6);
+    step("growth before the brush goes", &s);
+    let bytes = lightcraft_gpu::stage_bytes(&cache);
+    s.masks[0].components[0].shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false };
+    step("no longer a brush", &s);
+    assert!(lightcraft_gpu::stage_bytes(&cache) < bytes, "its planes are dropped");
+}
+
+/// A brush of more dabs than one dispatch takes is painted on the device in several, a longer
+/// stroke in parts, and matches the CPU.
+#[test]
+fn brushes_past_one_dispatch_stay_on_the_gpu() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 200, 150);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(200, 150);
+    let mut many: Vec<_> = (0..32).map(|k| zigzag(1, 0.025 * k as f64, 0.025 * k as f64 + 0.2)).collect();
+    many[20].erase = true;
+    let cases = [
+        ("many strokes", many),
+        // (over twice a dispatch: it has a middle part)
+        ("one long stroke", vec![zigzag(60, 0.1, 0.9)]),
+        ("one long pressed stroke, then a short one", vec![pressed(zigzag(60, 0.1, 0.9)), zigzag(1, 0.4, 0.6)]),
+    ];
+    for (name, strokes) in cases {
+        let mut s = DevelopSettings { masks: vec![brush_mask(strokes)], ..Default::default() };
+        let plan = lightcraft_pipeline::plan(&src, &info, &s, &req);
+        let dabs: usize =
+            strokes_of(&mut s.clone()).iter().map(|st| lightcraft_pipeline::masks::brush_dabs(st, &plan.frame, plan.w, plan.h).dabs.len()).sum();
+        assert!(dabs > 4096, "{name}: {dabs} dabs");
+        check(name, &src, &info, &s, &req);
+        let cache = StageCache::default();
+        for k in 0..3 {
+            let before = lightcraft_gpu::strokes_painted(&cache);
+            let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
+            let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
+            assert_eq!(warm.image, fresh.image, "{name}, step {k}");
+            assert!(lightcraft_gpu::strokes_painted(&cache) > before, "{name}, step {k}: painted on the CPU");
+            if let Some(last) = strokes_of(&mut s).last_mut() {
+                // (a different end each time, so every extension lays new dabs)
+                let end = Point::new(0.5 + 0.1 * k as f64, 0.95);
+                last.points.push(end);
+                if !last.pressure.is_empty() {
+                    last.pressure.push(0.7);
+                }
+            }
+        }
+    }
 }
 
 /// Process V22's Exposure on a display-referred source compresses towards white instead of clipping
@@ -1588,6 +1727,47 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+}
+
+/// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the
+/// CPU does, on every raw tone curve and with a camera's exposure offset, both signs, with other sliders and in HDR, and
+/// keeps the earlier Vibrance for black & white and for a JPEG.
+#[test]
+fn vibrance_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 480, 320);
+    let req = RenderRequest::fit(360, 360);
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sources = [
+        ("default curve", SourceInfo { default_tone: Some(0.0), ..raw.clone() }),
+        ("default curve, offset", SourceInfo { default_tone: Some(0.4), ..raw.clone() }),
+        ("profile curve", SourceInfo { camera_tone: Some(curve), camera_tone_rgb: true, ..raw.clone() }),
+        ("camera curve", SourceInfo { camera_tone: Some(curve), ..raw.clone() }),
+        ("generic curve", raw.clone()),
+        ("JPEG", SourceInfo::default()),
+    ];
+    for vibrance in [-100.0, -35.0, 40.0, 100.0] {
+        let mut s = DevelopSettings { process: Process::V41.version(), ..Default::default() };
+        s.color.vibrance = vibrance;
+        for (name, info) in &sources {
+            check(&format!("V41 Vibrance {vibrance}, {name}"), &src, info, &s, &req);
+        }
+        let mut hdr = s.clone();
+        (hdr.hdr.enabled, hdr.light.exposure) = (true, 1.5);
+        check_hdr(&format!("V41 Vibrance {vibrance}, HDR"), &src, &sources[0].1, &hdr, &req, true);
+        (s.light.exposure, s.light.contrast, s.light.shadows, s.color.saturation) = (0.6, 25.0, 40.0, 20.0);
+        s.mixer.orange.sat = 30.0;
+        check(&format!("V41 Vibrance {vibrance} with other sliders"), &src, &sources[1].1, &s, &req);
+        s.treatment = lightcraft_develop::Treatment::Bw;
+        check(&format!("V41 Vibrance {vibrance}, B&W"), &src, &sources[0].1, &s, &req);
+    }
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
@@ -3023,4 +3203,73 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
     s.masks.swap(limit - 1, limit);
     s.masks.insert(0, Mask { id: limit as u32 + 2, ..plain });
     assert!(draw(&s) == sharp);
+}
+
+/// #2866: process V37's luminance-weighted chromaticity for local Moiré and Noise, in an HDR float render large enough
+/// for its luminance blur to reach past a pixel (uncropped, over about 1 160 px on the long edge; smaller uncropped
+/// renders weigh every pixel as V31 does, so the cases above at 720 px don't reach it).
+#[test]
+fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    let src = scene(1, 1800, 1200);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(1800, 1200);
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 3.0;
+        s.light.exposure = 1.5;
+        let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+            adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    // the weighting is reached: the CPU renders V37 apart from V31 at this size
+    let samples = |p: Process| {
+        let deep = render(&src, &raw, &at(p), &RenderRequest { depth: OutputDepth::F32Hdr, ..req }).deep.expect("float samples");
+        let DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+        v
+    };
+    assert!(samples(Process::V31) != samples(Process::V37), "V37 renders as V31 at 1800 px");
+    check_hdr("HDR local noise and moiré (V37, 1800 px)", &src, &raw, &at(Process::V37), &req, true);
+}
+
+/// #2866: around the largest render whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), the GPU
+/// takes the same path as the CPU: V31's plane at that size, black pixels included, and the weighting one pixel wider.
+#[test]
+fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
+    if !gpu() {
+        return;
+    }
+    let h = 32;
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        let linear = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: linear }],
+            adjust: lightcraft_develop::LocalAdjustments { moire: 100.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    let weighted = |w: usize| {
+        let s = at(Process::V37);
+        let sg = lightcraft_pipeline::local::plane_sigmas(&s, w as f64, w as f64, Quality::Full, false).chroma.expect("a chroma plane");
+        lightcraft_pipeline::local::chroma_weighted(&s, sg, w, h)
+    };
+    let edge = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for w in [edge, edge + 1] {
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] }));
+        let req = RenderRequest::fit(w, h);
+        check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
+        let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
+        assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
 }
