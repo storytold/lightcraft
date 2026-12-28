@@ -292,6 +292,9 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32, protect_
     };
     let cell = |i: usize| [r[i], g1[i], g2[i], b[i]];
     let clipped = (0..plane).any(|i| cell(i).iter().any(|&v| v >= clip));
+    if !clipped && !protect_saturated {
+        return;
+    }
     let lo = clip - 0.03;
     let mut at_white = vec![0f32; plane];
     let mut saturated = vec![0f32; plane];
