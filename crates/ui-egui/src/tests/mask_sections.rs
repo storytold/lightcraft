@@ -40,8 +40,14 @@ fn mask(h: &Headless) -> Mask {
 }
 
 /// The panel's foldable groups, with the engine section each one's eye switches.
-const GROUPS: [(&str, &str); 5] =
-    [("maskLight", "tone"), ("maskColor", "color"), ("maskEffectsGroup", "effects"), ("maskDetail", "detail"), ("maskPointColor", "pointColor")];
+const GROUPS: [(&str, &str); 6] = [
+    ("maskLight", "tone"),
+    ("maskColor", "color"),
+    ("maskEffectsGroup", "effects"),
+    ("maskDetail", "detail"),
+    ("maskPointColor", "pointColor"),
+    ("maskCurve", "curve"),
+];
 
 /// Opens the groups of sliders, as a user does by clicking their headers (Light is open at first).
 fn open_slider_groups(h: &mut Headless) {
@@ -128,7 +134,7 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
     let mut h = mask_panel();
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     h.step();
-    for section in ["tone", "color", "effects", "detail", "pointColor"] {
+    for section in ["tone", "curve", "color", "effects", "detail", "pointColor"] {
         let before = h.app.session.undo.len();
         click_eye(&mut h, section);
         assert!(!mask(&h).section_enabled(section), "{section} is off");

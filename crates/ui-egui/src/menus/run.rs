@@ -2969,16 +2969,17 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
             } else {
                 crate::i18n::tr_format!(" ({unsure} not confirmed: check with Locate)", unsure = unsure)
             };
-            app.toast(
-                ctx,
-                crate::i18n::tr_format!(
-                    "Found {n} missing photo{}; {left} still missing{unsure}",
-                    if n == 1 { "" } else { "s" },
-                    left = left,
-                    n = n,
-                    unsure = unsure
-                ),
+            let mut message = crate::i18n::tr_format!(
+                "Found {n} missing photo{}; {left} still missing{unsure}",
+                if n == 1 { "" } else { "s" },
+                left = left,
+                n = n,
+                unsure = unsure
             );
+            if v["incomplete"] == true {
+                message = format!("{message}. {}", crate::i18n::tr("Part of the folder couldn't be searched."));
+            }
+            app.toast(ctx, message);
             app.ui.last_find_missing = Some(v.clone());
             app.ui.last_find_missing_result = Some(Ok(v));
         }
@@ -3073,9 +3074,33 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
         None => ask_folder(app, id, p, "folder", title)?,
     };
     let Some(folder) = folder else { return Ok(Value::Null) };
-    // the search (checking every photo's file, walking the folder) runs on a worker thread;
-    // the relinking happens back here, as one undo step
-    const LABEL: &str = "Find Missing Photos";
+    spawn_folder_search(app, folder, within, None)?;
+    if !wait {
+        return Ok(json!({"background": true}));
+    }
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if !crate::tasks::wait_for(app, &ctx, FIND_IN_FOLDER, timeout) {
+        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
+    }
+    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+}
+
+/// Find Missing Photos Here of a folder's menu: `file.findMissing {folder}`,
+/// with `gone` as the message when the folder is not on disk.
+pub(crate) fn find_missing_here(app: &mut LightcraftApp, folder: &str, gone: &str) -> Result<(), String> {
+    spawn_folder_search(app, folder.to_string(), None, Some(gone.to_string()))
+}
+
+/// The task label of the search in a folder.
+const FIND_IN_FOLDER: &str = "Find Missing Photos";
+
+/// Start the search of `folder` for the missing photos (with `within`, only
+/// those whose files were in that folder). All of it that touches the disk
+/// (checking the folder and every photo's file, walking the folder) runs on a
+/// worker thread, since a network share may take long to answer or never do;
+/// the relinking happens back on the UI thread, as one undo step. `gone`
+/// replaces the error for a folder that is not on disk.
+fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<String>, gone: Option<String>) -> Result<(), String> {
     if searching_for_missing(app) {
         return Err("Find Missing Photos is already searching".into());
     }
@@ -3085,25 +3110,29 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     }
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
+    // translated here: the worker thread doesn't know the UI's language
+    let unchecked = crate::i18n::tr("This folder couldn't be checked:").to_string();
     let work = move || {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        let plan = lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder);
+        // Only a search that failed looks again, to tell a folder that is gone from one that couldn't be
+        // checked: a search that has nothing to look for never opens the folder for listing.
+        let (Some(gone), Err(failed)) = (gone, &plan) else { return plan };
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::read_dir(&folder) {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(gone),
+            // such as a share that timed out, or no permission to list the folder: it may well be there
+            Err(e) => Err(format!("{unchecked} {e}")),
+            Ok(_) => Err(failed.clone()),
+        }
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
     let generation = app.session.library_generation();
-    crate::tasks::spawn(app, LABEL, Some("findMissing"), work, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))?;
-    if !wait {
-        return Ok(json!({"background": true}));
-    }
-    let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
-        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
-    }
-    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+    crate::tasks::spawn(app, FIND_IN_FOLDER, Some("findMissing"), work, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))
 }
 
 /// The task label of the search on other drives.
@@ -3112,7 +3141,7 @@ const FIND_ON_OTHER_DRIVES: &str = "Find Missing Photos on Other Drives";
 /// Whether a search for missing photos runs, in a folder or on the other drives: one at a time, as both leave
 /// their result in the one place a caller that waits reads (`last_find_missing_result`).
 fn searching_for_missing(app: &LightcraftApp) -> bool {
-    app.tasks.is_running("Find Missing Photos") || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
+    app.tasks.is_running(FIND_IN_FOLDER) || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
 }
 
 /// Start the search on other drives for `command`'s `{hash?, paths?}` on a worker thread (`hash` defaulting to

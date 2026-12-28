@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
-use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
+use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, local_curve_luts, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::haze::HazeMap;
 use lightcraft_pipeline::lens_blur::SubjectEstimate;
@@ -22,7 +22,7 @@ use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
 use crate::ctx::{Buf, FailKind, Gpu, fail, groups1, groups2};
-use crate::params::{DEEP_WRITTEN, Present, finish_block};
+use crate::params::{DEEP_WRITTEN, MaskTables, Present, finish_block};
 
 /// Device-resident stages of one view, kept next to the CPU [`lightcraft_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
@@ -1373,12 +1373,13 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        // each evaluated mask's own Point Color samples, in the order of `terms`
+        // each evaluated mask's own Point Color samples and local Curve, in the order of `terms`
+        let evaluated = || lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h);
         let mask_points: Vec<&[lightcraft_pipeline::colorops::PointK]> =
-            lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h)
-                .map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice()))
-                .collect();
-        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, plan.haze.as_deref());
+            evaluated().map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
+        let curves: Vec<_> = evaluated().map(|m| local_curve_luts(&m.curve)).collect();
+        let masks = MaskTables { terms, points: &mask_points, curves: &curves };
+        let (p, aux) = finish_block(&fp, &masks, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
