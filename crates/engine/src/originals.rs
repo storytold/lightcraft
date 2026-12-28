@@ -35,10 +35,13 @@ enum WriteTargetState {
     Existing(FileIdentity),
 }
 
-/// The volume and file ID of the file `path` names, following a symlink.
+/// The volume and file ID of the file `path` names, following a symlink. Opened without read
+/// access, so a file that denies reading, or that another program holds open, still has one.
 #[cfg(windows)]
 fn windows_file_id(path: &Path) -> Option<(u64, [u8; 16])> {
-    lightcraft_catalog::safe_file::open_file_id(&std::fs::File::open(path).ok()?)
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    lightcraft_catalog::safe_file::open_file_id(&file)
 }
 
 /// Best-effort identity of a directory entry, from `symlink_metadata`: replacing the entry with a
@@ -789,14 +792,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_tunnelled_replacement_of_a_pinned_target_is_refused() {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // read apart from the pin's own reader, so that one finding no ID fails instead of skipping
+        let id_of = |p: &Path| lightcraft_catalog::safe_file::open_file_id(&std::fs::File::open(p).unwrap());
         let d = std::env::temp_dir().join(format!("lc-tunnelled-target-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let s = crate::Session::new();
         let shot = d.join("shot.png");
         std::fs::write(&shot, b"old").unwrap();
-        let Some(old_id) = windows_file_id(&shot) else {
+        let Some(old_id) = id_of(&shot) else {
             let _ = std::fs::remove_dir_all(&d);
             lightcraft_testkit::skip!(System, "the temp volume reports no file ID");
             return;
@@ -804,7 +809,10 @@ mod tests {
 
         // A different file of the same length created under the deleted name within NTFS's
         // tunneling window inherits the old creation time, but not the old file ID.
+        // Another program holds the file open, sharing nothing, while it is pinned.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&shot).unwrap();
         let pinned = s.pin_write_target(&shot.to_string_lossy()).expect("ordinary file");
+        drop(held);
         assert!(
             matches!(&pinned.state, WriteTargetState::Existing(identity) if identity.file_id == Some(old_id)),
             "the pin records the file ID: {:?}",
@@ -822,7 +830,7 @@ mod tests {
         }
         // Without a usable ID on both files the refusal would only show that one side is
         // missing, not that two different IDs are told apart.
-        let Some(new_id) = windows_file_id(&shot) else {
+        let Some(new_id) = id_of(&shot) else {
             let _ = std::fs::remove_dir_all(&d);
             lightcraft_testkit::skip!(System, "the temp volume reports no file ID for the new file");
             return;
