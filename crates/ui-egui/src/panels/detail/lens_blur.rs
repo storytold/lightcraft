@@ -115,7 +115,7 @@ pub(super) fn lens_blur_brush_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
             _ => {
                 let mut pressure = Vec::new();
                 record_pressure(&mut pressure, 0, force);
-                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None });
+                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None, step: None });
             }
         }
     }

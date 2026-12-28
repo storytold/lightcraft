@@ -433,13 +433,13 @@ impl LightcraftApp {
 
     /// End a Brush stroke being painted, if one is: what already went to the photo stays (its undo step is
     /// closed), what didn't is dropped. The pointer still held paints nothing more until it is let go.
-    /// Other gestures are left alone.
+    /// Other gestures are left alone, and so is an interaction another client began since.
     pub(crate) fn cancel_brush_gesture(&mut self) {
-        let Some(crate::panels::detail::Gesture::Brush { live, .. }) = &self.gesture else { return };
-        let went_live = live.is_some();
+        let Some(crate::panels::detail::Gesture::Brush { step, .. }) = &self.gesture else { return };
+        let still_open = step.is_some() && *step == self.session.interaction_serial();
         self.gesture = None;
         self.brush_live = None;
-        if went_live {
+        if still_open {
             self.end_drag();
         }
     }

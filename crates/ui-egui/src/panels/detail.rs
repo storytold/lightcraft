@@ -90,6 +90,8 @@ pub enum Gesture {
         /// A stroke whose effect shows while painting: when (app time) it last went to the photo and
         /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
         live: Option<(f64, usize)>,
+        /// The interaction (its serial) a live stroke's undo step is.
+        step: Option<u64>,
     },
     Spot {
         points: Vec<Point>,

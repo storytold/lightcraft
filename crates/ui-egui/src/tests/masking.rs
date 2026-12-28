@@ -4628,7 +4628,7 @@ fn a_refused_live_stroke_does_not_replace_the_previous_stroke() {
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     let before = develop(&h).masks.last().map(|m| m.components.clone());
     let p = |x: f64| lightcraft_geom::Point::new(x, 0.7);
-    h.app.gesture = Some(crate::panels::detail::Gesture::Brush { points: vec![p(0.2), p(0.3)], pressure: vec![1.0; 3], live: None });
+    h.app.gesture = Some(crate::panels::detail::Gesture::Brush { points: vec![p(0.2), p(0.3)], pressure: vec![1.0; 3], live: None, step: None });
     h.step();
     assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: None, .. })), "a refused stroke must not count as live");
     assert!(h.app.session.interaction.is_none(), "the refused stroke's undo step is closed");

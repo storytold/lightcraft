@@ -232,6 +232,54 @@ fn a_mask_brush_stroke_released_in_another_panel_is_not_carried_on() {
     assert!(h.app.gesture.is_none(), "the stroke is over: {:?}", h.app.gesture);
 }
 
+/// A live brush stroke being painted on a mask with settings, its button still down at (0.4, 0.6).
+fn live_brush_stroke() -> Headless {
+    let mut h = loupe("panel.masking");
+    exec(&mut h, "tool.brush", json!({}));
+    h.app.ui.brush_auto_mask = false;
+    h.step();
+    for (kind, at) in [("down", 0.3), ("drag", 0.35), ("drag", 0.4), ("up", 0.4)] {
+        pointer(&mut h, kind, at, 0.3);
+    }
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    for (kind, at) in [("down", 0.3), ("drag", 0.35), ("drag", 0.4)] {
+        pointer(&mut h, kind, at, 0.6);
+    }
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "a live stroke");
+    h
+}
+
+/// A stroke let go in the grid leaves alone an edit another client has begun since: that one is still open.
+#[test]
+fn a_brush_stroke_released_in_the_grid_does_not_end_another_clients_edit() {
+    let mut h = live_brush_stroke();
+    let old = on_photo(&h, 0.4);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    frame(&mut h, vec![button(old, egui::PointerButton::Primary, false)]);
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Other"}));
+    let other = h.app.session.interaction_serial();
+    assert!(other.is_some(), "the other edit is open");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.gesture.is_none(), "the stroke is over: {:?}", h.app.gesture);
+    assert_eq!(h.app.session.interaction_serial(), other, "the other edit is still open");
+}
+
+/// A headless screenshot in the middle of a live brush stroke does not end it.
+#[test]
+fn a_screenshot_taken_mid_stroke_does_not_end_a_live_brush_stroke() {
+    let mut h = live_brush_stroke();
+    let open = h.app.session.interaction_serial();
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    assert!(h.app.gesture.is_some(), "still painting");
+    assert!(open.is_some() && h.app.session.interaction_serial() == open, "in the same undo step");
+}
+
 /// A brush stroke that already shows on the photo, let go in the grid: back on the photo it is closed, as one undo step.
 #[test]
 fn a_live_brush_stroke_released_in_the_grid_closes_its_undo_step() {

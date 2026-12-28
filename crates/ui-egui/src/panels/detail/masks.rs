@@ -1485,13 +1485,14 @@ fn brush_tool(
     d: &DevelopSettings,
 ) {
     // a live stroke cut short (no release seen): what went to the photo stays, in one step
+    // (a headless screenshot's frame has no pointer: it is no release)
     if matches!(app.gesture, Some(Gesture::Brush { live: Some(_), .. }))
+        && !app.drawing_offscreen
         && !resp.drag_stopped()
         && !resp.clicked()
         && !ui.input(|i| i.pointer.any_down())
     {
-        app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.cancel_brush_gesture();
     }
     let active = app.session.active_mask;
     // (`ui.set` takes any number: a stroke at density 0 would paint nothing)
@@ -1530,7 +1531,7 @@ fn brush_tool(
             _ => {
                 let mut pressure = Vec::new();
                 record_pressure(&mut pressure, 0, force);
-                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None });
+                app.gesture = Some(Gesture::Brush { points: vec![n], pressure, live: None, step: None });
             }
         }
     }
@@ -1550,7 +1551,7 @@ fn brush_tool(
     if !red {
         live_stroke(app, ui);
     }
-    if let Some(Gesture::Brush { points, pressure, live: None }) = &app.gesture
+    if let Some(Gesture::Brush { points, pressure, live: None, .. }) = &app.gesture
         && red
     {
         let screen: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
@@ -1574,7 +1575,7 @@ fn brush_tool(
         app.brush_live = None;
     }
     if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Brush { points, pressure, live }) = app.gesture.take()
+        && let Some(Gesture::Brush { points, pressure, live, .. }) = app.gesture.take()
     {
         app.brush_live = None;
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
@@ -1599,7 +1600,7 @@ fn brush_tool(
 /// shows live (one undo step for the whole stroke).
 fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
     let now = ui.input(|i| i.time);
-    let Some(Gesture::Brush { points, pressure, live }) = &app.gesture else { return };
+    let Some(Gesture::Brush { points, pressure, live, .. }) = &app.gesture else { return };
     if !live_due(*live, points.len(), now) {
         return;
     }
@@ -1617,8 +1618,12 @@ fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
     // only a stroke that reached the photo is live: else the release would replace the mask's
     // previous stroke instead of adding this one
     if sent.is_ok() {
-        if let Some(Gesture::Brush { live, .. }) = &mut app.gesture {
+        let open = app.session.interaction_serial();
+        if let Some(Gesture::Brush { live, step, .. }) = &mut app.gesture {
             *live = Some((now, pts.len()));
+            if first {
+                *step = open;
+            }
         }
     } else if first {
         let _ = app.run("develop.endInteraction", json!({}));
