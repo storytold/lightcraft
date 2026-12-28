@@ -1491,24 +1491,24 @@ fn ui_json_save_waits_for_a_file_another_program_has_open_for_a_moment() {
     std::fs::write(&path, b"{}").unwrap();
     // (shared for reading and writing, not for deleting)
     let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
-    // The file is let go a moment after the save has staged its temp file (which it renames over
-    // `ui.json` next), not after a fixed time from here: the save then really meets the held file,
-    // however long this thread waited to start it. (After 10 s it is let go anyway.)
-    let watched = d.clone();
-    let release = std::thread::spawn(move || {
-        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let staged = || std::fs::read_dir(&watched).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
-        while !staged() && std::time::Instant::now() < give_up {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    // The file is let go by the writer's own hook, when its first rename was refused and it is about
+    // to wait and try again: no timing is involved, and a writer that gave up at once would fail
+    // the save (or never reach the hook).
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Some(held)));
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let _hook = lightcraft_engine::catalog::safe_file::on_rename_wait({
+        let (held, waits) = (held.clone(), waits.clone());
+        move || {
+            waits.set(waits.get() + 1);
+            drop(held.borrow_mut().take());
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        drop(held);
     });
     let mut ui = UiState::default();
     ui.settings.library_path = "held-library".into();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     writer.save_ui(&ui, false).unwrap();
-    release.join().unwrap();
+    assert!(waits.get() >= 1, "the save waited for the held file, and then went through");
+    assert!(held.borrow().is_none());
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["settings"]["libraryPath"], "held-library");
     std::fs::remove_dir_all(d).unwrap();

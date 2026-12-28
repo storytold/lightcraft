@@ -36,7 +36,7 @@
 //!   or cut it), never through a link planted at its name, nor a FIFO or a device (issue #2552).
 //!   The replacing writes above are safe already: a rename replaces a link, it doesn't follow it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -97,6 +97,7 @@ fn open_to_read(path: &Path) -> io::Result<(File, fs::Metadata)> {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
+    static RENAME_WAIT_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
@@ -184,6 +185,45 @@ impl Drop for FaultGuard {
     fn drop(&mut self) {
         FAIL_AFTER.with(|c| c.set(None));
     }
+}
+
+/// Test hook (in any crate): while the returned guard lives, `hook` is called **on the calling
+/// thread** each time a Windows rename that another program's open file refused is about to be
+/// waited out and tried again (see [`rename_over`]). A test can thereby end that hold exactly when
+/// a retry was seen, not after a guessed time. Nothing calls it where renames are not retried.
+#[doc(hidden)]
+pub fn on_rename_wait(hook: impl FnMut() + 'static) -> RenameWaitGuard {
+    let previous = RENAME_WAIT_HOOK.with(|c| c.borrow_mut().replace(Box::new(hook)));
+    RenameWaitGuard { previous, _same_thread: std::marker::PhantomData }
+}
+
+/// Ends an [`on_rename_wait`] when dropped, putting back the hook that was set before. It stays on
+/// the thread whose hook it set (not `Send`).
+#[doc(hidden)]
+pub struct RenameWaitGuard {
+    previous: Option<Box<dyn FnMut()>>,
+    _same_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for RenameWaitGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        RENAME_WAIT_HOOK.with(|c| *c.borrow_mut() = previous);
+    }
+}
+
+/// What a retried rename waits with: the [`on_rename_wait`] hook of this thread, if any, then the sleep.
+fn wait_before_retry(duration: std::time::Duration) {
+    if let Some(mut hook) = RENAME_WAIT_HOOK.with(|c| c.borrow_mut().take()) {
+        hook();
+        RENAME_WAIT_HOOK.with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+    std::thread::sleep(duration);
 }
 
 /// Fault injection for tests (in any crate): while the returned guard lives, [`publish_new`]
@@ -573,7 +613,7 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    replace_waiting(path, sync, private, fill, &mut std::thread::sleep)
+    replace_waiting(path, sync, private, fill, &mut wait_before_retry)
 }
 
 /// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
@@ -626,7 +666,7 @@ fn discard_temp(tmp: &Path, file: &File) {
 /// `tmp` can't be shown to be that file still (the folder or the name may belong to something else by then).
 pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
     #[cfg(windows)]
-    return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
+    return rename_when_free(tmp, path, staged, &mut wait_before_retry);
     #[cfg(not(windows))]
     {
         let _ = staged;
