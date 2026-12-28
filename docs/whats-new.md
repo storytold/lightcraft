@@ -8,9 +8,11 @@
   camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
   file. Edits, history steps and versions are stored as what differs from the defaults.
 - Libraries are upgraded when first opened (catalog format 38) and can't be opened by earlier versions afterwards.
-  Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and changes are written in
-  the full form until the upgrade can be. That doesn't make saving work on a full disk. Some must be upgraded before
-  they open: newer settings their old format can't protect, a damaged log, or different stated defaults.
+  Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and most changes are written
+  in the full form until the upgrade can be. Changes that need a newer format than the library's (for example an
+  infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
+  saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
+  protect, a damaged log, or different stated defaults.
 
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”

@@ -1975,7 +1975,9 @@ impl Journal {
     }
 
     /// Whether closing the library should compact the log: the snapshot is in an older format
-    /// than this build's (an upgrade at open could not write it), or records are held back or an
+    /// than this build's (an upgrade at open could not write it), or its header lacks a setting
+    /// this build has and could not be restated (`header_incomplete`: records are whole until a
+    /// snapshot is written), or records are held back or an
     /// append failed (a snapshot is a fresh file holding everything, so it saves what the log's
     /// thread couldn't write), or there is a log and the snapshot is small enough to rewrite in
     /// passing ([`SnapshotPolicy::close_bytes`]) or the log is long ([`SnapshotPolicy::long`];
@@ -1984,6 +1986,7 @@ impl Journal {
     /// and is replayed on open.
     pub fn wants_snapshot_on_close(&self) -> bool {
         self.behind.is_some()
+            || self.header_incomplete
             || self.snapshot_due
             || self.unwritten().is_some()
             || (self.log_records > 0 && (self.snapshot_bytes <= self.policy.close_bytes || self.policy.long(self.log_records, self.log_bytes)))

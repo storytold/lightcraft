@@ -83,15 +83,14 @@ section) while they can't be restated. The exception is a library that must be r
 refused until that can be written: one holding settings or sensor promotion history its old format doesn't protect,
 one with a damaged log, or one that states other develop defaults than this version's.
 
-Two rules keep what is left out safe:
+Three rules keep what is left out safe:
 
 - **A value is left out only where that reads back the same.** Which values that holds for is worked out from the
   types themselves on first use, not from a list: not the rendering process (a missing process means the first one),
   and not single fields of a value that is read all or nothing (the crop rectangle).
 - **Every difference is read back and compared before it is written.** Settings that would not survive are stored
   whole.
-
-The third is that the library says what a missing value reads as (next section).
+- **The library says what a missing value reads as.** See the next section.
 
 ## What a missing value reads as
 
