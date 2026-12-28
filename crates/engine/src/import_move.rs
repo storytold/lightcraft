@@ -144,14 +144,21 @@ pub(crate) struct Stamp {
     id: FileId,
     changed: Option<i128>,
     created: Option<std::time::SystemTime>,
+    /// The entry itself is a regular file (not a link, folder or device).
+    regular: bool,
 }
 
 impl Stamp {
     /// The file at `path` as it is now (`None`: it can't be read).
     pub(crate) fn of(path: &Path) -> Option<Stamp> {
-        let d = OnDisk::at(path, false).ok()?;
+        Stamp::read(path).ok()
+    }
+
+    /// [`Stamp::of`], with why it can't be read.
+    fn read(path: &Path) -> io::Result<Stamp> {
+        let d = OnDisk::at(path, false)?;
         let changed = d.changed.filter(|_| !injected(Fault::NoChangeTime));
-        Some(Stamp { id: FileId::from(&d), changed, created: d.meta.created().ok() })
+        Ok(Stamp { id: FileId::from(&d), changed, created: d.meta.created().ok(), regular: d.meta.is_file() })
     }
 
     /// Does it change with every write, whatever dates the writer sets afterwards?
@@ -634,7 +641,7 @@ fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
     if lightcraft_catalog::safe_file::same_file_identity(placed, copy) == Some(true) {
         return Err(format!("the backup copy {} is the placed file itself", copy.display()));
     }
-    match same_bytes(placed, copy) {
+    match surviving_copy(placed, copy) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
@@ -829,9 +836,9 @@ fn remove_orphan(w: &Written) -> bool {
 pub(crate) fn verify_copy(p: &Placed) -> Result<Compared, String> {
     // compare the bytes now: either file may have changed since the copy was verified
     let compare = || {
-        let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-            (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-            _ => false,
+        let same = match fs::metadata(&p.src) {
+            Ok(s) => s.is_file() && surviving_copy(&p.src, &p.dst).unwrap_or(false),
+            Err(_) => false,
         };
         if same { Ok(()) } else { Err(format!("{} is missing or changed: the original is kept", p.dst.display())) }
     };
@@ -868,7 +875,7 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !surviving_copy(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
@@ -1056,6 +1063,18 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn inputs_opened() -> usize {
     INPUTS_OPENED.with(|c| c.get())
+}
+
+/// Is `copy` a copy of `original` that survives the original's removal: its entry itself (read without following a
+/// link) a regular file, the same entry before and after its bytes are compared with `original`'s? A hard link counts;
+/// a symbolic link does not, even to a file with the same bytes (it may lead to the original itself). `Err`: the entry
+/// can't be read, or isn't a regular file.
+fn surviving_copy(original: &Path, copy: &Path) -> io::Result<bool> {
+    let before = Stamp::read(copy)?;
+    if !before.regular {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file of its own (a link or not a regular file)"));
+    }
+    Ok(same_bytes(original, copy)? && Stamp::of(copy).as_ref() == Some(&before))
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.

@@ -18,7 +18,8 @@
   linked folder, another mount or a name in another case; so does closing the library or opening another (an original
   whose removal is already under way at that moment still goes). The original, its copy and its backup are looked at
   again right before the original goes: if any of them was seen to be replaced, changed or removed since it was
-  compared, the original stays.
+  compared, the original stays. A copy, sidecar copy or backup that is only a symbolic link to another file (the
+  original itself, say) doesn't count as a copy either: the original stays.
 - Editing and organising go on meanwhile. A second import from the window and Synchronize Folder wait until the
   originals are done, as they do for any import. Only a change that names the original being removed at that very moment (a file name in
   any folder, in any case: renaming, moving, relinking, restoring, converting or moving to the Trash a photo with that

@@ -2827,3 +2827,58 @@ fn a_backup_file_that_is_the_same_file_on_disk_is_refused() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// A Move removes its original only while the copy that proves it survives is a file of its own: a placed copy, a
+/// sidecar's copy or a backup replaced by a symbolic link back to the original (same bytes, read through the link) keeps
+/// the original. A hard link is one file under two names and still lets it go.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_is_a_link_back_to_the_original_keeps_it() {
+    use crate::import_move::{backup_compared, finish, finish_sidecars, place};
+    use std::os::unix::fs::symlink;
+    // the placed photo
+    let base = temp_dir("dst-link-to-src");
+    let (card, dest) = (base.join("card"), base.join("dest"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+    inject(Fault::NoLink);
+    let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
+    inject(Fault::None);
+    std::fs::remove_file(&placed.dst).unwrap();
+    symlink(card.join("x.jpg"), &placed.dst).unwrap();
+    assert!(finish(&placed).is_err());
+    assert_eq!(std::fs::read(card.join("x.jpg")).unwrap(), b"photo bytes");
+    // its sidecar
+    std::fs::remove_file(&placed.dst).unwrap();
+    std::fs::write(&placed.dst, b"photo bytes").unwrap();
+    let sidecar = dest.join("x.xmp");
+    std::fs::remove_file(&sidecar).unwrap();
+    symlink(card.join("x.xmp"), &sidecar).unwrap();
+    finish(&placed).unwrap();
+    assert_eq!(finish_sidecars(&placed, None).len(), 1);
+    assert_eq!(std::fs::read_to_string(card.join("x.xmp")).unwrap(), xmp(2));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // a backup that is a link to the original
+    let base = temp_dir("backup-link-to-src");
+    let (card, dest, bk) = (base.join("card"), base.join("dest"), base.join("bk"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::create_dir_all(&bk).unwrap();
+    std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+    inject(Fault::NoLink);
+    let placed = place(&card.join("x.jpg"), &dest, "x.jpg", true).unwrap();
+    inject(Fault::None);
+    symlink(card.join("x.jpg"), bk.join("x.jpg")).unwrap();
+    assert!(backup_compared(&placed, &bk.join("x.jpg")).is_err());
+    // a real backup copy, and a hard-linked placed copy, still let the original go
+    std::fs::remove_file(bk.join("x.jpg")).unwrap();
+    std::fs::write(bk.join("x.jpg"), b"photo bytes").unwrap();
+    assert!(backup_compared(&placed, &bk.join("x.jpg")).is_ok());
+    std::fs::remove_file(&placed.dst).unwrap();
+    std::fs::hard_link(card.join("x.jpg"), &placed.dst).unwrap();
+    finish(&placed).unwrap();
+    assert!(!card.join("x.jpg").exists());
+    assert_eq!(std::fs::read(&placed.dst).unwrap(), b"photo bytes");
+    let _ = std::fs::remove_dir_all(&base);
+}
