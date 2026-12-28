@@ -492,11 +492,11 @@ pub fn evaluate_one_without_guide(m: &Mask, frame: &Frame, w: usize, h: usize, e
 /// Whether `comp`'s alpha is inverted before it is combined; `first`: it is its mask's first component.
 ///
 /// There is no depth data, so a [`MaskShape::DepthRange`] is empty: nothing is known to be in range, and its
-/// inverse must not select everything. An inverted one that would add to the selection (the first, or any
-/// op but subtract) is therefore left empty. An inverted *subtracted* one keeps its inversion: it then
-/// removes everything, rather than widening the mask.
+/// inverse must not select everything. An inverted one that adds to the selection (the first, or an added
+/// one) is therefore left empty. One that is subtracted or intersected can only shrink the mask, so it keeps
+/// its inversion.
 pub fn component_inverts(comp: &MaskComponent, first: bool) -> bool {
-    let adds = first || comp.op != MaskOp::Subtract;
+    let adds = first || comp.op == MaskOp::Add;
     comp.invert && !(adds && matches!(comp.shape, MaskShape::DepthRange { .. }))
 }
 

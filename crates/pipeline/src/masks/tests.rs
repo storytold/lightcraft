@@ -1136,7 +1136,7 @@ fn an_inverted_depth_range_never_widens_a_mask() {
     };
     let nothing = |a: Vec<f32>| a.iter().all(|v| *v == 0.0);
     assert!(nothing(alpha(vec![depth(MaskOp::Add)])), "alone");
-    assert!(nothing(alpha(vec![linear(), depth(MaskOp::Intersect)])), "intersected");
+    assert_eq!(alpha(vec![linear(), depth(MaskOp::Intersect)]), alpha(vec![linear()]), "intersected");
     assert_eq!(alpha(vec![linear(), depth(MaskOp::Add)]), alpha(vec![linear()]), "added");
     assert!(nothing(alpha(vec![linear(), depth(MaskOp::Subtract)])), "subtracted");
 }
