@@ -558,7 +558,7 @@ pub fn remove_entry_if_unchanged(path: &Path, before: &fs::Metadata) -> io::Resu
         use std::os::unix::fs::MetadataExt;
         let name = path.file_name().ok_or_else(changed)?;
         let folder = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+        let dir = rustix::fs::open(folder, directory_access() | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
         let entry = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if before.ino() == 0 || (entry.st_ino, entry.st_dev as u64) != (before.ino(), before.dev()) {
             return Err(changed());
@@ -617,13 +617,22 @@ pub fn rename_in_real_dir(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Relative operations only require search permission on the containing directory.
+#[cfg(unix)]
+fn directory_access() -> rustix::fs::OFlags {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return rustix::fs::OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    return rustix::fs::OFlags::RDONLY;
+}
+
 /// The folder of `path`, opened as a directory and never through a link at its own name, and `path`'s file name.
 #[cfg(unix)]
 fn open_real_parent(path: &Path) -> io::Result<(rustix::fd::OwnedFd, &std::ffi::OsStr)> {
     use rustix::fs::{Mode, OFlags};
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
     let folder = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    let dir = rustix::fs::open(folder, directory_access() | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
     Ok((dir, name))
 }
 
@@ -673,9 +682,8 @@ impl PinnedFolder {
             use std::os::unix::fs::OpenOptionsExt;
             let mut options = OpenOptions::new();
             options.read(true);
-            if !follow {
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-            }
+            let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+            options.custom_flags(libc::O_PATH | libc::O_DIRECTORY | nofollow);
             let handle = options.open(folder)?;
             if !handle.metadata()?.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a folder", folder.display())));
