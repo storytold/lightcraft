@@ -233,6 +233,9 @@ pub struct Metadata {
     /// What was shot on film, written to and read from XMP as `lc:` properties.
     #[serde(default, skip_serializing_if = "FilmNotes::is_empty")]
     pub film: FilmNotes,
+    /// Whether XMP marks this file as a merged panorama (`aux:IsMergedPanorama`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged_panorama: bool,
 }
 
 /// How far (relative) a duration may be from an exact `1/n` second and still be shown as `1/n`:
@@ -326,6 +329,7 @@ impl Metadata {
             self.focus = other.focus.clone();
         }
         self.film.fill_missing(&other.film);
+        self.merged_panorama |= other.merged_panorama;
     }
 
     /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS) with
@@ -907,5 +911,34 @@ mod tests {
         let mut set = Metadata { film: FilmNotes { stock: Some("Ektar 100".into()), ..Default::default() }, ..Default::default() };
         set.fill_missing(&meta);
         assert_eq!((set.film.stock.as_deref(), set.film.scan_lens_make.as_deref()), (Some("Ektar 100"), Some("Optik")));
+    }
+
+    /// `aux:IsMergedPanorama` in embedded XMP (including TIFF/DNG tag 700, element form, and
+    /// alternate namespace prefixes) sets `Metadata::merged_panorama`.
+    #[test]
+    fn merged_panorama_is_read_from_xmp() {
+        let tiff_with_xmp = |packet: &str| {
+            let mut ifd0 = craft_tiff::IfdBuilder::new();
+            ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(packet.as_bytes().to_vec()));
+            extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap())
+        };
+        let wrap = |ns_and_attrs: &str, body: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" {ns_and_attrs}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        assert!(tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" aux:IsMergedPanorama="True""#, "")).merged_panorama);
+        assert!(
+            tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/""#, "<aux:IsMergedPanorama>true</aux:IsMergedPanorama>"))
+                .merged_panorama
+        );
+        assert!(tiff_with_xmp(&wrap(r#"xmlns:a="http://ns.adobe.com/exif/1.0/aux/" a:IsMergedPanorama="TRUE""#, "")).merged_panorama);
+        assert!(!tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" aux:IsMergedPanorama="False""#, "")).merged_panorama);
+        assert!(!tiff_with_xmp(&wrap("", "")).merged_panorama);
+
+        let mut base = Metadata::default();
+        assert!(!base.merged_panorama);
+        base.fill_missing(&Metadata { merged_panorama: true, ..Default::default() });
+        assert!(base.merged_panorama);
     }
 }
