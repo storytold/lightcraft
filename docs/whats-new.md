@@ -2,15 +2,12 @@
 
 ## Unreleased
 
-### LightCraft knows how much memory a Windows computer has
-- On Windows, LightCraft now reads the computer's memory, as it does on macOS and Linux, and the memory limit of the
-  job object it runs in (a container, a CI runner, a launcher or sandbox) when that is less (issue #3652).
-- The automatic size in Settings ▸ Performance ▸ Memory for caches is now a quarter of that memory, at most 1.5 GB. It
-  used to be 1.5 GB on every Windows computer; one with less than 6 GB now gets a smaller cache. Choose a size there to
-  set one yourself.
-- **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
-  smaller on one with less. A merge that can't fit is refused with a message.
-- An export enlarged past the photo's own size is refused when it needs more memory than that.
+### Two-finger swipes pan with a brush open
+- On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
+  the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
+  under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
+  whether a scroll is a swipe, so there it still resizes.
+- On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
@@ -382,6 +379,16 @@
 - Each of the two buttons in the corners of the histogram now switches its own clipping warnings: the left one those for
   shadows, the right one those for highlights. **J** and a click on the histogram itself still switch both together
   (issue #6890).
+
+### LightCraft knows how much memory a Windows computer has
+- On Windows, LightCraft now reads the computer's memory, as it does on macOS and Linux, and the memory limit of the
+  job object it runs in (a container, a CI runner, a launcher or sandbox) when that is less (issue #3652).
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is now a quarter of that memory, at most 1.5 GB. It
+  used to be 1.5 GB on every Windows computer; one with less than 6 GB now gets a smaller cache. Choose a size there to
+  set one yourself.
+- **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
+  smaller on one with less. A merge that can't fit is refused with a message.
+- An export enlarged past the photo's own size is refused when it needs more memory than that.
 
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
