@@ -1942,6 +1942,14 @@ mod tests {
             assert_eq!(h.request("ui.text", json!({"text": typed}), wait)["ok"], true);
             assert_eq!(notes(&mut h), ["-Home", ""], "the server's note and the typed address's, after {typed:?}");
         }
+        // only the typed address's note is announced; the servers' notes are not live regions
+        h.view.ctx.enable_accesskit();
+        h.settle(wait);
+        let said = "This http:// address sends the API key unencrypted: others on the network can read it.";
+        let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+        let lives: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.value() == Some(said)).map(|(_, n)| n.live()).collect();
+        assert_eq!(lives.len(), 2, "the server's note and the typed address's: {lives:?}");
+        assert_eq!(lives.iter().filter(|l| **l == Some(egui::accesskit::Live::Polite)).count(), 1, "only the typed note is announced: {lives:?}");
     }
 
     #[test]

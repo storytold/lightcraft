@@ -382,8 +382,8 @@
 
 ### A Photo Server without encryption says so
 - **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
-  servers you have added and while you type an address. An `https://` server, or one at `localhost`, gets no note
-  (issue #7216).
+  servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
+  loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
 
 ## 0.24.0 (2026-12-24)
 
