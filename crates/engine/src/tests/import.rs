@@ -1902,6 +1902,39 @@ fn a_jpeg_moved_from_beside_its_raw_has_read_only_its_own_sidecar() {
     }
 }
 
+#[test]
+fn a_rename_that_leaves_its_sidecar_behind_preserves_the_destination_title() {
+    for redo in [false, true] {
+        let dir = super::TestDir::new(&format!("rename-occupied-sidecar-{redo}"));
+        let original = dir.join("a.jpg");
+        let source = dir.join("a.xmp");
+        let destination = dir.join("b.xmp");
+        let packet =
+            |title: Option<&str>| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: title.map(Into::into), ..Default::default() }, None);
+        super::xmp::write_jpeg_xmp(&original, &packet(None));
+        std::fs::write(&source, packet(Some("Read"))).unwrap();
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap()["imported"].clone();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        if !redo {
+            std::fs::write(&destination, packet(Some("First light"))).unwrap();
+        }
+        s.execute("photo.rename", &json!({"ids": ids, "template": "b"})).unwrap();
+        if redo {
+            s.execute("edit.undo", &json!({})).unwrap();
+            std::fs::write(&destination, packet(Some("First light"))).unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+        }
+        assert!(dir.join("b.jpg").is_file());
+        assert!(source.is_file(), "the photo moved, but its sidecar stayed");
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&destination).unwrap()).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("First light")));
+    }
+}
+
 /// A JPEG whose `a.xmp` was read is renamed to the name of a raw, which owns `b.xmp`: its sidecar goes along as `b.jpg.xmp`
 /// and is still the one that was read, so a title cleared then is cleared in it. The same after an undo and a redo of the
 /// rename, and after an undo alone, where it is `a.xmp` again.
@@ -1959,6 +1992,37 @@ fn a_move_that_respells_the_sidecar_has_still_read_it() {
     s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
     s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
     assert_eq!(lightcraft_meta::parse_xmp(&std::fs::read_to_string(&there).unwrap()).unwrap().metadata.title, None);
+}
+
+#[test]
+fn a_move_remembers_its_packet_beside_a_differently_cased_sidecar() {
+    let dir = super::TestDir::new("move-two-stem-sidecars");
+    let (card, library) = (dir.join("card"), dir.join("library"));
+    for d in [&card, &library] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let packet =
+        |title: Option<&str>| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: title.map(Into::into), ..Default::default() }, None);
+    let from = card.join("photo.jpg");
+    super::xmp::write_jpeg_xmp(&from, &packet(None));
+    std::fs::write(card.join("photo.XMP"), packet(Some("Read"))).unwrap();
+    if card.join("photo.xmp").exists() {
+        lightcraft_testkit::skip!(System, "this folder can't hold photo.XMP and photo.xmp");
+        return;
+    }
+    let other = library.join("photo.xmp");
+    std::fs::write(&other, packet(Some("First light"))).unwrap();
+    let mut s = Session::new().with_fs();
+    let params = json!({"paths": [from.to_string_lossy()], "mode": "move", "destination": library.to_string_lossy(), "organize": "flat"});
+    let ids = s.execute("library.import", &params).unwrap()["imported"].clone();
+    assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    let title = |path: &std::path::Path| lightcraft_meta::parse_xmp(&std::fs::read_to_string(path).unwrap()).unwrap().metadata.title;
+    assert_eq!(title(&other).as_deref(), Some("First light"));
+    std::fs::remove_file(&other).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    assert_eq!(title(&library.join("photo.XMP")), None);
 }
 
 /// LightCraft's own file commands can put a photo beside a sidecar that was never read, and the next save goes to that
@@ -4385,6 +4449,193 @@ fn smart_previews_folder_is_chosen_per_library() {
     // (the open library's files are removed below: on Windows an open file cannot be)
     drop(again);
     for d in [&lib, &away, &src.with_extension("offline")] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A library with two smart previews built in its own folder: (session, library, sources, the
+/// previews' bytes by photo).
+fn library_with_smart_previews(tag: &str) -> (Session, PathBuf, PathBuf, Vec<(PhotoId, Vec<u8>)>) {
+    let src = temp_dir(&format!("{tag}-src"));
+    let lib = temp_dir(&format!("{tag}-lib"));
+    write_png(&src.join("a.png"), 3);
+    write_png(&src.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.smartPreviews", &json!({"ids": s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>()})).unwrap();
+    let held = smart_bytes(&s);
+    assert_eq!(held.len(), 2, "two smart previews built");
+    (s, lib, src, held)
+}
+
+/// The bytes of each photo's smart preview in the folder in use (missing ones left out).
+fn smart_bytes(s: &Session) -> Vec<(PhotoId, Vec<u8>)> {
+    let dir = s.media.smart_dir.clone().unwrap();
+    s.catalog.photos().filter_map(|p| std::fs::read(crate::smart::sharded_file_path(&dir, p)).ok().map(|b| (p.id, b))).collect()
+}
+
+/// Choose `path` with `existing` and check that every smart preview is still there unchanged, in the
+/// folder now in use, and nothing was counted as moved or deleted.
+fn choose_again(s: &mut Session, path: &Path, existing: &str, held: &[(PhotoId, Vec<u8>)]) -> Value {
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": path.to_string_lossy(), "existing": existing})).unwrap();
+    assert_eq!(smart_bytes(s), held, "{existing}: every smart preview is kept byte for byte");
+    assert_eq!(r["count"], json!(held.len()), "{r}");
+    assert_eq!(r["handled"].as_u64().unwrap_or(0), 0, "{existing}: nothing moved or deleted: {r}");
+    r
+}
+
+/// The smart previews folder in use, chosen again under another name, keeps its previews whatever
+/// is chosen for them: the name is saved, nothing is moved or deleted (issue #6896). A `..` spelling
+/// works on every system.
+#[test]
+fn smart_previews_folder_chosen_again_by_another_name_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-same");
+    // the library's own folder by another spelling: that name is saved
+    let spelled = lib.join("Smart Previews").join("..").join("Smart Previews");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &spelled, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(spelled.to_string_lossy())), "{r}");
+    }
+    // a chosen folder, then the same one spelled with `..`: the new name is saved
+    let away = temp_dir("smart-same-away");
+    let chosen = away.join("proxies");
+    s.execute("library.smartPreviewsLocation", &json!({"path": chosen.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    std::fs::create_dir_all(away.join("x")).unwrap();
+    let other = away.join("x").join("..").join("proxies");
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &other, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(other.to_string_lossy())), "{r}");
+    }
+    drop(s);
+    let mut again = Session::new().with_fs();
+    again.open_library(&lib, false).unwrap();
+    assert_eq!(
+        again.execute("library.smartPreviewsLocation", &json!({})).unwrap()["path"],
+        other.to_string_lossy().as_ref(),
+        "the new name is saved"
+    );
+    assert_eq!(smart_bytes(&again), held);
+    drop(again);
+    for d in [&lib, &away, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A smart preview a crash left set aside is one of the folder's previews: changing the folder asks
+/// what to do with it even when it is the only one, and Move or Delete leave nothing of it behind,
+/// also when a file that is not ours holds its name (review of #6896).
+#[test]
+fn smart_previews_left_aside_are_counted_and_follow_the_choice() {
+    for existing in ["move", "discard"] {
+        for taken in [false, true] {
+            let tag = format!("smart-aside-{existing}-{taken}");
+            let (mut s, lib, src, held) = library_with_smart_previews(&tag);
+            let from = s.media.smart_dir.clone().unwrap();
+            let (id, bytes) = held[0].clone();
+            let name = crate::smart::sharded_file_path(&from, s.catalog.photo(id).unwrap());
+            let mut aside = name.clone().into_os_string();
+            aside.push(".aside");
+            let aside = PathBuf::from(aside);
+            std::fs::rename(&name, &aside).unwrap();
+            let other = crate::smart::sharded_file_path(&from, s.catalog.photo(held[1].0).unwrap());
+            std::fs::remove_file(&other).unwrap();
+            if taken {
+                std::fs::write(&name, b"theirs").unwrap();
+            }
+            let away = temp_dir(&format!("{tag}-away"));
+            let to = away.join("proxies");
+            let err = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy()})).unwrap_err().to_string();
+            assert!(err.contains("existing"), "{existing} {taken}: the user is asked: {err}");
+            let r = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy(), "existing": existing})).unwrap();
+            assert_eq!(r["handled"], json!(1), "{existing} {taken}: {r}");
+            assert!(!aside.exists(), "{existing} {taken}: nothing of ours stays set aside in the old folder");
+            let moved = std::fs::read(crate::smart::sharded_file_path(&to, s.catalog.photo(id).unwrap())).ok();
+            assert_eq!(moved, (existing == "move").then_some(bytes), "{existing} {taken}");
+            if taken {
+                assert_eq!(std::fs::read(&name).unwrap(), b"theirs", "{existing}: a file that is not ours is kept");
+                assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{existing}: and reported: {r}");
+            } else {
+                assert!(!name.exists(), "{existing}");
+            }
+            drop(s);
+            for d in [&lib, &away, &src] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
+/// A link to the folder in use, a link to the library, and a shard of the new folder linked to one of
+/// the folder in use: no smart preview is ever removed as "already at its destination" (issue #6896).
+#[cfg(unix)]
+#[test]
+fn smart_previews_reached_through_a_link_are_never_removed() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-link");
+    let in_use = lib.join("Smart Previews");
+    let links = temp_dir("smart-link-links");
+    // a link to the library: its `Smart Previews` is the default folder
+    let to_lib = links.join("library");
+    std::os::unix::fs::symlink(&lib, &to_lib).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let via = to_lib.join("Smart Previews");
+        let r = choose_again(&mut s, &via, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(via.to_string_lossy())), "{r}");
+    }
+    // a link to a chosen folder in use: chosen by that name
+    let real = links.join("real");
+    s.execute("library.smartPreviewsLocation", &json!({"path": real.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+    let to_folder = links.join("previews");
+    std::os::unix::fs::symlink(&real, &to_folder).unwrap();
+    for existing in ["move", "discard", "leave"] {
+        let r = choose_again(&mut s, &to_folder, existing, &held);
+        assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(true), json!(to_folder.to_string_lossy())), "{r}");
+    }
+    s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!(smart_bytes(&s), held);
+
+    // a new folder whose shards are links to the shards in use: each preview is its own destination
+    for existing in ["discard", "move"] {
+        let shared = links.join(format!("shared-{existing}"));
+        std::fs::create_dir_all(&shared).unwrap();
+        for shard in std::fs::read_dir(&in_use).unwrap().flatten().filter(|e| e.file_type().unwrap().is_dir()) {
+            std::os::unix::fs::symlink(shard.path(), shared.join(shard.file_name())).unwrap();
+        }
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": shared.to_string_lossy(), "existing": existing})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: the previews behind the linked shards are kept: {r}");
+        assert_eq!(r["handled"], json!(0), "{existing}: a preview that is its own destination is not counted as moved: {r}");
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "leave"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{existing}: still in the library's folder");
+    }
+    drop(s);
+    for d in [&lib, &links, &src] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The library folder itself as the smart previews folder, then Use Library Folder, and a subfolder
+/// of the folder in use (also one named like a shard): each change works, and every preview survives.
+#[test]
+fn smart_previews_folder_nested_with_the_one_in_use_keeps_its_previews() {
+    let (mut s, lib, src, held) = library_with_smart_previews("smart-nest");
+    let in_use = lib.join("Smart Previews");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"path": lib.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(r["custom"], true, "{r}");
+    assert_eq!(smart_bytes(&s), held, "the previews moved up to the library folder");
+    let r = s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+    assert_eq!((r["custom"].clone(), r["path"].clone()), (json!(false), json!(in_use.to_string_lossy())), "Use Library Folder works: {r}");
+    assert_eq!(smart_bytes(&s), held, "the previews are back in the library's own folder");
+    for inner in [in_use.join("sub"), in_use.join("ab")] {
+        let r = s.execute("library.smartPreviewsLocation", &json!({"path": inner.to_string_lossy(), "existing": "move"})).unwrap();
+        assert_eq!(r["path"], inner.to_string_lossy().as_ref(), "{r}");
+        assert_eq!(smart_bytes(&s), held, "{}: the previews moved into the subfolder", inner.display());
+        s.execute("library.smartPreviewsLocation", &json!({"reset": true, "existing": "move"})).unwrap();
+        assert_eq!(smart_bytes(&s), held, "{}: and back", inner.display());
+    }
+    drop(s);
+    for d in [&lib, &src] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

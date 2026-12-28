@@ -1,11 +1,17 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, rest_after_move_back,
-    set_file_ops_to, share_key,
+    BatchMoveError, SidecarDestinations, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem,
+    rest_after_move_back, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
 use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
+
+pub(crate) struct MovingSidecarRead<'a> {
+    photo: std::sync::Arc<Photo>,
+    source: PathBuf,
+    destination: &'a str,
+}
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
@@ -233,14 +239,18 @@ impl Session {
             })
             .collect();
         let (shares, displaces) = self.stem_shares(fs, &moves);
-        ops.extend(self.moved_sidecar_records(fs, &moves, &shares));
-        let op = Op::Batch { ops };
+        let reads = self.sidecar_reads_for_moves(fs, &moves);
         let steps = self.commits();
-        if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
-            let message = self.follow_stuck(&op, e, true).0;
-            self.keep_stem_shares(steps, shares);
-            return Err(EngineError::Other(message));
-        }
+        let sidecars = match move_all_guarded(fs, &moves, &shares, &displaces) {
+            Ok(sidecars) => sidecars,
+            Err(e) => {
+                let message = self.follow_stuck(&Op::Batch { ops }, e, true, reads).0;
+                self.keep_stem_shares(steps, shares);
+                return Err(EngineError::Other(message));
+            }
+        };
+        ops.extend(Self::moved_sidecar_records(reads, &sidecars, None));
+        let op = Op::Batch { ops };
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
@@ -273,18 +283,53 @@ impl Session {
         Ok(n)
     }
 
-    /// The ops that make the record of the sidecar read into each photo ([`crate::sidecar::sidecar_read`]) follow that
-    /// sidecar through `moves`: its name can go from the stem's to the file's own. Undo puts the names and the record back.
-    fn moved_sidecar_records(&self, fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> Vec<Op> {
+    /// Resolve the source spelling before moving, when case aliases can still be checked.
+    pub(crate) fn sidecar_reads_for_moves<'a>(&self, fs: &dyn MoveFs, moves: &'a [(String, String)]) -> Vec<MovingSidecarRead<'a>> {
+        if moves.is_empty() {
+            return Vec::new();
+        }
         let to: HashMap<&str, &str> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let record = |p: &std::sync::Arc<Photo>| {
-            let Source::File { path: from } = &p.source else { return None };
-            let to = *to.get(from.as_str())?;
-            crate::sidecar::sidecar_moved(p, |read| {
-                super::moves::sidecar_after_move(fs, from, to, super::share_of(shares, from, to).unwrap_or_default(), read)
+        self.catalog
+            .photos()
+            .filter_map(|photo| {
+                let Source::File { path: from } = &photo.source else { return None };
+                let destination = *to.get(from.as_str())?;
+                let (_, read) = crate::sidecar::sidecar_read(photo)?;
+                let source = super::moves::sidecar_move_source(fs, from, read?.beside(from)?);
+                Some(MovingSidecarRead { photo: photo.clone(), source, destination })
             })
-        };
-        self.catalog.photos().filter_map(record).collect()
+            .collect()
+    }
+
+    /// Follow the packet the move actually delivered, including copies and renamed packets.
+    pub(crate) fn moved_sidecar_records(reads: Vec<MovingSidecarRead<'_>>, sidecars: &SidecarDestinations, history: Option<&Op>) -> Vec<Op> {
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        let mut planned = HashMap::new();
+        let mut pending: Vec<_> = history.into_iter().collect();
+        while let Some(op) = pending.pop() {
+            match op {
+                Op::Batch { ops } => pending.extend(ops.iter().rev()),
+                Op::SetSidecarReadProfile { id, profile } => {
+                    planned.insert(*id, profile);
+                }
+                _ => {}
+            }
+        }
+        reads
+            .into_iter()
+            .filter_map(|read| {
+                crate::sidecar::sidecar_moved(&read.photo, planned.get(&read.photo.id).copied(), |ending| {
+                    let there = match sidecars.get(&read.source) {
+                        Some(there) if there.parent() == Path::new(read.destination).parent() => there,
+                        None if ending.beside(read.destination).as_ref() == Some(&read.source) => &read.source,
+                        _ => return None,
+                    };
+                    crate::sidecar::SidecarEnding::of(there, read.destination)
+                })
+            })
+            .collect()
     }
 
     /// Keep `shares` with the undo step committed since `steps` commits, if one was, so its undo
@@ -358,7 +403,15 @@ impl Session {
                 let reason = format!("the library could not follow the files ({err})");
                 match &mut result {
                     Err(failure) => failure.message.push_str(&format!("; {reason}")),
-                    Ok(()) => result = Err(BatchMoveError { message: reason, stuck: back, pending_sidecars: Vec::new(), files_back: true }),
+                    Ok(()) => {
+                        result = Err(BatchMoveError {
+                            message: reason,
+                            stuck: back,
+                            pending_sidecars: Vec::new(),
+                            files_back: true,
+                            sidecar_destinations: Vec::new(),
+                        })
+                    }
                 }
                 Vec::new()
             }
@@ -393,7 +446,7 @@ impl Session {
     /// their new paths (an undoable "partly" rename when `undoable`, otherwise a plain logged
     /// change), so the library matches the disk. Returns the message and, for a history retry,
     /// the correction's inverse file ops (so a retry doesn't lose the original paths).
-    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool) -> (String, Vec<Op>) {
+    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool, mut reads: Vec<MovingSidecarRead<'_>>) -> (String, Vec<Op>) {
         let mut msg = e.message;
         let pending_sidecars = e.pending_sidecars;
         if e.stuck.is_empty() && (!undoable || pending_sidecars.is_empty()) {
@@ -402,6 +455,9 @@ impl Session {
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
         let mut keep = Vec::new();
         set_file_ops_to(op, &to, &mut keep);
+        reads.retain(|read| to.contains(read.destination));
+        let sidecars = e.sidecar_destinations.into_iter().collect();
+        keep.extend(Self::moved_sidecar_records(reads, &sidecars, None));
         for op in &mut keep {
             super::moves::repair_inverse_names(op);
         }

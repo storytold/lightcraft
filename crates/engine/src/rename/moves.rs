@@ -11,6 +11,7 @@ pub struct MoveError {
     /// back failed too. Its sidecars that did move stay with it.
     pub moved: bool,
     pub(crate) pending_sidecars: Vec<SidecarMove>,
+    sidecar_destinations: Vec<(PathBuf, PathBuf)>,
 }
 
 impl std::fmt::Display for MoveError {
@@ -113,24 +114,17 @@ pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
     packet_path(fs, from, SidecarNaming::Stem).is_some()
 }
 
-/// What the sidecar `read` of the file `from` ends with once [`move_recorded`] has moved both to `to`; `None` when that
-/// sidecar isn't one that goes along: another file's stem sidecar, or a spelling of the name that the move doesn't know.
-pub(super) fn sidecar_after_move(
-    fs: &dyn MoveFs,
-    from: &str,
-    to: &str,
-    share: StemShare,
-    read: &crate::sidecar::SidecarEnding,
-) -> Option<crate::sidecar::SidecarEnding> {
-    let naming = read.naming();
-    if naming == SidecarNaming::Stem && share.leaves_stem() {
-        return None;
+/// The spelling a move will see for the sidecar that was read. Resolve aliases while the source
+/// is still on disk, without conflating separately listed entries (even hard links).
+pub(super) fn sidecar_move_source(fs: &dyn MoveFs, from: &str, beside: PathBuf) -> PathBuf {
+    if fs.listed(&beside) {
+        return beside;
     }
-    let beside = read.beside(from)?;
-    let moving: Vec<PathBuf> = sidecars(from).into_iter().filter(|(_, n, _)| *n == naming).map(|(sc, _, _)| sc).collect();
-    // (the disk is asked only about a spelling that isn't one of them)
-    let known = moving.contains(&beside) || moving.iter().any(|sc| fs.same_file(sc, &beside));
-    known.then(|| read.moved_to(to, share.demotes()))
+    sidecars(from)
+        .into_iter()
+        .map(|(sc, _, _)| sc)
+        .find(|sc| folded_path(&sc.to_string_lossy()) == folded_path(&beside.to_string_lossy()) && fs.listed(sc) && fs.same_file(sc, &beside))
+        .unwrap_or(beside)
 }
 
 /// The sidecar on disk, keeping its extension's spelling for recovery messages.
@@ -263,7 +257,7 @@ fn move_recorded(
     if Path::new(from) == Path::new(to) {
         return Ok(CompletedSidecars::default());
     }
-    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new(), sidecar_destinations: Vec::new() };
     let (f, t) = (Path::new(from), Path::new(to));
     // `to` may be this very file spelled differently (case-insensitive volume); any other file
     // there — e.g. `img.jpg` next to `IMG.JPG` on a case-sensitive volume — is never replaced
@@ -414,10 +408,11 @@ fn move_recorded(
             }
         }
         note_companions(&mut pending_sidecars, packets);
-        return Err(MoveError { message, moved: true, pending_sidecars });
+        let sidecar_destinations = packet_destinations(&done, removed).collect();
+        return Err(MoveError { message, moved: true, pending_sidecars, sidecar_destinations });
     }
     let pending_sidecars = CompletedSidecars { done, packets, removed: removed.into_iter().cloned().collect() }.roll_back(fs, &mut message);
-    Err(MoveError { message, moved: false, pending_sidecars })
+    Err(MoveError { message, moved: false, pending_sidecars, sidecar_destinations: Vec::new() })
 }
 
 /// Sidecar operations that actually succeeded for one physical move.
@@ -467,6 +462,17 @@ impl CompletedSidecars {
     }
 }
 
+/// Where successful moves or copies took each packet. A removed copy points back to the packet
+/// it was copied from. A packet skipped because its destination was occupied has no entry.
+pub(crate) type SidecarDestinations = HashMap<PathBuf, PathBuf>;
+
+fn packet_destinations<'a>(
+    done: impl IntoIterator<Item = &'a SidecarMove>,
+    removed: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>,
+) -> impl Iterator<Item = (PathBuf, PathBuf)> {
+    done.into_iter().map(|m| (m.from.clone(), m.to.clone())).chain(removed.into_iter().cloned())
+}
+
 /// What a failed batch of moves ([`move_all_shared`]) left behind.
 #[derive(Debug)]
 pub(crate) struct BatchMoveError {
@@ -478,6 +484,8 @@ pub(crate) struct BatchMoveError {
     pub pending_sidecars: Vec<SidecarMove>,
     /// Every file did go back: the failure is another one (the library could not follow them).
     pub files_back: bool,
+    /// Packet destinations for moves that stayed done.
+    pub sidecar_destinations: Vec<(PathBuf, PathBuf)>,
 }
 
 /// [`move_all_shared`] with every file [`StemShare::Alone`].
@@ -490,7 +498,7 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
 /// file stands to the sidecar of its stem as `shares` says.
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
-    move_all_guarded(fs, moves, shares, &HashMap::new())
+    move_all_guarded(fs, moves, shares, &HashMap::new()).map(|_| ())
 }
 
 /// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
@@ -526,7 +534,7 @@ pub(crate) fn move_all_guarded(
     moves: &[(String, String)],
     shares: &StemShares,
     displaces: &HashMap<String, String>,
-) -> std::result::Result<(), BatchMoveError> {
+) -> std::result::Result<SidecarDestinations, BatchMoveError> {
     let listed = ListedSources::new(disk, moves);
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
@@ -555,7 +563,12 @@ pub(crate) fn move_all_guarded(
                 deferred += 1;
                 continue;
             }
-            Err(MoveError { message: sidecar_conflict(disk, moves, &m.1, &packet, owner), moved: false, pending_sidecars: Vec::new() })
+            Err(MoveError {
+                message: sidecar_conflict(disk, moves, &m.1, &packet, owner),
+                moved: false,
+                pending_sidecars: Vec::new(),
+                sidecar_destinations: Vec::new(),
+            })
         } else {
             move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered)
         };
@@ -572,6 +585,7 @@ pub(crate) fn move_all_guarded(
         };
         let mut message = e.message;
         let mut pending_sidecars = e.pending_sidecars;
+        let mut sidecar_destinations = e.sidecar_destinations;
         let mut stuck = Vec::new();
         if e.moved {
             stuck.push(m.clone());
@@ -583,13 +597,14 @@ pub(crate) fn move_all_guarded(
                 message.push_str(&format!("; {} could not be moved back to {}: {e}", d.1, d.0));
                 // This move completed before rollback. Its packets stay with the photo at its destination.
                 stuck.push(d.clone());
+                sidecar_destinations.extend(packet_destinations(&sidecars.done, &sidecars.removed));
             } else {
                 pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
             }
         }
-        return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false });
+        return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false, sidecar_destinations });
     }
-    Ok(())
+    Ok(packet_destinations(done.iter().flat_map(|(_, sc)| &sc.done), done.iter().flat_map(|(_, sc)| &sc.removed)).collect())
 }
 
 /// A pre-existing blank display name can come back in an inverse even though
@@ -658,28 +673,20 @@ pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<()
     Op::Batch { ops: corrections }
 }
 
-/// Final `SetFile` per photo (nested batches included), filtered by destination only afterward, and with it what the batch
-/// records of the photo's sidecar ([`crate::sidecar::sidecar_moved`]).
+/// Final `SetFile` per photo (nested batches included), filtered by destination only afterward.
 pub(super) fn set_file_ops_to(op: &Op, to: &HashSet<&str>, out: &mut Vec<Op>) {
     let mut pending = vec![op];
     let mut order = Vec::new();
     let mut final_ops = HashMap::new();
-    let mut records = HashMap::new();
     while let Some(op) = pending.pop() {
         match op {
             Op::Batch { ops } => pending.extend(ops.iter().rev()),
             Op::SetFile { id, .. } if final_ops.insert(*id, op).is_none() => order.push(*id),
-            Op::SetSidecarReadProfile { id, .. } => {
-                records.insert(*id, op);
-            }
             _ => {}
         }
     }
-    let moved = |op: &Op| matches!(op, Op::SetFile { source: Source::File { path }, .. } if to.contains(path.as_str()));
-    for id in order {
-        if let Some(op) = final_ops.get(&id).filter(|op| moved(op)) {
-            out.push((*op).clone());
-            out.extend(records.get(&id).map(|op| (*op).clone()));
-        }
-    }
+    out.extend(order.into_iter().filter_map(|id| {
+        let op = final_ops.get(&id).copied()?;
+        matches!(op, Op::SetFile { source: Source::File { path }, .. } if to.contains(path.as_str())).then(|| op.clone())
+    }));
 }
