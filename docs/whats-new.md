@@ -16,8 +16,9 @@
   change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
 
 ### Camera and printer profiles are read only from regular files
-- A camera profile or a printer profile that is a folder, a pipe or a device is refused with an error instead of
-  waiting on it, and one over the size limit still says it is too large. Profiles that are regular files read as before.
+- A camera profile or a printer profile that is a folder, a pipe or a device is refused. On Unix systems without
+  nonblocking open support in LightCraft, opening a pipe can still wait for a writer before the check runs.
+  Regular files are read as before, with the same size limit.
 
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
