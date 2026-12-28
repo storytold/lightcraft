@@ -565,13 +565,6 @@ pub const IMPORT_PRIORITY: u32 = 4;
 /// Priority of those of the rows loaded ahead of the scrolling: below everything else the app renders.
 pub const IMPORT_AHEAD_PRIORITY: u32 = 1;
 
-/// Import tiles, shared with the workers.
-type Tiles = std::sync::Mutex<std::collections::HashSet<u32>>;
-
-fn tiles(shared: &Tiles) -> std::sync::MutexGuard<'_, std::collections::HashSet<u32>> {
-    shared.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// How an import tile's file was last read.
 struct ImportRead {
     /// The size it was read at.
@@ -582,33 +575,79 @@ struct ImportRead {
     before: Vec<Hash128>,
 }
 
-/// The import thumbnail jobs that wait or run, with their tiles: each is listed until it has run or was dropped.
+/// The import thumbnail jobs that wait or run, shared with the workers: each is listed until its picture is ready or it
+/// was dropped.
 #[derive(Default)]
-struct ImportJobs(std::sync::Mutex<HashMap<u64, u32>>);
+pub(crate) struct ImportJobs(std::sync::Mutex<ImportJobList>);
+
+#[derive(Default)]
+struct ImportJobList {
+    /// The tiles in view.
+    in_view: std::collections::HashSet<u32>,
+    listed: HashMap<u64, ListedImport>,
+}
+
+struct ListedImport {
+    /// `None` once its review was closed.
+    tile: Option<u32>,
+    /// Whether a worker has it.
+    started: bool,
+}
+
+impl ListedImport {
+    fn is_in(&self, view: &std::collections::HashSet<u32>) -> bool {
+        self.tile.is_some_and(|tile| view.contains(&tile))
+    }
+}
 
 impl ImportJobs {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, u32>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ImportJobList> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn list(self: &Arc<Self>, tile: u32) -> ImportJob {
+    pub(crate) fn list(self: &Arc<Self>, tile: u32) -> ImportJob {
         let id = lightcraft_preview::next_tick();
-        self.lock().insert(id, tile);
+        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false });
         ImportJob(self.clone(), id)
+    }
+
+    /// The jobs whose tiles are not in `view`, those of a review closed since included.
+    fn out_of(&self, view: &std::collections::HashSet<u32>) -> usize {
+        self.lock().listed.values().filter(|job| !job.is_in(view)).count()
+    }
+
+    pub(crate) fn show(&self, view: std::collections::HashSet<u32>) {
+        self.lock().in_view = view;
+    }
+
+    /// The review was closed: the next one can have the same tiles in view.
+    pub(crate) fn close(&self) {
+        self.lock().listed.values_mut().for_each(|job| job.tile = None);
     }
 }
 
 /// A job's entry in [`ImportJobs`].
-struct ImportJob(Arc<ImportJobs>, u64);
+pub(crate) struct ImportJob(Arc<ImportJobs>, u64);
 
-impl Drop for ImportJob {
-    fn drop(&mut self) {
-        self.0.lock().remove(&self.1);
+impl ImportJob {
+    /// Whether the job, about to run, is background work, which waits while others hold the memory: when its tile is out
+    /// of view by now, and fewer than `most` jobs of such tiles run already. More than that were asked for while in view,
+    /// and must not wait on the workers the tiles in view need.
+    pub(crate) fn start_in_background(&self, most: usize) -> bool {
+        let mut jobs = self.0.lock();
+        let ImportJobList { in_view, listed } = &mut *jobs;
+        let room = listed.values().filter(|job| job.started && !job.is_in(in_view)).count() < most;
+        let Some(job) = listed.get_mut(&self.1) else { return false };
+        job.started = true;
+        room && !job.is_in(in_view)
     }
 }
 
-/// The tile of a job whose review was closed: none is in view.
-const NO_TILE: u32 = u32::MAX;
+impl Drop for ImportJob {
+    fn drop(&mut self) {
+        self.0.lock().listed.remove(&self.1);
+    }
+}
 
 /// Make an import tile's picture at `edge` from the one `kept` under `file` when that is large enough, else from the
 /// file, keeping what `job` made: the tile's other sizes then don't read the file again. Shrunk here rather than when
@@ -870,9 +909,8 @@ pub struct Renderer {
     pub(crate) import_pictures: Arc<PreviewCache>,
     /// How each import tile's file was last read ([`Self::import_preview`]).
     import_reads: HashMap<u32, ImportRead>,
-    /// The import tiles in view: a thumbnail job looks here as it starts, so one queued while its tile was elsewhere
-    /// still takes its memory as foreground or background work by where the tile is by then.
-    imports_in_view: Arc<Tiles>,
+    /// The import thumbnail jobs and the tiles in view: a job looks here as it starts, so one queued while its tile was
+    /// elsewhere still takes its memory as foreground or background work by where the tile is by then.
     import_jobs: Arc<ImportJobs>,
     /// Bytes of scrolled-away import thumbnails kept other than [`import_kept_bytes`] (tests).
     #[cfg(test)]
@@ -1061,7 +1099,6 @@ impl Renderer {
             stage_budget_override: None,
             import_pictures: Arc::new(PreviewCache::memory(import_kept_bytes(lightcraft_engine::memory::budget()))),
             import_reads: HashMap::new(),
-            imports_in_view: Default::default(),
             import_jobs: Default::default(),
             #[cfg(test)]
             import_kept_override: None,
@@ -1559,35 +1596,32 @@ impl Renderer {
         // (a camera JPEG that covers this tile is enough: no raw is decoded for a size not asked for yet)
         job.minimum_embedded_edge = job.minimum_embedded_edge.map(|least| least.min(edge));
         let (kept, generation) = (self.import_pictures.clone(), self.import_pictures.generation());
-        let (listed, in_view) = (self.import_jobs.list(index), self.imports_in_view.clone());
-        self.request_quick_with(slot, job, priority, move |job| {
-            let _listed = listed;
+        let (listed, most) = (Arc::new(self.import_jobs.list(index)), self.most_imports_ahead());
+        self.request_quick_with(slot, job, priority, listed.clone(), move |job| {
             for other in before {
                 kept.forget_memory_at(generation, other);
             }
             let run = || run_import(job, &kept, generation, file, edge);
-            let shown = tiles(&in_view).contains(&index);
-            if shown { run() } else { lightcraft_engine::memory::in_background(run) }
+            if listed.start_in_background(most) { lightcraft_engine::memory::in_background(run) } else { run() }
         });
         true
     }
 
-    /// The import thumbnails out of view that wait or are read, also those asked for while their tile was in view and
-    /// those of a review closed since.
-    fn imports_ahead(&self) -> usize {
-        let in_view = tiles(&self.imports_in_view);
-        self.import_jobs.lock().values().filter(|tile| !in_view.contains(tile)).count()
+    /// How many import thumbnails out of view are worked on at a time: at most half the workers are given such ones, so
+    /// that the others stay free for what is in view.
+    fn most_imports_ahead(&self) -> usize {
+        (self.pool.threads() / 2).max(1)
     }
 
-    /// The import tiles in view are these now. Returns how many thumbnails of tiles out of view may be asked for besides:
-    /// at most half the workers are given such ones, so that the others stay free for what is in view. Those that wait
-    /// are taken back when there are too many (they were asked for while in view).
+    /// The import tiles in view are these now. Returns how many thumbnails of tiles out of view may be asked for besides
+    /// ([`Self::most_imports_ahead`]). Those that wait are taken back when there are too many (they were asked for while
+    /// in view), before the workers go by the new view.
     pub fn show_imports(&mut self, in_view: &[u32]) -> usize {
-        *tiles(&self.imports_in_view) = in_view.iter().copied().collect();
-        let most = (self.pool.threads() / 2).max(1);
-        if self.imports_ahead() > most {
+        let view: std::collections::HashSet<u32> = in_view.iter().copied().collect();
+        let most = self.most_imports_ahead();
+        if self.import_jobs.out_of(&view) > most {
             let dropped = self.pool.reprioritize(|s, p| match s {
-                Slot::Import(i) if !in_view.contains(i) => None,
+                Slot::Import(i) if !view.contains(i) => None,
                 _ => Some(p),
             });
             for slot in dropped {
@@ -1596,18 +1630,28 @@ impl Renderer {
                 self.quick_tried.remove(&slot);
             }
         }
-        most.saturating_sub(self.imports_ahead())
+        let ahead = self.import_jobs.out_of(&view);
+        self.import_jobs.show(view);
+        most.saturating_sub(ahead)
     }
 
     /// Request a stand-in for `slot` (once per job key). The loupe's [`Slot::Preview`] takes over
     /// a stand-in already made ahead for the same photo ([`Slot::QuickAhead`]) instead of making it
     /// again: shown in this frame when it is ready, or as soon as that job finishes.
     pub fn request_quick(&mut self, slot: Slot, job: QuickJob, priority: u32) {
-        self.request_quick_with(slot, job, priority, QuickJob::run);
+        self.request_quick_with(slot, job, priority, (), QuickJob::run);
     }
 
-    /// [`Self::request_quick`], the job run by `run_job`.
-    fn request_quick_with(&mut self, slot: Slot, mut job: QuickJob, priority: u32, run_job: impl FnOnce(QuickJob) -> RenderResult + Send + 'static) {
+    /// [`Self::request_quick`], the job run by `run_job`. `held` is dropped once the picture is ready to show, or with
+    /// the job when that never runs.
+    fn request_quick_with(
+        &mut self,
+        slot: Slot,
+        mut job: QuickJob,
+        priority: u32,
+        held: impl Send + 'static,
+        run_job: impl FnOnce(QuickJob) -> RenderResult + Send + 'static,
+    ) {
         if self.quick_tried.get(&slot) == Some(&job.key) {
             if self.pending.get(&slot).is_some_and(|p| p.0 == job.key && p.1 != priority) {
                 // Scrolling changes a stand-in's priority too. Keep the original closure and
@@ -1669,6 +1713,7 @@ impl Renderer {
             key,
             priority,
             Box::new(move || {
+                let _held = held;
                 let run = || if background { lightcraft_engine::memory::in_background(|| run_job(job)) } else { run_job(job) };
                 Self::run_for(run, &display)
             }),
@@ -2135,7 +2180,7 @@ impl Renderer {
         self.ahead_fallback.clear();
         self.import_pictures.clear();
         self.import_reads.clear();
-        self.import_jobs.lock().values_mut().for_each(|tile| *tile = NO_TILE);
+        self.import_jobs.close();
         self.pending.clear();
         self.queue.clear();
         self.free_natives();
@@ -3432,7 +3477,7 @@ impl Renderer {
         self.retain_import_tiles(&Default::default(), 0);
         self.import_pictures.clear();
         self.import_reads.clear();
-        self.import_jobs.lock().values_mut().for_each(|tile| *tile = NO_TILE);
+        self.import_jobs.close();
     }
 
     /// Bytes of import thumbnails kept outside the view, and as many again of the pictures they are made from.
@@ -3442,6 +3487,12 @@ impl Renderer {
             return kept;
         }
         import_kept_bytes(lightcraft_engine::memory::budget())
+    }
+
+    /// The import tiles in view.
+    #[cfg(test)]
+    pub(crate) fn imports_in_view(&self) -> std::collections::HashSet<u32> {
+        self.import_jobs.lock().in_view.clone()
     }
 
     /// Whether the picture read for import tile `tile` is kept.
