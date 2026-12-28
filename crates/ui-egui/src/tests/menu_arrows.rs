@@ -188,6 +188,45 @@ fn a_photo_menu_asked_for_as_a_right_click_menu_closes_gives_the_focus_back() {
     assert_eq!(h.view.ctx.memory(|memory| memory.focused()), Some(cell));
 }
 
+/// So does a menu asked for while the menu of a right-click on the same photo is still open: the request moves the focus
+/// to the photo, which keeps it.
+#[test]
+fn a_photo_menu_asked_for_while_its_right_click_menu_is_open_gives_the_focus_back() {
+    let (mut h, ids) = on_third(Place::Grid);
+    h.view.ctx.enable_accesskit();
+    let cell = egui::Id::unique(("cell", ids[2].0));
+    let at = middle(&h, Place::Grid, ids[2]);
+    click(&mut h, at, egui::PointerButton::Secondary);
+    // off the menu, where the pointer opens no submenu
+    h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(600.0, 8.0)));
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the right-click's menu is open");
+    ask_for_menu(&mut h, cell);
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's menu is open");
+    close_menu(&mut h, Close::Escape);
+    assert_eq!(h.view.ctx.memory(|memory| memory.focused()), Some(cell));
+}
+
+/// An arrow in the very next frame after Escape closed a right-click's menu is not lost to a focus on its way back.
+#[test]
+fn the_first_arrow_after_a_right_click_menu_closes_steps_to_the_next_photo() {
+    let (mut h, ids) = on_third(Place::Grid);
+    let at = middle(&h, Place::Grid, ids[2]);
+    click(&mut h, at, egui::PointerButton::Secondary);
+    // off the menu, where the pointer opens no submenu
+    h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(600.0, 8.0)));
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the right-click's menu is open");
+    let modifiers = egui::Modifiers::NONE;
+    let press = |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+    h.events.extend(press(egui::Key::Escape));
+    assert!(h.step_until(T, |h| !menu_open(h)), "Escape closes it");
+    h.events.extend(press(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[3]), "→ in the next frame shows the next photo");
+}
+
 /// So does a right-click's menu on a photo that had the focus already.
 #[test]
 fn a_right_click_menu_on_a_focused_photo_gives_the_focus_back() {

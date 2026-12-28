@@ -14,7 +14,7 @@ use craft::ui::contract::overlay::opened_from;
 use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
-use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods, is_focused};
+use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods, focus_in_scope, is_focused};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -328,7 +328,9 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     let ctx = ui.ctx().clone();
     let focused = || [Some(response), badge].into_iter().flatten().any(|opener| is_focused(&ctx, opener.id));
     let had_focus = focused();
-    menu.show(ui, |ui, _| body(ui));
+    let shown = menu.show(ui, |ui, _| body(ui));
+    // (the menu closes in this pass with the focus still on one of its rows)
+    let closing_inside = shown.closed.is_some() && focus_in_scope(&ctx, shown.response.id) == Some(true);
     let open = opened_from(&ctx, response.id);
     // (wherever the button came up: the menu opens under the pointer, which may have moved on to this photo since)
     let right_click = ctx.input(|input| input.pointer.secondary_released());
@@ -339,15 +341,21 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     let frame = ctx.cumulative_frame_nr();
     let last = ctx.data(|data| data.get_temp::<(u64, bool, bool)>(key)).filter(|(at, ..)| at.saturating_add(3) >= frame);
     let (at, keeps) = match last {
-        // (a right-click in the place of a menu that just closed: the focus may be on its way back from that one)
-        Some((at, was_open, keeps)) if was_open || !open || right_click => (if was_open || open { frame } else { at }, keeps),
+        // (a right-click in the place of a menu that just closed: the focus may be on its way back from that one. While
+        // the menu stays open, a right-click's menu holds the focus itself, so an opener that has it was given it by a
+        // request, as a screen reader's, which it keeps)
+        Some((at, was_open, keeps)) if was_open || !open || right_click => {
+            (if was_open || open { frame } else { at }, keeps || (was_open && open && had_focus))
+        }
         _ if open => (frame, had_focus),
         _ => return,
     };
     ctx.data_mut(|data| data.insert_temp(key, (at, open, keeps)));
     if !keeps {
-        // (from the widget that holds it: the opener, or for a control in a docked panel the dock)
-        if focused()
+        // (from the widget that holds it: the opener, or for a control in a docked panel the dock. In the pass the menu
+        // closes it is still in the menu: dropped there, the framework has nothing to give back, and the arrows of the
+        // next frames reach the photos)
+        if (focused() || closing_inside)
             && let Some(holder) = ctx.memory(|memory| memory.focused())
         {
             ctx.memory_mut(|memory| memory.surrender_focus(holder));
