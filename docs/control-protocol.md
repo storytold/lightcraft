@@ -122,6 +122,7 @@ filmstrip is visible.
 | `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
 | `engine.executeWithColorArea` | `{command, params}` | Same as `engine.execute`, only for `mask.sampleColor` with `x2` or `y2` (the opposite corner of an area); an older app refuses the method instead of sampling the first corner alone. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
+| `engine.executeWithClippingEnd` | `{command, params}` | Same as `engine.execute`, only for `view.clipping` with `which`; an older app refuses the method instead of switching the warnings of both ends. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
 | `ui.menu.tree` | — | The menu bar as shown (File … Help): items `{id, params?, label, shortcut?, enabled, checked?}`, separators, submenus — the model behind the native macOS menu bar and the in-window menus |
@@ -351,6 +352,7 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
+So do `mask.importEffects` and `preset.import` when the mask effects they added could not be written: their rows come back.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -467,6 +469,11 @@ has its own scale. The checkboxes choose which rows to show. The distribution
 uses the edited scope preview as it appears in sRGB, with D65 white, like
 Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
 tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+`view.clipping` turns both clipping warnings on, or all off when any are shown.
+With `which` (`"shadows"` or `"highlights"`) it switches those of one end, as its
+corner button does; connected clients send that through `engine.executeWithClippingEnd`, so an
+older app refuses it instead of switching both ends. It replies with the new `showClipping`, which is `true`,
+`false`, `"shadows"` or `"highlights"`, as in `ui.inspect` and `ui.set`.
 Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
 as one undo step. If saving fails, the command reports the error and keeps the
 RGB plot visible. The edit remains in memory.
@@ -688,8 +695,8 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved`, and
-  an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  run — but the exit status is non-zero when any request failed (an Edit In, erased-files, preset import or mask effect
+  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no

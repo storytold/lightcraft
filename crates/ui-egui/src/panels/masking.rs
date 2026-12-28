@@ -2099,10 +2099,6 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         ("subject", "Subject"),
         ("luminanceRange", "Luminance Range"),
     ] {
-        // painting only adds or erases
-        if kind == "brush" && op == "intersect" {
-            continue;
-        }
         let (ran, by_pointer) = run(ui, kind, menu_label(label));
         if ran {
             if kind == "brush" {
