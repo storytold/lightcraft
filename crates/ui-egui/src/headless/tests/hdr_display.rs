@@ -171,6 +171,45 @@ fn an_hdr_window_sets_the_monitor_profile_aside() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With no profile chosen, the screen's profile is the automatic one. An HDR main window is
+/// colour-managed by the system and sets it aside, but the native second window is an untagged
+/// SDR surface and keeps it.
+#[test]
+fn the_second_window_keeps_the_automatic_screen_profile_while_the_main_window_is_hdr() {
+    use crate::render::Slot;
+    use lightcraft_codecs::{NamedSpace, icc::write_named};
+    use std::sync::Arc;
+    struct Window;
+    impl crate::hdr_view::HdrPresenter for Window {
+        fn headroom(&self) -> Option<f32> {
+            None
+        }
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &Arc<crate::hdr_view::HdrPixels>) -> bool {
+            true
+        }
+    }
+    let p3 = write_named(NamedSpace::DisplayP3);
+    let p3_id = lightcraft_engine::display::Display::from_bytes("", &p3).unwrap().id();
+    let mut h = demo([1000.0, 700.0]);
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(move || Some(Arc::new(p3.clone())))));
+    h.step();
+    assert!(h.app.ui.settings.display_profile.is_empty(), "no profile chosen: the screen's is automatic");
+    assert_eq!(h.app.renderer.display_id(), Some(p3_id));
+    h.app.hdr_presenter = Some(Box::new(Window));
+    h.step();
+    assert!(h.app.renderer.scrgb_window());
+    assert_eq!(h.app.renderer.display_id(), None, "the system manages the HDR window");
+    let id = h.app.session.active().unwrap();
+    let job = h.app.session.loupe_job(id, 320, 240, true).unwrap();
+    assert!(h.app.renderer.second_needs_own_preview());
+    // (the stand-in slots follow the same rule, through `second_needs_own_preview`)
+    for slot in [Slot::Second, Slot::SecondTile(0)] {
+        let native = h.app.renderer.job_for(slot, job.clone());
+        assert_eq!(native.display.as_ref().map(|d| d.id()), Some(p3_id), "{slot:?}");
+    }
+    assert!(h.app.renderer.job_for(Slot::Main, job).display.is_none());
+}
+
 #[test]
 fn a_second_window_render_queued_during_layout_wakes_the_root() {
     use crate::render::Slot;

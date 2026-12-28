@@ -1333,13 +1333,14 @@ impl Renderer {
         prepared
     }
 
-    /// The native second window stays SDR. A profile selected by the user applies there even
-    /// when the system manages the main window. An automatic profile belongs to the main monitor.
+    /// The native second window stays SDR, and its surface is not colour-managed. The selected
+    /// profile, the automatic screen profile included, applies there even when the system manages
+    /// the main window.
     fn display_for(&self, slot: Slot) -> Option<&Arc<lightcraft_engine::display::Display>> {
         match slot {
             Slot::Scopes => None,
             Slot::Second | Slot::SecondPreview | Slot::SecondThumb(_) | Slot::SecondTile(_) | Slot::SecondTilePreview(_) if self.scrgb_window => {
-                self.selected_display().filter(|d| d.path != crate::SCREEN_PROFILE)
+                self.selected_display()
             }
             _ => self.display(),
         }
