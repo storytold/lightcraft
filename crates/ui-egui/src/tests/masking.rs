@@ -2117,6 +2117,20 @@ fn open_original_checks_the_files_off_the_window_thread() {
     assert!(crate::tasks::wait(&mut app, &ctx, T));
     assert_eq!(opened.lock().unwrap().len(), before, "a stopped check opened the editor");
 
+    // the photo is given another file before the check is done: the one it had is not opened
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    let relink = |app: &mut LightcraftApp, path: String| {
+        let id = lightcraft_catalog::PhotoId(here);
+        app.session
+            .catalog
+            .apply(Op::Relink { id, file_name: "DSC_0001.NEF".into(), source: Source::File { path }, format: None, kind: None })
+            .unwrap();
+    };
+    relink(&mut app, dir.path().join("moved/DSC_0001.NEF").to_string_lossy().into_owned());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the file the photo had before was opened");
+    relink(&mut app, path);
+
     // the user chooses another editor, then opens another library, before the check is done: neither the editor that
     // was taken out nor the other library's photos are used
     app.run(COMMAND, json!({"ids": [here]})).unwrap();

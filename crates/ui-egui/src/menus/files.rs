@@ -469,6 +469,8 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     // a control request waiting for this command is answered when the editor was started, or with the error
     let reply = app.tasks.reply_later.take();
     let (stop, total) = (cancel.clone(), photos.len() as u64);
+    let paths: Vec<(lightcraft_catalog::PhotoId, String)> =
+        photos.iter().filter_map(|(id, file)| file.as_ref().ok().map(|(path, _)| (*id, path.clone()))).collect();
     let (stop_with_library, asked) = (cancel.clone(), p.clone());
     crate::tasks::spawn_tracked(
         app,
@@ -494,7 +496,7 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
                 Err(crate::i18n::tr("The editor was changed in Settings while the original files were being checked. No original was opened.")
                     .to_string())
             } else {
-                hand_over_originals(app, checked, &editor)
+                hand_over_originals(app, without_relinked(&app.session.catalog, checked, &paths), &editor)
             };
             say_originals_opened(app, ctx, &r);
             // (a caller that stopped waiting is not told)
@@ -536,6 +538,22 @@ fn check_originals(photos: Vec<Original>, cancel: &std::sync::atomic::AtomicBool
             Err(reason) => skipped.push(json!({"id": id.0, "reason": reason})),
         }
     }
+    CheckedOriginals { files, skipped }
+}
+
+/// `checked` without the photos that were given another file, or removed, while their files (`paths`) were looked at.
+fn without_relinked(
+    catalog: &lightcraft_catalog::Catalog,
+    checked: CheckedOriginals,
+    paths: &[(lightcraft_catalog::PhotoId, String)],
+) -> CheckedOriginals {
+    let CheckedOriginals { files, mut skipped } = checked;
+    let still_its_file = |id: lightcraft_catalog::PhotoId| {
+        let now = catalog.photo(id).map(|photo| &photo.source);
+        matches!(now, Some(lightcraft_engine::catalog::Source::File { path }) if paths.iter().any(|(i, p)| *i == id && p == path))
+    };
+    let (files, changed): (Vec<_>, Vec<_>) = files.into_iter().partition(|(id, _)| still_its_file(*id));
+    skipped.extend(changed.iter().map(|(id, _)| json!({"id": id.0, "reason": "its file was changed in the library while it was being checked"})));
     CheckedOriginals { files, skipped }
 }
 
