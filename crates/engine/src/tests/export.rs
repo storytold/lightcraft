@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::export::{ExportFormat, ExportOptions, export_photo};
-use crate::tests_xmp::{synthetic_dng_with, synthetic_psd_with_metadata, temp_dir};
+use crate::tests_xmp::{synthetic_dng_with, synthetic_psb_with_metadata, synthetic_psd_with_metadata, temp_dir};
 
 fn jpeg_with_xmp(metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
     let pixels = [96u8; 12];
@@ -2099,16 +2099,20 @@ fn add_original_photo(session: &mut Session, path: &std::path::Path, name: &str,
     id
 }
 
-fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
-    let exif = lightcraft_meta::write_exif(metadata);
+fn psd_image_resource(id: u16, data: &[u8]) -> Vec<u8> {
     let mut resource = b"8BIM".to_vec();
     resource.extend_from_slice(&id.to_be_bytes());
     resource.extend_from_slice(&[0, 0]);
-    resource.extend_from_slice(&u32::try_from(exif.len()).unwrap().to_be_bytes());
-    resource.extend_from_slice(&exif);
-    if exif.len() % 2 == 1 {
+    resource.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+    resource.extend_from_slice(data);
+    if !data.len().is_multiple_of(2) {
         resource.push(0);
     }
+    resource
+}
+
+fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
+    let resource = psd_image_resource(id, &lightcraft_meta::write_exif(metadata));
     let mut psd = b"8BPS".to_vec();
     psd.extend_from_slice(&1u16.to_be_bytes());
     psd.extend_from_slice(&[0; 6]);
@@ -2544,6 +2548,75 @@ fn remove_location_checks_psd_exif_data_2_and_iptc_iim_place() {
         let id = add_original_photo(&mut session, &path, name, format);
         let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("embedded location must refuse Original export");
         assert!(error.contains("can't remove the location") && error.contains(expected), "{name}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn psd_with_jpeg_thumbnails(mut document: Vec<u8>, thumbnails: &[(u16, &[u8])]) -> Vec<u8> {
+    let color_len = usize::try_from(u32::from_be_bytes(document[26..30].try_into().unwrap())).unwrap();
+    let resource_len_at = 30 + color_len;
+    let resource_start = resource_len_at + 4;
+    let resource_len = usize::try_from(u32::from_be_bytes(document[resource_len_at..resource_start].try_into().unwrap())).unwrap();
+    let mut added = Vec::new();
+    for &(id, jpeg) in thumbnails {
+        // Generated 2×2 JPEGs use the thumbnail header from the November 2019 file format specification.
+        // https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
+        let compressed_size = u32::try_from(jpeg.len()).unwrap();
+        // JPEG format, dimensions, padded row size, raw size, compressed size.
+        let mut data: Vec<_> = [1u32, 2, 2, 8, 16, compressed_size].into_iter().flat_map(u32::to_be_bytes).collect();
+        data.extend_from_slice(&24u16.to_be_bytes());
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(jpeg);
+        added.extend(psd_image_resource(id, &data));
+    }
+    let new_len = u32::try_from(resource_len + added.len()).unwrap();
+    document[resource_len_at..resource_start].copy_from_slice(&new_len.to_be_bytes());
+    let resource_end = resource_start + resource_len;
+    document.splice(resource_end..resource_end, added);
+    document
+}
+
+#[test]
+fn remove_location_checks_jpeg_thumbnail_resources_in_psd_and_psb() {
+    let dir = temp_dir("export-noloc-psd-psb-thumbnails");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let gps_jpeg = jpeg_with_xmp(&gps);
+    let city_jpeg = jpeg_with_iptc_city("Rome");
+    let clean_jpeg = jpeg_with_xmp(&Default::default());
+    assert_eq!(lightcraft_meta::try_extract(&gps_jpeg).unwrap().gps, gps.gps);
+    assert_eq!(lightcraft_meta::complete_inventory(&city_jpeg).unwrap().iptc, [iptc_city_dataset("Rome")]);
+
+    let cases = [
+        ("Legacy", vec![(1033, gps_jpeg.as_slice())], true),
+        ("Current", vec![(1036, city_jpeg.as_slice())], true),
+        ("CleanFirst", vec![(1033, clean_jpeg.as_slice()), (1036, city_jpeg.as_slice())], true),
+        ("RepeatedId", vec![(1036, clean_jpeg.as_slice()), (1036, city_jpeg.as_slice())], true),
+        ("Clean", vec![(1033, clean_jpeg.as_slice()), (1036, clean_jpeg.as_slice())], false),
+    ];
+    let composite = lightcraft_meta::Metadata { make: Some("Synthetic".into()), ..Default::default() };
+    let options = original_remove_options();
+    for (ext, document) in [("psd", synthetic_psd_with_metadata(&composite)), ("psb", synthetic_psb_with_metadata(&composite))] {
+        for (name, thumbnails, located) in &cases {
+            let name = format!("{name}.{ext}");
+            let path = dir.join(&name);
+            let bytes = psd_with_jpeg_thumbnails(document.clone(), thumbnails);
+            let metadata = lightcraft_meta::try_extract(&bytes).unwrap();
+            assert_eq!(metadata.make, composite.make, "{name}: the original's top-level metadata is readable");
+            assert!(metadata.gps.is_none() && metadata.city.is_none(), "{name}: the composite has no location metadata");
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut session = Session::new().with_fs();
+            let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{name}: {imported}");
+            let id = session.catalog.photos().next().unwrap().id;
+            let result = export_photo(&mut session, id, &options, 1);
+            if *located {
+                let error = result.err().expect("location in a thumbnail must refuse Original export");
+                assert!(error.contains("can't remove the location"), "{name}: {error}");
+            } else {
+                assert_eq!(result.unwrap().bytes, bytes, "{name}: clean Original export preserves every byte");
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

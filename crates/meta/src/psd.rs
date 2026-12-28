@@ -2,6 +2,7 @@
 
 use crate::Embedded;
 use craft_metadata::{InventoryError, InventoryXmp, MetadataInventory, XmpKind};
+use craft_psd::resources::{Thumbnail, ids};
 
 /// Photoshop EXIF data 2 resource (secondary EXIF block).
 const EXIF_DATA_2: u16 = 1059;
@@ -27,8 +28,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
 
 /// Complete metadata inventory of a PSD/PSB head: a malformed head, resource list, duplicate
 /// EXIF/XMP resource, or invalid XMP UTF-8 is refused instead of treated as absent. Both EXIF
-/// data resources (1058 and 1059), their TIFF XMP and IPTC tags, and the IPTC-NAA resource (1028)
-/// are included in the inventory.
+/// data resources (1058 and 1059), their TIFF XMP and IPTC tags, the IPTC-NAA resource (1028),
+/// and the metadata in every JPEG thumbnail are included in the inventory.
 pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
     let head = craft_psd::Head::from_bytes(bytes).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB: {error}")))?;
     let Some((exif, xmp)) = craft_psd::resources::unique_exif_xmp(&head.resources) else {
@@ -56,7 +57,42 @@ pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryErro
         out.xmp.extend(tagged.xmp);
         out.iptc.extend(tagged.iptc);
     }
+    let mut thumbnails = head.resources.iter().filter(|resource| matches!(resource.id, ids::THUMBNAIL_PS4 | ids::THUMBNAIL)).peekable();
+    if thumbnails.peek().is_some() {
+        // Check standalone metadata and each JPEG separately before combining their XMP packets.
+        crate::inventory_has_location(&out).map_err(InventoryError::Unreadable)?;
+        for resource in thumbnails {
+            let thumbnail = thumbnail_inventory(&resource.data)
+                .map_err(|reason| InventoryError::Unreadable(format!("PSD/PSB thumbnail resource {}: {reason}", resource.id)))?;
+            out.exif.extend(thumbnail.exif);
+            out.xmp.extend(thumbnail.xmp);
+            out.iptc.extend(thumbnail.iptc);
+        }
+        out.xmp.sort_by_key(|entry| matches!(&entry.kind, XmpKind::Extended { .. }));
+    }
     Ok(out)
+}
+
+fn thumbnail_inventory(data: &[u8]) -> Result<MetadataInventory, String> {
+    let thumbnail = Thumbnail::from_bytes(data).map_err(|error| error.to_string())?;
+    if thumbnail.format != 1 {
+        return Err(format!("unverifiable thumbnail format {}", thumbnail.format));
+    }
+    if thumbnail.width == 0 || thumbnail.height == 0 || thumbnail.bits_per_pixel != 24 || thumbnail.planes != 1 {
+        return Err("invalid thumbnail dimensions or sample layout".into());
+    }
+    // The shared header parser leaves the derived sizes unchecked. The JPEG must fill the
+    // entire payload declared here, with resource padding already removed by the PSD reader.
+    let compressed_len = data.get(20..24).and_then(|size| size.try_into().ok()).map(u32::from_be_bytes);
+    if !compressed_len.is_some_and(|len| usize::try_from(len).ok() == Some(thumbnail.data.len())) {
+        return Err("thumbnail compressed size does not match the payload".into());
+    }
+    if !thumbnail.data.starts_with(b"\xff\xd8") || craft_metadata::cr3::is_cr3(thumbnail.data) {
+        return Err("expected JPEG thumbnail data".into());
+    }
+    let inventory = craft_metadata::inventory(thumbnail.data).map_err(|error| error.reason().to_owned())?;
+    crate::inventory_has_location(&inventory)?;
+    Ok(inventory)
 }
 
 #[cfg(test)]
@@ -108,6 +144,21 @@ mod tests {
     fn dated_image(version: u16) -> Vec<u8> {
         let exif = crate::write_exif(&dated_metadata());
         image(version, &[], &resource(1058, b"", &exif))
+    }
+
+    fn jpeg(segments: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut jpeg = b"\xff\xd8".to_vec();
+        for (marker, payload) in segments {
+            jpeg.extend_from_slice(&[0xff, *marker]);
+            jpeg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+            jpeg.extend_from_slice(payload);
+        }
+        jpeg.extend_from_slice(b"\xff\xd9");
+        jpeg
+    }
+
+    fn thumbnail(id: u16, segments: &[(u8, &[u8])]) -> Vec<u8> {
+        resource(id, b"", &super::Thumbnail::jfif_bytes(1, 1, &jpeg(segments)).unwrap())
     }
 
     #[test]
@@ -313,6 +364,85 @@ mod tests {
         for block in [truncated_tiff.as_slice(), jpeg_markers.as_slice()] {
             let file = image(1, &[], &resource(1059, b"", block));
             assert!(crate::complete_inventory(&file).is_err());
+        }
+    }
+
+    #[test]
+    fn complete_inventory_checks_the_metadata_of_every_thumbnail() {
+        use super::ids::{THUMBNAIL, THUMBNAIL_PS4};
+
+        let standalone = crate::write_xmp(&Metadata { title: Some("Document title".into()), ..Default::default() }, None);
+        let psd_xmp = resource(1060, b"", standalone.as_bytes());
+        let located = dated_metadata();
+        let clean = Metadata { gps: None, ..located.clone() };
+        for (metadata, title_or_city, expected) in [(located, 90, true), (clean, 5, false)] {
+            let exif = [b"Exif\0\0".as_slice(), &crate::write_exif(&metadata)].concat();
+            let xmp = crate::write_xmp(&metadata, None);
+            let xmp = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), xmp.as_bytes()].concat();
+            let iim = [0x1c, 2, title_or_city, 0, 4, b'R', b'o', b'm', b'e'];
+            let iptc = [b"Photoshop 3.0\0".as_slice(), &resource(1028, b"", &iim)].concat();
+
+            for (version, id) in [(1, THUMBNAIL_PS4), (2, THUMBNAIL)] {
+                for (marker, payload) in [(0xe1, &exif), (0xe1, &xmp), (0xed, &iptc)] {
+                    let resources = [psd_xmp.clone(), thumbnail(id, &[]), thumbnail(id, &[(marker, payload)])].concat();
+                    let file = image(version, &[], &resources);
+                    let inventory = crate::complete_inventory(&file).unwrap();
+                    assert_eq!(inventory.embedded, Embedded { xmp: Some(standalone.clone()), ..Default::default() });
+                    assert_eq!(crate::inventory_has_location(&inventory).unwrap(), expected, "resource {id}, marker {marker:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_unverifiable_thumbnails_are_refused() {
+        use super::{Thumbnail, ids::THUMBNAIL};
+
+        let clean = Thumbnail::jfif_bytes(1, 1, &jpeg(&[])).unwrap();
+        let mut raw = clean.clone();
+        raw[..4].copy_from_slice(&0u32.to_be_bytes());
+        let mut wrong_size = clean.clone();
+        wrong_size[20..24].copy_from_slice(&5u32.to_be_bytes());
+        let no_eoi = Thumbnail::jfif_bytes(1, 1, b"\xff\xd8").unwrap();
+        let extra_data = Thumbnail::jfif_bytes(1, 1, b"\xff\xd8\xff\xd9extra").unwrap();
+        let tiff = Thumbnail::jfif_bytes(1, 1, &crate::write_exif(&dated_metadata())).unwrap();
+        for bad in [&clean[..Thumbnail::HEADER_LEN - 1], &raw, &wrong_size, &no_eoi, &extra_data, &tiff] {
+            let resources = [thumbnail(THUMBNAIL, &[]), resource(THUMBNAIL, b"", bad)].concat();
+            let file = image(1, &[], &resources);
+            assert!(crate::complete_inventory(&file).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn extended_xmp_cannot_satisfy_an_announcement_outside_its_thumbnail() {
+        use super::ids::{THUMBNAIL, THUMBNAIL_PS4};
+        use craft_tiff::{IfdBuilder, TiffWriter, Value, tags};
+
+        let guid = "0123456789ABCDEF0123456789ABCDEF";
+        let announcement = format!(
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmpNote:HasExtendedXMP="{guid}"/></rdf:RDF>"#
+        );
+        let body = crate::write_xmp(&Metadata { title: Some("Linked thumbnail packet".into()), ..Default::default() }, None);
+        let standard = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), announcement.as_bytes()].concat();
+        let extra = [
+            b"http://ns.adobe.com/xmp/extension/\0".as_slice(),
+            guid.as_bytes(),
+            &u32::try_from(body.len()).unwrap().to_be_bytes(),
+            &[0; 4],
+            body.as_bytes(),
+        ]
+        .concat();
+        let linked = thumbnail(THUMBNAIL, &[(0xe1, &standard), (0xe1, &extra)]);
+        let clean = crate::complete_inventory(&image(1, &[], &linked)).unwrap();
+        assert!(!crate::inventory_has_location(&clean).unwrap());
+
+        let mut ifd = IfdBuilder::new();
+        ifd.set(tags::XMP, Value::Byte(announcement.as_bytes().to_vec()));
+        let tiff = TiffWriter::default().write(&[ifd]).unwrap();
+        let exif = [b"Exif\0\0".as_slice(), &tiff].concat();
+        for unresolved in [resource(1060, b"", announcement.as_bytes()), thumbnail(THUMBNAIL_PS4, &[(0xe1, &exif)])] {
+            let file = image(1, &[], &[linked.clone(), unresolved].concat());
+            assert!(crate::complete_inventory(&file).unwrap_err().reason().contains("announces Extended XMP"));
         }
     }
 
