@@ -2112,19 +2112,11 @@ fn psd_image_resource(id: u16, data: &[u8]) -> Vec<u8> {
 }
 
 fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
+    let pixels = [40, 80, 120];
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let document = lightcraft_codecs::encode_psd(&image, &Default::default()).unwrap();
     let resource = psd_image_resource(id, &lightcraft_meta::write_exif(metadata));
-    let mut psd = b"8BPS".to_vec();
-    psd.extend_from_slice(&1u16.to_be_bytes());
-    psd.extend_from_slice(&[0; 6]);
-    psd.extend_from_slice(&3u16.to_be_bytes());
-    psd.extend_from_slice(&1u32.to_be_bytes());
-    psd.extend_from_slice(&1u32.to_be_bytes());
-    psd.extend_from_slice(&8u16.to_be_bytes());
-    psd.extend_from_slice(&3u16.to_be_bytes());
-    psd.extend_from_slice(&0u32.to_be_bytes());
-    psd.extend_from_slice(&u32::try_from(resource.len()).unwrap().to_be_bytes());
-    psd.extend_from_slice(&resource);
-    psd
+    psd_with_added_resources(document, resource)
 }
 
 fn iptc_city_dataset(city: &str) -> Vec<u8> {
@@ -2552,11 +2544,23 @@ fn remove_location_checks_psd_exif_data_2_and_iptc_iim_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn psd_with_jpeg_thumbnails(mut document: Vec<u8>, thumbnails: &[(u16, &[u8])]) -> Vec<u8> {
+fn psd_image_resources(document: &[u8]) -> std::ops::Range<usize> {
     let color_len = usize::try_from(u32::from_be_bytes(document[26..30].try_into().unwrap())).unwrap();
     let resource_len_at = 30 + color_len;
     let resource_start = resource_len_at + 4;
     let resource_len = usize::try_from(u32::from_be_bytes(document[resource_len_at..resource_start].try_into().unwrap())).unwrap();
+    resource_start..resource_start + resource_len
+}
+
+fn psd_with_added_resources(mut document: Vec<u8>, added: Vec<u8>) -> Vec<u8> {
+    let resources = psd_image_resources(&document);
+    let new_len = u32::try_from(resources.len() + added.len()).unwrap();
+    document[resources.start - 4..resources.start].copy_from_slice(&new_len.to_be_bytes());
+    document.splice(resources.end..resources.end, added);
+    document
+}
+
+fn psd_with_jpeg_thumbnails(document: Vec<u8>, thumbnails: &[(u16, &[u8])]) -> Vec<u8> {
     let mut added = Vec::new();
     for &(id, jpeg) in thumbnails {
         // Generated 2×2 JPEGs use the thumbnail header from the November 2019 file format specification.
@@ -2569,11 +2573,7 @@ fn psd_with_jpeg_thumbnails(mut document: Vec<u8>, thumbnails: &[(u16, &[u8])]) 
         data.extend_from_slice(jpeg);
         added.extend(psd_image_resource(id, &data));
     }
-    let new_len = u32::try_from(resource_len + added.len()).unwrap();
-    document[resource_len_at..resource_start].copy_from_slice(&new_len.to_be_bytes());
-    let resource_end = resource_start + resource_len;
-    document.splice(resource_end..resource_end, added);
-    document
+    psd_with_added_resources(document, added)
 }
 
 #[test]
@@ -2618,6 +2618,105 @@ fn remove_location_checks_jpeg_thumbnail_resources_in_psd_and_psb() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn psd_with_embedded_smart_object(mut document: Vec<u8>, jpeg: &[u8]) -> Vec<u8> {
+    // Generated Linked Layer record following Adobe's November 2019 file format specification.
+    // https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
+    let mut item = b"liFD".to_vec();
+    item.extend_from_slice(&1u32.to_be_bytes());
+    item.extend_from_slice(b"\x07fixture"); // Pascal string ID
+    let filename: Vec<_> = "embedded.jpg\0".encode_utf16().collect();
+    item.extend_from_slice(&u32::try_from(filename.len()).unwrap().to_be_bytes());
+    item.extend(filename.into_iter().flat_map(u16::to_be_bytes));
+    item.extend_from_slice(b"JPEG\0\0\0\0"); // file type and creator
+    item.extend_from_slice(&u64::try_from(jpeg.len()).unwrap().to_be_bytes());
+    item.push(0); // no open descriptor
+    item.extend_from_slice(jpeg);
+    let mut linked = u64::try_from(item.len()).unwrap().to_be_bytes().to_vec();
+    linked.extend(item);
+    linked.resize(linked.len().next_multiple_of(4), 0);
+
+    let length_width = if document[4..6] == [0, 2] { 8 } else { 4 };
+    let mut layers = vec![0; length_width + 4]; // empty layer info and global mask
+    layers.extend_from_slice(b"8BIMlnk2");
+    let linked_len = u64::try_from(linked.len()).unwrap().to_be_bytes();
+    layers.extend_from_slice(&linked_len[8 - length_width..]);
+    layers.extend(linked);
+    let layer_len = u64::try_from(layers.len()).unwrap().to_be_bytes();
+    let layer_at = psd_image_resources(&document).end;
+    assert!(document[layer_at..layer_at + length_width].iter().all(|&byte| byte == 0), "the source fixture is flat");
+    document.splice(layer_at..layer_at + length_width, layer_len[8 - length_width..].iter().copied().chain(layers));
+    document
+}
+
+#[test]
+fn remove_location_refuses_psd_and_psb_with_gps_in_an_embedded_smart_object() {
+    let dir = temp_dir("export-noloc-psd-psb-smart-object");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let jpeg = jpeg_with_xmp(&gps);
+    assert_eq!(lightcraft_meta::try_extract(&jpeg).unwrap().gps, gps.gps);
+    let composite = lightcraft_meta::Metadata { make: Some("Synthetic".into()), ..Default::default() };
+    let remove = original_remove_options();
+    let keep = ExportOptions { remove_location: false, ..remove.clone() };
+
+    for (ext, clean) in [("psd", synthetic_psd_with_metadata(&composite)), ("psb", synthetic_psb_with_metadata(&composite))] {
+        let embedded = psd_with_embedded_smart_object(clean.clone(), &jpeg);
+        let metadata = lightcraft_meta::try_extract(&embedded).unwrap();
+        assert_eq!(metadata.make, composite.make, "{ext}: the document metadata remains readable");
+        assert!(metadata.gps.is_none(), "{ext}: GPS appears only in the embedded JPEG");
+        let mut session = Session::new().with_fs();
+        for (name, bytes, located) in [("Embedded", embedded, true), ("Clean", clean, false)] {
+            let name = format!("{name}.{ext}");
+            let path = dir.join(&name);
+            std::fs::write(&path, &bytes).unwrap();
+            let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{name}: {imported}");
+            let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
+            if located {
+                assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+                let error = export_photo(&mut session, id, &remove, 1).err().expect("the embedded smart object must prevent a location-free copy");
+                let unverifiable =
+                    error.contains("can't verify location metadata") && (error.contains("smart-object") || error.contains("smart object"));
+                assert!(error.contains("can't remove the location") || unverifiable, "{name}: {error}");
+            } else {
+                assert_eq!(export_photo(&mut session, id, &remove, 1).unwrap().bytes, bytes, "{name}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn private_location_refuses_original_psd_with_duplicate_secondary_exif() {
+    let dir = temp_dir("export-private-psd-duplicate-secondary-exif");
+    let path = dir.join("Private.psd");
+    let gps = lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None };
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { gps: Some(gps), ..Default::default() });
+    let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some("Synthetic title".into()), ..Default::default() }, None);
+    let pixels = [40, 80, 120];
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let metadata = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(&xmp), ..Default::default() };
+    let document = lightcraft_codecs::encode_psd(&image, &metadata).unwrap();
+    let secondary_exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Secondary".into()), ..Default::default() });
+    let secondary = psd_image_resource(1059, &secondary_exif);
+    let bytes = psd_with_added_resources(document, [secondary.as_slice(), secondary.as_slice()].concat());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut session = Session::new().with_fs();
+    let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{imported}");
+    let photo = session.catalog.photos().next().unwrap();
+    assert_eq!(photo.meta.gps, Some((gps.latitude, gps.longitude)), "primary EXIF survives import");
+    assert_eq!(photo.meta.title, "Synthetic title", "standalone XMP survives import");
+    let id = photo.id;
+    let options = ExportOptions { remove_location: false, ..original_remove_options() };
+    assert_eq!(export_photo(&mut session, id, &options, 1).unwrap().bytes, bytes);
+
+    session.execute("map.location.add", &json!({"name": "Private", "lat": gps.latitude, "lon": gps.longitude, "private": true})).unwrap();
+    let error = export_photo(&mut session, id, &options, 1).err().expect("a private location must protect the original");
+    assert!(error.contains("can't remove the location") || error.contains("can't verify location metadata"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
