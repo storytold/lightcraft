@@ -159,7 +159,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
 # Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
-zbus = "=5.19.0"
+zbus = "=5.19.1"
 web-time = "1"
 
 # web (apps/lightcraft-web)

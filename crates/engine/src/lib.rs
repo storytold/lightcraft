@@ -797,6 +797,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
+    /// when the save at its end writes them.
+    pub(crate) prefs_not_saved_told: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -1159,6 +1162,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1524,6 +1528,7 @@ impl Session {
             self.reconcile_view();
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
+        let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1533,7 +1538,14 @@ impl Session {
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
-            if let Err(e @ EngineError::NotSaved(_)) = self.persist()
+            let saved = self.persist();
+            if prefs_told
+                && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none())
+                && let Ok(Value::Object(o)) = &mut r
+            {
+                o.remove("notSaved");
+            }
+            if let Err(e @ EngineError::NotSaved(_)) = saved
                 && produced
                 && let Ok(v) = &mut r
             {
