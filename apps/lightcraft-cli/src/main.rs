@@ -195,12 +195,6 @@ fn main() -> ExitCode {
     // Warnings (a GPU render redone on the CPU, an unknown backend name) on stderr; LIGHTCRAFT_LOG
     // or RUST_LOG picks another level (#168).
     lightcraft_engine::logging::install("lightcraft-cli");
-    // before anything uses rayon, so its threads show as `lc-rayon-N` in a thread dump (#3071)
-    // A pool that can't start its threads leaves rayon unusable (every later use panics): stop.
-    if let Err(e) = lightcraft_engine::threads::name_global_pool() {
-        eprintln!("lightcraft-cli: could not start: {e}");
-        return ExitCode::FAILURE;
-    }
     let mut args: Vec<String> = Vec::new();
     for (index, arg) in std::env::args_os().skip(1).enumerate() {
         match arg.into_string() {
@@ -212,17 +206,6 @@ fn main() -> ExitCode {
         }
     }
     let r = match args.first().map(String::as_str) {
-        Some("run") => run(&args[1..]),
-        Some("mcp") => mcp(&args[1..]),
-        Some("render") => render(&args[1..]),
-        Some("snapshot") => snapshot(&args[1..]),
-        Some("commands") => commands(&args[1..]),
-        Some("merge") => merge(&args[1..]),
-        Some("synth-merge") => synth_merge(&args[1..]),
-        Some("controls") => controls(&args[1..]),
-        Some("denoise-serve") => denoise_serve(&args[1..]),
-        Some("calibrate") => calibrate(&args[1..]),
-        Some("bench-cull") => bench_cull::run(&args[1..]),
         Some("--version" | "-V" | "version") => {
             println!("lightcraft-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -231,7 +214,12 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
-        Some(other) => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        // before anything uses rayon, so its threads show as `lc-rayon-N` in a thread dump (#3071)
+        // A pool that can't start its threads leaves rayon unusable (every later use panics): stop.
+        Some(command) => match lightcraft_engine::threads::name_global_pool() {
+            Ok(_) => subcommand(command, &args[1..]),
+            Err(e) => Err(format!("could not start: {e}")),
+        },
     };
     // No GPU work starts from here on, and what is still inside the driver (on Windows, a DX12
     // adapter lookup that outlived its deadline and went on on the CPU) gets a short, bounded
@@ -247,6 +235,24 @@ fn main() -> ExitCode {
             eprintln!("lightcraft-cli: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Run the subcommand `name` with the arguments after it.
+fn subcommand(name: &str, args: &[String]) -> Result<(), String> {
+    match name {
+        "run" => run(args),
+        "mcp" => mcp(args),
+        "render" => render(args),
+        "snapshot" => snapshot(args),
+        "commands" => commands(args),
+        "merge" => merge(args),
+        "synth-merge" => synth_merge(args),
+        "controls" => controls(args),
+        "denoise-serve" => denoise_serve(args),
+        "calibrate" => calibrate(args),
+        "bench-cull" => bench_cull::run(args),
+        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
 }
 
