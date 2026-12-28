@@ -3344,13 +3344,57 @@ fn a_white_reflection_limits_colour_spikes_only_in_neutral_highlights() {
     let white = fit_look(&sensor, &reference, &clipped, None).unwrap();
     let scale = |look: &CameraLook, light| ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).chroma_scale(light);
     assert!(scale(&white, 0.9) < 0.3);
-    for other in [[0.73, 0.90, 0.90], [1.0; 3]] {
+    // The same hue just below and above the start of interpolation (5/7).
+    reference.data[1] = [0.55, 0.76, 0.76];
+    let below = fit_look(&sensor, &reference, &clipped, None).unwrap();
+    assert_eq!(scale(&below, 0.9), scale(&white, 0.9));
+    for other in [[0.57, 0.78, 0.78], [0.73, 0.90, 0.90], [1.0; 3]] {
         reference.data[1] = other;
         let mixed = fit_look(&sensor, &reference, &clipped, None).unwrap();
         assert_eq!(white.matrix, mixed.matrix);
         assert!(scale(&mixed, 0.9) > 0.5);
         assert_eq!(scale(&mixed, 0.5), scale(&white, 0.5));
     }
+}
+
+#[test]
+fn a_white_reflection_keeps_the_colour_of_a_separate_bright_patch() {
+    use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
+
+    let (mut sensor, mut reference, mut clipped) = warm_scene(24, 0.40);
+    // A coloured patch in the first part of the taper, below the highlight check.
+    sensor.data[1] = [0.385, 0.34, 0.26];
+    reference.data[1] = [0.88, 0.79, 0.64];
+    sensor.data[2] = [1.0; 3];
+    clipped[2] = true;
+    reference.data[2] = [0.95; 3];
+    let mixed = fit_look(&sensor, &reference, &clipped, None).unwrap();
+    // A second, clearly coloured highlight already vetoes the cap. Neither clipped
+    // pixel enters the fit, so this gives us the same retry without the taper.
+    reference.data[2] = [0.73, 0.90, 0.90];
+    let uncapped = fit_look(&sensor, &reference, &clipped, None).unwrap();
+    let ordinary = fit_pairs(&without_clipped(&sensor, &clipped).unwrap(), &reference).unwrap();
+    assert_ne!(mixed.matrix, ordinary.matrix);
+    assert_eq!(mixed.matrix, uncapped.matrix);
+    assert_warm_surface(&mixed, sensor.data[36]);
+
+    let patch = |look: &CameraLook| {
+        let table = look.hue_sat.as_ref().and_then(HueSat::new);
+        let mut scene = sensor.clone();
+        scene.map_in_place(|p| {
+            let rgb = look.matrix.apply_f32(p);
+            table.as_ref().map_or(rgb, |t| t.apply(rgb))
+        });
+        let tone = super::colour::smoothed_tone(&look.tone);
+        let light = tone.apply(luminance_2020(scene.data[1]));
+        let info = SourceInfo { raw: true, camera_tone: Some(tone), ..Default::default() };
+        let pixel = render(&scene, &info, &Default::default(), &RenderRequest::fit(24, 24)).image.data[1];
+        assert!((5.0 / 7.0..0.85).contains(&light), "patch luminance {light}");
+        pixel[0].abs_diff(pixel[2])
+    };
+    let expected = patch(&uncapped);
+    assert!(expected > 10);
+    assert_eq!(patch(&mixed), expected);
 }
 
 #[test]

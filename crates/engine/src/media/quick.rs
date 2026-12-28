@@ -8,6 +8,8 @@ use super::{Arc, Deserialize, Hash128, Hasher128, Histogram, Photo, PhotoId, Pre
 pub enum QuickSource {
     /// The photo's own develop render for its current settings (cached view or thumbnail render).
     Cached,
+    /// Grid-only stand-in from the previous render version, never a current render.
+    Previous,
     /// The camera's embedded JPEG (unedited raws).
     Embedded,
     /// A thumbnail-level develop render made for the occasion.
@@ -110,10 +112,9 @@ impl QuickJob {
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
                 None if cache_only() => {
-                    // what Build Previews kept at a larger size, shrunk
-                    let larger = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept_larger(cache, *edge));
-                    if let Some(image) = larger {
-                        return done(rendered(image), Some(QuickSource::Cached));
+                    let kept = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept(cache, *edge));
+                    if let Some((image, source)) = kept {
+                        return done(rendered(image), Some(source));
                     }
                     None
                 }

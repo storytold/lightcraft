@@ -661,7 +661,7 @@ fn fit_pairs_on(
                     look.tone = tone;
                 }
                 if reflection {
-                    look.tone = reflection_chroma(look.tone, highlights);
+                    look.tone = reflection_chroma(look.tone, reference, highlights.jpeg_space);
                 }
                 let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
                 if !highlights_hold(&look.tone, highlights, colour) {
@@ -769,11 +769,17 @@ fn white_distance(y: [f64; 3], space: Option<NamedSpace>) -> f64 {
 }
 
 /// A neutral matrix can still amplify small channel differences around a glint.
-/// If all JPEG highlights are near white, taper the last two chroma nodes
-/// (6/7 and 1) according to the least neutral one. Never train on clipped
-/// sensor colours. Score the adjusted curve on the usual holdouts.
-fn reflection_chroma(tone: CameraTone, highlights: &FitContext) -> CameraTone {
-    let limit = highlights.pairs.iter().map(|&(_, y)| white_distance(y, highlights.jpeg_space)).reduce(f64::max).unwrap_or(1.0);
+/// Interpolation towards the last two chroma nodes (6/7 and 1) starts
+/// just above 5/7. Check the entire affected range in the unfiltered JPEG,
+/// including colours below the 0.85 threshold for evidence of a reflection.
+fn reflection_chroma(tone: CameraTone, reference: &Rgb32f, jpeg_space: Option<NamedSpace>) -> CameraTone {
+    let limit = reference
+        .data
+        .iter()
+        .filter(|p| luminance_2020(**p) > 5.0 / 7.0)
+        .map(|p| white_distance(p.map(f64::from), jpeg_space))
+        .reduce(f64::max)
+        .unwrap_or(1.0);
     if limit >= 1.0 {
         return tone;
     }

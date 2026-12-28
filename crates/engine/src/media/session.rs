@@ -5,6 +5,12 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
+#[derive(Clone, Copy)]
+struct Thumbnail {
+    edge: usize,
+    grid: bool,
+}
+
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
 fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
@@ -122,11 +128,22 @@ impl crate::Session {
     }
 
     pub(crate) fn queued_thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        self.make_thumb_job(id, long_edge, false)
+    }
+
+    /// The grid alone can show a previous render until the original is available.
+    /// Other consumers (e.g. the loupe's small render) need current pixels.
+    pub fn grid_thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        let job = self.make_thumb_job(id, long_edge, true)?;
+        Some(self.single_job(job))
+    }
+
+    fn make_thumb_job(&mut self, id: PhotoId, long_edge: usize, grid: bool) -> Option<RenderJob> {
         if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
             return None;
         }
         let b = thumb_bucket(long_edge);
-        let mut job = self.build_job(id, b, b, false, true, Some(b))?;
+        let mut job = self.build_job(id, b, b, false, true, Some(Thumbnail { edge: b, grid }))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps, unless its look needs the
         // look's decode: such copies are in DNGs only, and looks are not)
         let for_look = self.catalog.photo(id).is_some_and(|p| self.media.for_look(p));
@@ -173,7 +190,7 @@ impl crate::Session {
         max_h: usize,
         before: bool,
         apply_crop: bool,
-        thumb_bucket: Option<usize>,
+        thumb_bucket: Option<Thumbnail>,
     ) -> Option<RenderJob> {
         self.steady_job(|s| s.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
     }
@@ -191,7 +208,7 @@ impl crate::Session {
         max_h: usize,
         before: bool,
         apply_crop: bool,
-        thumb_bucket: Option<usize>,
+        thumb_bucket: Option<Thumbnail>,
     ) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
@@ -234,9 +251,9 @@ impl crate::Session {
             ^ decoder.rotate_left(43)
             ^ smart_wb.rotate_left(47)
             ^ profiles_on_screen(&p);
-        let thumb_key = |b: usize| {
+        let thumb_key = |b: usize, version: u64| {
             let mut k = Hasher128::new();
-            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
+            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(version);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
             // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
             if salt != 0 {
@@ -253,17 +270,21 @@ impl crate::Session {
             }
             k.finish()
         };
-        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b), smart_wb)));
-        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), view: None };
+        let key_for = |edge, version| Self::with_smart_wb(thumb_key(edge, version), smart_wb);
+        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), key_for(b.edge, RENDER_CACHE_VERSION)));
+        let original_keys =
+            OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(|b| thumb_key(b.edge, RENDER_CACHE_VERSION)), view: None };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
         // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
         // answer a smaller one
         let cache_only = thumb_bucket.map(|b| {
             let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
+            let larger = |version| (b.edge < largest).then(|| key_for(largest, version));
             super::render::CacheOnly {
                 check: self.media.online_only,
-                larger: (b < largest).then(|| Self::with_smart_wb(thumb_key(largest), smart_wb)),
+                larger: larger(RENDER_CACHE_VERSION),
+                previous: b.grid.then(|| (key_for(b.edge, RENDER_CACHE_VERSION - 1), larger(RENDER_CACHE_VERSION - 1))),
             }
         });
         Some(RenderJob {

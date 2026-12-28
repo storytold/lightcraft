@@ -1206,6 +1206,7 @@ impl Renderer {
                 self.thumb_inputs.remove(&id);
             }
         }
+        self.discard_previous_thumb(photo.id, Some(key));
         self.thumb_inputs.insert(photo.id, (Arc::downgrade(photo), bucket, key, quick, priority));
     }
 
@@ -2140,6 +2141,7 @@ impl Renderer {
         }
         let old = self.catalog_rev;
         let touched = catalog.touched_since(old);
+        self.discard_previous_thumbs(touched.as_deref());
         let missing = |id| photo_file_missing(catalog, files, id);
         let mut retry = Vec::new();
         for (slot, f) in self.failed.iter_mut() {
@@ -2836,6 +2838,9 @@ impl Renderer {
                 self.pending.remove(&slot);
             }
             slot = self.stand_in_slot(slot, &r);
+            if self.discard_stale_online_only(session, slot, &r, source.as_ref()) {
+                continue;
+            }
             if slot == Slot::Main && r.rendered.is_ok() {
                 // (opening a photo downloads an online-only original: its grid cell can have its thumbnail now)
                 self.retry_online_only(Some(r.photo));
@@ -2865,18 +2870,6 @@ impl Renderer {
                         }
                     });
                     x
-                }
-                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => {
-                    // asked before the original was fetched or its previews built: the grid asks again
-                    self.decided(|| {
-                        format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
-                    });
-                    self.failed.remove(&slot);
-                    self.quick_tried.remove(&slot);
-                    if let Slot::Thumb(id) = slot {
-                        self.forget_quick_note(id);
-                    }
-                    continue;
                 }
                 Err(_) if deferred => {
                     self.leave_unreadable_preview(slot, r.photo, source.as_ref());
@@ -3100,11 +3093,63 @@ impl Renderer {
         any
     }
 
+    /// A preview build or download can overtake either a cloud-only miss or
+    /// a provisional cache hit. The latter must still match the edit, too.
+    fn discard_stale_online_only(&mut self, session: &Session, slot: Slot, r: &RenderResult, source: Option<&lightcraft_catalog::Source>) -> bool {
+        let previous = r.quick == Some(QuickSource::Previous);
+        if !previous && r.rendered.as_ref().err().map(String::as_str) != Some(lightcraft_engine::media::ONLINE_ONLY) {
+            return false;
+        }
+        let same_edit = || {
+            self.thumb_inputs
+                .get(&r.photo)
+                .zip(session.catalog.photo(r.photo))
+                .is_some_and(|((old, _, key, ..), photo)| *key == r.key && old.as_ptr() == Arc::as_ptr(photo))
+        };
+        if !self.online_only_is_stale(r.photo, r.request_id) && (!previous || same_edit()) {
+            return false;
+        }
+        self.decided(|| format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source)));
+        self.failed.remove(&slot);
+        self.quick_tried.remove(&slot);
+        if let Slot::Thumb(id) = slot {
+            self.forget_quick_note(id);
+        }
+        true
+    }
+
+    /// These pixels can stand in only until the edit changes or a current
+    /// render becomes available. A quick RAW request also remembers its key.
+    fn discard_previous_thumb(&mut self, id: PhotoId, keep: Option<u64>) {
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            if self.textures.get(&slot).is_some_and(|t| t.quick == Some(QuickSource::Previous) && Some(t.key) != keep) {
+                self.textures.remove(&slot);
+                self.forget_quick_note(id);
+            }
+        }
+    }
+
+    fn discard_previous_thumbs(&mut self, changed: Option<&[PhotoId]>) {
+        // A single edit or a loupe render need not scan the whole grid.
+        let all;
+        let ids = match changed {
+            Some(ids) => ids,
+            None => {
+                all = self.textures.values().filter(|t| t.quick == Some(QuickSource::Previous)).map(|t| t.photo).collect::<Vec<_>>();
+                &all
+            }
+        };
+        for &id in ids {
+            self.discard_previous_thumb(id, None);
+        }
+    }
+
     /// Ask again for the thumbnails whose last answer was only that the original is online only and no picture of it
     /// was kept ([`lightcraft_engine::media::ONLINE_ONLY`]): a build of previews fills the thumbnail cache without
     /// changing the catalog, so the failure remembered for the unchanged catalog would keep the cell on its cloud.
     /// `photo`: only that photo's (it was just opened, so downloaded); `None`: every photo's.
     pub fn retry_online_only(&mut self, photo: Option<PhotoId>) {
+        self.discard_previous_thumbs(photo.as_ref().map(std::slice::from_ref));
         let slots: Vec<Slot> = self
             .failed
             .iter()

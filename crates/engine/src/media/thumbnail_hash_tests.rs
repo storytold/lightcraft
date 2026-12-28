@@ -904,6 +904,80 @@ fn a_smaller_grid_thumbnail_of_an_online_only_original_shows_the_larger_one_kept
     assert_eq!(reads.load(SeqCst), 0, "nothing is read");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_grid_upgrade_can_show_the_previous_thumbnail_without_opening_the_original() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let path = "cloud/upgrade.cr3";
+    let id = PhotoId(1);
+    let mut s = crate::Session::new();
+    let mut raw = Photo::new(id, Source::File { path: path.into() }, "upgrade.cr3", "CR3", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    let mut hash = Hasher128::new();
+    hash.str(&content_key(&raw)).u64(raw.develop.hash64() ^ crate::files::hot_pixel_key(&raw.develop)).u64(512).u64(RENDER_CACHE_VERSION - 1);
+    let previous = super::settings_hash::with_process(&mut hash, &raw.develop).u64(crate::camera_profiles::cache_key()).finish();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    s.media.online_only = |_| true;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = reads.clone();
+    s.media.preview_loader = Some(Arc::new(move |_, _| {
+        calls.fetch_add(1, SeqCst);
+        None
+    }));
+    let calls = reads.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        calls.fetch_add(1, SeqCst);
+        Err("original read".into())
+    }));
+
+    let dir = std::env::temp_dir().join(format!("thumb-upgrade-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    std::fs::create_dir(&dir).unwrap();
+    let disk = || PreviewCache::with_disk(4 << 20, &dir, 32 << 20);
+    disk().put(previous, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[200, 30, 30, 255]; 512 * 340] }));
+    s.media.rendered = Arc::new(disk());
+    let opened = crate::read_file::count_opens(std::path::Path::new(path), || {
+        for edge in [256, 512] {
+            let job = s.grid_thumb_job(id, edge).unwrap();
+            let (cache, current) = job.cache.clone().unwrap();
+            for r in [s.quick_thumb_job(&job).unwrap().run(), job.run()] {
+                assert_eq!(r.quick, Some(QuickSource::Previous));
+                let image = r.rendered.unwrap().image;
+                assert_eq!(image.width, edge);
+                assert!(image.data[0][0] > image.data[0][2]);
+            }
+            assert!(cache.get(current).is_none());
+            assert_eq!(s.thumb_job(id, edge).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+        }
+        // An up-to-date Build Previews image beats the matching old tile.
+        let current = s.thumb_job(id, 512).unwrap().cache.unwrap().1;
+        s.media.rendered.put(current, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[20, 30, 200, 255]; 512 * 340] }));
+        let job = s.grid_thumb_job(id, 256).unwrap();
+        for r in [s.quick_thumb_job(&job).unwrap().run(), job.run()] {
+            let pixel = r.rendered.unwrap().image.data[0];
+            assert!(pixel[2] > pixel[0]);
+        }
+        let undo = s
+            .catalog
+            .apply(Op::SetContent {
+                id,
+                width: 6000,
+                height: 4000,
+                file_size: 100,
+                content_hash: Some("changed".into()),
+                preview_only: None,
+                preview_checked: String::new(),
+            })
+            .unwrap();
+        assert_eq!(s.grid_thumb_job(id, 256).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+        s.catalog.apply(undo).unwrap();
+    });
+    assert_eq!(opened, 0);
+    assert_eq!(reads.load(SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The quick thumbnail asks whether the original is online only only when no kept picture answers: a kept camera
 /// preview is shown without looking at the file.
 #[test]

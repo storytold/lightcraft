@@ -3372,6 +3372,74 @@ fn native_small_main_stays_linear_in_fit() {
     delta.clear();
 }
 
+#[test]
+fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
+    use lightcraft_raster::Rgba8;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let id = PhotoId(1);
+    for raw in [false, true] {
+        let (mut app, _, ctx) = if raw { raw_quick_fixture() } else { fixture() };
+        app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+        app.session.media.availability.set_probe(Arc::new(|_| true));
+        app.session.media.online_only = |_| true;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let calls = reads.clone();
+        app.session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            calls.fetch_add(1, SeqCst);
+            Err("unexpected file read".into())
+        }));
+        let calls = reads.clone();
+        app.session.media.preview_loader = Some(Arc::new(move |_, _| {
+            calls.fetch_add(1, SeqCst);
+            None
+        }));
+        app.renderer.poll(&ctx, &mut app.session);
+        let job = app.session.grid_thumb_job(id, 256).unwrap();
+        assert_eq!(app.session.quick_thumb_job(&job).is_some(), raw);
+        let (cache, current) = job.cache.unwrap();
+        let old = job.cache_only.unwrap().previous.unwrap().0;
+        let tile = |colour| Arc::new(Rgba8 { width: 256, height: 128, data: vec![colour; 256 * 128] });
+        cache.put(old, tile([220, 20, 20, 255]));
+        let frame = |app: &mut crate::LightcraftApp| {
+            request(app);
+            let jobs = app.renderer.pool.run_inline(4);
+            app.renderer.poll(&ctx, &mut app.session);
+            jobs
+        };
+        assert_eq!(frame(&mut app), 1);
+        assert_eq!(frame(&mut app), 0);
+        let pixel = app.renderer.thumb(id).unwrap().first_pixel.unwrap();
+        assert!(pixel.r() > pixel.b());
+        assert!(app.renderer.thumb_of_current(app.session.catalog.photo(id).unwrap()).is_none());
+        assert!(cache.get(current).is_none());
+
+        let mut settings = (*app.session.catalog.photo(id).unwrap().develop).clone();
+        settings.light.exposure += 1.0;
+        let undo = app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(settings), label: "edit".into(), edited: None }).unwrap();
+        frame(&mut app);
+        assert!(app.renderer.thumb(id).is_none());
+        app.session.catalog.apply(undo).unwrap();
+        app.renderer.poll(&ctx, &mut app.session);
+        frame(&mut app);
+        assert_eq!(app.renderer.thumb(id).unwrap().first_pixel, Some(pixel));
+
+        // A restored original or a completed Build Previews can replace the
+        // stand-in without changing the catalog. Ignore an older reply in flight.
+        app.renderer.retry_online_only(Some(id));
+        request(&mut app);
+        assert_eq!(app.renderer.pool.run_inline(4), 1);
+        cache.put(current, tile([20, 20, 220, 255]));
+        app.renderer.retry_online_only(None);
+        app.renderer.poll(&ctx, &mut app.session);
+        assert_eq!(frame(&mut app), 1);
+        let pixel = app.renderer.thumb(id).unwrap().first_pixel.unwrap();
+        assert!(pixel.b() > pixel.r());
+        assert_eq!(frame(&mut app), 0);
+        assert_eq!(reads.load(SeqCst), 0);
+    }
+}
+
 /// A cell that failed only because its original is online only is asked again after a build of previews (which fills
 /// the thumbnail cache without touching the catalog); a cell that failed for another reason is not.
 #[test]

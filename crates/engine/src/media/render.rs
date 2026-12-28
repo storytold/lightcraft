@@ -88,13 +88,21 @@ pub struct CacheOnly {
     /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
     /// job for a smaller size whose own picture is not kept.
     pub larger: Option<Hash128>,
+    /// Grid only: the same edit and source at the previous render version, at both sizes.
+    pub previous: Option<(Hash128, Option<Hash128>)>,
 }
 
 impl CacheOnly {
-    /// The picture kept at the larger size, shrunk to `edge`.
-    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
-        let img = cache.get(self.larger?)?;
-        fit_cached(&img, edge, edge)
+    /// Prefer even a larger current render over a previous one. Never promote
+    /// previous pixels to the current cache key.
+    pub(super) fn kept(&self, cache: &PreviewCache, edge: usize) -> Option<(Rgba8, QuickSource)> {
+        let larger = |key| fit_cached(cache.get(key)?.as_ref(), edge, edge);
+        if let Some(image) = self.larger.and_then(larger) {
+            return Some((image, QuickSource::Cached));
+        }
+        let (key, large) = self.previous?;
+        let image = cache.get(key).map(Arc::unwrap_or_clone).or_else(|| large.and_then(larger))?;
+        Some((image, QuickSource::Previous))
     }
 }
 
@@ -520,10 +528,11 @@ impl RenderJob {
             && (only.check)(std::path::Path::new(path))
         {
             if let Some((cache, _)) = &self.cache
-                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+                && let Some((image, source)) = only.kept(cache, self.request.max_w.max(self.request.max_h))
             {
                 let histogram = Histogram::of_srgb8(&image);
-                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), ..self.failed(String::new()) };
+                let quick = (source == QuickSource::Previous).then_some(source);
+                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), quick, ..self.failed(String::new()) };
             }
             return self.failed(ONLINE_ONLY.to_string());
         }
