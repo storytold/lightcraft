@@ -353,7 +353,7 @@ fn local_erase_requires_a_new_trash_question_for_an_unconfirmed_replacement() {
     for relink in [false, true] {
         let dir = Scratch::new("local-review-changed-file");
         let (mut h, _, _) = app(&dir, &["outside.jpg"]);
-        let folder = dir.0.join(if relink { "photos/nas" } else { "photos/far" });
+        let folder = dir.0.join("photos").join(if relink { "nas" } else { "far" });
         let id = browse_pngs(&mut h, &folder, 1)[0];
         let original = folder.join("p0.png");
         run(&mut h, "library.select", json!({"ids": [id.0]}));
