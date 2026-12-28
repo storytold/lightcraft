@@ -43,6 +43,8 @@ pub mod doc_path;
 mod errors;
 pub mod export;
 pub mod face_download;
+#[cfg(not(target_arch = "wasm32"))]
+mod face_groups;
 pub mod face_tiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_arrange;
@@ -340,6 +342,8 @@ pub fn strip_auto_import_undo_tag(label: &mut String) {
 pub struct UndoEntry {
     pub label: String,
     pub op: Op,
+    /// This history step must never automatically write metadata beside the originals.
+    pub(crate) catalog_only: bool,
     /// A folder to rename on disk (`from` → `to`) before `op` is applied: Rename / Move Folder
     /// (whose `op` relinks the photos inside; a located folder, `on_disk: false`, renames nothing
     /// and only follows). Never overwrites; refused when `to` exists. An
@@ -791,9 +795,11 @@ pub struct Session {
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
-    /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
-    /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
+    /// Explicit sidecar suppression for imports/background work; consumed when the command ends.
+    /// Face history uses catalog_only_changes instead, so mixed commands retain ordinary writes.
     pub(crate) skip_auto_write: bool,
+    /// Catalog-only log records emitted within the current outer command (not prior pending work).
+    catalog_only_changes: usize,
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
@@ -1161,6 +1167,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            catalog_only_changes: 0,
             not_saved_in_result: false,
             prefs_not_saved_told: false,
             folder_metadata: None,
@@ -1483,6 +1490,8 @@ impl Session {
             }
         }
         self.depth -= 1;
+        // Count caller changes before automatic version bookkeeping adds its own records.
+        let command_changes = self.pending_log.len().saturating_sub(log_start);
         // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
         // included, must not leave its request to fill a later mask that takes the same id)
         if self.depth == 0 {
@@ -1518,7 +1527,8 @@ impl Session {
         // own operation. After a flush all remaining entries belong to this command.
         let log_start = if sequence(self) == before { log_start } else { 0 };
         if self.depth == 0 {
-            let skip = std::mem::take(&mut self.skip_auto_write);
+            let catalog_only = std::mem::take(&mut self.catalog_only_changes);
+            let skip = std::mem::take(&mut self.skip_auto_write) || (catalog_only > 0 && catalog_only == command_changes);
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
@@ -1653,6 +1663,7 @@ impl Session {
         self.undo.push(UndoEntry {
             label: label.to_string(),
             op: inv,
+            catalog_only: false,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -1680,6 +1691,20 @@ impl Session {
         {
             interaction.superseded = Some((photo.develop.clone(), photo.edited.clone()));
         }
+    }
+
+    /// Commit catalog metadata with history that suppresses automatic sidecar writes,
+    /// including subsequent Undo/Redo, when the whole command is catalog-only. Direct calls
+    /// do not leak command-scoped suppression.
+    pub(crate) fn commit_catalog_only(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit(label, op)?;
+        if let Some(entry) = self.undo.last_mut() {
+            entry.catalog_only = true;
+        }
+        if self.depth > 0 {
+            self.catalog_only_changes = self.catalog_only_changes.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
@@ -2056,6 +2081,7 @@ impl Session {
         let flatten_oldest = flatten_oldest && entries.first().is_some_and(|entry| !apart(entry));
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
+        let catalog_only = folded.iter().all(|entry| entry.catalog_only);
         let mut folded = folded.into_iter();
         let previous = flatten_oldest.then(|| folded.next()).flatten().map(|entry| entry.op);
         let newest_first = folded.rev().map(|entry| entry.op);
@@ -2071,6 +2097,7 @@ impl Session {
         let merged = UndoEntry {
             label: label.to_string(),
             op: Op::Batch { ops },
+            catalog_only,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2340,10 +2367,12 @@ impl Session {
         (r, self.trash_history_files.take())
     }
 
+    /// Undo the latest step using the real filesystem; retain the step if applying it fails.
     pub fn undo_step(&mut self) -> Result<String> {
         self.undo_step_with(&rename::RealFs)
     }
 
+    /// Undo a catalog/filesystem step while preserving its sidecar-write policy and retry state.
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
@@ -2364,6 +2393,9 @@ impl Session {
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
+        if self.depth > 0 && e.catalog_only {
+            self.catalog_only_changes = self.catalog_only_changes.saturating_add(1);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
@@ -2372,6 +2404,7 @@ impl Session {
         self.redo.push(UndoEntry {
             label: e.label.clone(),
             op: redo,
+            catalog_only: e.catalog_only,
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2406,6 +2439,7 @@ impl Session {
         Some(UndoEntry {
             label: e.label.clone(),
             op,
+            catalog_only: e.catalog_only,
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
@@ -2424,6 +2458,7 @@ impl Session {
         self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
     }
 
+    /// Redo the latest undone step using the real filesystem without changing its history policy.
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
     }
@@ -2465,6 +2500,7 @@ impl Session {
         })
     }
 
+    /// Redo a catalog/filesystem step with the same sidecar-write policy as the original operation.
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.redo")?;
         if let Some(job) = self.dng_redo_job() {
@@ -2506,6 +2542,9 @@ impl Session {
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        if self.depth > 0 && e.catalog_only {
+            self.catalog_only_changes = self.catalog_only_changes.saturating_add(1);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
@@ -2514,6 +2553,7 @@ impl Session {
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
+            catalog_only: e.catalog_only,
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
