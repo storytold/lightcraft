@@ -723,6 +723,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     for e in &not_saved {
         log::warn!("synchronize {name}: not saved: {e}");
     }
+    crate::import::log_warnings(&r.warnings);
     if let Some(asked) = asked {
         let answer = run_answer(&r, crashed, stopped, &not_saved);
         if answer["ok"] == true || r.imported + r.relinked + r.removed + r.read > 0 {
@@ -749,8 +750,13 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
-    let text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    if not_saved.is_empty() && !crashed {
+    let mut text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
+    // what the sidecars held that the photos didn't get, as after an import
+    if !r.warnings.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&crate::import::xmp_warnings_text(&r.warnings));
+    }
+    if not_saved.is_empty() && !crashed && r.warnings.is_empty() {
         app.toast(ctx, format!("{name}: {text}"));
     } else {
         app.toast_for(ctx, format!("{name}: {text}"), 12.0);

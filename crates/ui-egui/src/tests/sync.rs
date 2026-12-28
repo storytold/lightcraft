@@ -732,6 +732,26 @@ fn an_agents_refused_synchronize_leaves_no_scan_to_confirm() {
 
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
 /// `before` done to the app first.
+/// Settings of a sidecar that the photo can't take are told in the window, next to the count that calls it read.
+#[test]
+fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
+    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
+    let dir = Scratch::new("warnings");
+    let mut h = imported_folder(&dir, || {});
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().clone();
+    let path = photo.library_file().unwrap().to_string();
+    let left_out =
+        ImportWarning { path: path.clone(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
+    let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, path, None, Ok(read))])).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Metadata read 1"), "{toast:?}");
+    assert!(toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+}
+
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
     let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
     let (reply, answer) = std::sync::mpsc::channel();
