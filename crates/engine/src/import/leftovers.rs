@@ -1,7 +1,7 @@
 //! Removes what an import wrote when it will never reach the catalog.
 //!
 //! Finding out that a file is still the import's own means reading it and its original in full, so a worker does that
-//! and resolves the catalog's paths. The session's thread takes the answers in, a short while per frame: it checks each
+//! and resolves the paths of the catalog and of the library's folder. The session's thread takes the answers in, a short while per frame: it checks each
 //! file against the claims of other imports and the catalog as they are at that moment, and only then removes it.
 
 use super::claims::ImportLibrary;
@@ -87,25 +87,98 @@ enum Answer {
 
 #[derive(Debug)]
 struct Worker {
-    library: ImportLibrary,
     /// The files it has not answered for yet.
     files: VecDeque<Waiting>,
+    /// A file it found to be a spare copy, not settled yet.
+    held: Option<(Waiting, PathBuf, Spare)>,
     catalog: CatalogPaths,
     /// The catalog ([`catalog_state`]) `catalog` was read from.
     read_at: (u64, u64),
+    /// `catalog`, while a thread adds the photos that joined.
+    adding: Option<Receiver<CatalogPaths>>,
     answers: Receiver<Answer>,
     thread: JoinHandle<()>,
+}
+
+impl Worker {
+    /// Whether `catalog` has every path of the session's catalog. If not, a thread goes on to add those it lacks.
+    fn knows_the_catalog(&mut self, s: &Session, threads: &Threads) -> bool {
+        let now = catalog_state(s);
+        let then = std::mem::replace(&mut self.read_at, now);
+        if then == now {
+            return true;
+        }
+        let new = |p: &&str| !self.catalog.seen.contains(*p);
+        let joined: Vec<String> = match s.catalog.photos_changed_since(then.1, Aspects::ALL).filter(|_| then.0 == now.0) {
+            Some(ids) => ids.iter().filter_map(|id| file_of(s.catalog.photo(*id)?)).filter(new).map(str::to_string).collect(),
+            None => catalog_files(s).filter(new).map(str::to_string).collect(),
+        };
+        if joined.is_empty() {
+            return true;
+        }
+        let mut catalog = std::mem::take(&mut self.catalog);
+        let (tx, rx) = sync_channel(1);
+        self.adding = Some(rx);
+        let started = threads.start(move || {
+            joined.iter().for_each(|p| catalog.add(p));
+            let _ = tx.send(catalog);
+        });
+        if let Err(e) = started {
+            // (nothing is sent: the files wait for the next worker)
+            log::warn!("import: the clean-up could not go on: {e}");
+        }
+        false
+    }
+}
+
+/// The library that is open, by the session's generation of it.
+#[derive(Debug)]
+struct OpenLibrary {
+    generation: u64,
+    is: Identity,
+}
+
+#[derive(Debug)]
+enum Identity {
+    /// A thread resolves its folder.
+    Asked(Receiver<ImportLibrary>),
+    Known(ImportLibrary),
+}
+
+/// Starts the clean-up's threads.
+#[derive(Clone, Debug, Default)]
+struct Threads {
+    /// While a test holds this, they wait before they do anything, as on a disk that doesn't answer.
+    #[cfg(test)]
+    stalled: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl Threads {
+    fn start(&self, work: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+        #[cfg(test)]
+        let work = {
+            let stalled = self.stalled.clone();
+            move || {
+                drop(stalled.lock());
+                work();
+            }
+        };
+        std::thread::Builder::new().name("import-cleanup".into()).spawn(work)
+    }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ImportLeftovers {
     waiting: Vec<Waiting>,
+    /// Asked for once there are files to go by it.
+    library: Option<OpenLibrary>,
     worker: Option<Worker>,
     /// Workers told to stop, which may still have a file of `folders` open.
     stopped: Vec<JoinHandle<()>>,
     /// Staging folders to remove once the files made from them were looked at.
     folders: Vec<PathBuf>,
     removing: Option<JoinHandle<()>>,
+    threads: Threads,
 }
 
 impl ImportLeftovers {
@@ -122,7 +195,42 @@ impl ImportLeftovers {
 
     /// Whether work is under way. Files that wait for their library or for another import don't count.
     pub(crate) fn busy(&self) -> bool {
-        self.worker.is_some() || self.removing.is_some() || !self.folders.is_empty()
+        self.worker.is_some() || self.removing.is_some() || !self.folders.is_empty() || self.asks_for_the_library()
+    }
+
+    fn asks_for_the_library(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| matches!(l.is, Identity::Asked(_)))
+    }
+
+    /// The library that is open, once a thread resolved its folder. `None`: not yet.
+    fn open_library(&mut self, s: &Session) -> Option<ImportLibrary> {
+        let generation = s.library_generation();
+        if self.library.as_ref().is_none_or(|l| l.generation != generation) {
+            let folder = ImportLibrary::folder(s);
+            let (tx, rx) = sync_channel(1);
+            let work = move || {
+                let _ = tx.send(ImportLibrary::at(folder, generation));
+            };
+            match self.threads.start(work) {
+                Ok(_) => self.library = Some(OpenLibrary { generation, is: Identity::Asked(rx) }),
+                Err(e) => {
+                    log::warn!("import: the clean-up could not start: {e}");
+                    self.library = None;
+                }
+            }
+        }
+        let open = self.library.as_mut()?;
+        if let Identity::Asked(answer) = &open.is {
+            match answer.try_recv() {
+                Ok(library) => open.is = Identity::Known(library),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.library = None;
+                    return None;
+                }
+            }
+        }
+        if let Identity::Known(library) = &open.is { Some(library.clone()) } else { None }
     }
 
     fn poll(&mut self, s: &Session) {
@@ -134,7 +242,7 @@ impl ImportLeftovers {
         if self.worker.is_none() && self.removing.is_none() {
             self.start(s);
         }
-        if self.worker.is_none() && self.removing.is_none() && !self.folders.is_empty() {
+        if self.worker.is_none() && self.removing.is_none() && !self.asks_for_the_library() && !self.folders.is_empty() {
             self.remove_folders();
         }
     }
@@ -144,7 +252,7 @@ impl ImportLeftovers {
         if self.waiting.is_empty() {
             return;
         }
-        let library = ImportLibrary::current(s);
+        let Some(library) = self.open_library(s) else { return };
         let claimed = s.import_claims.lock();
         let ready = |w: &Waiting| w.library.same_as(&library) && !w.key.as_ref().is_some_and(|k| claimed.by_another(k, w.owner));
         let (files, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(ready);
@@ -157,8 +265,11 @@ impl ImportLeftovers {
         let paths: Vec<String> = catalog_files(s).map(str::to_string).collect();
         let checks: Vec<Leftover> = files.iter().map(|w| w.file.clone()).collect();
         let (tx, answers) = sync_channel(AHEAD);
-        match std::thread::Builder::new().name("import-cleanup".into()).spawn(move || check_all(&paths, &checks, &tx)) {
-            Ok(thread) => self.worker = Some(Worker { library, files: files.into(), catalog: CatalogPaths::default(), read_at, answers, thread }),
+        match self.threads.start(move || check_all(&paths, &checks, &tx)) {
+            Ok(thread) => {
+                let (files, catalog) = (files.into(), CatalogPaths::default());
+                self.worker = Some(Worker { files, held: None, catalog, read_at, adding: None, answers, thread });
+            }
             Err(e) => {
                 log::warn!("import: the clean-up could not start: {e}");
                 self.waiting.extend(files);
@@ -170,26 +281,32 @@ impl ImportLeftovers {
     fn take_answers(&mut self, s: &Session) {
         let Some(mut worker) = self.worker.take() else { return };
         // (the files of a library that isn't open can't be checked against its catalog: they wait for it)
-        if !worker.library.same_as(&ImportLibrary::current(s)) {
+        if worker.read_at.0 != s.library_generation() {
             return self.stop(worker);
         }
         let started = Instant::now();
         while started.elapsed() < POLL_TIME {
+            if let Some(adding) = &worker.adding {
+                match adding.try_recv() {
+                    Ok(catalog) => (worker.catalog, worker.adding) = (catalog, None),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return self.stop(worker),
+                }
+            }
+            if let Some((file, key, spare)) = worker.held.take() {
+                // (photos can have joined since the worker started)
+                if worker.knows_the_catalog(s, &self.threads) {
+                    self.waiting.extend(settle(s, file, key, &spare, &worker.catalog));
+                } else {
+                    worker.held = Some((file, key, spare));
+                }
+                continue;
+            }
             match worker.answers.try_recv() {
                 Ok(Answer::Catalog(catalog)) => worker.catalog = catalog,
                 Ok(Answer::File { key, spare }) => {
                     let Some(file) = worker.files.pop_front() else { break };
-                    let Some(spare) = spare else { continue };
-                    // (photos can have joined since the worker started)
-                    let now = catalog_state(s);
-                    let then = std::mem::replace(&mut worker.read_at, now);
-                    if then != now {
-                        match s.catalog.photos_changed_since(then.1, Aspects::ALL).filter(|_| then.0 == now.0) {
-                            Some(ids) => ids.iter().filter_map(|id| file_of(s.catalog.photo(*id)?)).for_each(|p| worker.catalog.add(p)),
-                            None => catalog_files(s).for_each(|p| worker.catalog.add(p)),
-                        }
-                    }
-                    self.waiting.extend(settle(s, file, key, &spare, &worker.catalog));
+                    worker.held = spare.map(|spare| (file, key, spare));
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -206,7 +323,7 @@ impl ImportLeftovers {
 
     /// Let `worker` go; the files it didn't answer for wait for the next one.
     fn stop(&mut self, worker: Worker) {
-        self.waiting.extend(worker.files);
+        self.waiting.extend(worker.held.map(|(file, ..)| file).into_iter().chain(worker.files));
         // (without a receiver it ends at its next answer)
         drop(worker.answers);
         self.stopped.push(worker.thread);
@@ -221,7 +338,7 @@ impl ImportLeftovers {
             }
             remove_all(&folders);
         };
-        match std::thread::Builder::new().name("import-cleanup".into()).spawn(remove) {
+        match self.threads.start(remove) {
             Ok(thread) => self.removing = Some(thread),
             Err(_) => remove_all(&again),
         }
@@ -355,6 +472,44 @@ mod tests {
         assert!(copies.iter().all(|c| !c.exists()), "the copies are removed");
         assert!(!base.join("staging").exists(), "and so are the downloads");
         assert!(!read_here.get(), "reading them would hold up the window");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The disk of the library or of a photo can take long to say where a path leads: the polls don't ask it, neither
+    /// for the open library, nor for the catalog's files, nor for a photo that joins it meanwhile.
+    #[test]
+    fn a_disk_that_does_not_answer_holds_up_no_poll() {
+        let (base, mut s, batch, copies) = dropped_import("stalled");
+        batch.discard_uncommitted(&mut s);
+        s.import_leftovers.remove_folder(base.join("staging"));
+        drop(batch);
+        let asked = || crate::import_move::RESOLVED.with(Cell::get);
+        let poll = |s: &mut Session| {
+            let before = asked();
+            s.poll_import_cleanup();
+            assert_eq!(asked(), before, "a poll resolved a path");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let stalled = s.import_leftovers.threads.stalled.clone();
+        let held = stalled.lock().unwrap();
+        for _ in 0..10 {
+            poll(&mut s);
+            assert!(s.import_leftovers.busy());
+        }
+        assert!(copies.iter().all(|c| c.is_file()) && base.join("staging").exists(), "nothing goes before it is known whose it is");
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.import_leftovers.worker.is_none() {
+            assert!(Instant::now() < deadline);
+            poll(&mut s);
+        }
+        s.execute("library.import", &serde_json::json!({"paths": [copies[1].to_string_lossy()], "mode": "add"})).unwrap();
+        while s.import_leftovers.busy() {
+            assert!(Instant::now() < deadline);
+            poll(&mut s);
+        }
+        assert_eq!(copies.iter().map(|c| c.is_file()).collect::<Vec<_>>(), [false, true, false], "only the catalog's file stays");
+        assert!(!base.join("staging").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

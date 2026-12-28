@@ -186,6 +186,8 @@ pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
 /// (`C:\…`, `\\server\share\…`), never the `\\?\` form canonicalizing gives, so a path whose first
 /// folder exists and one whose first folder doesn't compare alike.
 pub(crate) fn resolved(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
     let abs =
         if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
     let abs = plain_prefix(abs);
@@ -221,6 +223,8 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
 /// every folder level of every file made thousands of files wait minutes. A folder that doesn't exist yet is
 /// not kept: it may be made, or be made a link, before the next file asks.
 pub(crate) fn compare_key_in(path: &Path, parents: &mut std::collections::HashMap<PathBuf, PathBuf>) -> PathBuf {
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
     let abs =
         if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
     let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else { return compare_key(path) };
@@ -561,6 +565,8 @@ thread_local! {
     /// Called with the original's path once a file and its original were compared, before the file is removed; with the
     /// file's own path when its original is gone (tests only).
     pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// How many paths this thread asked the disk to resolve (tests only).
+    pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A file found to be a spare copy an import made. Its contents were compared, which takes long enough for either file to

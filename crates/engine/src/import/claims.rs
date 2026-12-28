@@ -23,8 +23,19 @@ pub(crate) struct ImportLibrary {
 }
 
 impl ImportLibrary {
+    /// The open library. Resolving its folder asks the disk it is on: a slow one holds up who calls this.
     pub(crate) fn current(s: &Session) -> Self {
-        Self { dir: s.library.as_ref().filter(|l| l.on_disk).map(|l| compare_key(&l.dir)), generation: s.library_generation() }
+        Self::at(Self::folder(s), s.library_generation())
+    }
+
+    /// The folder of the open library, as it was opened; `None`: it is not on a disk.
+    pub(super) fn folder(s: &Session) -> Option<PathBuf> {
+        s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
+    }
+
+    /// The library in `folder`, which the session calls `generation`.
+    pub(super) fn at(folder: Option<PathBuf>, generation: u64) -> Self {
+        Self { dir: folder.map(|dir| compare_key(&dir)), generation }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
