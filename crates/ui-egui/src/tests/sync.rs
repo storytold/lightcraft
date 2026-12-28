@@ -750,13 +750,9 @@ fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
     assert!(toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
 }
 
-/// The first change of a run that can't be saved is the last one: the window's notice of the failing save, which runs
-/// later in the same frame, leaves the message with the warnings up, and keeps what it said of them once saving works.
-#[test]
-fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its_message() {
+/// An app whose library's catalog can be unplugged, holding one photo `a.png` (its id and path with it).
+fn app_with_unpluggable_library(dir: &Scratch) -> (Headless, super::quit_unsaved::Unplugged, lightcraft_catalog::PhotoId, String) {
     use lightcraft_catalog::{Op, Photo, Source};
-    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
-    let dir = Scratch::new("warnings-not-saved");
     let store = super::quit_unsaved::Unplugged::default();
     let mut session = lightcraft_engine::Session::new();
     let stores = lightcraft_engine::library::LibraryStores {
@@ -771,26 +767,71 @@ fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its
     let photo = Photo::new(id, Source::File { path: path.clone() }, "a.png", "PNG", 60, 40, "2026-01-01T10:00:00");
     session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let h = Headless::new(app, [1400.0, 900.0], 1.0);
     assert!(h.app.session.unsaved().is_none());
-    store.unplug();
+    (h, store, id, path)
+}
+
+/// What a worker hands over for `a.png`: a rating, and a setting of its sidecar that was left out.
+fn sidecar_step(id: lightcraft_catalog::PhotoId, path: &str) -> lightcraft_engine::sync::SyncStep {
+    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
     let left_out =
-        ImportWarning { path: path.clone(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
+        ImportWarning { path: path.to_string(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
     let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
+    lightcraft_engine::sync::SyncStep::Sidecars(vec![(id, path.to_string(), None, Ok(read))])
+}
+
+fn toast_text(h: &Headless) -> String {
+    h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+/// The first change of a run that can't be saved is the last one: the window's notice of the failing save, which runs
+/// later in the same frame, leaves the message with the warnings up, and keeps what it said of them once saving works.
+#[test]
+fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its_message() {
+    let dir = Scratch::new("warnings-not-saved");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    store.unplug();
     let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
-    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(id, path, None, Ok(read))])).unwrap();
+    worker.send(sidecar_step(id, &path)).unwrap();
     drop(worker);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
     // (`step_until` ran the frame that ended the run to its end: its `save_status` had its say)
     assert!(h.app.session.unsaved().is_some());
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    let toast = toast_text(&h);
     assert!(toast.contains("Not saved") && toast.contains("drive unplugged"), "{toast:?}");
     assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
     assert!(!toast.contains("1 change saved in memory"), "the window's own notice of the save did not replace it: {toast:?}");
     // once saving works again, the message goes on with what is not about saving
-    let (shown, rest) = h.app.ui.toast_once_saved.clone().expect("what holds once the library is saved");
-    assert_eq!(shown, toast);
-    assert!(!rest.contains("Not saved") && rest.contains("Metadata read 1") && rest.contains("CropAngle"), "{rest:?}");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "saving works again");
+    h.step(); // (the window's notice of it comes in the frame after the save)
+    let toast = toast_text(&h);
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{toast:?}");
+    assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{toast:?}");
+}
+
+/// A batch of an earlier frame could not be saved, and saving works again by the run's end: the message says what the
+/// run did and left out, not that it was not saved.
+#[test]
+fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
+    let dir = Scratch::new("warnings-saved-again");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    store.unplug();
+    // the run is still going when the first batch fails to save: the window's notice of it comes
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the save failed");
+    assert!(h.app.sync_run.is_some(), "the run goes on");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "saving works again");
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    h.step();
+    h.step();
+    let toast = toast_text(&h);
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{toast:?}");
+    assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{toast:?}");
 }
 
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with

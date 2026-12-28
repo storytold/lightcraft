@@ -769,8 +769,10 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     // Told with the rest here: the app's own notice of the failing save (`LightcraftApp::save_status`, later in this
     // frame) would replace this one, with the warnings, and so would its "Library saved" when the save is retried.
+    // (A batch of an earlier frame may have failed already, the save working again since: that notice was seen, and
+    // its recovery then puts the message without "Not saved" in its place.)
     if !not_saved.is_empty() {
-        app.ui.unsaved_seen = app.session.unsaved().is_some();
+        app.ui.unsaved_seen |= app.session.unsaved().is_some();
     }
     app.ui.toast_once_saved =
         (!not_saved.is_empty() || app.ui.unsaved_seen).then(|| (shown, say(&told))).filter(|_| !told.is_empty() || !r.warnings.is_empty());

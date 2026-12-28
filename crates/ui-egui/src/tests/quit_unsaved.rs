@@ -26,6 +26,11 @@ impl Unplugged {
         self.fail.store(true, Ordering::SeqCst);
     }
 
+    /// The drive is back: writes work again.
+    pub(super) fn plug(&self) {
+        self.fail.store(false, Ordering::SeqCst);
+    }
+
     fn check(&self) -> std::io::Result<()> {
         if self.fail.load(Ordering::SeqCst) { Err(std::io::Error::other("drive unplugged")) } else { Ok(()) }
     }
