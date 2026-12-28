@@ -58,7 +58,7 @@ then starts the PhotoCraft Settings names); an empty `app` is the same as none, 
 sandbox started (it is looked for, then watched for up to 2 s, on a worker, shown as activity `editorLookup`; the editor itself runs on). Nothing is
 copied or opened until the editor is found, and the photos are those selected (or named) when the command was asked
 for, whatever is selected by then (with none, Edit In is refused at once; one that left the library meanwhile is left
-out, and with none left it is refused as with none; Open Original lists one named by `ids` in `skipped` as "no such
+out and the others are copied, one named by `ids` then in `notMade`, and with none left it is refused as with none; Open Original lists one named by `ids` in `skipped` as "no such
 photo"). Edit In's copies become the selection only when the selection and active photo are still those it was
 asked from; otherwise what the user selected meanwhile stays selected, and the photo they are on doesn't become the
 previous photo (the copies are then made with `photo.editExternal`'s `select: false`, which any caller can pass); a

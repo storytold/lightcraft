@@ -301,8 +301,8 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     }
     // looked for once: every copy opens in what this found
     match app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()? {
-        None => edit_in_with(app, ctx, &editor, &params, None),
-        Some(crate::EditorCheck::Found(found)) => edit_in_with(app, ctx, &editor, &params, found),
+        None => edit_in_with(app, ctx, &editor, &params, None, Vec::new()),
+        Some(crate::EditorCheck::Found(found)) => edit_in_with(app, ctx, &editor, &params, found, Vec::new()),
         Some(crate::EditorCheck::Lookup(lookup)) => {
             // no copy is made before the editor is found; the copies are of the photos selected now
             let pinned = pin_targets(app, &mut params)?;
@@ -319,10 +319,8 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
                 }
                 found
                     .and_then(|found| {
-                        if pinned {
-                            still_there(app, &mut params)?;
-                        }
-                        edit_in_with(app, ctx, &editor, &params, found)
+                        let gone = still_there(app, &mut params, &pinned)?;
+                        edit_in_with(app, ctx, &editor, &params, found, gone)
                     })
                     .inspect_err(|e| edit_in_refused(app, ctx, e))
             })
@@ -330,43 +328,54 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     }
 }
 
-/// `params` names the photos it acts on: those selected now, when it named none (a command that
-/// goes on once a lookup has finished acts on what was selected when it was asked for); `true`
-/// when it took them from the selection. With no photo to act on, it is refused now, in the
-/// engine's words, before anything is looked for.
-fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<bool, String> {
+/// The photos an Edit In that waits for its editor was asked for ([`pin_targets`]), as they were then.
+struct Pinned {
+    /// Those of them in the library when it was asked: one of these gone when the editor is found
+    /// left the library meanwhile.
+    there: Vec<u64>,
+    /// Whether the call named them (`ids` or `id`) rather than taking the selection.
+    named: bool,
+}
+
+/// `params` names the photos it acts on, as `ids`: those selected now, when it named none (a
+/// command that goes on once a lookup has finished acts on what was selected when it was asked
+/// for). With no photo to act on, it is refused now, in the engine's words, before anything is
+/// looked for.
+fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<Pinned, String> {
     let ids: Vec<u64> = app.session.targets(params).map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect();
     if ids.is_empty() {
         return Err(no_photo_to_edit(app, params));
     }
-    if names_photos(params) {
-        return Ok(false);
-    }
+    let catalog = &app.session.catalog;
+    let there = ids.iter().copied().filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_some()).collect();
+    let named = names_photos(params);
     if let Some(o) = params.as_object_mut() {
+        // (`ids` comes before `id` in the engine's reading of a call: one `id` is this list of one)
         o.insert("ids".into(), json!(ids));
     }
-    Ok(true)
+    Ok(Pinned { there, named })
 }
 
-/// Leave out of `params`' photos (taken from the selection, [`pin_targets`]) those that left the
-/// library while the editor was looked for (an undo of their import, a removal), as the selection
-/// leaves them out; the others go on. When none is left, it is refused as with none selected,
-/// whatever the removal selected afterwards.
-fn still_there(app: &LightcraftApp, params: &mut Value) -> Result<(), String> {
+/// Leave out of `params`' photos ([`pin_targets`]) those that left the library while the editor
+/// was looked for (an undo of their import, a removal); the others go on, whether the call named
+/// them or took the selection. Those it named are returned, for the result's `notMade`; those of
+/// the selection are left out silently, as the selection leaves them out. When none is left, it
+/// is refused as with none selected, whatever the removal selected afterwards.
+fn still_there(app: &LightcraftApp, params: &mut Value, pinned: &Pinned) -> Result<Vec<u64>, String> {
     let catalog = &app.session.catalog;
-    let there: Vec<u64> = params["ids"]
-        .as_array()
-        .map(|ids| ids.iter().filter_map(Value::as_u64).filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_some()).collect())
-        .unwrap_or_default();
-    if there.is_empty() {
+    let gone: Vec<u64> = pinned.there.iter().copied().filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_none()).collect();
+    let left: Vec<u64> =
+        params["ids"].as_array().map(|ids| ids.iter().filter_map(Value::as_u64).filter(|id| !gone.contains(id)).collect()).unwrap_or_default();
+    if left.is_empty() {
         // (the engine's words for an Edit In with nothing selected: [`no_photo_to_edit`] would read the selection the
         // removal left, which isn't what was asked for)
         return Err(lightcraft_engine::EngineError::Disabled("photo.editExternal".into(), "no photo selected".into()).to_string());
     }
     if let Some(o) = params.as_object_mut() {
-        o.insert("ids".into(), json!(there));
+        o.insert("ids".into(), json!(left));
     }
-    Ok(())
+    let mut named = std::collections::HashSet::new();
+    Ok(if pinned.named { gone.into_iter().filter(|id| named.insert(*id)).collect() } else { Vec::new() })
 }
 
 /// The engine's refusal of Edit In (`params`) with no photo to copy.
@@ -430,15 +439,25 @@ fn look_up_then(
 }
 
 /// Edit In once its editor is known (`found`, see [`crate::EditorCheck`]): make the copies
-/// (`params`) and open them in `editor`.
+/// (`params`) and open them in `editor`. `gone` are photos the call named that left the library
+/// while the editor was looked for ([`still_there`]): they got no copy, and are in `notMade`.
 fn edit_in_with(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
     editor: &str,
     params: &Value,
     mut found: Option<Box<dyn crate::FoundEditor>>,
+    gone: Vec<u64>,
 ) -> Result<Value, String> {
-    let r = app.session.execute("photo.editExternal", params).map_err(|e| e.to_string())?;
+    let mut r = app.session.execute("photo.editExternal", params).map_err(|e| e.to_string())?;
+    if !gone.is_empty()
+        && let Some(o) = r.as_object_mut()
+    {
+        let gone = gone.into_iter().map(|id| json!({"id": id, "error": "the photo left the library while the editor was looked for"}));
+        let mut not_made: Vec<Value> = o.get("notMade").and_then(Value::as_array).cloned().unwrap_or_default();
+        not_made.extend(gone);
+        o.insert("notMade".into(), Value::Array(not_made));
+    }
     // each copy made opens in the editor (#920)
     let copies: Vec<(String, Option<u64>)> = r["copies"]
         .as_array()

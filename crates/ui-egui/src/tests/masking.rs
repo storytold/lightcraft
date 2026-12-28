@@ -2306,7 +2306,7 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
         ..Default::default()
     };
     let session = lightcraft_engine::Session::with_demo().with_fs();
-    let demos: Vec<(u64, String)> = session.catalog.photos().take(3).map(|p| (p.id.0, p.file_name.clone())).collect();
+    let demos: Vec<(u64, String)> = session.catalog.photos().take(5).map(|p| (p.id.0, p.file_name.clone())).collect();
     let app = LightcraftApp::new(session, services);
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
@@ -2349,6 +2349,8 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
     assert!(handed[0].contains(&stem(&kept.1)), "{handed:?}");
     assert!(h.step_until(T, |h| !looking(h)), "the activity ends with the lookup");
 
+    edit_in_named_while_photos_leave(&mut h, &params, (&demos[3], &demos[4]), &opened, &release_tx, &none);
+
     // the only photo leaves the library meanwhile: refused as with none, no copy
     opened.lock().unwrap().clear();
     exec(&mut h, "library.select", json!({"ids": [demos[2].0]}));
@@ -2366,6 +2368,50 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
     open_original_while_imports_are_undone(&mut h, &dir, &opened, &release_tx);
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
+}
+
+/// [`an_editor_lookup_edits_only_the_photos_still_there`] with the photos named by `ids` (a control or MCP call):
+/// `gone` leaves the library while the editor is looked for, `kept` is still copied and `gone` is named in `notMade`;
+/// with none of them left it is refused as with none (`none`).
+fn edit_in_named_while_photos_leave(
+    h: &mut Headless,
+    params: &serde_json::Value,
+    (gone, kept): (&(u64, String), &(u64, String)),
+    opened: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    release_tx: &std::sync::mpsc::Sender<()>,
+    none: &str,
+) {
+    let stem = |name: &str| std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // named by `ids` (a control or MCP call), the first leaving the library meanwhile: the other is still copied,
+    // and the one gone is named in `notMade`, with why
+    opened.lock().unwrap().clear();
+    let mut named = params.clone();
+    named["params"]["ids"] = json!([gone.0, kept.0]);
+    let rx = h.send("engine.execute", named.clone()).unwrap();
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
+    exec(h, "photo.deletePermanently", json!({"ids": [gone.0]}));
+    release_tx.send(()).unwrap();
+    let r = answer(h, &rx).expect("answered");
+    assert_eq!(r["ok"], true, "{r}");
+    let not_made = r["result"]["notMade"].as_array().cloned().unwrap_or_default();
+    assert_eq!(not_made.len(), 1, "{r}");
+    assert_eq!(not_made[0]["id"].as_u64(), Some(gone.0), "{r}");
+    assert!(not_made[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+    let handed = opened.lock().unwrap().clone();
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert!(handed[0].contains(&stem(&kept.1)), "{handed:?}");
+    // named, none of them left: refused as with none, no copy
+    opened.lock().unwrap().clear();
+    named["params"]["ids"] = json!([kept.0]);
+    let rx = h.send("engine.execute", named).unwrap();
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
+    exec(h, "photo.deletePermanently", json!({"ids": [kept.0]}));
+    let n = h.app.session.catalog.len();
+    release_tx.send(()).unwrap();
+    let r = answer(h, &rx).expect("answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"].as_str(), Some(none), "{r}");
+    assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "no copy");
 }
 
 /// [`an_editor_lookup_edits_only_the_photos_still_there`] for Open Original, the photos leaving by
@@ -2520,16 +2566,14 @@ fn meanwhile_case(edit: bool, named: bool, meanwhile: Meanwhile) {
     let handed = opened.lock().unwrap().clone();
     // the photos asked for that are still there
     let there: Vec<usize> = if meanwhile == Meanwhile::ActiveRemoved { vec![1] } else { vec![0, 1] };
-    if edit && named && meanwhile == Meanwhile::ActiveRemoved {
-        // a photo the caller named that isn't there fails the copy, as on main
-        assert_eq!(r["ok"], false, "{case}: {r}");
-        assert!(r["error"].as_str().is_some_and(|e| e.contains(&format!("no photo {}", ids[0]))), "{case}: {r}");
-        assert!(handed.is_empty() && h.app.session.catalog.len() == n - 1, "{case}: no copy");
-        assert_eq!(h.app.session.selection, users, "{case}: the selection stays");
-    } else if edit {
+    if edit {
         let stems: Vec<String> = there.iter().map(|i| ["x", "y", "z"][*i].to_string()).collect();
         let originals: Vec<u64> = there.iter().map(|i| ids[*i]).collect();
-        check_edit_in_meanwhile(&case, &h, &r, &handed, &originals, &stems, meanwhile == Meanwhile::Nothing, &users);
+        // a photo the caller named that left meanwhile got no copy, and the result says so; one of the selection is
+        // left out as the selection leaves it out
+        let not_made: Vec<u64> = if named && meanwhile == Meanwhile::ActiveRemoved { vec![ids[0]] } else { Vec::new() };
+        check_edit_in_meanwhile(&case, &h, &r, &handed, &originals, &stems, &not_made, meanwhile == Meanwhile::Nothing, &users);
+        assert_eq!(h.app.session.catalog.len(), n - usize::from(meanwhile == Meanwhile::ActiveRemoved) + originals.len(), "{case}");
     } else {
         assert_eq!(r["ok"], true, "{case}: {r}");
         let mut want: Vec<String> = there.iter().map(|i| paths[*i].clone()).collect();
@@ -2749,8 +2793,8 @@ fn do_meanwhile(h: &mut Headless, ids: &[u64], meanwhile: Meanwhile) {
 }
 
 /// An Edit In of [`meanwhile_case`] that went ahead: the copies (`r`, opened in `handed`) are of
-/// `originals` (named by `stems`), and the selection is the copies when it was `unchanged`, else
-/// the user's (`users`).
+/// `originals` (named by `stems`), `notMade` names `not_made`, and the selection is the copies when
+/// it was `unchanged`, else the user's (`users`).
 #[allow(clippy::too_many_arguments)]
 fn check_edit_in_meanwhile(
     case: &str,
@@ -2759,11 +2803,14 @@ fn check_edit_in_meanwhile(
     handed: &[String],
     originals: &[u64],
     stems: &[String],
+    not_made: &[u64],
     unchanged: bool,
     users: &lightcraft_engine::Selection,
 ) {
     assert_eq!(r["ok"], true, "{case}: {r}");
-    assert!(r["result"]["notMade"].is_null(), "{case}: {r}");
+    let named: Vec<u64> = r["result"]["notMade"].as_array().map(|n| n.iter().filter_map(|p| p["id"].as_u64()).collect()).unwrap_or_default();
+    assert_eq!(named, not_made, "{case}: {r}");
+    assert!(!not_made.is_empty() || r["result"]["notMade"].is_null(), "{case}: none failed, none listed: {r}");
     let copies: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["id"].as_u64()).collect();
     let made_of: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["original"].as_u64()).collect();
     assert_eq!(made_of, originals, "{case}: copies of the photos asked for, still there");
