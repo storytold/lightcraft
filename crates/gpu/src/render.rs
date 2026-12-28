@@ -2264,9 +2264,10 @@ fn stroke_work(d: &BrushDabs, w: usize, h: usize) -> f64 {
     for q in &d.dabs {
         (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
     }
-    // pixel centres in the closed span `lo..=hi` clipped to the frame: a span of length L holds up to L + 1
+    // pixel centres in the closed span `lo..=hi` clipped to the frame: a span of length L holds up to L + 1.
+    // The kernel gets the bounds as `f32` (see `brush_aux`), which can widen the span.
     let side = |lo: f64, hi: f64, n: usize| {
-        let len = hi.min(n as f64) - lo.max(0.0);
+        let len = f64::from(hi as f32).min(n as f64) - f64::from(lo as f32).max(0.0);
         if len < 0.0 { 0.0 } else { (len.floor() + 1.0).min(n as f64) }
     };
     let parts = d.dabs.len().div_ceil(MAX_DABS).max(1);
