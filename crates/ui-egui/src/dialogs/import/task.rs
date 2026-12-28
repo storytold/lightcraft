@@ -847,13 +847,31 @@ fn undo_label(task: &ImportTask) -> String {
 /// Fold Auto Import's tagged undo entries into one, leaving every other caller's entries alone.
 /// The entries can be interleaved and the history can be at its cap, so they are moved together
 /// for [`Session::merge_undo`] and the merged step goes back where the first one was.
+/// Where a merged block of Auto Import steps can sit without moving past an intervening step
+/// that touches any of the same photos or albums (`None` leaves the steps separate).
+fn auto_undo_target(undo: &[lightcraft_engine::UndoEntry], is_own: impl Fn(&lightcraft_engine::UndoEntry) -> bool) -> Option<usize> {
+    let first = undo.iter().position(&is_own)?;
+    let last = undo.iter().rposition(&is_own)?;
+    let n = undo.iter().filter(|entry| is_own(entry)).count();
+    let range = (first + 1)..last;
+    let overlaps = |a: &lightcraft_engine::UndoEntry, b: &lightcraft_engine::UndoEntry| lightcraft_engine::undo_ops_overlap(&a.op, &b.op);
+    let can_place_at_first =
+        range.clone().all(|i| is_own(&undo[i]) || undo[i + 1..=last].iter().all(|later| !is_own(later) || !overlaps(&undo[i], later)));
+    if can_place_at_first {
+        return Some(first);
+    }
+    let can_place_at_last = range.all(|i| is_own(&undo[i]) || undo[first..i].iter().all(|earlier| !is_own(earlier) || !overlaps(&undo[i], earlier)));
+    can_place_at_last.then(|| last + 1 - n)
+}
+
 fn merge_auto_undo(app: &mut LightcraftApp, task: &ImportTask, label: &str) {
     let Some(group) = task.undo_group else { return };
     let tag = auto_import_undo_tag(group);
     let is_own = |entry: &lightcraft_engine::UndoEntry| entry.label.ends_with(&tag);
-    let first = app.session.undo.iter().position(&is_own);
     let n = app.session.undo.iter().filter(|entry| is_own(entry)).count();
-    if n >= 2 {
+    if n >= 2
+        && let Some(target) = auto_undo_target(&app.session.undo, &is_own)
+    {
         let old_len = app.session.undo.len();
         let mut was_own = Vec::with_capacity(old_len);
         let mut rest = Vec::with_capacity(old_len - n);
@@ -868,10 +886,8 @@ fn merge_auto_undo(app: &mut LightcraftApp, task: &ImportTask, label: &str) {
         app.session.merge_undo(n, label);
         let merged = app.session.undo.len() == old_len - n + 1 && app.session.undo.last().is_some_and(|entry| entry.label == label);
         if merged {
-            // `first` is the number of other steps that were below the first own step; the
-            // partition kept their order, so the merged step belongs at that index.
             if let Some(entry) = app.session.undo.pop() {
-                app.session.undo.insert(first.unwrap_or(0).min(app.session.undo.len()), entry);
+                app.session.undo.insert(target.min(app.session.undo.len()), entry);
             }
         } else {
             // merge_undo refuses folder moves and partly applied file steps: put the original
@@ -1189,6 +1205,44 @@ mod tests {
         app.session.undo_step().unwrap();
         assert!(app.session.catalog.photo(PhotoId(1)).is_none(), "one undo removes the imported photo");
         assert!(!app.session.catalog.album(AlbumId(album)).unwrap().photos.contains(&PhotoId(1)), "and its album membership");
+    }
+
+    /// Auto Import adds photo A to an album, a manual edit adds photo B to the same album, and
+    /// Auto Import adds photo C to it. Folding A and C around B would make undoing B drop C from
+    /// the album, so the steps stay separate and in order (#7211).
+    #[test]
+    fn auto_import_does_not_merge_across_overlapping_album_edit() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        let album = AlbumId(app.session.execute("album.create", &json!({"name": "Shared"})).unwrap()["id"].as_u64().unwrap());
+        let task = auto_task();
+        commit_tracked(&mut app, task.undo_group, |s| {
+            add_photo(s, 1, "a.jpg", "Add 1 Photo");
+            s.execute("album.addPhotos", &json!({"id": album.0, "ids": [1]})).unwrap();
+        });
+        add_photo(&mut app.session, 2, "b.jpg", "Add B");
+        app.session.execute("album.addPhotos", &json!({"id": album.0, "ids": [2]})).unwrap();
+        commit_tracked(&mut app, task.undo_group, |s| {
+            add_photo(s, 3, "c.jpg", "Add 1 Photo");
+            s.execute("album.addPhotos", &json!({"id": album.0, "ids": [3]})).unwrap();
+        });
+        close_undo_group(&mut app, &task);
+
+        assert!(app.session.undo.iter().all(|e| crate::undo_label_text(&e.label) == e.label), "auto-import tags are stripped");
+        assert_eq!(app.session.undo.len(), 7, "overlapping album edit prevents folding across it");
+        let photos = &app.session.catalog.album(album).unwrap().photos;
+        assert!(photos.contains(&PhotoId(1)) && photos.contains(&PhotoId(2)) && photos.contains(&PhotoId(3)));
+
+        // Undo removes C's album add first; A and B stay.
+        app.session.undo_step().unwrap();
+        let photos = &app.session.catalog.album(album).unwrap().photos;
+        assert!(photos.contains(&PhotoId(1)) && photos.contains(&PhotoId(2)) && !photos.contains(&PhotoId(3)));
+        // Undo removes C itself.
+        app.session.undo_step().unwrap();
+        assert!(app.session.catalog.photo(PhotoId(3)).is_none());
+        // Undo removes only B from the album; A stays.
+        app.session.undo_step().unwrap();
+        let photos = &app.session.catalog.album(album).unwrap().photos;
+        assert!(photos.contains(&PhotoId(1)) && !photos.contains(&PhotoId(2)));
     }
 }
 

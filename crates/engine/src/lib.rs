@@ -537,6 +537,12 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
     ids
 }
 
+/// Whether two undo ops touch any of the same photos or albums, so reordering one past the other
+/// can restore stale state on Undo (see #7211).
+pub fn undo_ops_overlap(a: &Op, b: &Op) -> bool {
+    !changed_photos(a).is_disjoint(&changed_photos(b)) || !changed_albums(a).is_disjoint(&changed_albums(b))
+}
+
 /// A folder renamed or moved on disk as part of an undo step, or (`on_disk: false`) a folder
 /// located where it already is, which moves no file.
 #[derive(Clone, Debug, PartialEq, Eq)]
