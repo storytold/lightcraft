@@ -926,3 +926,37 @@ fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_onl
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
     assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
 }
+/// Review of #2556: which spots render past the spot area limit is measured on the catalog's lens data, so reading the
+/// file's own lens data into the catalog (a reload, the lens refresh) gives a photo with spots new render, thumbnail
+/// and view keys, though its file's content is unchanged. A photo without spots keeps its keys, and undoing the read
+/// gives the first keys back.
+#[test]
+fn reading_the_files_lens_data_renders_a_photo_with_spots_afresh_and_no_other() {
+    let mut s = session();
+    let plain = Photo::new(PhotoId(2), Source::File { path: "plain.jpg".into() }, "plain.jpg", "JPEG", 6000, 4000, "2026-01-01");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(plain) }).unwrap();
+    let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
+    d.optics.lens_profile = true;
+    d.spots = vec![lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.5)], size: 0.02, ..Default::default() }];
+    s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "spot".into(), edited: None }).unwrap();
+    let keys = |s: &mut crate::Session, id: u64| {
+        let id = PhotoId(id);
+        let thumb = s.thumb_job(id, 256).unwrap();
+        let view = s.render_job(id, 1024, 1024, false, true).unwrap().key;
+        let p = s.catalog.photo(id).unwrap().clone();
+        let original = s.original_view_key(&p, true, p.develop.hash64(), 0);
+        (thumb.key, thumb.cache.map(|(_, k)| k), view, original)
+    };
+    let (spotted, without) = (keys(&mut s, 1), keys(&mut s, 2));
+    let file_lens = || {
+        let warp = lightcraft_develop::EmbeddedWarp { planes: [[1.0, 0.3, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() };
+        Some(Box::new(lightcraft_develop::EmbeddedLens { warp: Some(warp), source: lightcraft_develop::LensSource::File, ..Default::default() }))
+    };
+    let undo = s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: file_lens() }).unwrap();
+    s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(2), lens: file_lens() }).unwrap();
+    let read = keys(&mut s, 1);
+    assert!(read.0 != spotted.0 && read.1 != spotted.1 && read.2 != spotted.2 && read.3 != spotted.3, "the photo with spots renders afresh");
+    assert_eq!(keys(&mut s, 2), without, "a photo without spots keeps its keys and cached files");
+    s.catalog.apply(undo).unwrap();
+    assert_eq!(keys(&mut s, 1), spotted, "undo gives the first keys back");
+}

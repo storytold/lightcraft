@@ -29,6 +29,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
     ModelMissing(AiModel),
+    /// A spot edit refused by the photo's spot area limit.
+    SpotLimit,
     Other,
 }
 
@@ -45,6 +47,7 @@ impl EngineError {
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
+            Self::SpotLimit { .. } => ErrorKind::SpotLimit,
             Self::Other(_) => ErrorKind::Other,
         }
     }

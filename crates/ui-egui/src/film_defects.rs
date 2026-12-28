@@ -116,9 +116,11 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, id: lightcraft_catalog::
     }
 }
 
-/// What a finished search did: the spots it added, and what it found and did not heal (counts of film defects).
+/// What a finished search did: the spots it added and those past the photo's spot area limit (counts of spots), and what
+/// it found and did not heal (counts of film defects).
 struct Outcome {
     added: usize,
+    over_limit: usize,
     covered: usize,
     unsourced: usize,
     capped: usize,
@@ -128,7 +130,7 @@ struct Outcome {
 impl Outcome {
     /// Nothing that was found is left to heal.
     fn complete(&self) -> bool {
-        self.unsourced == 0 && self.capped == 0 && !self.truncated
+        self.over_limit == 0 && self.unsourced == 0 && self.capped == 0 && !self.truncated
     }
 
     /// Everything the user has to know: the spots added, or why none was, and what is left to heal.
@@ -137,6 +139,10 @@ impl Outcome {
         let mut out = Vec::new();
         if self.added > 0 {
             out.push(crate::i18n::tr_format!("Added {n} healing spot{}", s(self.added), n = self.added));
+        }
+        if self.over_limit > 0 {
+            let n = self.over_limit;
+            out.push(crate::i18n::tr_format!("{n} healing spot{} past the spot area limit not added", s(n), n = n));
         }
         if self.unsourced > 0 {
             out.push(crate::i18n::tr_format!("No clean place to heal from near {n} film defect{}", s(self.unsourced), n = self.unsourced));
@@ -161,8 +167,9 @@ struct Read {
     /// Where the file is, its size and its content hash: Reload from Disk updates the last two when the file was replaced.
     file: (lightcraft_catalog::Source, u64, Option<String>),
     /// The lens profile the catalog holds, which places the spots: choosing another one, or a new lens database, changes it
-    /// and not the settings. (The file's own correction is not in it: it changes only with the file, and the catalog can
-    /// note it at any time.)
+    /// and not the settings. (The file's own correction is in it only when the photo has spots: noted in the catalog, it
+    /// can change which of them render and so which findings they cover; it changes nothing else the search read.) The
+    /// renders' key for it ([`lightcraft_engine::media::render_lens_key`]).
     lens: u64,
     /// The imported camera profile the scan is decoded with.
     camera_profile: Option<String>,
@@ -172,7 +179,7 @@ struct Read {
 fn read_from(app: &LightcraftApp, plan: &engine::Plan) -> Option<Read> {
     app.session.catalog.photo(plan.id).map(|p| Read {
         file: (p.source.clone(), p.file_size, p.content_hash.clone()),
-        lens: lightcraft_engine::media::lens_key(p),
+        lens: lightcraft_engine::media::render_lens_key(p, &plan.settings),
         camera_profile: app.session.media.camera_profile_of(p).map(|(tag, _)| tag),
         deleted: p.deleted,
     })
@@ -190,15 +197,17 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
         return Err(crate::i18n::tr(ADJUSTING).to_string());
     }
     let (covered, unsourced, capped, truncated) = (found.duplicates, found.unsourced, found.capped, found.truncated);
-    let added = std::cell::Cell::new(0);
+    let counts = std::cell::Cell::new((0, 0));
     app.session
         .execute_fn(ID, |s| {
             let r = engine::apply(s, plan, found)?;
-            added.set(r["added"].as_u64().unwrap_or(0) as usize);
+            let count = |k: &str| usize::try_from(r[k].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+            counts.set((count("added"), count("overLimit")));
             Ok(r)
         })
         .map_err(|e| e.to_string())?;
-    Ok(Outcome { added: added.get(), covered, unsourced, capped, truncated })
+    let (added, over_limit) = counts.get();
+    Ok(Outcome { added, over_limit, covered, unsourced, capped, truncated })
 }
 
 #[cfg(test)]
@@ -365,22 +374,28 @@ mod tests {
     /// The message tells every way a search can end apart, and leaves out nothing that is still to heal.
     #[test]
     fn the_message_tells_every_outcome_apart() {
-        let message = |added, covered, unsourced, capped, truncated| Outcome { added, covered, unsourced, capped, truncated }.message();
+        let message =
+            |added, over_limit, covered, unsourced, capped, truncated| Outcome { added, over_limit, covered, unsourced, capped, truncated }.message();
         let mut seen = std::collections::HashSet::new();
         for added in [0, 41] {
-            for covered in [0, 52] {
-                for unsourced in [0, 63] {
-                    for capped in [0, 74] {
-                        for truncated in [false, true] {
-                            let m = message(added, covered, unsourced, capped, truncated);
-                            for n in [added, unsourced, capped] {
-                                assert!(n == 0 || m.contains(&n.to_string()), "{n} is told: {m}");
-                            }
-                            let none = message(0, 0, 0, 0, false);
-                            assert_eq!(m.contains(&none), [added, covered, unsourced, capped] == [0; 4], "{m}");
-                            // (what is covered is told only when there is nothing else to tell)
-                            if covered == 0 || (added, unsourced, capped) == (0, 0, 0) {
-                                assert!(seen.insert(m.clone()), "told twice: {m}");
+            for over_limit in [0, 85] {
+                for covered in [0, 52] {
+                    for unsourced in [0, 63] {
+                        for capped in [0, 74] {
+                            for truncated in [false, true] {
+                                let o = Outcome { added, over_limit, covered, unsourced, capped, truncated };
+                                let m = o.message();
+                                for n in [added, over_limit, unsourced, capped] {
+                                    assert!(n == 0 || m.contains(&n.to_string()), "{n} is told: {m}");
+                                }
+                                let none = message(0, 0, 0, 0, 0, false);
+                                assert_eq!(m.contains(&none), [added, over_limit, covered, unsourced, capped] == [0; 5], "{m}");
+                                // (spots left out by the limit are left to heal: the message stays up)
+                                assert!(over_limit == 0 || !o.complete(), "{m}");
+                                // (what is covered is told only when there is nothing else to tell)
+                                if covered == 0 || (added, over_limit, unsourced, capped) == (0, 0, 0, 0) {
+                                    assert!(seen.insert(m.clone()), "told twice: {m}");
+                                }
                             }
                         }
                     }
@@ -392,7 +407,7 @@ mod tests {
     /// What a search gives that found `spots` dots to heal and `duplicates` covered ones.
     fn detected(spots: usize, duplicates: usize) -> engine::Detected {
         let at = |x: f64, y: f64| lightcraft_geom::Point::new(x, y);
-        let spot = |i: usize| engine::Planned { points: vec![at(0.2 + 0.1 * i as f64, 0.5)], size: 0.005, source: at(0.03, 0.0) };
+        let spot = |i: usize| engine::Planned { points: vec![at(0.2 + 0.1 * i as f64, 0.5)], size: 0.005, source: at(0.03, 0.0), finding: i };
         engine::Detected {
             spots: (0..spots).map(spot).collect(),
             findings: spots,
@@ -422,9 +437,30 @@ mod tests {
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
     }
 
+    /// A search whose spots would pass the photo's spot area limit adds none of them and says so: the message does not
+    /// claim nothing was found, and stays up as one that leaves something to heal (#2556).
+    #[test]
+    fn spots_past_the_area_limit_are_told() {
+        let mut app = app();
+        let id = app.session.active().unwrap();
+        let mut d = (*app.session.develop_of(id).unwrap()).clone();
+        let big = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.05, 0.05)], size: 0.25, ..Default::default() };
+        d.spots = vec![big; 400];
+        app.session.set_develop(id, d, "Spots").unwrap();
+        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+        let read = read_from(&app, &plan);
+        let (spots, undo) = (app.session.develop_of(id).unwrap().spots.len(), app.session.undo.len());
+        let outcome = apply(&mut app, &plan, &read, detected(3, 0)).unwrap();
+        assert_eq!((outcome.added, outcome.over_limit), (0, 3));
+        assert_eq!((app.session.develop_of(id).unwrap().spots.len(), app.session.undo.len()), (spots, undo));
+        let m = outcome.message();
+        assert!(m.contains('3') && !m.contains(crate::i18n::tr("No film defects found")) && !outcome.complete(), "{m}");
+    }
+
     /// Everything the search read of the photo besides its settings is checked before the spots are added. The lens profile
     /// places them: another one chosen while corrections are on refuses the result. The file's own correction, which the
-    /// catalog can note at any time, does not.
+    /// catalog can note at any time, does not, unless the photo has spots: their area, which decides which of them render
+    /// and so which findings were taken as covered, is measured with it (#2556).
     #[test]
     fn a_result_for_another_lens_or_a_deleted_photo_is_refused() {
         use lightcraft_catalog::Op;
@@ -433,24 +469,31 @@ mod tests {
             let warp = lightcraft_develop::EmbeddedWarp { center: lightcraft_geom::Point::new(center, center), ..Default::default() };
             Some(Box::new(EmbeddedLens { source, warp: Some(warp), ..Default::default() }))
         };
-        let refused = |before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
-            let mut app = app();
-            let id = app.session.active().unwrap();
-            let mut d = (*app.session.develop_of(id).unwrap()).clone();
-            d.optics.lens_profile = true;
-            app.session.set_develop(id, d, "Lens corrections").unwrap();
-            app.session.catalog.apply(Op::SetEmbeddedLens { id, lens: before }).unwrap();
-            let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
-            let read = read_from(&app, &plan);
-            app.session.catalog.apply(change(id)).unwrap();
-            let r = apply(&mut app, &plan, &read, detected(2, 0));
-            assert_eq!(app.session.develop_of(id).unwrap().spots.is_empty(), r.is_err());
-            r.is_err()
-        };
+        let spot = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.9, 0.9)], size: 0.01, ..Default::default() };
+        let refused_with =
+            |spots: Vec<lightcraft_develop::Spot>, before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
+                let mut app = app();
+                let id = app.session.active().unwrap();
+                let mut d = (*app.session.develop_of(id).unwrap()).clone();
+                d.optics.lens_profile = true;
+                d.spots = spots.clone();
+                app.session.set_develop(id, d, "Lens corrections").unwrap();
+                app.session.catalog.apply(Op::SetEmbeddedLens { id, lens: before }).unwrap();
+                let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+                let read = read_from(&app, &plan);
+                app.session.catalog.apply(change(id)).unwrap();
+                let r = apply(&mut app, &plan, &read, detected(2, 0));
+                assert_eq!(app.session.develop_of(id).unwrap().spots == spots, r.is_err());
+                r.is_err()
+            };
+        let refused = |before, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| refused_with(Vec::new(), before, change);
         let chosen = |v: f64| lens(LensSource::Chosen, v);
         assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
         assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
         assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
+        let noted = |id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) };
+        assert!(refused_with(vec![spot.clone()], None, &noted), "the file's own correction noted on a photo with spots");
+        assert!(!refused_with(vec![spot], None, &|id| Op::SetDeleted { id, deleted: false, deleted_at: None }), "a photo with spots, unchanged");
         assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true, deleted_at: None }), "deleted");
     }
 

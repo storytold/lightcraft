@@ -219,7 +219,7 @@ impl crate::Session {
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
-        let lens = super::quick::lens_key(&p);
+        let lens = super::quick::render_lens_key(&p, &settings);
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let key = settings_hash
             ^ ((max_w as u64) << 40)
@@ -319,7 +319,7 @@ impl crate::Session {
         // same id is a new picture)
         let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
-        let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
+        let lens = self.catalog.photo(id).map_or(0, |p| super::quick::render_lens_key(p, settings));
         let decoder = render_interpretation(&p, settings);
         job.key = settings.hash64()
             ^ denoise_salt
@@ -364,7 +364,7 @@ impl crate::Session {
             .u64(RENDER_CACHE_VERSION);
         with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
         salt_profile(&mut k, profile_salt);
-        let lens = super::quick::lens_key(p);
+        let lens = super::quick::render_lens_key(p, settings);
         if lens != 0 {
             k.u64(lens);
         }
@@ -573,7 +573,7 @@ impl crate::Session {
             k.u64(salt);
         }
         salt_profile(&mut k, profile_salt);
-        let lens = super::quick::lens_key(p);
+        let lens = super::quick::render_lens_key(p, &p.develop);
         if lens != 0 {
             k.u64(lens);
         }
@@ -654,7 +654,15 @@ impl crate::Session {
             p.embedded_lens.as_deref(),
         );
         let ppl = frame.px_per_long(full_w);
-        lightcraft_pipeline::spots::window_for_reads_checked(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
+        // (as the render's plan: only the spots within the area limit render)
+        let mut reads = std::borrow::Cow::Borrowed(&*job.settings);
+        if !reads.spots.is_empty() {
+            let rendered = lightcraft_pipeline::spots::rendered(&reads, &crate::photo_spot_view(p, &reads)).len();
+            if rendered < reads.spots.len() {
+                reads.to_mut().spots.truncate(rendered);
+            }
+        }
+        lightcraft_pipeline::spots::window_for_reads_checked(&reads, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
         job.request.window = Some(window);
         job.key = Hasher128::new()
             .u64(job.key)

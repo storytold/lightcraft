@@ -820,6 +820,9 @@ pub struct Caches {
     keyword_groups: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Group>>)>,
     /// The Keyword List's tick boxes, by library revision and selection.
     keyword_ticks: Option<(u64, u64, std::sync::Arc<panels::keyword_list::Ticks>)>,
+    /// How many of a photo's spots its renders leave out (the Remove panel), by library, catalog revision, photo and
+    /// develop settings ([`Caches::spots_left_out`]).
+    spots_left_out: Option<((u64, u64, lightcraft_catalog::PhotoId), std::sync::Arc<lightcraft_develop::DevelopSettings>, usize)>,
     /// The Keyword List's keywords in order, by the keyword tree they come from.
     keyword_flat: Option<(std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>, std::sync::Arc<panels::keyword_list::Flat>)>,
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.

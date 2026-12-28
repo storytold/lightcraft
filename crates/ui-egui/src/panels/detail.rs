@@ -94,10 +94,12 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source). `ended` once the spot area limit refused a move:
+    /// the drag is over, and the pointer still held does nothing until it is let go.
     SpotMove {
         spot: usize,
         source: bool,
+        ended: bool,
     },
     CropHandle {
         handle: u8,

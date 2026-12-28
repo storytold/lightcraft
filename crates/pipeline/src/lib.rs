@@ -182,6 +182,11 @@ pub struct SourceInfo {
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+    /// What the spot area limit measures the photo's spots on: the catalog's size and lens data, so a render leaves
+    /// out the spots the catalog's commands count as left out, whatever lens correction the decode found
+    /// ([`spots::SpotBasis`]). `None` (a file rendered without a catalog record): the original's size and `lens`.
+    /// (Shared: it holds a lens profile, and a cached source is charged for its facts.)
+    pub spot_basis: Option<Arc<spots::SpotBasis>>,
 }
 
 impl Default for SourceInfo {
@@ -205,6 +210,7 @@ impl Default for SourceInfo {
             alpha: None,
             native_size: None,
             profiles: Default::default(),
+            spot_basis: None,
         }
     }
 }
@@ -438,15 +444,21 @@ pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f
     geometry::Frame::new(src_w, src_h, s, true).native_size()
 }
 
-/// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
-pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
-    let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
-    frame.native_size = info.native_size.or_else(|| {
+/// Size of the original photo when `src` is a smaller copy of it ([`SourceInfo::native_size`], else scaled up to
+/// [`SourceInfo::native_long`]); `None`: `src` is the original.
+fn native_size(src: &Rgb32f, info: &SourceInfo) -> Option<(usize, usize)> {
+    info.native_size.or_else(|| {
         let src_long = src.width.max(src.height);
         let nl = info.native_long.filter(|&n| n > src_long && src_long > 0)?;
         let scale = nl as f64 / src_long as f64;
         Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
-    });
+    })
+}
+
+/// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
+pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
+    let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
+    frame.native_size = native_size(src, info);
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
@@ -683,6 +695,24 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
     visualize::adjust_settings(req.overlay, &mut settings);
+    // (spots past the area limit don't render, so no renderer lays them out or picks their sources; measured on the
+    // original and on the settings as stored, as the catalog measures them when a spot is added or inspected: an
+    // automatic Upright not solved yet counts as none, as its solve reads the pixels of each render's own source, so a
+    // preview's smaller copy leaves out the spots its export does; on the catalog's size and lens data when the source
+    // has a record, not on the lens correction this decode found; nothing to measure without spots)
+    if !settings.spots.is_empty() {
+        let view = match &info.spot_basis {
+            Some(basis) => spots::view_on(s, basis),
+            None => {
+                let (w, h) = native_size(src, info).unwrap_or((src.width, src.height));
+                spots::view(s, w, h, info.lens.as_ref())
+            }
+        };
+        let rendered_spots = lightcraft_develop::rendered_spots(&settings.spots, &view);
+        if rendered_spots < settings.spots.len() {
+            settings.to_mut().spots.truncate(rendered_spots);
+        }
+    }
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
     if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {

@@ -524,6 +524,25 @@ impl Caches {
     pub(crate) fn folder_tree_if_fresh(&self, cat: &lightcraft_catalog::Catalog) -> Option<std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>> {
         self.folder_tree.as_ref().filter(|(r, _)| still_right(cat, *r, READS_FILE)).map(|(_, t)| t.clone())
     }
+    /// How many of photo `id`'s spots, under `d`, its renders leave out past the spot area limit (the Remove panel's
+    /// line), summed again only when the library, the catalog or the settings change: a long spot list summed every
+    /// frame slows the panel.
+    pub(crate) fn spots_left_out(
+        &mut self,
+        session: &lightcraft_engine::Session,
+        id: lightcraft_catalog::PhotoId,
+        d: &std::sync::Arc<lightcraft_develop::DevelopSettings>,
+    ) -> usize {
+        let key = (session.library_generation(), session.catalog.revision, id);
+        match &self.spots_left_out {
+            Some((k, kept, n)) if *k == key && std::sync::Arc::ptr_eq(kept, d) => *n,
+            _ => {
+                let n = session.spots_rendered(id, d).1;
+                self.spots_left_out = Some((key, d.clone(), n));
+                n
+            }
+        }
+    }
     /// The library's keyword tree.
     pub fn keyword_tree(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>> {
         let kept = self.keyword_tree.take().filter(|(r, _)| still_right(cat, *r, READS_KEYWORDS)).map(|(_, t)| t);

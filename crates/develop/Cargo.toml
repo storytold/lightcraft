@@ -8,6 +8,10 @@ description = "LightCraft develop settings: the non-destructive edit model, cont
 [lints]
 workspace = true
 
+[features]
+# Counts `Spot::area_in` runs per thread (`area_evaluations`): for tests that check a spot list is summed once.
+count-areas = []
+
 [dependencies]
 craft-mime = { workspace = true }
 lightcraft-geom = { workspace = true }

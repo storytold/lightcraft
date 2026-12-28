@@ -42,6 +42,9 @@ pub struct Plan {
     pub px_per_mm: Option<f32>,
     /// The file whose resolution tag [`run`] reads when `px_per_mm` is `None`.
     pub tiff: Option<String>,
+    /// How many of `settings.spots`, from the first, render (the rest are past the spot area limit): only those cover
+    /// a finding.
+    pub rendered_spots: usize,
     pub library: u64,
     pub commits: u64,
 }
@@ -61,6 +64,8 @@ pub struct Planned {
     pub size: f64,
     /// Where its source lies from it.
     pub source: Point,
+    /// The finding it covers (a long one takes several spots, one after another): its pieces are added all or none.
+    pub finding: usize,
 }
 
 /// What a run found. Every count is of findings (a long one takes several spots).
@@ -70,7 +75,7 @@ pub struct Detected {
     pub skipped: film_dust::Skipped,
     /// Left out by the limit of a run.
     pub capped: usize,
-    /// Left out because existing spots cover them.
+    /// Left out because existing spots that render cover them.
     pub duplicates: usize,
     /// Healed in part or not at all because no source near them is clear of other defects.
     pub unsourced: usize,
@@ -113,6 +118,7 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
         lightcraft_catalog::Source::File { path } if px_per_mm.is_none() => Some(path.clone()),
         _ => None,
     };
+    let (rendered_spots, _) = s.spots_rendered(id, &settings);
     Ok(Plan {
         id,
         settings,
@@ -123,6 +129,7 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
         add: bool_or(p, "add", true),
         px_per_mm,
         tiff,
+        rendered_spots,
         library: s.library_generation(),
         commits: s.commits(),
     })
@@ -232,6 +239,36 @@ pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + 
     run_capped(plan, cancel, progress, MAX_SPOTS)
 }
 
+/// A photo's spots as discs (each point of a spot that heals anything, at its radius), in the spots' frame: those
+/// that render (the first `rendered` of them, within the spot area limit) and the rest, each point indexed once.
+pub(crate) struct SpotDiscs {
+    pub(crate) rendering: film_dust::Discs,
+    pub(crate) rest: film_dust::Discs,
+}
+
+impl SpotDiscs {
+    /// `at`: a normalized point in the spots' frame, in pixels; `long`: the pixels of the long edge spot sizes are of.
+    pub(crate) fn new(spots: &[lightcraft_develop::Spot], rendered: usize, at: impl Fn(Point) -> (f32, f32), long: f64) -> Self {
+        let (first, rest) = spots.split_at(rendered.min(spots.len()));
+        let at = &at;
+        let discs = |spots: &[lightcraft_develop::Spot]| {
+            film_dust::Discs::new(spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+                let r = (sp.size * long) as f32;
+                sp.points.iter().map(move |p| {
+                    let q = at(*p);
+                    (q.0, q.1, r)
+                })
+            }))
+        };
+        SpotDiscs { rendering: discs(first), rest: discs(rest) }
+    }
+
+    /// Whether any spot, rendering or not, lies less than `reach` from `q`.
+    pub(crate) fn any_within(&self, q: (f32, f32), reach: f32) -> bool {
+        self.rendering.any_within(q, reach) || self.rest.any_within(q, reach)
+    }
+}
+
 /// [`run`] adding at most `max_spots`.
 pub(crate) fn run_capped(
     plan: &Plan,
@@ -319,13 +356,11 @@ pub(crate) fn run_capped(
     // cap left out of the first
     // (in the spots' frame, in pixels)
     let at = |n: Point| ((n.x * ow) as f32, (n.y * oh) as f32);
-    let existing = film_dust::Discs::new(plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
-        let r = (sp.size * long) as f32;
-        sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
-    }));
+    let existing = SpotDiscs::new(&plan.settings.spots, plan.rendered_spots, at, long);
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| norm(*q).is_some_and(|n| in_convex(&polygon, n));
-    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| existing.any_within(at(n), 0.0));
+    // (a spot past the spot area limit heals nothing: the mark under it is still found, and then counted over the limit)
+    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| existing.rendering.any_within(at(n), 0.0));
     // where the line between two points outside the area crosses it, when a scan point lies there
     let crossing = |a: (f32, f32), b: (f32, f32)| {
         let (from, to) = clip_line(&polygon, norm(a)?, norm(b)?)?;
@@ -357,7 +392,7 @@ pub(crate) fn run_capped(
             open = inside && free.is_some();
             last = Some((q, inside));
         }
-        (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect(), met)
+        (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None, finding: piece.finding }).collect(), met)
     };
     let (min_r, max_r) = ((SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32);
     // (the search region is wider than the area, and the warp bends it): a finding stays while any
@@ -448,6 +483,8 @@ pub(crate) fn run_capped(
         if !piece.points.iter().all(on_scan) {
             return None;
         }
+        // (every spot, rendering or not: a source reads the pixels as they were before every spot, so the mark a spot
+        // past the spot area limit was put on is there too)
         let healed =
             |q: &(f32, f32)| norm(*q).is_none_or(|n| existing.any_within(at(Point::new(n.x + source.x, n.y + source.y)), (size * long) as f32));
         let marked = |q: &(f32, f32)| !found.refused.clear((q.0 + d.0, q.1 + d.1), reach) || healed(q);
@@ -466,7 +503,7 @@ pub(crate) fn run_capped(
         .iter()
         .filter_map(|piece| {
             let (size, source, _) = placed(piece, piece.offset?)?;
-            Some(Planned { points: piece.points.iter().filter_map(|q| norm(*q)).collect(), size, source })
+            Some(Planned { points: piece.points.iter().filter_map(|q| norm(*q)).collect(), size, source, finding: piece.finding })
         })
         .collect();
     Ok(Detected {
@@ -501,7 +538,7 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
         "noSource": d.unsourced,
     });
     if !plan.add || d.spots.is_empty() {
-        return Ok(json!({"spots": out, "added": 0, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}));
+        return Ok(json!({"spots": out, "added": 0, "overLimit": 0, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}));
     }
     // an open interaction shows a change as a preview that has no undo step of its own: Cancel would
     // drop the spots and End would commit them under its label
@@ -509,18 +546,34 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
         return Err(bad(c, "Find Film Defects was not applied because the photo is being adjusted; try again"));
     }
     let mut dd = (*s.develop_of(plan.id).ok_or_else(|| bad(c, "no photo"))?).clone();
-    for sp in &d.spots {
-        dd.spots.push(Spot {
-            mode: SpotMode::Heal,
-            points: sp.points.clone(),
-            size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
-            feather: FEATHER,
-            opacity: 100.0,
-            source_offset: Some(sp.source),
-        });
+    let mut over_limit = 0usize;
+    // (the spots there are summed once: each finding adds its own area)
+    let mut budget = lightcraft_develop::SpotBudget::new(&dd.spots, &s.spot_view(plan.id, &dd));
+    // (a finding's spots all or none: a scratch is not healed in part)
+    for finding in d.spots.chunk_by(|a, b| a.finding == b.finding) {
+        let spots: Vec<Spot> = finding
+            .iter()
+            .map(|sp| Spot {
+                mode: SpotMode::Heal,
+                points: sp.points.clone(),
+                size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+                feather: FEATHER,
+                opacity: 100.0,
+                source_offset: Some(sp.source),
+            })
+            .collect();
+        // (a spot past the photo's spot area limit would not render)
+        if budget.admit_all(&spots) {
+            dd.spots.extend(spots);
+        } else {
+            over_limit = over_limit.saturating_add(spots.len());
+        }
     }
-    s.set_develop(plan.id, dd, "Find Film Defects")?;
-    Ok(json!({"spots": out, "added": d.spots.len(), "skipped": skipped, "capped": d.capped, "truncated": d.truncated}))
+    let added = d.spots.len().saturating_sub(over_limit);
+    if added > 0 {
+        s.set_develop(plan.id, dd, "Find Film Defects")?;
+    }
+    Ok(json!({"spots": out, "added": added, "overLimit": over_limit, "skipped": skipped, "capped": d.capped, "truncated": d.truncated}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -529,7 +582,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest). The app searches in the background and answers {pending: true}: activity.list shows the search, ui.inspect's status how it ended; wait: true or add: false runs it in place, holds the window until it ends and returns the report (both are refused while a search runs)",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots, and none that would pass the photo's spot area limit; findings inside an existing spot that renders are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, overLimit, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped, truncated} (the counts are of findings, and a long one takes several spots; truncated: the scan has more marks than one run reads, so search an area for the rest). The app searches in the background and answers {pending: true}: activity.list shows the search, ui.inspect's status how it ended; wait: true or add: false runs it in place, holds the window until it ends and returns the report (both are refused while a search runs)",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

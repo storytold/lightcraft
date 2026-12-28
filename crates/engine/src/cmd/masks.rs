@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
-    RedEye, Spot, SpotMode,
+    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, MAX_SPOT_AREA, MIN_SPOT_AREA, Mask, MaskComponent,
+    MaskOp, MaskShape, PointColor, RedEye, Spot, SpotBudget, SpotMode,
 };
 use lightcraft_geom::Point;
 use lightcraft_pipeline::Covered;
@@ -282,6 +282,16 @@ pub(super) fn with_mask_limit(s: &Session, id: crate::PhotoId, mut out: Value) -
     let applied: Vec<u32> = lightcraft_pipeline::masks::evaluated_up_to(&d.masks, max.unwrap_or(usize::MAX)).map(|m| m.id).collect();
     out["appliedMasks"] = json!(applied);
     out["maxMasks"] = json!(max);
+    out
+}
+
+/// `out` with how many of photo `id`'s spots its renders apply (`renderedSpots`, the first ones) and leave out
+/// (`spotsLeftOut`) because the spots before them already cover the most area that renders.
+pub(super) fn with_spot_limit(s: &Session, id: crate::PhotoId, mut out: Value) -> Value {
+    let d = s.develop_of(id).unwrap_or_default();
+    let (rendered, left_out) = s.spots_rendered(id, &d);
+    out["renderedSpots"] = json!(rendered);
+    out["spotsLeftOut"] = json!(left_out);
     out
 }
 
@@ -1158,7 +1168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Dust Spots",
             [],
             None,
-            "{sensitivity?: 0..100 (50), add?: bool (true)} — find sensor-dust spots (small soft dark spots on smooth areas) and add a heal spot on each (one undo step) → {spots: [{x, y, size}], added}",
+            "{sensitivity?: 0..100 (50), add?: bool (true)} — find sensor-dust spots (small soft dark spots on smooth areas) and add a heal spot on each (one undo step; spots that would pass the photo's spot area limit are not added) → {spots: [{x, y, size}], added, overLimit}",
             has_active,
             |s, p| {
                 let c = "spot.findDust";
@@ -1169,10 +1179,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let found = lightcraft_pipeline::dust::detect(&img, f64_or(p, "sensitivity", 50.0) as f32);
                 let out: Vec<Value> = found.iter().map(|d| json!({"x": d.x, "y": d.y, "size": d.radius})).collect();
                 if !p.get("add").and_then(Value::as_bool).unwrap_or(true) || found.is_empty() {
-                    return Ok(json!({"spots": out, "added": 0}));
+                    return Ok(json!({"spots": out, "added": 0, "overLimit": 0}));
                 }
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let base = Spot::default();
+                let mut over_limit = 0usize;
+                // (the spots there are summed once: each finding adds its own area)
+                let mut budget = SpotBudget::new(&dd.spots, &s.spot_view(id, &dd));
                 for d in &found {
                     let mut spot = Spot {
                         mode: SpotMode::Heal,
@@ -1182,11 +1195,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         opacity: 100.0,
                         source_offset: None,
                     };
+                    // (a spot past the area limit would not render: see `over_limit`)
+                    if !budget.admit(&spot) {
+                        over_limit += 1;
+                        continue;
+                    }
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
                 }
-                s.set_develop(id, dd, "Find Dust Spots")?;
-                Ok(json!({"spots": out, "added": found.len()}))
+                if over_limit < found.len() {
+                    s.set_develop(id, dd, "Find Dust Spots")?;
+                }
+                Ok(json!({"spots": out, "added": found.len().saturating_sub(over_limit), "overLimit": over_limit}))
             }
         ),
         cmd!(
@@ -1194,7 +1214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Blemishes",
             [],
             None,
-            "{sensitivity?: 0..100 (50), add?: bool (true), maxPerFace?: 1..20 (6)} — find small blemishes (darker or redder round spots on skin) on the faces of the active photo and add a heal spot on each (one undo step); needs the YuNet face detector (`faces.models.download {id: \"yunet-2023mar\"}`). Faces narrower than 160 px at 1600 px, and faces with more than 12 candidates (stubble, freckles, pores), get none → {faces, spots: [{x, y, size, face}], added}",
+            "{sensitivity?: 0..100 (50), add?: bool (true), maxPerFace?: 1..20 (6)} — find small blemishes (darker or redder round spots on skin) on the faces of the active photo and add a heal spot on each (one undo step; spots that would pass the photo's spot area limit are not added); needs the YuNet face detector (`faces.models.download {id: \"yunet-2023mar\"}`). Faces narrower than 160 px at 1600 px, and faces with more than 12 candidates (stubble, freckles, pores), get none → {faces, spots: [{x, y, size, face}], added, overLimit}",
             has_active,
             |s, p| {
                 let c = "spot.findBlemishes";
@@ -1226,10 +1246,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 });
                 let out: Vec<Value> = found.iter().map(|b| json!({"x": b.x, "y": b.y, "size": b.radius, "face": b.face})).collect();
                 if !p.get("add").and_then(Value::as_bool).unwrap_or(true) || found.is_empty() {
-                    return Ok(json!({"faces": boxes.len(), "spots": out, "added": 0}));
+                    return Ok(json!({"faces": boxes.len(), "spots": out, "added": 0, "overLimit": 0}));
                 }
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 let base = Spot::default();
+                let mut over_limit = 0usize;
+                // (the spots there are summed once: each finding adds its own area)
+                let mut budget = SpotBudget::new(&dd.spots, &s.spot_view(id, &dd));
                 for b in &found {
                     let mut spot = Spot {
                         mode: SpotMode::Heal,
@@ -1239,11 +1262,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         opacity: 100.0,
                         source_offset: None,
                     };
+                    // (a spot past the area limit would not render: see `over_limit`)
+                    if !budget.admit(&spot) {
+                        over_limit += 1;
+                        continue;
+                    }
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                     dd.spots.push(spot);
                 }
-                s.set_develop(id, dd, "Find Blemishes")?;
-                Ok(json!({"faces": boxes.len(), "spots": out, "added": found.len()}))
+                if over_limit < found.len() {
+                    s.set_develop(id, dd, "Find Blemishes")?;
+                }
+                Ok(json!({"faces": boxes.len(), "spots": out, "added": found.len().saturating_sub(over_limit), "overLimit": over_limit}))
             }
         ),
         cmd!(
@@ -1251,7 +1281,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot and returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
+            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — refused when the photo's spots would pass the area that renders (96 times what is rendered in all, each spot's box counting its share of the crop or of the whole photo, whichever is larger, and at least 1/128); selects the new spot and returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -1276,6 +1306,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                if !SpotBudget::new(&dd.spots, &s.spot_view(id, &dd)).admit(&spot) {
+                    return Err(spot_limit("spot.add", ""));
+                }
                 let uses_source = mode != SpotMode::Fill;
                 if uses_source && spot.source_offset.is_none() {
                     // resolve the automatic source now: it gets a pin and stays put at every size
@@ -1306,7 +1339,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?}",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?} — refused when it would leave out spots that render now (the photo's spot area limit, see spot.add)",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1315,18 +1348,21 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
                     None => None,
                 };
-                spots_edit(s, c, "Edit Spot", |spots| {
-                    let sp = &mut spots[i];
-                    if let Some(d) = point(p, "move") {
-                        sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                let (before, _) = s.spots_rendered(id, &d);
+                {
+                    let sp = d.spots.get_mut(i).ok_or_else(|| bad(c, "no such spot"))?;
+                    if let Some(by) = point(p, "move") {
+                        sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + by.x, q.y + by.y));
                         // the source moves along (its offset is relative to the target)
                     }
                     if let Some(o) = point(p, "source") {
                         sp.source_offset = Some(o);
                     }
-                    if let Some(d) = point(p, "moveSource") {
+                    if let Some(by) = point(p, "moveSource") {
                         let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
-                        sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
+                        sp.source_offset = Some(Point::new(o.x + by.x, o.y + by.y));
                     }
                     if let Some(v) = p.get("size").and_then(Value::as_f64) {
                         sp.size = v.clamp(SPOT_SIZE.0, SPOT_SIZE.1);
@@ -1340,8 +1376,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     if let Some(m) = mode {
                         sp.mode = m;
                     }
-                    Ok(())
-                })?;
+                }
+                // (a larger spot, or one moved into the crop, can push the spots after it past the area that renders)
+                if s.spots_rendered(id, &d).0 < before {
+                    return Err(spot_limit(c, "the change would leave out spots that render now: "));
+                }
+                s.set_develop(id, d, "Edit Spot")?;
                 Ok(json!({"index": i}))
             }
         ),
@@ -1447,6 +1487,16 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
     ]
+}
+
+/// Command `c` refuses a spot or a change of one, `why` first: past the limit, spots would not render (#2556). Its
+/// kind, [`crate::ErrorKind::SpotLimit`], tells a frontend it is this refusal.
+fn spot_limit(c: &str, why: &str) -> crate::EngineError {
+    let msg = format!(
+        "{why}the photo's spots already cover the most area that renders ({MAX_SPOT_AREA} times what is rendered, each spot counting at least 1/{})",
+        (1.0 / MIN_SPOT_AREA).round()
+    );
+    crate::EngineError::SpotLimit { cmd: c.into(), msg }
 }
 
 /// Spot radius limits (fraction of the long edge).

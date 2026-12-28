@@ -241,16 +241,38 @@ pub fn lens_key(p: &Photo) -> u64 {
     }
 }
 
+/// [`lens_key`] for a render of `p` with `settings`: with spots, also the catalog's size and lens data the spot area
+/// limit is measured on ([`spot_basis`]), which decide which spots render. Reading the file's own lens data into the
+/// catalog leaves the content key as it was but can leave out other spots, so those renders and thumbnails are made
+/// afresh. Without spots it is [`lens_key`]: those photos keep their keys and cached files.
+pub fn render_lens_key(p: &Photo, settings: &super::DevelopSettings) -> u64 {
+    let lens = lens_key(p);
+    if settings.spots.is_empty() {
+        return lens;
+    }
+    let k = Hasher128::new().str("spot-basis").str(&format!("{:?}", spot_basis(p))).finish();
+    (lens ^ (k.0 as u64) ^ ((k.0 >> 64) as u64)) | 1
+}
+
 pub fn source_info(p: &Photo) -> SourceInfo {
     // Procedural demo scenes are scene-referred HDR (like raw files): use the filmic tone map.
     // (They are drawn afresh at every size, so they have no original size.)
+    // (the spot area limit is measured on the catalog's facts at every size: `spot_basis`)
+    let spot_basis = Some(std::sync::Arc::new(spot_basis(p)));
     if matches!(p.source, Source::Demo { .. }) {
-        return SourceInfo { raw: true, ..Default::default() };
+        return SourceInfo { raw: true, spot_basis, ..Default::default() };
     }
     // the thumbnail and preview levels are smaller copies: noise reduction works in the original's pixels (#960)
     let native_long = Some(p.width.max(p.height) as usize).filter(|&n| n > 0);
     let native_size = (p.width > 0 && p.height > 0).then_some((p.width as usize, p.height as usize));
-    SourceInfo { native_long, native_size, ..header_info(p) }
+    SourceInfo { native_long, native_size, spot_basis, ..header_info(p) }
+}
+
+/// What the spot area limit measures photo `p`'s spots on, in the catalog's commands and in every render of it: the
+/// catalog's size and lens data ([`lightcraft_pipeline::spots::SpotBasis`]). A render corrects its pixels with the
+/// lens data its decode found ([`super::source::pinned_lens`]), which the catalog doesn't know.
+pub(crate) fn spot_basis(p: &Photo) -> lightcraft_pipeline::spots::SpotBasis {
+    lightcraft_pipeline::spots::SpotBasis { size: (p.width as usize, p.height as usize), lens: p.embedded_lens.as_deref().copied() }
 }
 
 fn header_info(p: &Photo) -> SourceInfo {

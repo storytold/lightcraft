@@ -158,6 +158,8 @@ fn an_area_limits_the_search_and_add_false_changes_nothing() {
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 0.3}})).unwrap();
     let n = r["spots"].as_array().unwrap().len();
     assert!(n == 1 && r["spots"][0]["y"].as_f64().unwrap() < 0.3, "only the speck at the top: {r}");
+    // (the result has the shape of one that adds: nothing was refused by the spot area limit)
+    assert!(r["added"] == 0 && r["overLimit"] == 0, "{r}");
     let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false, "area": [0.4, 0.4, 0.6, 0.6]})).unwrap();
     assert!(!r["spots"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(s.undo.len(), steps);
@@ -773,4 +775,162 @@ fn a_stopped_search_reports_it() {
     let r = super::super::cmd::film_defects::run(&plan, &stop, &at_the_last_tile);
     assert_eq!(r.err().as_deref(), Some("cancelled"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A count of a reply, as a number (`None`: missing or not a count; a missing key is not read as zero).
+fn count(r: &serde_json::Value, key: &str) -> Option<u64> {
+    r.get(key)?.as_u64()
+}
+
+/// Every successful Find Film Defects and Find Dust reply has `added` and `overLimit`: one that only reports, one that
+/// finds nothing and one that adds (#2556).
+#[test]
+fn every_reply_counts_what_was_added_and_left_over_the_limit() {
+    let (mut s, _id, dir) = session_of("reply-shape-clean", false);
+    for (cmd, p) in [
+        ("spot.findFilmDefects", json!({"pxPerMm": 250})),
+        ("spot.findFilmDefects", json!({"pxPerMm": 250, "add": false})),
+        ("spot.findDust", json!({"add": false})),
+    ] {
+        let r = s.execute(cmd, &p).unwrap();
+        assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{cmd} {p}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // (a flat grey photo: no dust to find)
+    let flat = lightcraft_raster::Rgba8 { width: W, height: H, data: vec![[128, 128, 128, 255]; W * H] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&flat), &Default::default()).unwrap();
+    let (mut s, _id, dir) = session_with("reply-shape-flat", png);
+    let r = s.execute("spot.findDust", &json!({})).unwrap();
+    assert!(r["spots"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut s, _id, dir) = session("reply-shape");
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).unwrap();
+    assert!(!r["spots"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(0), Some(0)), "{r}");
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    assert!(count(&r, "added").is_some_and(|n| n > 0) && count(&r, "overLimit") == Some(0), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A saved spot that a tighter crop puts past the spot area limit renders nothing, so it covers nothing: the speck under
+/// it is found again (not a duplicate) and, as no spot would render there either, counted over the limit (#2556).
+#[test]
+fn a_spot_past_the_area_limit_does_not_cover_a_finding() {
+    let speck = (150.0, 330.0);
+    let (mut s, id, dir) = session_with("past-limit", scan_of(&[speck], false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    // the speck's own spot comes last; before it, spots beside it (clear of it) whose boxes each cover the crop below
+    let beside = lightcraft_develop::Spot { size: 0.08, ..spot_at(200.0, 300.0) };
+    d.spots = vec![beside; 100];
+    d.spots.push(spot_at(speck.0, speck.1));
+    s.set_develop(id, d.clone(), "spots").unwrap();
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    assert_eq!((count(&r, "added"), r["skipped"]["duplicate"].as_u64()), (Some(0), Some(1)), "uncropped, all render: {r}");
+    // a crop tight about the speck: the spots beside it cover the most area that renders before its own
+    d.crop.geometry = lightcraft_geom::CropGeometry { rect: lightcraft_geom::Rect::new(0.15, 0.6, 0.35, 0.8), angle: 0.0 };
+    s.set_develop(id, d.clone(), "crop").unwrap();
+    assert!(s.spots_rendered(id, &d).0 < 100, "the speck's spot is left out: {:?}", s.spots_rendered(id, &d));
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": "crop"})).unwrap();
+    assert_eq!(r["skipped"]["duplicate"].as_u64(), Some(0), "{r}");
+    assert!(count(&r, "overLimit").is_some_and(|n| n > 0) && count(&r, "added") == Some(0), "{r}");
+    assert_eq!(s.develop_of(id).unwrap().spots.len(), d.spots.len(), "nothing that would not render is added");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Adding a run's findings sums the photo's existing spots once for the spot area limit, then adds each finding's own
+/// area: not the whole list again for every finding, as a long list made the app stall (#2556).
+#[test]
+fn adding_findings_sums_the_existing_spots_once() {
+    let (mut s, id, dir) = session("budget-once");
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    // a long list in a corner, clear of the defects, that all renders
+    let listed = 2000;
+    d.spots = vec![spot_at(20.0, 20.0); listed];
+    s.set_develop(id, d, "spots").unwrap();
+    let plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    assert_eq!(plan.rendered_spots, listed);
+    let found = super::super::cmd::film_defects::run(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+    let before = lightcraft_develop::area_evaluations();
+    let r = super::super::cmd::film_defects::apply(&mut s, &plan, found).unwrap();
+    let evaluated = lightcraft_develop::area_evaluations() - before;
+    let added = count(&r, "added").unwrap();
+    assert!(added >= 3 && count(&r, "overLimit") == Some(0), "{r}");
+    assert!(evaluated < 2 * listed as u64, "{evaluated} spot areas evaluated to add {added} spots after {listed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long finding takes several spots, and at the spot area limit they are added all or none: a scratch is not healed
+/// in part. A smaller finding after it that fits is still added (#2556).
+#[test]
+fn a_long_finding_is_added_whole_or_not_at_all() {
+    use super::super::cmd::film_defects::{Planned, apply, plan, run};
+    let (mut s, id, dir) = session("whole-finding");
+    let piece = |x: f64, finding: usize| Planned {
+        points: vec![lightcraft_geom::Point::new(x, 0.5)],
+        size: 0.05,
+        source: lightcraft_geom::Point::new(0.0, 0.1),
+        finding,
+    };
+    // a scratch in three pieces, then a speck
+    let pieces = vec![piece(0.30, 0), piece(0.35, 0), piece(0.40, 0), piece(0.8, 1)];
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    let view = s.spot_view(id, &d);
+    let one = lightcraft_develop::Spot {
+        points: pieces[0].points.clone(),
+        size: 0.05,
+        feather: 30.0,
+        opacity: 100.0,
+        source_offset: Some(pieces[0].source),
+        ..Default::default()
+    }
+    .area_in(&view);
+    // spots in a corner (clear of the findings) up to where two pieces fit and three don't
+    let filler = lightcraft_develop::Spot { size: 0.002, ..spot_at(20.0, 20.0) };
+    let mut total = 0.0;
+    d.spots.clear();
+    while total + filler.area_in(&view) + 2.5 * one <= lightcraft_develop::MAX_SPOT_AREA {
+        total += filler.area_in(&view);
+        d.spots.push(filler.clone());
+    }
+    let room = lightcraft_develop::MAX_SPOT_AREA - total;
+    assert!(room >= 2.0 * one && room < 3.0 * one, "room for two pieces, not three: {room} {one}");
+    let listed = d.spots.len();
+    s.set_develop(id, d, "spots").unwrap();
+    let p = plan(&mut s, &json!({"pxPerMm": 250}), "spot.findFilmDefects").unwrap();
+    let mut found = run(&p, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+    found.spots = pieces;
+    let r = apply(&mut s, &p, found).unwrap();
+    let now = s.develop_of(id).unwrap().spots.clone();
+    assert_eq!(now.len(), listed + 1, "the speck alone is added, none of the scratch: {r}");
+    assert!((now[listed].points[0].x - 0.8).abs() < 1e-9, "{:?}", now[listed].points);
+    assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(1), Some(3)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The spots a run looks up (to leave out findings they cover, and to keep sources off what they were put on) are
+/// indexed once, each point of a point-heavy stroke too, whatever part of them renders: those that render apart from
+/// the rest, not twice (#2556).
+#[test]
+fn a_run_indexes_each_spot_point_once() {
+    use crate::cmd::film_defects::SpotDiscs;
+    use lightcraft_geom::Point;
+    let stroke = |y: f64, n: usize| lightcraft_develop::Spot {
+        points: (0..n).map(|i| Point::new(i as f64 / n as f64, y)).collect(),
+        size: 0.01,
+        ..Default::default()
+    };
+    let spots = vec![stroke(0.2, 5000), stroke(0.5, 3000), lightcraft_develop::Spot { opacity: 0.0, ..stroke(0.7, 100) }, stroke(0.9, 2000)];
+    let at = |n: Point| ((n.x * 1000.0) as f32, (n.y * 1000.0) as f32);
+    for rendered in [0, 1, 2, 4, 9] {
+        let d = SpotDiscs::new(&spots, rendered, at, 1000.0);
+        // (a spot that heals nothing is not indexed)
+        assert_eq!(d.rendering.len() + d.rest.len(), 10_000, "every point once ({rendered} render)");
+        let first: usize = spots.iter().take(rendered).filter(|s| s.opacity > 0.0).map(|s| s.points.len()).sum();
+        assert_eq!(d.rendering.len(), first, "only the spots that render cover a finding ({rendered} render)");
+        // a point of the last spot: covered only when it renders, near a spot always
+        assert_eq!(d.rendering.any_within(at(Point::new(0.5, 0.9)), 0.0), rendered >= 4);
+        assert!(d.any_within(at(Point::new(0.5, 0.9)), 0.0));
+        assert!(!d.any_within(at(Point::new(0.5, 0.7)), 0.0), "an empty spot heals nothing");
+    }
 }

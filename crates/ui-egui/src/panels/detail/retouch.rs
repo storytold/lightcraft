@@ -59,7 +59,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let painting = mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Spot { .. }));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
-        Some(Gesture::SpotMove { spot, .. }) => Some(spot),
+        Some(Gesture::SpotMove { spot, ended: false, .. }) => Some(spot),
         _ => None,
     };
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
@@ -133,20 +133,27 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
+        app.gesture = Some(Gesture::SpotMove { spot, source, ended: false });
     }
-    if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
-        if resp.dragged()
+    if let Some(Gesture::SpotMove { spot, source, ended }) = app.gesture.clone() {
+        if !ended
+            && resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
             let dn = [n.x - n0.x, n.y - n0.y];
-            if dn != [0.0, 0.0] {
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+            // a move the spot area limit refuses ends the drag: the pin stays where the limit last let it go, the
+            // drag's undo step keeps the moves made before, and the message says why once. The button still held
+            // does nothing until it is let go; pressing the pin again goes on from there.
+            if dn != [0.0, 0.0]
+                && let Err(e) = app.run_typed("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}))
+                && e.kind == lightcraft_engine::ErrorKind::SpotLimit
+            {
+                app.gesture = Some(Gesture::SpotMove { spot, source, ended: true });
+                let _ = app.run("develop.endInteraction", json!({}));
             }
         }
-        if resp.drag_stopped() {
-            app.gesture = None;
+        if resp.drag_stopped() && !matches!(app.gesture.take(), Some(Gesture::SpotMove { ended: true, .. })) {
             let _ = app.run("develop.endInteraction", json!({}));
         }
         return;

@@ -86,6 +86,8 @@ rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-deno
 lightcraft-testkit = { workspace = true }
 # `safe_file::without_hard_links`: the Lightroom archive's tests on a volume without hard links
 lightcraft-catalog = { workspace = true, features = ["fault-injection"] }
+# the Find commands sum a photo's spots once (`area_evaluations`)
+lightcraft-develop = { workspace = true, features = ["count-areas"] }
 # HDR JPEG XL tests read the file's colour encoding
 craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).

@@ -53,7 +53,8 @@ For a photo with Convert Negative on, the Remove panel shows **Search** (Whole s
 "crop"`, so the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**, which starts at 35, or at 75 when Search is Crop and the photo has a crop, and until it is moved is left out of the command, so the command's own default applies; once moved, its value is sent in both modes. The scan is read
 and searched on a worker, with a row in the activity stack ("Finding film defects", with its ✕ and a tile
 count) and nothing changes while it runs. When it ends the spots are added as one undo step. A toast states
-how many, how many defects had no clean place to heal from, how many the limit of a run left out, and whether
+how many, how many spots the photo's spot area limit left out, how many defects had no clean place to heal from, how
+many the limit of a run left out, and whether
 the scan has more marks than one run reads. With none of these it says that existing spots already cover all
 that was found, or that nothing was found. When the photo changed meanwhile (its settings, its lens or camera profile, its
 file, or it was deleted) it says so and nothing is added. A
@@ -82,7 +83,7 @@ error unless `wait: true` or `add: false` asks for a run in place.
   own; run it again after the interaction. The app refuses it before it searches, and a search that named an
   `interaction` adds nothing once that interaction is over.
 - At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
-  out of it), inside an existing spot or without a clear source do not use up the limit, however many they are, and a
+  out of it), inside an existing spot that renders or without a clear source do not use up the limit, however many they are, and a
   second run adds only what the limit left out of the first. A stroke longer than 16 radii is cut
   into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
@@ -98,10 +99,15 @@ error unless `wait: true` or `add: false` asks for a run in place.
 - The findings are taken strongest first, equally strong ones in an order that does not change between runs.
 - A run reads the 4 million strongest ridge pixels. A scan with more (texture or noise all over) gives
   `truncated: true`: weaker marks may be missing, and searching an area reads them.
-- Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
-  soft, line, parallel, duplicate, noSource}, capped, truncated}`. The counts are of findings (a long scratch is one
-  finding and several spots): `duplicate` those that existing spots cover, `capped` those the limit left out
-  (some of them may have no clear source). The other counts of `skipped` include marks up to 2 mm outside the area, which are
+- Result: `{spots: [{x, y, size, kind, points?}], added, overLimit, skipped: {weak, shape, edge, colored, glow,
+  soft, line, parallel, duplicate, noSource}, capped, truncated}`. `added` and `overLimit` count spots: those added,
+  and those not added because the photo's spots would pass the area that renders (96 times what is rendered in
+  all, each spot counting its share of the crop or the whole photo and at least 1/128; a long finding's spots are
+  added all or none, so a scratch is never healed in part). The other counts are of
+  findings (a long scratch is one finding and several spots): `duplicate` those that existing spots cover (a spot past that area renders nothing and covers nothing: a
+  finding under it is counted in `overLimit` when it would be added; a source is still kept off it, as off every
+  spot, since the mark it was put on is still in the pixels a source reads), `capped`
+  those the limit left out (some of them may have no clear source). The other counts of `skipped` include marks up to 2 mm outside the area, which are
   read to judge the lines that cross it.
 
 ## Limits

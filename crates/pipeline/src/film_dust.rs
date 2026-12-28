@@ -1214,6 +1214,9 @@ pub struct Piece {
     pub points: Vec<(f32, f32)>,
     pub radius: f32,
     pub offset: Option<(f32, f32)>,
+    /// The finding it covers: its index in what [`pieces`] was given (0 from [`footprint`]), so that a long finding's
+    /// pieces can be kept or left out together.
+    pub finding: usize,
 }
 
 /// The spots that cover `f`: a dot for a speck, strokes of at most 16 radii for a fiber or scratch
@@ -1224,7 +1227,7 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
     let r = ((f.radius + 1.5) / 0.76).clamp(min_r.max(0.5), max_r.max(min_r).max(0.5));
     let mut mine: Vec<Piece> = Vec::new();
     if f.kind == Kind::Speck || f.points.len() < 2 {
-        mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None });
+        mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None, finding: 0 });
     } else {
         let step = (r / 3.0).max(1.0);
         let dense = resample(&f.points, step);
@@ -1232,7 +1235,7 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
         let per = (16.0 * r / step + 1e-3).floor() as usize;
         for chunk in dense.chunks(per.max(2)) {
             // neighbors share an end point so the strokes meet
-            mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None });
+            mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None, finding: 0 });
         }
         for k in 1..mine.len() {
             let first = mine[k].points[0];
@@ -1270,6 +1273,16 @@ impl Discs {
 
     fn bucket(&self, q: (f32, f32)) -> (i32, i32) {
         ((q.0 / self.cell).floor() as i32, (q.1 / self.cell).floor() as i32)
+    }
+
+    /// How many discs there are.
+    pub fn len(&self) -> usize {
+        self.grid.values().map(Vec::len).sum()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.grid.is_empty()
     }
 
     /// Whether any of them lies less than `reach` from `q`.
@@ -1322,8 +1335,8 @@ pub fn pieces(
     let size = (src.width as f32, src.height as f32);
     let mut all: Vec<Piece> = Vec::new();
     let (mut capped, mut unsourced) = (0, 0);
-    for f in findings {
-        let mut mine: Vec<Piece> = footprint(f, min_r, max_r).into_iter().flat_map(keep).collect();
+    for (i, f) in findings.iter().enumerate() {
+        let mut mine: Vec<Piece> = footprint(f, min_r, max_r).into_iter().flat_map(keep).map(|p| Piece { finding: i, ..p }).collect();
         if mine.is_empty() {
             continue;
         }

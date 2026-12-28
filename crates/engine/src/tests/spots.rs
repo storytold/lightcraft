@@ -395,3 +395,162 @@ fn spot_add_thins_a_stroke_to_a_quarter_of_the_size() {
     s.execute("spot.add", &json!({"points": [[0.5, 0.5], [0.5, 0.5], [0.5001, 0.5]], "size": size, "source": [0.1, 0.0]})).unwrap();
     assert_eq!(spots(&s)[2].points.len(), 1, "a jitter below the spacing is the same spot");
 }
+
+/// A stroke across the whole photo: its box is the whole photo.
+fn whole_stroke() -> lightcraft_develop::Spot {
+    lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)],
+        size: 0.01,
+        source_offset: Some(lightcraft_geom::Point::new(0.02, 0.0)),
+        ..Default::default()
+    }
+}
+
+fn set_spots(s: &mut Session, spots: Vec<lightcraft_develop::Spot>, crop: Option<lightcraft_geom::Rect>) {
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots = spots;
+    if let Some(r) = crop {
+        d.crop.geometry.rect = r;
+    }
+    s.set_develop(id, d, "spots").unwrap();
+}
+
+/// spot.add refuses a spot that would pass the area a photo's spots render (it would not render), and adds one that
+/// fits (#2556).
+#[test]
+fn spot_add_refuses_a_spot_past_the_area_limit() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    set_spots(&mut s, vec![whole_stroke(); 1000], None);
+    let (fit, left_out) = s.spots_rendered(id, &s.develop_of(id).unwrap());
+    assert!(fit > 1 && left_out > 0, "{fit} {left_out}");
+    // a spot no larger than a stroke fits after one stroke fewer than fit
+    set_spots(&mut s, vec![whole_stroke(); fit - 1], None);
+    let small = json!({"points": [[0.4, 0.5]], "size": 0.02, "source": [0.05, 0.0]});
+    s.execute("spot.add", &small).unwrap();
+    assert_eq!(s.spots_rendered(id, &s.develop_of(id).unwrap()), (fit, 0), "the spot that fits renders");
+    set_spots(&mut s, vec![whole_stroke(); fit + 1], None);
+    let before = spots(&s);
+    let refused = s.execute("spot.add", &small).expect_err("a spot past the limit is refused");
+    // (of its own kind, for a frontend that says why; in the words of any refused parameters)
+    assert_eq!(refused.kind(), crate::ErrorKind::SpotLimit, "{refused}");
+    assert!(refused.to_string().starts_with("invalid parameters for `spot.add`: "), "{refused}");
+    assert_eq!(spots(&s), before);
+}
+
+/// The limit is measured in the crop, which a render scales up to the output: spots that fit uncropped are past it
+/// at a tight crop that each of them covers, and a spot added there is refused (#2556).
+#[test]
+fn spot_add_measures_the_limit_in_the_crop() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // spots that each cover a 10% crop about the centre
+    let dot = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        size: 0.025,
+        source_offset: Some(lightcraft_geom::Point::new(0.2, 0.0)),
+        ..Default::default()
+    };
+    let list = vec![dot; 400];
+    let add = json!({"points": [[0.5, 0.5]], "size": 0.02, "source": [0.2, 0.0]});
+    set_spots(&mut s, list.clone(), None);
+    s.execute("spot.add", &add).unwrap();
+    set_spots(&mut s, list, Some(lightcraft_geom::Rect::new(0.45, 0.45, 0.55, 0.55)));
+    assert!(s.spots_rendered(id, &s.develop_of(id).unwrap()).1 > 0, "the crop is full");
+    assert!(s.execute("spot.add", &add).is_err());
+}
+
+/// spot.update refuses a change that would leave out spots that render now, as spot.add refuses a spot that would not
+/// render; a change that keeps them all goes through (#2556).
+#[test]
+fn spot_update_refuses_a_change_that_leaves_spots_out() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let dot = |size: f64| lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        size,
+        source_offset: Some(lightcraft_geom::Point::new(0.1, 0.0)),
+        ..Default::default()
+    };
+    // a small spot first, then strokes and small spots until no other small one would fit
+    set_spots(&mut s, vec![dot(0.02)], None);
+    let view = s.spot_view(id, &s.develop_of(id).unwrap());
+    let mut list = vec![dot(0.02)];
+    let mut total = dot(0.02).area_in(&view);
+    for spot in [whole_stroke(), dot(0.02)] {
+        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
+            total += spot.area_in(&view);
+            list.push(spot.clone());
+        }
+    }
+    set_spots(&mut s, list, None);
+    let all = spots(&s).len();
+    assert_eq!(s.spots_rendered(id, &s.develop_of(id).unwrap()), (all, 0));
+    s.execute("spot.update", &json!({"index": 0, "feather": 20})).unwrap();
+    let before = spots(&s);
+    let refused = s.execute("spot.update", &json!({"index": 0, "size": 0.25})).expect_err("growing the first spot leaves the last out");
+    assert_eq!(refused.kind(), crate::ErrorKind::SpotLimit, "{refused}");
+    assert_eq!(spots(&s), before);
+    // another refusal is not the limit's
+    let stale = s.execute("spot.update", &json!({"index": all, "size": 0.02})).expect_err("no spot at that index");
+    assert_eq!(stale.kind(), crate::ErrorKind::BadParams, "{stale}");
+}
+
+/// Spots past the limit that came in without a command (a sidecar, paste, sync or preset) are counted where automation
+/// reads the photo (#2556).
+#[test]
+fn photo_inspect_counts_the_spots_left_out() {
+    let mut s = Session::with_demo();
+    for n in [3u64, 1000] {
+        set_spots(&mut s, vec![whole_stroke(); n as usize], None);
+        let v = s.execute("photo.inspect", &json!({})).unwrap();
+        let (rendered, left_out) = (v["renderedSpots"].as_u64().unwrap(), v["spotsLeftOut"].as_u64().unwrap());
+        assert_eq!(rendered + left_out, n);
+        assert_eq!(left_out > 0, n == 1000, "{n}: {rendered} render");
+    }
+}
+
+/// A render leaves out the spots the catalog's commands count as left out when its decode finds a lens correction the
+/// catalog's record doesn't hold (the original replaced by one with its own correction): it corrects the pixels with
+/// the decode's, and measures the spots on the catalog's facts, as `spot.add` and `photo.inspect` do (#2556).
+#[test]
+fn a_render_leaves_out_the_spots_the_catalog_counts_whatever_lens_its_decode_finds() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, LensSource};
+    let s = Session::with_demo();
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert!(p.embedded_lens.is_none() && p.width > 0 && p.height > 0);
+    // dots about the centre: each counts its share of a crop the correction narrows, so it counts more when narrowed
+    let dot = lightcraft_develop::Spot {
+        points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+        size: 0.02,
+        source_offset: Some(lightcraft_geom::Point::new(0.1, 0.0)),
+        ..Default::default()
+    };
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.optics.lens_profile = true;
+    d.spots = vec![dot; 12_000];
+    let file_lens = EmbeddedLens {
+        warp: Some(EmbeddedWarp { planes: [[1.0, 0.3, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
+        source: LensSource::File,
+        ..Default::default()
+    };
+    let (fit, left_out) = s.spots_rendered(id, &d);
+    assert!(fit > 0 && left_out > 0, "{fit} {left_out}");
+    // (measured with the decode's correction instead, fewer would render: the two must not be mixed)
+    let on_decoded =
+        lightcraft_develop::rendered_spots(&d.spots, &lightcraft_pipeline::spots::view(&d, p.width as usize, p.height as usize, Some(&file_lens)));
+    assert!(on_decoded < fit, "{on_decoded} of {fit}");
+    let img = std::sync::Arc::new(lightcraft_raster::Rgb32f::new(300, 200));
+    let decoded = crate::media::DecodedSource::new(
+        img.clone(),
+        Some(lightcraft_pipeline::SourceInfo { lens: Some(file_lens), raw: true, ..Default::default() }),
+    );
+    let info = decoded.info_or(crate::media::source_info(&p));
+    assert_eq!(info.lens, Some(file_lens), "the render corrects with the decode's lens");
+    for req in [lightcraft_pipeline::RenderRequest::fit(300, 200), lightcraft_pipeline::RenderRequest::fit(60, 40)] {
+        let plan = lightcraft_pipeline::plan(&img, &info, &d, &req);
+        assert_eq!(plan.settings.spots.len(), fit, "the spots the catalog counts render");
+    }
+}
