@@ -633,6 +633,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    if let Err(why) = app.check_interaction(id, &params) {
+        return wrap(Err(why.into()));
+    }
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
