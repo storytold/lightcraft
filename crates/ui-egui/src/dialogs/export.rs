@@ -289,7 +289,7 @@ pub(super) fn preview_only_photos(
 /// Whether the open dialog's permission to export [`preview_only_photos`] (`opts.allow_preview_only`) is on and holds:
 /// not when it was given for other photos (the selection or the library changed under the dialog) or other files (one was
 /// replaced and read again), nor when the export doesn't render.
-pub(crate) fn preview_only_allowed(
+fn preview_only_allowed(
     app: &mut LightcraftApp,
     opts: &lightcraft_engine::export::ExportOptions,
     photos: Option<&[lightcraft_catalog::PhotoId]>,
@@ -298,6 +298,15 @@ pub(crate) fn preview_only_allowed(
     let (library, asked) = &app.caches.export_preview_only_asked;
     let same_photos = *library == app.session.library_generation() && asked.same_files(&found);
     same_photos && opts.allow_preview_only && opts.format.is_rendered()
+}
+
+/// The photos the open dialog's permission is for: [`preview_only_photos`] while it holds ([`preview_only_allowed`]).
+pub(crate) fn preview_only_approved(
+    app: &mut LightcraftApp,
+    opts: &lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> Vec<lightcraft_catalog::PhotoId> {
+    if preview_only_allowed(app, opts, photos) { preview_only_photos(app, photos).ids.clone() } else { Vec::new() }
 }
 
 /// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken

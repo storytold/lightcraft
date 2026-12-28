@@ -2312,6 +2312,12 @@ fn an_export_from_an_embedded_preview_needs_permission() {
     // (a DNG holds the sensor data, never the preview)
     let (result, written) = export(&[preview], &ExportOptions { format: ExportFormat::Dng, ..refused.clone() });
     assert!(result.is_err() && written.is_empty(), "{written:?}");
+
+    // a list allows the photos in it, no other
+    let named = |ids: serde_json::Value| ExportOptions::from_params(&json!({"format": "png", "longEdge": 16, "allowPreviewOnly": ids}));
+    assert_eq!(export(&[sensor, preview], &named(json!([preview.0])).unwrap()).1.len(), 2);
+    assert!(export(&[sensor, preview], &named(json!([sensor.0])).unwrap()).0.unwrap_err().contains("preview.cr3"));
+    assert!(named(json!(["1"])).is_err() && named(json!("yes")).is_err());
     assert!(export_photo(&mut s, preview, &refused, 1).is_err());
 
     let params = json!({"format": "png", "allowPreviewOnly": true});
@@ -2369,6 +2375,104 @@ fn an_export_does_not_use_the_embedded_preview_of_a_file_put_in_place_while_it_w
             std::fs::write(path, before).unwrap();
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Lightroom import reads only a raw's headers, so the library has no hash of its file: the file is told by its bytes
+/// from when its preview is allowed on, not by its size, and one put in place of the imported one before that isn't
+/// taken for it.
+#[test]
+fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
+    use crate::export::{ExportFormat, ExportOptions, Resize, prepare_export};
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-unhashed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("headers.cr3");
+    let imported = sparse_cr3_with_preview();
+    let mut other = imported.clone();
+    *other.last_mut().unwrap() = 1;
+    let write_at = |bytes: &[u8], secs| {
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    write_at(&imported, 1_700_000_000);
+    let mut s = crate::Session::new().with_fs();
+    let headers = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[path.to_string_lossy().into_owned()], &headers).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.content_hash.is_none() && photo.preview_only.is_some(), "a real sparse import");
+    let allowed = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), allow_preview_only: true, ..Default::default() };
+
+    prepare_export(&mut s, id, &allowed, 1).unwrap().run().unwrap();
+    let waiting = prepare_export(&mut s, id, &allowed, 1).unwrap();
+    // (the same size and time: only the bytes tell)
+    write_at(&other, 1_700_000_000);
+    let error = waiting.run().err().expect("another file was exported");
+    assert!(error.contains("replaced") && error.contains("headers.cr3"), "{error}");
+
+    write_at(&other, 1_700_000_004);
+    let error = prepare_export(&mut s, id, &allowed, 1).unwrap().run().err().expect("not the file imported");
+    assert!(error.contains("headers.cr3"), "{error}");
+    s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
+    prepare_export(&mut s, id, &allowed, 1).unwrap().run().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Showing a photo keeps its decoded source in memory, and an export starts from it. Pixels that came from an embedded
+/// JPEG need the same permission there as when the file is read, for a photo the library doesn't list as preview-only
+/// too, and aren't used for a permission given for another file.
+#[test]
+fn an_export_asks_before_it_uses_an_embedded_preview_kept_in_memory() {
+    use crate::export::{ExportFormat, ExportOptions, Resize, export_photo};
+    use crate::media::SourceRef;
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-warm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("warm.cr3");
+    let approved = cr3_with_preview(96, 64);
+    std::fs::write(&path, &approved).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    let show = |s: &mut crate::Session| {
+        s.media.forget(id);
+        s.render_now(id, 32, 32).unwrap();
+        let job = s.export_job(id, 16, 16, Default::default(), Default::default()).unwrap();
+        assert!(matches!(job.source, SourceRef::Loaded(_)), "an export would start from the source in memory");
+    };
+    let refused = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), ..Default::default() };
+    let allowed = ExportOptions { allow_preview_only: true, ..refused.clone() };
+
+    // another file at its place was shown since the library read it
+    let mut other = approved.clone();
+    other.push(0);
+    std::fs::write(&path, &other).unwrap();
+    show(&mut s);
+    let error = export_photo(&mut s, id, &allowed, 1).err().expect("another file was exported");
+    assert!(error.contains("replaced"), "{error}");
+    std::fs::write(&path, &approved).unwrap();
+
+    // a raw the library took for one that can be decoded
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.apply_system(lightcraft_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: None,
+        preview_checked: String::new(),
+    })
+    .unwrap();
+    show(&mut s);
+    let error = export_photo(&mut s, id, &refused, 1).err().expect("exported without asking");
+    assert!(error.contains("warm.cr3"), "{error}");
+    let for_another = ExportOptions { preview_only_photos: Some(vec![lightcraft_catalog::PhotoId(id.0 + 1)]), ..allowed.clone() };
+    assert!(export_photo(&mut s, id, &for_another, 1).is_err());
+    export_photo(&mut s, id, &ExportOptions { preview_only_photos: Some(vec![id]), ..allowed }, 1).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

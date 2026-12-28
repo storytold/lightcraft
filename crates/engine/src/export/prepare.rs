@@ -388,12 +388,12 @@ fn prepare_guarded(
         // alpha planes
         let weight = if alpha && alpha_file { with_alpha } else { weight };
         let preview = std::sync::Arc::new(preview);
-        preview.guard(&mut job);
+        preview.guard(session, &mut job);
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
             hdr.key ^= 0x86e2_fadc_0917_b435;
-            preview.guard(&mut hdr);
+            preview.guard(session, &mut hdr);
             Some(hdr)
         } else {
             None

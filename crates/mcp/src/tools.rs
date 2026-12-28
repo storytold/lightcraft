@@ -249,7 +249,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "dir": {"type": "string"},
                     "preset": {"type": "string", "description": "Export preset id or name"},
                     "background": {"type": "boolean", "description": "Desktop background export (headless exports remain blocking)"},
-                    "allowPreviewOnly": {"type": "boolean", "description": "Export raws LightCraft can't decode from the camera's embedded JPEG preview (default false: an export with such a photo writes nothing, and the error names them). Ask the user first, and pass the photos they agreed to as `id` or `ids`: the selection may have changed since"},
+                    "allowPreviewOnly": {"type": ["boolean", "array"], "items": {"type": "integer"}, "description": "Export raws LightCraft can't decode from the camera's embedded JPEG preview (default false: an export with such a photo writes nothing, and the error names them). Ask the user first, and pass the ids of the photos they agreed to. `true` allows it for every photo of the export: then pass those photos as `id` or `ids`, as the selection may have changed since"},
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "destinationMode": {"type": "string", "enum": ["specificFolder", "sameAsOriginal"], "description": "specificFolder (default) = everything into `dir`; sameAsOriginal = each photo into the folder of its original (+ `subfolder`); a photo with no folder on disk (demo, browser) or whose folder is gone gets an error"},
                     "subfolder": {"type": "string", "description": "Created inside the destination folder"},

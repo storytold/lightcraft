@@ -22,7 +22,7 @@ pub(crate) use confirm::{album_entries, asked_in_another_library, prompted_in_an
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
-pub(crate) use export::{check_preview_only, preview_only_allowed};
+pub(crate) use export::{check_preview_only, preview_only_approved};
 pub(crate) use frame::field;
 pub(crate) use frame::field_escape_closes;
 pub use frame::{ConfirmStyle, confirm_style, list_height, prompt};

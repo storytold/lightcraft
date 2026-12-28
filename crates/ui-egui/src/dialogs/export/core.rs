@@ -890,6 +890,10 @@ mod sdk_export_tests {
     type Writes = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
     fn fixture() -> (Headless, Writes) {
+        fixture_of(lightcraft_engine::Session::with_demo())
+    }
+
+    fn fixture_of(session: lightcraft_engine::Session) -> (Headless, Writes) {
         let writes: Writes = Arc::default();
         let output = writes.clone();
         let services = Services {
@@ -901,7 +905,7 @@ mod sdk_export_tests {
             })),
             ..Default::default()
         };
-        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let mut app = LightcraftApp::new(session, services);
         app.ui.view = crate::state::ViewMode::PhotoGrid;
         let mut h = Headless::new(app, [1600.0, 1500.0], 1.0);
         h.settle(T);
@@ -1275,6 +1279,62 @@ mod sdk_export_tests {
         assert!(!opts(&h).allow_preview_only);
         assert_eq!(writes.lock().unwrap().len(), 2);
         h.settle(T);
+    }
+
+    /// A CR3 without raw data LightCraft can read: only its embedded `w` × `h` JPEG.
+    fn cr3_with_preview(w: u16, h: u16) -> Vec<u8> {
+        use lightcraft_codecs::{ChromaSubsampling, EncodeImage, Samples, encode_jpeg};
+        let px: Vec<u8> = (0..u32::from(w) * u32::from(h)).flat_map(|i| [(i % 251) as u8, 128, 200]).collect();
+        let jpeg = encode_jpeg(&EncodeImage::new(w.into(), h.into(), 3, Samples::U8(&px)), 90, ChromaSubsampling::S444, &Default::default()).unwrap();
+        let mut b = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec();
+        b.extend_from_slice(&((24 + jpeg.len()) as u32).to_be_bytes());
+        b.extend_from_slice(b"PRVW\0\0\0\0\0\x01");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(b"\0\x01");
+        b.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        b.extend_from_slice(&jpeg);
+        b
+    }
+
+    /// The dialog's permission is for the photos it names: another raw of the batch that turns out to have only its
+    /// embedded JPEG while it is exported fails, and the photo that was asked about is written.
+    #[test]
+    fn a_raw_the_dialog_did_not_name_takes_no_permission_from_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let mut import = |name: &str, width: u16| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, cr3_with_preview(width, 64)).unwrap();
+            let r = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
+        };
+        let (named, unlisted) = (import("named.cr3", 96), import("unlisted.cr3", 80));
+        // (the library took this one for a raw that can be decoded)
+        let p = session.catalog.photo(unlisted).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: unlisted,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        session.catalog.apply(op).unwrap();
+        let (mut h, writes) = fixture_of(session);
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [named.0, unlisted.0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.toast);
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+
+        let written: Vec<_> = writes.lock().unwrap().iter().map(|(path, _)| path.clone()).collect();
+        assert!(written.len() == 1 && written[0].contains("named"), "{written:?}");
+        let result = h.app.last_export_result.clone().unwrap();
+        let failed: Vec<_> = result["files"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+        assert!(failed.len() == 1 && failed[0]["photo"] == json!(unlisted.0), "{result}");
     }
 
     /// On a window too short for the dialog the question stays where the export starts, however the settings are scrolled.

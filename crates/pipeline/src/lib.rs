@@ -182,6 +182,9 @@ pub struct SourceInfo {
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+    /// The pixels are the JPEG a camera embedded in a raw file, used because its raw data couldn't be decoded. It stays
+    /// with a decoded source kept in memory, so an export can tell what it was made from.
+    pub embedded_preview: bool,
 }
 
 impl Default for SourceInfo {
@@ -205,6 +208,7 @@ impl Default for SourceInfo {
             alpha: None,
             native_size: None,
             profiles: Default::default(),
+            embedded_preview: false,
         }
     }
 }

@@ -39,6 +39,7 @@ impl Default for ExportOptions {
             photos_album: String::new(),
             hdr_transfer: HdrCurve::Pq,
             allow_preview_only: false,
+            preview_only_photos: None,
         }
     }
 }
@@ -47,7 +48,8 @@ impl Default for ExportOptions {
 /// from, and the desktop app's background flag.
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background"];
 
-/// The `app.export` param that allows an export from a raw's embedded JPEG ([`ExportOptions::allow_preview_only`]). It is
+/// The `app.export` param that allows an export from a raw's embedded JPEG ([`ExportOptions::allow_preview_only`]): `true`
+/// for every photo of the export, or the ids of the photos it is for ([`ExportOptions::preview_only_photos`]). It is
 /// neither an option nor a target: stored params (a preset, the last export) never keep it.
 pub const ALLOW_PREVIEW_ONLY: &str = "allowPreviewOnly";
 
@@ -321,9 +323,13 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive"
-                | ALLOW_PREVIEW_ONLY => {
+                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
+                }
+                ALLOW_PREVIEW_ONLY => {
+                    if !v.is_boolean() && !v.as_array().is_some_and(|ids| ids.iter().all(Value::is_u64)) {
+                        return Err(bad(format!("`{k}` must be true, false or a list of photo ids")));
+                    }
                 }
                 "addToPhotos" => {
                     if boolean(k, v)?
@@ -567,7 +573,11 @@ impl ExportOptions {
             add_to_photos: p.get("addToPhotos").and_then(Value::as_bool).unwrap_or(d.add_to_photos),
             photos_album: s("photosAlbum").map_or(d.photos_album, |a| a.trim().to_string()),
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
-            allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).and_then(Value::as_bool).unwrap_or(false),
+            allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).is_some_and(|v| v.as_bool().unwrap_or(v.is_array())),
+            preview_only_photos: p
+                .get(ALLOW_PREVIEW_ONLY)
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_u64).map(lightcraft_catalog::PhotoId).collect()),
         }
     }
 

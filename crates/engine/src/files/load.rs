@@ -356,6 +356,7 @@ fn load_bytes_now(
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                embedded_preview: false,
             },
             used_reduced,
         ));

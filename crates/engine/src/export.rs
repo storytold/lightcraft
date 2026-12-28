@@ -140,6 +140,10 @@ pub struct ExportOptions {
     /// Previous keeps it, so it is never written out with the other options.
     #[serde(skip)]
     pub allow_preview_only: bool,
+    /// The photos `allow_preview_only` is for: another one of the same export that turns out to have only its embedded
+    /// JPEG is refused. `None`: every photo of the export. As short-lived as `allow_preview_only`.
+    #[serde(skip)]
+    pub preview_only_photos: Option<Vec<lightcraft_catalog::PhotoId>>,
 }
 
 #[cfg(test)]
