@@ -469,8 +469,14 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     // a control request waiting for this command is answered when the editor was started, or with the error
     let reply = app.tasks.reply_later.take();
     let (stop, total) = (cancel.clone(), photos.len() as u64);
-    let paths: Vec<(lightcraft_catalog::PhotoId, String)> =
-        photos.iter().filter_map(|(id, file)| file.as_ref().ok().map(|(path, _)| (*id, path.clone()))).collect();
+    let queued: Vec<Queued> = photos
+        .iter()
+        .filter_map(|(id, file)| {
+            let (path, _) = file.as_ref().ok()?;
+            let photo = app.session.catalog.photo(*id)?;
+            Some(Queued { id: *id, path: path.clone(), deleted: photo.deleted, local: photo.local })
+        })
+        .collect();
     let (stop_with_library, asked) = (cancel.clone(), p.clone());
     crate::tasks::spawn_tracked(
         app,
@@ -496,7 +502,7 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
                 Err(crate::i18n::tr("The editor was changed in Settings while the original files were being checked. No original was opened.")
                     .to_string())
             } else {
-                hand_over_originals(app, without_relinked(&app.session.catalog, checked, &paths), &editor)
+                hand_over_originals(app, without_relinked(&app.session.catalog, checked, &queued), &editor)
             };
             say_originals_opened(app, ctx, &r);
             // (a caller that stopped waiting is not told)
@@ -512,6 +518,14 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         }
     });
     Ok(json!({"background": true}))
+}
+
+/// What a photo whose file is to be checked was like when it was asked for.
+struct Queued {
+    id: lightcraft_catalog::PhotoId,
+    path: String,
+    deleted: bool,
+    local: bool,
 }
 
 /// The files an Open Original can hand over (absolute paths), and the photos it leaves out with the reason.
@@ -541,16 +555,15 @@ fn check_originals(photos: Vec<Original>, cancel: &std::sync::atomic::AtomicBool
     CheckedOriginals { files, skipped }
 }
 
-/// `checked` without the photos that were given another file, or removed, while their files (`paths`) were looked at.
-fn without_relinked(
-    catalog: &lightcraft_catalog::Catalog,
-    checked: CheckedOriginals,
-    paths: &[(lightcraft_catalog::PhotoId, String)],
-) -> CheckedOriginals {
+/// `checked` without the photos that were given another file, or removed from the library (for good, to Recently
+/// Deleted, or back to Local), while their files were looked at. One asked for while it was already in Recently
+/// Deleted, or Local, stays.
+fn without_relinked(catalog: &lightcraft_catalog::Catalog, checked: CheckedOriginals, queued: &[Queued]) -> CheckedOriginals {
     let CheckedOriginals { files, mut skipped } = checked;
     let still_its_file = |id: lightcraft_catalog::PhotoId| {
-        let now = catalog.photo(id).map(|photo| &photo.source);
-        matches!(now, Some(lightcraft_engine::catalog::Source::File { path }) if paths.iter().any(|(i, p)| *i == id && p == path))
+        let Some(photo) = catalog.photo(id) else { return false };
+        let lightcraft_engine::catalog::Source::File { path } = &photo.source else { return false };
+        queued.iter().any(|q| q.id == id && q.path == *path && (q.deleted || !photo.deleted) && (q.local || !photo.local))
     };
     let (files, changed): (Vec<_>, Vec<_>) = files.into_iter().partition(|(id, _)| still_its_file(*id));
     let why = "it was removed from the library or given another file during the check";
