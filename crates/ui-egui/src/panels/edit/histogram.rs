@@ -9,6 +9,9 @@ use super::{
 };
 use craft::theme::TypeRole;
 
+use crate::panels::histogram::{PlotClick, forget_plot_click};
+use crate::state::{ClippingEnd, ClippingWarnings};
+
 // ------------------------------------------------------------------------------ histogram
 
 /// The current photo's output histogram (separate from the Tone Curve's input).
@@ -171,7 +174,9 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // double-click puts it back to its default, and Shift drags a tenth as far. Only the pass that draws
     // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
     // drag the live pass still holds (`panels::histogram::interact`).
-    let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id) } else { None };
+    let click = live.then(|| left_click(app, ui.ctx(), &resp)).flatten();
+    let double = matches!(click, Some(PlotClick::Second { .. }));
+    let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id, double) } else { None };
     if let Some(a) = &zone {
         crate::panels::histogram::paint_zone(p, plot, a, &t);
     }
@@ -240,31 +245,28 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         flow.paint_curve(p, &t, plot, &h);
     }
-    // a right click opens the scope menu and leaves the clipping warnings alone
-    let mut clicked = live && resp.clicked() && !resp.secondary_clicked();
+    let mut end_clicked = None;
     // both buttons keep clear of the panel's right edge, where its floating scroll bar widens when
     // hovered beside the sliders, the left one too so they stay symmetric (#1640)
     let [shadow_rect, highlight_rect] = crate::panels::histogram::clipping_rects(ui, plot);
-    for (name, rect, label, clipped) in [
-        ("shadows", shadow_rect, "Shadow clipping", clipping.map(|(lo, _)| lo > 0.003)),
-        ("highlights", highlight_rect, "Highlight clipping", clipping.map(|(_, hi)| hi > 0.003)),
+    for (end, name, rect, label, clipped) in [
+        (ClippingEnd::Shadows, "shadows", shadow_rect, "Shadow clipping", clipping.map(|(lo, _)| lo > 0.003)),
+        (ClippingEnd::Highlights, "highlights", highlight_rect, "Highlight clipping", clipping.map(|(_, hi)| hi > 0.003)),
     ] {
-        let active = app.ui.show_clipping;
+        let active = app.ui.show_clipping.shows(end);
         let status = match clipped {
             Some(true) => "Clipping detected in this preview.",
             Some(false) => "No clipping detected in this preview.",
             None => "Histogram not yet available.",
         };
-        let tip = format!(
-            "{}\n{}\n{}",
-            crate::i18n::tr(label),
-            crate::i18n::tr(if active {
-                "Click to hide clipping warnings for shadows and highlights."
-            } else {
-                "Click to show clipping warnings for shadows and highlights."
-            }),
-            crate::i18n::tr(status)
-        );
+        // (literals in the call: the translation gaps report reads them there)
+        let click = crate::i18n::tr(match (end, active) {
+            (ClippingEnd::Shadows, false) => "Click to show clipping warnings for shadows.",
+            (ClippingEnd::Shadows, true) => "Click to hide clipping warnings for shadows.",
+            (ClippingEnd::Highlights, false) => "Click to show clipping warnings for highlights.",
+            (ClippingEnd::Highlights, true) => "Click to hide clipping warnings for highlights.",
+        });
+        let tip = format!("{}\n{click}\n{}", crate::i18n::tr(label), crate::i18n::tr(status));
         let key = ui.scope_id().with(("histogram-clipping", name));
         let response = crate::panels::detail::host::target(
             ui,
@@ -275,7 +277,9 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         if crate::panels::detail::host::live(ui) {
             crate::widgets::register_response(format!("histogram:{name}"), rect, &response);
         }
-        clicked |= response.clicked();
+        if response.clicked() {
+            end_clicked = Some(name);
+        }
         // Keep the hit target comfortable, with a smaller box and clear space to the plot edges.
         let box_rect = rect.shrink2(vec2(2.0, 2.0));
         let (tile, mark) = clip_button_colors(&t, active, response.hovered(), clipped == Some(true));
@@ -285,9 +289,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
     }
-    if clicked {
-        let _ = app.run("view.clipping", json!({}));
-    }
+    switch_warnings(app, ui.ctx(), end_clicked, click);
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
         register(ui, "histogramReadout", r);
@@ -311,6 +313,37 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             p.text(pos2(x, y), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
         }
     }
+}
+
+/// This frame's left click on the plot (`resp`): a right click opens the scope menu and leaves the clipping warnings
+/// alone. A press anywhere else comes between two clicks: they are no double-click.
+fn left_click(app: &LightcraftApp, ctx: &egui::Context, resp: &egui::Response) -> Option<PlotClick> {
+    if crate::panels::histogram::pressed_elsewhere(ctx, resp) {
+        forget_plot_click(ctx);
+    }
+    (resp.clicked() && !resp.secondary_clicked()).then(|| crate::panels::histogram::plot_click(ctx, resp, app.ui.show_clipping))
+}
+
+/// A click on a corner button (`end`, its name) switches its own warnings, one elsewhere on the plot both.
+fn switch_warnings(app: &mut LightcraftApp, ctx: &egui::Context, end: Option<&str>, click: Option<PlotClick>) {
+    if let Some(which) = end {
+        // (two clicks on the plot with this one between them are no double-click)
+        forget_plot_click(ctx);
+        let _ = app.run("view.clipping", json!({"which": which}));
+    } else if let Some(click) = click {
+        toggle_both(app, click);
+    }
+}
+
+/// A click on the plot switches the clipping warnings of both ends. A double-click resets the zone's control and leaves
+/// the warnings as they were: its second click puts back what its first one switched, those of one end alone too.
+fn toggle_both(app: &mut LightcraftApp, click: PlotClick) {
+    let params = match click {
+        PlotClick::Second { before } if before == app.ui.show_clipping => return,
+        PlotClick::Second { before: ClippingWarnings::One(end) } if !app.ui.show_clipping.any() => json!({"which": end}),
+        _ => json!({}),
+    };
+    let _ = app.run("view.clipping", params);
 }
 
 // ------------------------------------------------------------------------------ soft proofing
@@ -409,11 +442,10 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             let mut intent = app.ui.proof_intent;
             let mut paper = app.ui.proof_paper_ink;
             proof_options(ui, &mut intent, &mut paper);
-            if intent != app.ui.proof_intent {
-                let _ = app.run("view.softProof", json!({"intent": intent.name()}));
-            }
-            if paper != app.ui.proof_paper_ink {
-                let _ = app.run("view.softProof", json!({"paperInk": paper}));
+            if (intent, paper) != (app.ui.proof_intent, app.ui.proof_paper_ink)
+                && let Err(e) = app.run("view.softProof", json!({"intent": intent.name(), "paperInk": paper}))
+            {
+                app.toast(ui.ctx(), e);
             }
         }
         ui.add_space(gap.row);

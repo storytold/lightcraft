@@ -323,6 +323,11 @@
   stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
   sidecars are counted (issue #6971).
 
+### Clipping warnings for shadows and highlights on their own
+- Each of the two buttons in the corners of the histogram now switches its own clipping warnings: the left one those for
+  shadows, the right one those for highlights. **J** and a click on the histogram itself still switch both together
+  (issue #6890).
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
@@ -384,6 +389,12 @@
 - **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
   servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
   loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
+
+### Soft proofing with a printer profile whose file is gone
+- When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
+  proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
+  read before. A choice that needs the file is refused with the reason, and the controls keep showing what is in use
+  (issue #7245).
 
 ### Remove: undoing while a pin is dragged
 - Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
