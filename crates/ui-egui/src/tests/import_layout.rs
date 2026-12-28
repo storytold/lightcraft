@@ -57,6 +57,16 @@ fn the_grid_keeps_several_rows_with_every_option_shown() {
     }
 }
 
+/// The rects of the photo tiles the grid shows, by their automation ids.
+fn photo_tiles(h: &Headless) -> Vec<(String, egui::Rect)> {
+    (0..200)
+        .filter_map(|i| {
+            let id = format!("import:{i}");
+            crate::control::widget_rect(&h.app, &id).map(|r| (id, r))
+        })
+        .collect()
+}
+
 /// The gallery and the options each scroll alone, in every window: scrolling one moves nothing of the other, and the
 /// dialog around them has nothing to scroll.
 #[test]
@@ -77,11 +87,13 @@ fn the_photos_and_the_options_scroll_apart_in_every_window() {
         scroll_at(&mut h, grid.center());
         assert!(crate::control::widget_rect(&h.app, "import:0").is_none_or(|now| now.top() < first.top()), "{size:?}: the photos moved");
         assert_eq!(all(&h), [grid, options, slider, keywords], "{size:?}: only the photos moved");
-        let tile = crate::control::widget_rect(&h.app, "import:0");
+        // (every tile shown: the first one is out of view after the photos scrolled)
+        let tiles = photo_tiles(&h);
+        assert!(!tiles.is_empty(), "{size:?}: no photo is shown");
         scroll_at(&mut h, options.center());
         let [grid2, options2, slider2, keywords2] = all(&h);
         assert_eq!([grid2, options2, slider2], [grid, options, slider], "{size:?}: the panes stay");
-        assert_eq!(crate::control::widget_rect(&h.app, "import:0"), tile, "{size:?}: the photos stay");
+        assert_eq!(photo_tiles(&h), tiles, "{size:?}: the photos stay");
         assert!(keywords2.top() < keywords.top(), "{size:?}: the options moved");
     }
 }
@@ -102,8 +114,10 @@ fn options_of(h: &mut Headless) -> &mut ImportDialog {
 /// Long folder names, the longest rows of the options, stay within the narrow options pane, buttons and all.
 #[test]
 fn long_folder_names_keep_their_buttons_in_the_options_pane() {
-    let long = "/Users/somebody/Pictures/LightCraft Imports/A rather long folder name for the weekend/Originals";
-    for size in [[1400.0, 900.0], [960.0, 760.0]] {
+    let spaced = "/Users/somebody/Pictures/LightCraft Imports/A rather long folder name for the weekend/Originals";
+    // (a path with no space to wrap at)
+    let unbroken = "/Users/somebody/Pictures/LightCraft_Imports/A_rather_long_folder_name_for_the_weekend/Originals_of_the_second_camera";
+    for (long, size) in [spaced, unbroken].into_iter().flat_map(|long| [[1400.0, 900.0], [960.0, 760.0]].map(|size| (long, size))) {
         let mut h = review(size, 116.0);
         h.app.services.pick_folder = Some(Box::new(|| None));
         let d = options_of(&mut h);
