@@ -553,7 +553,8 @@ fn without_relinked(
         matches!(now, Some(lightcraft_engine::catalog::Source::File { path }) if paths.iter().any(|(i, p)| *i == id && p == path))
     };
     let (files, changed): (Vec<_>, Vec<_>) = files.into_iter().partition(|(id, _)| still_its_file(*id));
-    skipped.extend(changed.iter().map(|(id, _)| json!({"id": id.0, "reason": "its file was changed in the library while it was being checked"})));
+    let why = "it was removed from the library or given another file during the check";
+    skipped.extend(changed.iter().map(|(id, _)| json!({"id": id.0, "reason": why})));
     CheckedOriginals { files, skipped }
 }
 
