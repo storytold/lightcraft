@@ -325,8 +325,9 @@ that row so the faces stay at the same height, and so it does when the naming ba
 matching names, or goes. (Only a view scrolled all the way up while the bar is open cannot follow: the faces move up when
 the bar goes.) Opening People again shows the list in the engine's order. **More** on a
 person's page works the same way while faces are confirmed, also when they start a new row above it. A face is followed
-by its photo and its own box, not its number among the photo's boxes, which changes when a box is removed
-(`crates/ui-egui/src/panels/keep_places.rs`).
+by its photo and its own box, not its number among the photo's boxes, which changes when a box is removed, and not the
+detector's box it is shown by, which two faces can share (`crates/ui-egui/src/panels/keep_places.rs`). The faces you
+selected, the start of a Shift-click range and the faces hidden with × are followed by their own box too.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and

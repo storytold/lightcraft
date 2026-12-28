@@ -156,22 +156,89 @@ fn on_her_page() -> Headless {
 
 /// Her page as the engine gives it with recognition on: `confirmed` faces of hers, and `more` that look like her.
 fn show_page(h: &mut Headless, confirmed: usize, more: usize) {
+    put_page(h, confirmed, 0..more);
+    h.step();
+    h.step();
+}
+
+/// The same, to be drawn by the next step, with the boxes number `more` of the other photo under More. They are numbered
+/// from 0, as they are once the boxes before them were removed.
+fn put_page(h: &mut Headless, confirmed: usize, more: std::ops::Range<usize>) {
     use crate::panels::person::{Face, PersonPage};
     let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
-    let face =
-        |photo: PhotoId, index: usize| Face { photo: photo.0, index, rect: lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.6 }, score: 0.9 };
+    let rect = lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.6 };
+    let own = |number: usize| lightcraft_geom::Rect { x0: 0.001 * number as f64, ..rect };
+    let face = |photo: PhotoId, index: usize, number: usize| Face { photo: photo.0, index, region: own(number), rect, score: 0.9 };
     let page = PersonPage {
         name: "Ann Lee".into(),
         total: confirmed,
-        confirmed: (0..confirmed).map(|i| face(ids[0], i)).collect(),
-        more: (0..more).map(|i| face(ids[1], i)).collect(),
+        confirmed: (0..confirmed).map(|i| face(ids[0], i, i)).collect(),
+        more: more.enumerate().map(|(i, number)| face(ids[1], i, number)).collect(),
         ready: true,
         ..Default::default()
     };
     let (revision, indexed) = (h.app.session.catalog.revision, h.app.session.face_index_generation());
     h.app.caches.person_page = Some(("Ann Lee".into(), revision, indexed, 0.0, Arc::new(page)));
+}
+
+#[test]
+fn a_face_hidden_from_more_stays_hidden_when_the_boxes_of_its_photo_are_numbered_anew() {
+    let mut h = on_her_page();
+    show_page(&mut h, 1, 5);
+    let photo = h.app.session.catalog.photos().nth(1).unwrap().id.0;
+    let listed = |h: &mut Headless| tops(h, "more-face:").into_iter().map(|t| t.0).collect::<std::collections::BTreeSet<_>>();
+    // the × of box number 2, at the top right of its tile
+    gesture(&mut h, "ui.clickWidget", json!({"id": format!("more-face:{photo}:2"), "fx": 0.9, "fy": 0.1}));
     h.step();
     h.step();
+    let id = |index: usize| format!("more-face:{photo}:{index}");
+    assert_eq!(listed(&mut h), [id(0), id(1), id(3), id(4)].into());
+    // box number 0 is removed: the hidden one is number 1 of what is left
+    put_page(&mut h, 1, 1..5);
+    h.step();
+    h.step();
+    assert_eq!(listed(&mut h), [id(0), id(2), id(3)].into());
+}
+
+/// The box of the region `face` (photo, index), and the name it has.
+fn region(h: &Headless, face: (u64, usize)) -> (lightcraft_geom::Rect, Option<String>) {
+    let r = &h.app.session.catalog.photo(PhotoId(face.0)).unwrap().meta.regions[face.1];
+    (r.rect, r.name.clone())
+}
+
+#[test]
+fn a_selected_face_stays_selected_when_an_earlier_box_of_its_photo_is_removed_in_the_loupe() {
+    let mut h = reversed();
+    let face = tiles(&mut h).0.into_iter().find(|f| f.1 == 2).unwrap();
+    let own = region(&h, face).0;
+    gesture(&mut h, "ui.clickWidget", json!({"id": format!("unnamed-face:{}:2", face.0)}));
+    let selected = |h: &Headless| h.app.ui.unnamed_selected.keys().copied().collect::<Vec<_>>();
+    assert_eq!(selected(&h), [face]);
+    run(&mut h, "view.detail", json!({}));
+    run(&mut h, "photo.removeRegion", json!({"id": face.0, "index": 0}));
+    run(&mut h, "view.people", json!({}));
+    assert_eq!(selected(&h), [(face.0, 1)], "the same face, by its number now");
+    // another box goes, and Enter comes in the very next frame
+    h.app.ui.unnamed_name = "Bo Ray".into();
+    h.app.ui.unnamed_focus = true;
+    h.step();
+    h.step();
+    h.app.session.execute("photo.removeRegion", &json!({"id": face.0, "index": 0})).unwrap();
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(enter);
+    h.step();
+    assert_eq!(region(&h, (face.0, 0)), (own, Some("Bo Ray".into())), "the face that was selected has the name");
+    assert_eq!(region(&h, (face.0, 1)).1, None);
+}
+
+#[test]
+fn a_selection_does_not_pass_to_the_face_that_takes_the_number_of_a_removed_one() {
+    let mut h = reversed();
+    let face = tiles(&mut h).0.into_iter().find(|f| f.1 == 1).unwrap();
+    gesture(&mut h, "ui.clickWidget", json!({"id": format!("unnamed-face:{}:1", face.0)}));
+    assert_eq!(h.app.ui.unnamed_selected.len(), 1);
+    run(&mut h, "photo.removeRegion", json!({"id": face.0, "index": 1}));
+    assert!(h.app.ui.unnamed_selected.is_empty());
 }
 
 #[test]

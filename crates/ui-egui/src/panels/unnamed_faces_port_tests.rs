@@ -10,6 +10,12 @@ enum Pass {
     SdkSizing,
 }
 
+/// The own box of face number `i` of the photo.
+fn meta_rect(i: usize) -> lightcraft_geom::Rect {
+    let x = i as f64 * 0.2;
+    lightcraft_geom::Rect { x0: 0.1 + x, y0: 0.2, x1: 0.25 + x, y1: 0.5 }
+}
+
 struct Panel {
     app: LightcraftApp,
     view: HeadlessView,
@@ -26,12 +32,7 @@ impl Panel {
         let photo = app.session.catalog.photos().next().unwrap().id;
         let mut meta = app.session.catalog.photo(photo).unwrap().meta.clone();
         meta.regions = (0..3)
-            .map(|i| lightcraft_meta::Region {
-                rect: lightcraft_geom::Rect { x0: 0.1 + f64::from(i) * 0.2, y0: 0.2, x1: 0.25 + f64::from(i) * 0.2, y1: 0.5 },
-                kind: lightcraft_meta::RegionKind::Face,
-                name: None,
-                description: None,
-            })
+            .map(|i| lightcraft_meta::Region { rect: meta_rect(i), kind: lightcraft_meta::RegionKind::Face, name: None, description: None })
             .collect();
         app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta) }).unwrap();
         let list = Unnamed {
@@ -43,7 +44,7 @@ impl Panel {
                 .map(|index| UnnamedFace {
                     photo: photo.0,
                     index,
-                    rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
+                    rect: meta_rect(index),
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
                 })
@@ -113,8 +114,8 @@ impl Panel {
         self.frame(vec![], Pass::Real);
     }
 
-    fn keys(&self) -> std::collections::HashSet<(u64, usize)> {
-        self.list.faces.iter().map(|face| (face.photo, face.index)).collect()
+    fn keys(&self) -> std::collections::HashMap<(u64, usize), lightcraft_geom::Rect> {
+        self.list.faces.iter().map(|face| ((face.photo, face.index), face.rect)).collect()
     }
 }
 
@@ -122,8 +123,8 @@ impl Panel {
 fn unnamed_port_select_all_none_and_clear_keep_exact_face_keys_and_never_name() {
     let mut p = Panel::new();
     let undo = p.app.session.undo.len();
-    p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1));
-    p.app.ui.unnamed_anchor = Some((p.list.faces[0].photo, 1));
+    p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1), meta_rect(1));
+    p.app.ui.unnamed_anchor = Some(((p.list.faces[0].photo, 1), meta_rect(1)));
     p.frame(vec![], Pass::Real);
     p.frame(vec![], Pass::Real);
     p.click("unnamed:selectAll");
@@ -131,7 +132,7 @@ fn unnamed_port_select_all_none_and_clear_keep_exact_face_keys_and_never_name() 
     assert!(p.view.painted_text().iter().any(|text| text == "Select none"));
     p.click("unnamed:selectAll");
     assert!(p.app.ui.unnamed_selected.is_empty());
-    assert_eq!(p.app.ui.unnamed_anchor, Some((p.list.faces[0].photo, 1)), "select-none preserves the existing range anchor");
+    assert_eq!(p.app.ui.unnamed_anchor, Some(((p.list.faces[0].photo, 1), meta_rect(1))), "select-none preserves the existing range anchor");
     p.click("unnamed:selectAll");
     p.app.ui.unnamed_name = "Not submitted".into();
     p.click("unnamed:clear");
@@ -151,13 +152,24 @@ fn a_shift_click_range_starts_at_the_face_last_clicked_wherever_it_is_now() {
     // the list is sorted again: that face is last now
     p.list.faces.rotate_left(1);
     click(&mut p.app, &p.list, 1, true);
-    assert_eq!(p.app.ui.unnamed_selected, [(photo, 0), (photo, 2)].into_iter().collect(), "the face between them and the first is left out");
+    let selected = |p: &Panel| -> std::collections::BTreeSet<(u64, usize)> { p.app.ui.unnamed_selected.keys().copied().collect() };
+    assert_eq!(selected(&p), [(photo, 0), (photo, 2)].into(), "the face between them and the first is left out");
     // the face last clicked left the list: the click selects its own face, and a range can start there
     p.app.ui.unnamed_selected.clear();
     p.list.faces.pop();
     click(&mut p.app, &p.list, 1, true);
-    assert_eq!(p.app.ui.unnamed_selected, [(photo, 2)].into_iter().collect());
-    assert_eq!(p.app.ui.unnamed_anchor, Some((photo, 2)));
+    assert_eq!(selected(&p), [(photo, 2)].into());
+    assert_eq!(p.app.ui.unnamed_anchor, Some(((photo, 2), meta_rect(2))));
+    // the first box of the photo is removed: the face last clicked is number 1 now, and the range starts there
+    let mut p = Panel::new();
+    click(&mut p.app, &p.list, 1, false);
+    p.app.ui.unnamed_selected.clear();
+    p.list.faces.remove(0);
+    for face in &mut p.list.faces {
+        face.index -= 1;
+    }
+    click(&mut p.app, &p.list, 1, true);
+    assert_eq!(selected(&p), [(photo, 0), (photo, 1)].into());
 }
 
 #[test]
@@ -238,9 +250,9 @@ fn unnamed_port_sizing_never_registers_or_changes_selection_or_settings() {
             if target == "unnamed:openSettings" {
                 p.list = Unnamed::default();
             } else {
-                p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1));
+                p.app.ui.unnamed_selected.insert((p.list.faces[0].photo, 1), meta_rect(1));
                 p.app.ui.unnamed_name = "Keep draft".into();
-                p.app.ui.unnamed_anchor = Some((p.list.faces[0].photo, 1));
+                p.app.ui.unnamed_anchor = Some(((p.list.faces[0].photo, 1), meta_rect(1)));
             }
             p.frame(vec![], Pass::Real);
             p.frame(vec![], Pass::Real);

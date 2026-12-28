@@ -43,6 +43,13 @@ pub struct Unnamed {
 }
 
 impl Unnamed {
+    /// Where in the list the face is that was region `key` (photo, index) with the box `rect`: removing a box renumbers
+    /// the later ones of the photo. None when it is not listed. Of two faces with that box, the one nearest in number.
+    fn place_of(&self, key: (u64, usize), rect: lightcraft_geom::Rect) -> Option<usize> {
+        let same = self.faces.iter().enumerate().filter(|(_, f)| f.photo == key.0 && f.rect == rect);
+        same.min_by_key(|(_, f)| f.index.abs_diff(key.1)).map(|(place, _)| place)
+    }
+
     /// The faces are being put in order for the first time: shown now, every one of them would move when that is done.
     pub fn is_waiting(&self) -> bool {
         self.ordering && !self.ordered && !self.faces.is_empty()
@@ -147,9 +154,10 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
         app.caches.faces_ordering = true;
         app.caches.faces_next_pump = 0.0;
     }
-    // what was selected and has since been named (or removed) is no longer selected
-    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k));
+    // what was selected and has since been named (or removed) is no longer selected, and the rest is by its number now
+    let selected = std::mem::take(&mut app.ui.unnamed_selected);
+    app.ui.unnamed_selected =
+        selected.into_iter().filter_map(|(key, rect)| list.faces.get(list.place_of(key, rect)?)).map(|f| ((f.photo, f.index), f.rect)).collect();
     app.caches.unnamed = Some((asked, list.clone()));
     list
 }
@@ -158,19 +166,19 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
 fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
     let Some(f) = list.faces.get(i) else { return };
     // (looked up now: the list may have been sorted again since that click, and the face may have left it)
-    let anchor = app.ui.unnamed_anchor.filter(|_| shift).and_then(|key| list.faces.iter().position(|f| (f.photo, f.index) == key));
+    let anchor = app.ui.unnamed_anchor.filter(|_| shift).and_then(|(key, rect)| list.place_of(key, rect));
     match anchor {
         Some(a) => {
             for f in list.faces.get(a.min(i)..=a.max(i)).unwrap_or_default() {
-                app.ui.unnamed_selected.insert((f.photo, f.index));
+                app.ui.unnamed_selected.insert((f.photo, f.index), f.rect);
             }
         }
         None => {
             let key = (f.photo, f.index);
-            if !app.ui.unnamed_selected.remove(&key) {
-                app.ui.unnamed_selected.insert(key);
+            if app.ui.unnamed_selected.remove(&key).is_none() {
+                app.ui.unnamed_selected.insert(key, f.rect);
             }
-            app.ui.unnamed_anchor = Some(key);
+            app.ui.unnamed_anchor = Some((key, f.rect));
         }
     }
     // typing goes to the name box at once
@@ -191,7 +199,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let selected: Vec<(u64, usize)> = {
-        let mut v: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
+        let mut v: Vec<_> = app.ui.unnamed_selected.keys().copied().collect();
         v.sort_unstable();
         v
     };
@@ -200,7 +208,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let list = app.caches.unnamed.as_ref().map(|c| c.1.clone());
         list.and_then(|l| {
             let names: std::collections::BTreeSet<Option<&str>> =
-                l.faces.iter().filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index))).map(|f| f.suggestion.as_deref()).collect();
+                l.faces.iter().filter(|f| app.ui.unnamed_selected.contains_key(&(f.photo, f.index))).map(|f| f.suggestion.as_deref()).collect();
             (names.len() == 1).then(|| names.into_iter().next().flatten().map(str::to_string)).flatten()
         })
     };
@@ -319,7 +327,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
         if real && b.clicked() {
             app.ui.unnamed_selected.clear();
             if !all {
-                app.ui.unnamed_selected.extend(list.faces.iter().map(|f| (f.photo, f.index)));
+                app.ui.unnamed_selected.extend(list.faces.iter().map(|f| ((f.photo, f.index), f.rect)));
                 app.ui.unnamed_focus = true;
             }
         }
@@ -330,7 +338,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
 pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize, r: Rect, f: &UnnamedFace, ppp: f32) {
     let t = Tokens::get(ui.ctx());
     let key = (f.photo, f.index);
-    let selected = app.ui.unnamed_selected.contains(&key);
+    let selected = app.ui.unnamed_selected.contains_key(&key);
     let host = super::detail::host::target(
         ui,
         ("unnamed-face", f.photo, f.index),

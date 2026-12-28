@@ -24,8 +24,23 @@ const SECTION_H: f32 = 56.0;
 pub struct Face {
     pub photo: u64,
     pub index: usize,
+    /// The face's own box: what tells it apart ([`super::keep_places`]).
+    pub region: lightcraft_geom::Rect,
+    /// The box it is shown by, which faces of a photo can share.
     pub rect: lightcraft_geom::Rect,
     pub score: f32,
+}
+
+impl Face {
+    /// What a face hidden with × is remembered by.
+    fn own_box(&self) -> (u64, [u64; 4]) {
+        super::keep_places::own_box(self.photo, &self.region)
+    }
+
+    /// What a face keeps its place by.
+    fn place_key(&self) -> (u64, lightcraft_geom::Rect) {
+        (self.photo, self.region)
+    }
 }
 
 /// What `faces.person` said about one person.
@@ -65,6 +80,7 @@ fn face_of(v: &Value) -> Option<Face> {
     Some(Face {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
+        region: rect(&v["rect"]).or_else(|| rect(&v["view"]))?,
         // shown by the detector's box when the scan has one: every face equally close
         rect: rect(&v["view"]).or_else(|| rect(&v["rect"]))?,
         score: v["score"].as_f64().unwrap_or(0.0) as f32,
@@ -112,10 +128,10 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
         && let Some(shown) = app.caches.more_seen.shown
     {
         let hidden = &app.ui.dismissed_faces;
-        let is_tile = |f: &Face| !hidden.contains(&(f.photo, f.index));
+        let is_tile = |f: &Face| !hidden.contains(&f.own_box());
         let on_screen: Vec<Face> = old.more.iter().filter(|f| is_tile(f)).cloned().collect();
         let (tiles, rest): (Vec<Face>, Vec<Face>) = std::mem::take(&mut page.more).into_iter().partition(is_tile);
-        page.more = super::keep_places::keep_places(&on_screen, tiles, |f| (f.photo, f.rect), shown, &mut app.caches.more_seen.left);
+        page.more = super::keep_places::keep_places(&on_screen, tiles, Face::place_key, shown, &mut app.caches.more_seen.left);
         page.more.extend(rest);
         app.caches.more_seen.kept = true;
     }
@@ -176,13 +192,13 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
     let target = page
         .more
         .iter()
-        .filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index)))
+        .filter(|f| !app.ui.dismissed_faces.contains(&f.own_box()))
         .find(|f| {
             let widget = format!("more-face:{}:{}", f.photo, f.index);
             app.widgets.iter().any(|(id, rect)| id == &widget && pointer.is_some_and(|p| rect.contains(p)))
         })
         .or_else(|| {
-            page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).find(|f| {
+            page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&f.own_box())).find(|f| {
                 ctx.memory(|m| {
                     m.has_focus(egui::Id::unique(("more-face", f.photo, f.index)))
                         || m.has_focus(egui::Id::unique(("more-face-above", f.photo, f.index)))
@@ -190,7 +206,7 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
             })
         });
     let Some(target) = target else { return false };
-    let more: Vec<&Face> = page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).collect();
+    let more: Vec<&Face> = page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&f.own_box())).collect();
     confirm_above(app, ctx, &name, &more, target.score);
     true
 }
@@ -265,7 +281,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         return;
     }
     let dismissed = &app.ui.dismissed_faces;
-    let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&(f.photo, f.index))).collect();
+    let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&f.own_box())).collect();
     // what the "More" section says when it has no faces to show
     let recognising = app.caches.faces_active || page.ready;
     // with a model installed the button switches recognition on; without one it opens Settings ▸ Faces
@@ -394,7 +410,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, f.score),
             Hit::Dismiss => {
-                app.ui.dismissed_faces.insert((f.photo, f.index));
+                app.ui.dismissed_faces.insert(f.own_box());
             }
             Hit::Nothing => {}
         }
@@ -507,9 +523,28 @@ mod named_person_actions_tests;
 mod tests {
     use super::*;
 
+    const WHOLE: lightcraft_geom::Rect = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+
+    #[test]
+    fn faces_of_a_photo_shown_by_the_same_box_do_not_take_each_others_place() {
+        // photo 1 has two boxes that the detector found one face in
+        let listed = |faces: &[(u64, f64)]| {
+            let more: Vec<Value> = faces
+                .iter()
+                .map(|(photo, x0)| json!({"photo": photo, "index": 0, "rect": {"x0": x0, "y0": 0.1, "x1": 0.6, "y1": 0.6}, "view": {"x0": 0.3, "y0": 0.2, "x1": 0.5, "y1": 0.5}}))
+                .collect();
+            parse(&json!({"more": more})).more
+        };
+        let shown = super::super::keep_places::Shown { above: 0, on_screen: 4 };
+        // the first of them is confirmed
+        let (old, new) = (listed(&[(1, 0.1), (2, 0.1), (1, 0.2), (3, 0.1)]), listed(&[(2, 0.1), (1, 0.2), (3, 0.1)]));
+        let placed = super::super::keep_places::keep_places(&old, new.clone(), Face::place_key, shown, &mut Vec::new());
+        assert_eq!(placed, new, "the face after it takes its place, not the other box of the photo");
+    }
+
     #[test]
     fn all_above_uses_score_including_later_ties_and_only_visible_faces() {
-        let face = |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score };
+        let face = |photo, score| Face { photo, index: 0, region: WHOLE, rect: WHOLE, score };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
         let dismissed = (2_u64, 0_usize);

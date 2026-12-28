@@ -22,6 +22,11 @@ pub struct Shown {
 /// tile must stay with its face.
 type Spot = (u64, [u64; 4], usize);
 
+/// A face by its photo and its own box (as bits), for what is remembered of it while boxes of the photo come and go.
+pub fn own_box(photo: u64, r: &Rect) -> (u64, [u64; 4]) {
+    (photo, [r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()])
+}
+
 /// A face that left its place (named, or its box removed) and the face that came after it then: an undo that brings it
 /// back puts it before that face again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +79,7 @@ fn spots<T>(faces: &[T], at: &impl Fn(&T) -> (u64, Rect)) -> Vec<Spot> {
         .iter()
         .map(|f| {
             let (photo, r) = at(f);
-            let key = (photo, [r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()]);
+            let key = own_box(photo, &r);
             let nth = seen.entry(key).or_insert(0);
             *nth += 1;
             (key.0, key.1, *nth - 1)

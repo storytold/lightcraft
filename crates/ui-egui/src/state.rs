@@ -501,17 +501,19 @@ pub struct UiState {
     /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
     #[serde(skip)]
     pub cull_stack: bool,
-    /// "More" faces the user hid with ×, for this session: (photo, region index).
+    /// "More" faces the user hid with ×, for this session, by photo and own box
+    /// ([`crate::panels::keep_places::own_box`]): a region's index passes to the next one when its box is removed.
     #[serde(skip)]
-    pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
-    /// The unnamed faces selected in the People view (photo, region), the name being typed for them, the face last
-    /// clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
+    pub dismissed_faces: std::collections::HashSet<(u64, [u64; 4])>,
+    /// The unnamed faces selected in the People view (photo, region) with their own boxes, which tell whether that region
+    /// is still the same face; the name being typed for them; the face last clicked, in the same way (Shift-click selects
+    /// a range from it); and whether the name box should take the keyboard.
     #[serde(skip)]
-    pub unnamed_selected: std::collections::HashSet<(u64, usize)>,
+    pub unnamed_selected: std::collections::HashMap<(u64, usize), lightcraft_geom::Rect>,
     #[serde(skip)]
     pub unnamed_name: String,
     #[serde(skip)]
-    pub unnamed_anchor: Option<(u64, usize)>,
+    pub unnamed_anchor: Option<((u64, usize), lightcraft_geom::Rect)>,
     #[serde(skip)]
     pub unnamed_focus: bool,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
