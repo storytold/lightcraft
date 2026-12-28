@@ -430,6 +430,11 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Read Metadata from Files
+
+- Read Metadata from Files for a folder no longer runs forever when reading one of the photos fails unexpectedly: that
+  photo is listed as failed, with the reason, and the others are read (issue #7259).
+
 ### Build Previews no longer keeps the plain picture of a denoised photo
 - When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
   its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
@@ -437,6 +442,10 @@
 ### Virtual copies from a Lightroom catalog
 - A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
   own.
+
+### Soft proofing uses exactly the profile you picked
+- When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
+  it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
 
 ### Portrait iPhone ProRAW photos and Camera Local Tone Mapping
 - An Apple ProRAW photo taken upright got its **Camera Local Tone Mapping** in the wrong places since 0.22.0: one side
