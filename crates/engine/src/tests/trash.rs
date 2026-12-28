@@ -1468,6 +1468,44 @@ fn a_file_a_redo_could_not_take_is_taken_at_the_next_redo() {
     assert!(exists(&a) && in_bin(&dir).is_empty());
 }
 
+/// A Trash that loses the photo the second time it is asked for it: gone from its folder, and it can't say where to.
+struct LosesTheSecond(FolderBin);
+
+impl Bin for LosesTheSecond {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let at = self.0.trash(path)?;
+        let asked = self.0.calls.lock().unwrap().iter().filter(|p| *p == path).count();
+        if asked == 2 && path.extension().is_some_and(|x| x == "jpg") { Err(BinError::Lost("look in the Recycle Bin".into())) } else { Ok(at) }
+    }
+}
+
+/// A redo whose move takes the file away without saying where (Windows can) doesn't say that the file stayed: it tells
+/// where to look for it, and so does the undo, until the file is back.
+#[test]
+fn a_file_a_redo_loses_is_not_said_to_be_where_it_was() {
+    let dir = Scratch::new("redo-loses");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = Session::new();
+    s.trash = Arc::new(LosesTheSecond(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }));
+    let id = add(&mut s, &a);
+    trash(&mut s, &[id]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&a) && exists(&sidecar));
+    let mut run = |s: &mut Session, command: &str, key: &str| s.execute(command, &json!({})).unwrap()[key].as_str().unwrap().to_string();
+    let redone = run(&mut s, "edit.redo", "redone");
+    assert!(redone.contains("1 file is gone from its folder (look in the Recycle Bin)") && !redone.contains("where it was"), "{redone}");
+    assert!(!exists(&a) && !exists(&sidecar) && !has(&s, id));
+    let undone = run(&mut s, "edit.undo", "undone");
+    assert!(undone.contains("1 file is gone from its folder (look in the Recycle Bin)"), "{undone}");
+    assert!(!exists(&a) && exists(&sidecar) && has(&s, id), "the sidecar came back");
+    // found and put back by hand: nothing more to say, and it isn't taken again
+    dir.file("a.jpg", "A");
+    for (command, key) in [("edit.redo", "redone"), ("edit.undo", "undone")] {
+        let said = run(&mut s, command, key);
+        assert!(!said.contains("gone") && exists(&a), "{said}");
+    }
+}
+
 #[test]
 fn a_sidecar_two_photos_leave_behind_is_counted_once() {
     let dir = Scratch::new("left-once");

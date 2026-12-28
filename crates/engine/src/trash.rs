@@ -37,6 +37,9 @@ pub enum BinError {
     NoTrash,
     /// Anything else, as a sentence for the person (the file is where it was).
     Failed(String),
+    /// The file is gone from its place, and the system did not say where it is: a sentence for the person that
+    /// says where to look for it.
+    Lost(String),
 }
 
 /// Whether a folder's disk has a Trash, as far as the system says before anything is moved.
@@ -51,7 +54,7 @@ pub enum TrashHere {
 }
 
 /// A Trash. Implementations move, never copy-and-forget: after `trash` returned `Ok` the file is
-/// in the Trash and not at `path`; after an error it is at `path`.
+/// in the Trash and not at `path`; after an error it is at `path`, unless that is [`BinError::Lost`].
 pub trait Bin: Send + Sync {
     /// Move the file at `path` to the Trash. `Ok(Some(at))`: where it is now, when the Trash
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
@@ -219,6 +222,9 @@ pub enum Whereabouts {
     At { path: PathBuf, mark: Option<FileMark>, parent: RestoreParent },
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
+    /// Gone from its place, and it is not known where it is ([`BinError::Lost`], with what it said): the person looks
+    /// for it.
+    Lost(String),
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
     /// At its place after compensation or a failed redo. The next redo tries again unless
@@ -405,6 +411,13 @@ pub(crate) struct Returned {
     pub aliases: Vec<PathBuf>,
 }
 
+impl Returned {
+    /// The original, then its sidecars, as [`Taken::files`].
+    fn files(&self) -> impl Iterator<Item = &Place> {
+        std::iter::once(&self.original).chain(&self.sidecars)
+    }
+}
+
 /// The file work of an undo or redo step of `photo.trashFiles`, done with its catalog op.
 #[derive(Clone, Debug)]
 pub(crate) enum TrashStep {
@@ -437,11 +450,32 @@ pub(crate) fn files(n: usize) -> String {
     if n == 1 { "1 file".into() } else { format!("{n} files") }
 }
 
+/// Files that are gone from their places without it being known where they are.
+#[derive(Default)]
+struct Lost {
+    files: usize,
+    why: Option<String>,
+}
+
+impl Lost {
+    fn add(&mut self, why: &str) {
+        self.files += 1;
+        self.why.get_or_insert_with(|| why.to_string());
+    }
+
+    fn note(&self) -> Option<String> {
+        let why = self.why.as_ref()?;
+        let (are, their) = if self.files == 1 { ("is", "its folder") } else { ("are", "their folders") };
+        Some(format!("{} {are} gone from {their} ({why})", files(self.files)))
+    }
+}
+
 /// What an undo could not put back.
 #[derive(Default)]
 pub(crate) struct Undone {
     failed: usize,
     elsewhere: usize,
+    lost: Lost,
     erased: usize,
     why: Option<String>,
 }
@@ -472,6 +506,9 @@ impl Undone {
                 }
             }
             Whereabouts::InTrash => self.elsewhere += 1,
+            // (someone who found it and put it back needs no word; it may be another file, so a redo leaves it alone)
+            Whereabouts::Lost(_) if std::fs::symlink_metadata(&t.from).is_ok() => {}
+            Whereabouts::Lost(why) => self.lost.add(why),
             Whereabouts::Erased => self.erased += 1,
             // it never left: nothing to put back, and the next redo takes it again (it keeps its
             // mark: the file may have been swapped while it was in place)
@@ -502,6 +539,7 @@ impl Undone {
             let (are, them) = if self.elsewhere == 1 { ("1 file is".to_string(), "it") } else { (format!("{} files are", self.elsewhere), "them") };
             notes.push(format!("{are} still in the Trash: put {them} back from there"));
         }
+        notes.extend(self.lost.note());
         if self.erased > 0 {
             let (were, are) = if self.erased == 1 { ("1 file was".to_string(), "is") } else { (format!("{} files were", self.erased), "are") };
             notes.push(format!("{were} erased and {are} not coming back"));
@@ -525,7 +563,7 @@ fn in_place(r: &Restored) -> Trashed {
     Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
 }
 
-/// Move `r` to the Trash again: where it is now, and whether it went. (Never erased without being
+/// Move `r` to the Trash again: where it is now, and whether it left its place. (Never erased without being
 /// asked: a file that can't go stays where it is, and is not lost sight of.)
 fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     // (another file took the place: it is not the photo's, the Trash is not asked)
@@ -534,7 +572,8 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     }
     match Trashed::take(&r.from, bin) {
         Ok(t) => (t, true),
-        Err(_) => (in_place(r), false),
+        Err(BinError::Lost(why)) => (Trashed { from: r.from.clone(), now: Whereabouts::Lost(why) }, true),
+        Err(BinError::NoTrash | BinError::Failed(_)) => (in_place(r), false),
     }
 }
 
@@ -639,6 +678,16 @@ impl TrashStep {
                     }
                 }
                 let mut notes = Vec::new();
+                let mut lost = Lost::default();
+                for (g, taken) in groups.iter().zip(&next) {
+                    // (one lost before, which this redo had nothing to do with, was told then)
+                    for (_, now) in g.files().zip(taken.files()).filter(|(was, _)| matches!(was, Place::Back(_))) {
+                        if let Whereabouts::Lost(why) = &now.now {
+                            lost.add(why);
+                        }
+                    }
+                }
+                notes.extend(lost.note());
                 if failed > 0 {
                     let (stay, it) = if failed == 1 { ("stays", "it was") } else { ("stay", "they were") };
                     notes.push(format!("{} could not be moved to the Trash and {stay} where {it}", files(failed)));
@@ -758,6 +807,7 @@ fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
     lightcraft_recycle::recycle(path).map(Some).map_err(|e| match e {
         lightcraft_recycle::Error::NoBin => BinError::NoTrash,
         lightcraft_recycle::Error::Failed(why) => BinError::Failed(why),
+        lightcraft_recycle::Error::Lost(why) => BinError::Lost(why),
     })
 }
 

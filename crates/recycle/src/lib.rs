@@ -23,13 +23,15 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Why a file did not go to the Recycle Bin. It is where it was, unless [`Error::Failed`] says otherwise.
+/// Why a file did not go to the Recycle Bin. It is where it was, unless it is [`Error::Lost`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no Recycle Bin for the disk: Windows could only delete its files for good.
     NoBin,
     /// Anything else, as a sentence for the person.
     Failed(String),
+    /// The file is gone from its folder, and Windows did not say where it is: a sentence for the person.
+    Lost(String),
 }
 
 /// (It is not [`Error::NoBin`], as the bin takes the disk's other files.)
@@ -53,13 +55,17 @@ pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
         _ => {}
     }
     let failed = |why: &str| Err(Error::Failed(format!("{}: {why}", path.display())));
+    let lost = |why: &str| Err(Error::Lost(format!("{}: {why}. Look for it in the Recycle Bin", path.display())));
+    // (a folder that can't be read just then says nothing about the file)
+    let gone = || std::fs::symlink_metadata(verbatim(&name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     match on_its_thread(&name) {
         // (that another file has its old name by now changes nothing)
         Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
         Ok(_) if std::fs::symlink_metadata(verbatim(&name)).is_ok() => {
             failed("Windows says the file is in the Recycle Bin, but it is still in its folder")
         }
-        Ok(_) => failed("Windows took the file away without saying where it is. Look for it in the Recycle Bin"),
+        Ok(_) => lost("Windows took the file away without saying where it is"),
+        Err(Error::Failed(why)) if gone() => lost(&why),
         Err(Error::Failed(why)) => failed(&why),
         Err(e) => Err(e),
     }

@@ -1204,7 +1204,8 @@ impl<'a> Worker<'a> {
                     self.no_trash(p, attempted_disk, attempted_identity);
                 }
             }
-            Err(BinError::Failed(why)) => self.fail(p, why),
+            // (one that was lost keeps its photo, shown as missing, for the person to locate)
+            Err(BinError::Failed(why) | BinError::Lost(why)) => self.fail(p, why),
         }
     }
 
@@ -2015,9 +2016,10 @@ impl TrashRecovery {
                     group.original = restored;
                 }
             }
-            // an original with no known place in the Trash, or erased, can never be verified at
+            // an original with no known place, in the Trash or at all, or erased, can never be verified at
             // its destination: no retry could release its sidecars
-            let original_lost = matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Erased, .. }));
+            let original_lost =
+                matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Lost(_) | Whereabouts::Erased, .. }));
             let original_back = put_now || group.original.verified_at_destination();
             group.sidecars.retain(|sidecar| {
                 if mode != RestoreMode::DetachedSidecar && !original_back {
