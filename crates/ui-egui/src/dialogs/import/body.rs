@@ -1,5 +1,6 @@
 use craft::theme::TypeRole;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
 use serde_json::json;
 
 use super::controls::{self, button, choice, register};
@@ -19,10 +20,22 @@ const OPTIONS_WIDTH: std::ops::RangeInclusive<f32> = 400.0..=480.0;
 /// The gap between the photos and the options.
 const PANE_GAP: f32 = 16.0;
 
-/// The photos' share of the height above stacked options.
+/// The photos' share of the height above stacked options, when a row of thumbnails fits in it.
 const STACKED_PHOTOS_SHARE: f32 = 0.55;
 
-/// Room below the grid when the dialog's height isn't known (more than the options and buttons take).
+/// The height stacked options keep when a row of large thumbnails takes more than the photos' share, and the least
+/// they keep in a body too short for that.
+const STACKED_OPTIONS_HEIGHT: f32 = 120.0;
+const STACKED_OPTIONS_LEAST: f32 = 48.0;
+
+/// What a thumbnail row takes besides the thumbnail: the file name and the gap under it.
+const NAME_ROW: f32 = 26.0;
+
+/// Height of the photos' header (counts, file types, size slider) in its last layout, and before the first.
+const PHOTOS_HEADER: &str = "lc-import-photos-header";
+const PHOTOS_HEADER_GUESS: f32 = 56.0;
+
+/// What [`grid_height`] takes off [`DIALOG_SIZE`] when the dialog's height isn't known.
 pub(super) const DEFAULT_BELOW_GRID: f32 = 360.0;
 
 pub(crate) const THUMB_SIZE_MIN: f32 = 80.0;
@@ -61,7 +74,7 @@ fn thumb_size_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Height of the photo grid: what is `available` once `below` (options and buttons) is left free,
+/// Height of the photo grid: what is `available` once `below` is left free,
 /// in whole points so the window never grows by a fraction each frame, and at least `least`.
 pub(crate) fn grid_height(available: f32, below: f32, least: f32) -> f32 {
     let h = (available - below.max(0.0)).floor();
@@ -71,14 +84,14 @@ pub(crate) fn grid_height(available: f32, below: f32, least: f32) -> f32 {
 /// Where the review dialog's body starts and the height it has to show, for the photo grid this frame.
 const BODY_ROOM: &str = "lc-import-body-room";
 
-/// Note the room the review dialog's body has (`room` points from where `ui` starts), for [`grid_height`].
+/// Note the room the review dialog's body has (`room` points from where `ui` starts), for the panes in it.
 ///
-/// Noted in every run of the body, measuring ones too: each run places the body elsewhere, and the grid reads where its
-/// own run's body starts.
+/// Noted in every run of the body, measuring ones too: each run places the body elsewhere, and the body reads where its
+/// own run starts.
 ///
 /// A real run measures the room itself: the height of the body's visible part (its clip), which the dialog's own
 /// chrome and the window's size decide; `room` stands in until a real run has measured it. A measuring run uses the
-/// real run's room, so both size the grid alike. A room that changed asks for another frame.
+/// real run's room, so both size the body alike. A room that changed asks for another frame.
 pub(crate) fn note_body_room(ui: &egui::Ui, room: f32) {
     let measuring = controls::measuring(ui);
     let top = ui.cursor().top();
@@ -135,30 +148,6 @@ pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// The dialog body: options, then the candidate grid.
-pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
-    // The height the body took in its last real run: a measuring run stands in for a few rows (the album picker, the
-    // source summary) with rows of another height, so it reserves at least that height, or the dialog would measure
-    // its body shorter than it lays out and the last rows of an opened recipe could not be scrolled to.
-    let real_height = egui::Id::unique("lc-import-body-height");
-    let top = ui.cursor().top();
-    if controls::measuring(ui) {
-        // Keep speculative disabled state on a child, never on the caller's real Ui.
-        ui.scope_builder(egui::UiBuilder::new().disabled(), |ui| body_inner(app, ui, &mut d.clone()));
-        let took = ui.min_rect().bottom() - top;
-        if let Some(height) = ui.ctx().data(|m| m.get_temp::<f32>(real_height)).filter(|height| *height > took) {
-            ui.allocate_space(vec2(0.0, height - took));
-        }
-    } else {
-        body_inner(app, ui, d);
-        let took = ui.min_rect().bottom() - top;
-        if ui.ctx().data(|m| m.get_temp::<f32>(real_height)).is_none_or(|height| (height - took).abs() > 0.5) {
-            ui.ctx().data_mut(|m| m.insert_temp(real_height, took));
-            ui.ctx().request_repaint();
-        }
-    }
-}
-
 /// The import review's preset choices: None (""), then the presets under their group headings. Kept until the presets
 /// or the language change, since a library can hold thousands of presets.
 fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craft::ui::contract::Entry<String>>> {
@@ -193,41 +182,73 @@ fn room_below(ui: &egui::Ui) -> Option<f32> {
     Some(top + room - ui.cursor().top() - ui.spacing().item_spacing.y)
 }
 
-/// The photos and the options, two panes that fill the body and scroll on their own, so the dialog has nothing to scroll
-/// (#7203): side by side, or in a body too narrow for that the photos above the options.
-fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+/// The dialog body: the photos and the options, two panes that fill it and scroll on their own, so the dialog has
+/// nothing to scroll (#7203): side by side, or in a body too narrow for that the photos above the options.
+pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let width = ui.available_width();
     // (until the dialog has noted its room, the room it opens with)
     let height = room_below(ui).map_or(DIALOG_SIZE[1] - 100.0, f32::floor).max(1.0);
-    let body = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    let area = Rect::from_min_size(ui.cursor().min, vec2(width, height));
     if controls::measuring(ui) {
         // its size is known without laying the panes out (which would use their scroll areas' ids twice in a pass)
-        ui.allocate_rect(body, Sense::hover());
+        ui.allocate_rect(area, Sense::hover());
         return;
     }
     let (first, second) = if width >= SIDE_BY_SIDE_MIN {
         let options = (width * OPTIONS_SHARE).clamp(*OPTIONS_WIDTH.start(), *OPTIONS_WIDTH.end());
-        let (left, right) = body.split_left_right_at_x(body.right() - options);
+        let (left, right) = area.split_left_right_at_x(area.right() - options);
         (left.with_max_x(left.right() - PANE_GAP), right)
     } else {
-        let (top, bottom) = body.split_top_bottom_at_fraction(STACKED_PHOTOS_SHARE);
-        let line = Rect::from_min_size(pos2(body.left(), bottom.top() - PANE_GAP / 2.0), vec2(width, 1.0));
+        let header = ui.data(|m| m.get_temp::<f32>(egui::Id::unique(PHOTOS_HEADER))).unwrap_or(PHOTOS_HEADER_GUESS);
+        let photos = stacked_photos_height(height, header, thumb_size(app.ui.import_thumb_size));
+        let (top, bottom) = area.split_top_bottom_at_y(area.top() + photos + PANE_GAP);
+        let line = Rect::from_min_size(pos2(area.left(), bottom.top() - PANE_GAP / 2.0), vec2(width, 1.0));
         craft::ui::display::Divider::horizontal().show(&mut ui.new_child(egui::UiBuilder::new().max_rect(line)));
-        (top.with_max_y(top.bottom() - PANE_GAP), bottom)
+        (top.with_max_y(top.top() + photos), bottom)
     };
     let pane = |rect: Rect, id: &str| egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)).id_salt(id.to_owned());
-    photos(app, &mut ui.new_child(pane(first, "import-photos")), d, first.bottom());
-    let mut options_pane = ui.new_child(pane(second, "import-options"));
-    egui::ScrollArea::vertical()
-        .id_salt("import-options-scroll")
-        .max_height(second.height())
-        .min_scrolled_height(0.0)
-        .auto_shrink([false, false])
-        .show(&mut options_pane, |ui| {
-            options(app, ui, d);
-        });
+    let mut photos_pane = ui.new_child(pane(first, "import-photos"));
+    // a new child isn't clipped to its rect: a header taller than a short pane must not cover the options
+    // (the margin leaves room for focus rings)
+    photos_pane.shrink_clip_rect(first.expand(PANE_GAP / 4.0));
+    photos(app, &mut photos_pane, d, first.bottom());
+    // the framework's scroll, not egui's: it brings the control Tab moves to into view
+    Stack::new().fill().scroll(Scroll::vertical()).id_salt("import-options-scroll").show_at(ui, second, |ui, _| scrolled_options(app, ui, d));
     register(ui, "import:options", second);
-    ui.allocate_rect(body, Sense::hover());
+    ui.allocate_rect(area, Sense::hover());
+}
+
+/// [`options`] as the body of their scroll. The scroll sizes its range from a measuring run, which stands in for a few
+/// rows (the album picker, the source summary) with rows of another height: that run reserves at least the height the
+/// last real run took, or the range would end short of the last rows.
+fn scrolled_options(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let real_height = egui::Id::unique("lc-import-options-height");
+    let top = ui.cursor().top();
+    options(app, ui, d);
+    let took = ui.min_rect().bottom() - top;
+    let kept = ui.ctx().data(|m| m.get_temp::<f32>(real_height));
+    if controls::measuring(ui) {
+        if let Some(height) = kept.filter(|height| *height > took) {
+            ui.allocate_space(vec2(0.0, height - took));
+        }
+    } else if kept.is_none_or(|height| (height - took).abs() > 0.5) {
+        ui.ctx().data_mut(|m| m.insert_temp(real_height, took));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Height of the photos pane above stacked options, in a body `height` points high: its share, or what `header` and one
+/// row of `thumb` thumbnails take if that is more, leaving the options their height. In a body too short for both, the
+/// header and a row of the smallest thumbnails come first, down to the least the options keep.
+fn stacked_photos_height(height: f32, header: f32, thumb: f32) -> f32 {
+    let room = (height - PANE_GAP).max(0.0);
+    (height * STACKED_PHOTOS_SHARE - PANE_GAP)
+        .max(header + thumb + NAME_ROW)
+        .min(room - STACKED_OPTIONS_HEIGHT)
+        .max(header + THUMB_SIZE_MIN + NAME_ROW)
+        .min(room - STACKED_OPTIONS_LEAST)
+        .max(0.0)
+        .floor()
 }
 
 /// What the scan found, which files are checked, and the grid of them, down to `bottom`.
@@ -236,19 +257,9 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     let n = d.candidates.len();
     let (dups, in_source, trashed) = dup_counts(d);
     let sel = d.selected_count();
+    // the buttons take their room first, and the counts wrap in what is left of the pane
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} found · {sel} selected", n = n, sel = sel)).color(t.text));
-        if dups > 0 {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {dups} already in the library", dups = dups)).color(t.text_dim));
-        }
-        if in_source > 0 {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {in_source} identical copies", in_source = in_source)).color(t.text_dim))
-                .on_hover_text(crate::i18n::tr("Files with the same content as another file in this import: only the first is imported."));
-        }
-        if trashed > 0 {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
                 d.checked.iter_mut().for_each(|c| *c = false);
             }
@@ -260,6 +271,20 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
                     d.checked[i] = d.checked_by_default(i);
                 }
             }
+            let counts = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), counts, |ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} found · {sel} selected", n = n, sel = sel)).color(t.text));
+                if dups > 0 {
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("· {dups} already in the library", dups = dups)).color(t.text_dim));
+                }
+                if in_source > 0 {
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("· {in_source} identical copies", in_source = in_source)).color(t.text_dim))
+                        .on_hover_text(crate::i18n::tr("Files with the same content as another file in this import: only the first is imported."));
+                }
+                if trashed > 0 {
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
+                }
+            });
         });
     });
     // what the scan left out, when it left something out
@@ -286,22 +311,28 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
         });
     }
     thumb_size_slider(app, ui);
-    // candidate grid
-    let cell = thumb_size(app.ui.import_thumb_size).min(ui.available_width().max(1.0));
-    let avail = ui.available_width();
-    let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
-    let rows = n.div_ceil(cols);
+    let header = ui.cursor().top() - ui.max_rect().top();
+    let header_id = egui::Id::unique(PHOTOS_HEADER);
+    if ui.data(|m| m.get_temp::<f32>(header_id)).is_none_or(|kept| (kept - header).abs() > 0.5) {
+        ui.data_mut(|m| m.insert_temp(header_id, header));
+        ui.ctx().request_repaint();
+    }
     // what the pane leaves below its header, so resizing the dialog resizes the grid
     let grid_h = grid_height(bottom - ui.cursor().top(), 0.0, 1.0);
+    // candidate grid: a thumbnail larger than the pane shrinks to it, so a whole one can be seen
+    let avail = ui.available_width();
+    let cell = thumb_size(app.ui.import_thumb_size).min(avail.max(1.0)).min((grid_h - NAME_ROW).max(THUMB_SIZE_MIN));
+    let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
+    let rows = n.div_ceil(cols);
     let mut visible = std::collections::HashSet::new();
     let grid =
         egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).min_scrolled_height(0.0).auto_shrink([false, false]).show_viewport(
             ui,
             |ui, viewport| {
-                let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
+                let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + NAME_ROW)), Sense::hover());
                 for i in 0..n {
                     let (c, r) = (i % cols, i / cols);
-                    let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + 26.0)), vec2(cell, cell + 20.0));
+                    let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
                     if !local.intersects(viewport.expand(cell)) {
                         continue;
                     }
@@ -967,7 +998,8 @@ fn inspect_sources(sources: &[String]) -> SourceSummary {
     }
 }
 
-/// A labelled row (fixed label column).
+/// A labelled row (fixed label column). What doesn't fit beside the label wraps: the options pane is narrow and only
+/// scrolls down, so a long folder name must not push its buttons out of it.
 fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
@@ -975,7 +1007,7 @@ fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R
             ui.set_min_width(78.0);
             ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_label));
         });
-        add(ui)
+        ui.horizontal_wrapped(add).inner
     })
     .inner
 }
