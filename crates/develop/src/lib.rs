@@ -566,7 +566,10 @@ mod tests {
         // points along the whole diagonal are linear but still kept as the editor placed them
         let mut diag = PointCurves { red: vec![Point::new(0.0, 0.0), Point::new(0.4, 0.4), Point::new(1.0, 1.0)], ..Default::default() };
         assert!(diag.is_identity() && !diag.is_empty());
+        // a lone point draws no curve; a second one off the diagonal does
         diag.channel_mut("rgb").unwrap().push(Point::new(0.2, 0.3));
+        assert!(diag.is_identity() && diag.master.len() == 1);
+        diag.channel_mut("rgb").unwrap().push(Point::new(1.0, 1.0));
         assert!(!diag.is_identity());
         assert!(diag.channel("alpha").is_none());
         // ends moved in along it are not: the curve holds flat past them
