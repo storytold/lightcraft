@@ -1689,6 +1689,7 @@ fn a_drag_ended_by_locating_a_photo_again_leaves_its_unread_sidecar() {
         let photo = s.catalog.photo(imported.id).unwrap();
         assert!(matches!(&photo.source, lightcraft_catalog::Source::File { path } if Path::new(path) == found), "located again");
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), xmp, "dragged the other photo: {other_photo}");
+        assert_eq!(other.with_extension("xmp").exists(), other_photo, "only a dragged photo gets a sidecar");
         let written = std::fs::read_to_string(other.with_extension("xmp")).ok();
         let develop = written.and_then(|text| crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap().develop);
         let edited = matches!(develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 2.5);
