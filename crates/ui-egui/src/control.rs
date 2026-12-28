@@ -633,6 +633,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    if let Err(why) = app.check_interaction(id, &params) {
+        return wrap(Err(why.into()));
+    }
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
@@ -661,8 +664,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
     // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply). So is an Undo
     // or Redo of Move Files to Trash, once its files have moved. Export with Previous to a saved folder is answered
-    // when the folder has been checked, with what the export then gave or the error
-    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious");
+    // when the folder has been checked, with what the export then gave or the error, and Open Original in Other Editor
+    // once its files have been checked and the editor was started
+    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious" | "photo.openOriginalInExternal");
     if later {
         app.tasks.reply_later = Some(req.reply.clone());
     }
@@ -891,6 +895,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.renaming_component = app.ui.renaming_component.take();
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
+                    u.mask_curve_drag = app.ui.mask_curve_drag.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)

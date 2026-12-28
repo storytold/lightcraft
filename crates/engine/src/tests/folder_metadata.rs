@@ -574,17 +574,62 @@ fn a_photo_made_local_only_while_a_background_save_waits_is_not_written() {
     assert!(!f.sidecar("a/one.xmp").exists());
 }
 
+/// The photos' stem sidecars say 3, their `<file>.xmp` ones 4, and the library 1. The library names sidecars by the stem.
+fn sidecars_of_both_names(f: &mut Fixture) {
+    saved_at_three(f);
+    let original = |p: &Photo| match &p.source {
+        Source::File { path } => (p.id.0, path.clone()),
+        other => panic!("{other:?} is no file"),
+    };
+    let originals: Vec<(u64, String)> = f.s.catalog.photos().map(|p| original(p)).collect();
+    let stem = |path: &str| std::path::Path::new(path).with_extension("xmp");
+    let at_three: Vec<Vec<u8>> = originals.iter().map(|(_, path)| std::fs::read(stem(path)).unwrap()).collect();
+    f.rate_all(4);
+    let ids: Vec<u64> = originals.iter().map(|(id, _)| *id).collect();
+    f.s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    // (a save writes the sidecar a photo has, whatever the naming: the second one is put beside it by hand)
+    for ((_, path), at_three) in originals.iter().zip(at_three) {
+        std::fs::rename(stem(path), format!("{path}.xmp")).unwrap();
+        std::fs::write(stem(path), at_three).unwrap();
+    }
+    f.rate_all(1);
+}
+
+/// Read Metadata from File reads the files on a worker. When another sidecar is a photo's own by the time they are read
+/// (the naming preference changed, or a raw that owns the shared one was imported), what was read isn't applied: the photo
+/// is listed as failed, and read again it gets the right one (#7187).
+#[test]
+fn a_read_is_not_applied_when_another_sidecar_became_the_photos_own() {
+    use crate::cmd::xmp::{read_apply, read_files, read_plan, read_probe};
+    fn prefer_full(f: &mut Fixture) {
+        f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    }
+    fn add_raw(f: &mut Fixture) {
+        let id = f.s.catalog.alloc_photo_id();
+        let path = f.src.join("a/one.nef").to_string_lossy().into_owned();
+        let mut raw = Photo::new(id, Source::File { path }, "one.nef", "NEF", 16, 12, "2026-01-01T10:00:00");
+        raw.kind = lightcraft_catalog::MediaKind::Raw;
+        f.s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    for (tag, meanwhile) in [("read-naming", prefer_full as fn(&mut Fixture)), ("read-stem-owner", add_raw)] {
+        let mut f = Fixture::new(tag);
+        sidecars_of_both_names(&mut f);
+        let ids = json!({"ids": [f.id("one.png").0]});
+        let items = read_plan(&f.s, &ids).unwrap();
+        let files = read_files(read_probe(&f.s).as_ref(), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+        meanwhile(&mut f);
+        let r = f.s.execute_fn("photo.readMetadataFromFile", |s| read_apply(s, files)).unwrap();
+        assert_eq!((count(&r, "read"), count(&r, "failed")), (0, 1), "{tag}: {r}");
+        assert_eq!(f.rating("one.png"), 1, "{tag}: the other sidecar was applied");
+        f.s.execute("photo.readMetadataFromFile", &ids).unwrap();
+        assert_eq!(f.rating("one.png"), 4, "{tag}");
+    }
+}
+
 #[test]
 fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     let mut f = Fixture::new("bg-read-naming");
-    saved_at_three(&mut f);
-    // the same photos' `<file>.xmp` sidecars say 4
-    f.rate_all(4);
-    f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
-    let ids: Vec<u64> = f.s.catalog.photos().map(|p| p.id.0).collect();
-    f.s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
-    f.rate_all(1);
-    f.s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+    sidecars_of_both_names(&mut f);
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
     f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
     let r = pump_until_done(&mut f, 1000);
