@@ -12,7 +12,7 @@
   is kept even when it crops nothing on the copied photo; an Original lock takes the new photo's own shape. On a photo
   of the same shape the crop is pasted as it is. Presets apply their crop as stored. Auto Sync carries a new crop
   rectangle or angle as the two together, refitted the same way, and leaves each photo's own aspect lock unless you
-  changed it.
+  changed it. A new lock on its own is fitted to each photo's crop, unless the crop already has that shape.
 
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
