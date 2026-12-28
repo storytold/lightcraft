@@ -376,6 +376,12 @@ impl SyncInput {
     pub fn folder(&self) -> &str {
         &self.folder
     }
+
+    /// The probes of earlier scans this input took from the session ([`SyncInput::new`]), to hand back
+    /// when the scan never ran (its worker thread couldn't start), as [`ScanInput::take_probes`] does.
+    pub fn take_probes(&mut self) -> HashMap<String, ProbeInfo> {
+        self.scan.take_probes()
+    }
 }
 
 /// Find what changed in the folder (see the module docs). Reads the disk, never the session.
