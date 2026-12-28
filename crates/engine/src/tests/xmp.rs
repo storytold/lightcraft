@@ -3055,6 +3055,49 @@ fn small_tiff(seed: u8) -> Vec<u8> {
     .unwrap()
 }
 
+/// Review of #5593: on a volume that tells letter case apart, `Beach.png` and `beach.png` are two photos that render
+/// the same bytes. `Beach-Edit.tif` is the first one's copy; Edit In on the second must not hand it over (the editor
+/// would save over the first photo's work), though its name, letter case aside, is the second one's export name. The
+/// second gets a copy of its own, under a name no record holds, and the first copy is left as it was.
+#[test]
+fn external_edit_never_reuses_a_copy_whose_name_only_matches_in_another_case() {
+    let dir = temp_dir("extedit-case");
+    let (upper, lower) = (dir.join("Beach.png"), dir.join("beach.png"));
+    write_png(&upper, 9);
+    if lower.exists() {
+        // (a volume that folds letter case has one file for both names: nothing to tell apart)
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    // the same pixels, encoded another way (bytes after the end of the picture), so import keeps both
+    write_png(&lower, 9);
+    let mut bytes = std::fs::read(&lower).unwrap();
+    bytes.extend_from_slice(b"another encoder");
+    std::fs::write(&lower, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [upper.to_string_lossy()]})).unwrap();
+    let first_orig = s.active().unwrap();
+    let first = s.execute("photo.editExternal", &json!({"ids": [first_orig.0]})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    assert!(first_path.ends_with("Beach-Edit.tif"), "{first}");
+    s.execute("library.import", &json!({"paths": [lower.to_string_lossy()]})).unwrap();
+    let second_orig = s.catalog.photos().find(|p| p.file_name == "beach.png").map(|p| p.id).expect("the second original is in the library");
+    let render = std::fs::read(&first_path).unwrap();
+    let again = s.execute("photo.editExternal", &json!({"ids": [second_orig.0]})).unwrap();
+    assert_ne!(again["id"], first["id"], "the first photo's copy is not handed over: {again}");
+    let again_path = again["path"].as_str().unwrap();
+    assert_ne!(again_path, first_path, "{again}");
+    assert_eq!(std::fs::read(again_path).unwrap(), render, "the same render, a file of its own");
+    let second_copy = PhotoId(again["id"].as_u64().unwrap());
+    assert!(s.catalog.stack_of(second_copy).is_some_and(|st| st.top() == second_copy && st.photos.contains(&second_orig)), "{again}");
+    let first_copy = PhotoId(first["id"].as_u64().unwrap());
+    assert!(s.catalog.stack_of(first_copy).is_some_and(|st| st.photos.contains(&first_orig) && !st.photos.contains(&second_orig)));
+    // and the second photo's own copy, exactly spelled, is reused when its render is unchanged
+    let third = s.execute("photo.editExternal", &json!({"ids": [second_orig.0]})).unwrap();
+    assert_eq!(third["id"], again["id"], "{third}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #4252: Edit In, the editor saves over the copy, then Edit In again, from the original and from the copy. The
 /// copy's record still has the render's content, so import took the render for a duplicate of it and Edit In failed
 /// ("the edit copy could not be added"). Now the render is added as a photo of its own; the saved-over copy and its file

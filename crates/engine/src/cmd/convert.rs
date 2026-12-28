@@ -647,7 +647,7 @@ const MAX_EDIT_COPIES: usize = 50;
 /// The records that could be this photo's edit copies ([`edit_copy_records`]) are taken once, before the render, and
 /// decide two things. The render never lands on a name one of them holds, whether its file is there or gone: so a
 /// record is never taken for the render because of its path, and one whose file is gone stays as it was (missing, or
-/// in Recently Deleted), for Find Missing. And one whose file holds exactly the render's bytes is the copy to open
+/// in Recently Deleted), for Find Missing. And a copy of this photo's whose file holds exactly the render's bytes is the copy to open
 /// ([`own_copy`]): it is brought back from Recently Deleted when it is there, and the render, an orphan nobody would
 /// ever see, is removed (#3617). Otherwise the render is a photo of its own, whatever other photo stored the same
 /// content: a copy the editor saved over still has the render's content in its record (#4252), and a photo that is not
@@ -662,7 +662,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let records = edit_copy_records(s, &opts.file_name_for(&ph, 1), &dir, &mut |folder| is_same_file(folder, &dir));
+    let records = edit_copy_records(s, &opts.file_name_for(&ph, 1), &dir, &mut is_same_file);
     let held: std::collections::HashSet<String> =
         records.iter().filter_map(|(path, _)| Path::new(path).file_name()).map(|n| fold_name(&n.to_string_lossy())).collect();
     // A name is taken when a file is there or one of those records holds it (all of them are in `dir`).
@@ -702,14 +702,17 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
 /// the library or in Recently Deleted, virtual copies too, whether its file is there or not, whose file name is that name
 /// or one of the numbered names export gives it on a clash (letter case aside, as a disk may fold it), in `dir` itself
 /// on disk. The name is tested first, on the string alone; only a record that passes it and spells its folder other
-/// than `dir` asks `same_dir` (once a spelling), so a library of photos with other names costs no file system call.
-/// Each with the photo whose file it is ([`file_owner`]), if any; one entry a path. A photo only browsed in Local
-/// holds its name too, as import would match it by its path, but it is never the copy to open.
+/// than `dir` asks `same` whether it is `dir` (once a spelling), so a library of photos with other names costs no file
+/// system call. Each with the photo whose file it is ([`file_owner`]), if any; one entry a path. All of them hold their
+/// names, but only a copy of this photo can be the copy to open: a record spelled as export spells the name, or one
+/// `same` proves is the file that spelling names (a disk that folds letter case). On a disk that tells case apart,
+/// `Beach-Edit.tif` is another photo's copy (`Beach.png`'s) for `beach.png`, whatever its bytes. A photo only browsed
+/// in Local holds its name too, as import would match it by its path, but it is never the copy to open.
 fn edit_copy_records(
     s: &Session,
     export_name: &str,
     dir: &str,
-    same_dir: &mut dyn FnMut(&str) -> bool,
+    same: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Vec<(String, Option<lightcraft_catalog::PhotoId>)> {
     let name = fold_name(export_name);
     let mut folders: HashMap<String, bool> = HashMap::new();
@@ -717,17 +720,22 @@ fn edit_copy_records(
     for p in s.catalog.photos() {
         let Source::File { path } = &p.source else { continue };
         let file = Path::new(path);
-        if !file.file_name().is_some_and(|n| crate::export::matches_export_name(&name, &fold_name(&n.to_string_lossy()))) {
+        let Some(file_name) = file.file_name().map(|n| n.to_string_lossy()) else { continue };
+        if !crate::export::matches_export_name(&name, &fold_name(&file_name)) {
             continue;
         }
         // (`edit/link/..` is not `edit` when `link` is a linked folder elsewhere, so `..` is never taken back by the
         // spelling alone; a folder whose identity can't be read is not this one)
         let Some(folder) = file.parent() else { continue };
-        let here = folder == Path::new(dir) || *folders.entry(folder.to_string_lossy().to_string()).or_insert_with_key(|f| same_dir(f));
+        let here = folder == Path::new(dir) || *folders.entry(folder.to_string_lossy().to_string()).or_insert_with_key(|f| same(f, dir));
         if !here || records.iter().any(|(f, _)| f == path) {
             continue;
         }
-        records.push((path.clone(), file_owner(s, p).filter(|o| !o.local).map(|o| o.id)));
+        let owner = file_owner(s, p).filter(|o| !o.local).map(|o| o.id).filter(|_| {
+            crate::export::matches_export_name(export_name, &file_name)
+                || crate::export::export_spelling(export_name, &file_name).is_some_and(|n| same(path, &folder.join(n).to_string_lossy()))
+        });
+        records.push((path.clone(), owner));
     }
     records
 }
@@ -1574,8 +1582,8 @@ mod tests {
             add(&mut s, &format!("/a/{name}"), None, false);
         }
         let mut asked = Vec::new();
-        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |f| {
-            asked.push(f.to_string());
+        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |a, b| {
+            asked.push((a.to_string(), b.to_string()));
             false
         });
         assert!(records.is_empty() && asked.is_empty(), "{records:?}, asked about {asked:?}");
@@ -1583,18 +1591,26 @@ mod tests {
         let live = add(&mut s, "/a/beach-Edit.tif", None, false);
         let trashed = add(&mut s, "/a/beach-Edit-2.tif", None, true);
         add(&mut s, "/a/beach-Edit.tif", Some(live), false);
+        // two with the name in another case: the disk says one is the file export's spelling names, not the other
         let folded = add(&mut s, "/a/BEACH-edit-3.TIF", None, false);
+        add(&mut s, "/a/Beach-Edit-6.tif", None, false);
         // two records spelling another folder, one spelling it twice
         let other = add(&mut s, "/c/beach-Edit-4.tif", None, false);
         add(&mut s, "/c/beach-Edit-5.tif", None, false);
         let mut asked = Vec::new();
-        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |f| {
-            asked.push(f.to_string());
-            f == "/c"
+        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |a, b| {
+            asked.push((a.to_string(), b.to_string()));
+            (a, b) == ("/c", "/a") || (a, b) == ("/a/BEACH-edit-3.TIF", "/a/beach-Edit-3.tif")
         });
-        assert_eq!(asked, ["/c"], "one question, for the one other spelling");
+        let asked: Vec<(&str, &str)> = asked.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        assert_eq!(
+            asked,
+            [("/a/BEACH-edit-3.TIF", "/a/beach-Edit-3.tif"), ("/a/Beach-Edit-6.tif", "/a/beach-Edit-6.tif"), ("/c", "/a")],
+            "one question for each name in another case, one for the one other spelling of the folder"
+        );
         let ids: Vec<_> = records.iter().map(|(_, owner)| owner.map(|o| o.0)).collect();
-        assert_eq!(ids, [Some(live), Some(trashed), Some(folded), Some(other), Some(other + 1)], "{records:?}");
+        // every one holds its name; the one the disk does not prove is this photo's spelling is no copy to open
+        assert_eq!(ids, [Some(live), Some(trashed), Some(folded), None, Some(other), Some(other + 1)], "{records:?}");
     }
 
     #[test]

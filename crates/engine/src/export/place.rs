@@ -196,6 +196,21 @@ pub(crate) fn matches_export_name(name: &str, candidate: &str) -> bool {
     COPY_NUMBERS.contains(&n) && numbered_name(stem, ext, n) == candidate
 }
 
+/// The name export gives `name` that `candidate` is, letter case and Unicode form aside ([`matches_export_name`] on
+/// [`fold_key`]s), in `name`'s own spelling: `name` itself, or its numbered name of `candidate`'s number. `None` when
+/// `candidate` is neither.
+pub(crate) fn export_spelling(name: &str, candidate: &str) -> Option<String> {
+    let folded = fold_key(candidate);
+    if folded == fold_key(name) {
+        return Some(name.to_string());
+    }
+    let (_, stem, ext) = split_file_name(name, |_| false);
+    let (_, numbered, _) = split_file_name(candidate, |_| false);
+    let n = numbered.rsplit_once('-').and_then(|(_, n)| n.parse::<usize>().ok()).filter(|n| COPY_NUMBERS.contains(n))?;
+    let spelled = numbered_name(stem, ext, n);
+    (fold_key(&spelled) == folded).then_some(spelled)
+}
+
 fn join_path(a: &str, b: &str) -> String {
     if a.is_empty() { b.to_string() } else { format!("{}/{b}", a.trim_end_matches('/')) }
 }
