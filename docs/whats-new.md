@@ -385,6 +385,10 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Resetting Lens Blur puts the bokeh shape back
+- `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
+  Circle with them (issue #7206).
+
 ### Importing mask effects when the disk is full
 - Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
   been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
