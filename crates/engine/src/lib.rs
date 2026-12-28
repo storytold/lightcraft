@@ -1001,7 +1001,7 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-        let log_start = self.pending_log.len();
+        let (log_start, commits) = (self.pending_log.len(), self.commits);
         let was_active = self.active();
         if self.depth == 0 {
             self.auto_wb_kept.clear();
@@ -1077,7 +1077,8 @@ impl Session {
             // queued, and the next save (any later command, or the frame loop) retries it. Other
             // persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
-            let produced = self.pending_log.len() > log_start;
+            // (a command that saves the queue before its own change, for a format upgrade, may leave it no longer than it was)
+            let produced = self.pending_log.len() > log_start || self.commits != commits;
             if let Err(e @ EngineError::NotSaved(_)) = self.persist()
                 && produced
                 && r.is_ok()

@@ -123,6 +123,29 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!((p.rating, p.flag), (4, Flag::Pick));
 }
 
+/// A command that saves the older queue before its own change (as one that needs a format upgrade does) leaves the queue
+/// no longer than it was: a failed save of its change is still reported.
+#[test]
+fn a_failed_append_is_reported_when_the_command_saved_the_older_queue_first() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    store.set_failing(true);
+    assert!(matches!(s.execute("photo.rate", &json!({"rating": 4})), Err(EngineError::NotSaved(_))));
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1));
+    let result = s.execute_fn("test", |s| {
+        store.set_failing(false);
+        s.persist()?;
+        store.set_failing(true);
+        s.execute("photo.flag", &json!({"flag": "pick"}))
+    });
+    assert!(matches!(result, Err(EngineError::NotSaved(_))), "{result:?}");
+    assert_eq!(s.unsaved().map(|u| u.0), Some(1), "the flag waits for the next save");
+    let saved = open(&store.crash_copy(), true);
+    let photo = saved.catalog.photo(id).unwrap();
+    assert_eq!((photo.rating, photo.flag == Flag::Pick), (4, false));
+}
+
 #[test]
 fn switching_libraries_retries_the_queue_and_preserves_it_if_the_save_fails() {
     let store = Flaky::default();
