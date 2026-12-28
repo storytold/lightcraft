@@ -227,11 +227,12 @@ fn takes_destination_facts(member: &Photo, info: &ProbeInfo) -> bool {
     info.meta.fuji_recipe_known && (info.meta.fuji_recipe.is_some() || member.meta.fuji_recipe.is_some())
 }
 
-/// Photos this relink would turn from preview-only into sensor decoding whose old Smart Preview
-/// without decoder facts could not be replaced, with why. A failed decode or write must not stop the
-/// relink itself: those photos keep their preview-only state, and a later Recheck or Reload
-/// promotes them. The file probed is read from `abs`, where the catalog
-/// does not yet record the photo.
+/// Photos this relink would turn from preview-only into sensor decoding, held back with why. A
+/// Smart Preview such a photo has would stop fitting, and its replacement is a raw decode, which
+/// Relink never runs (it runs on the desktop app's UI thread): the photo is relinked but keeps its
+/// preview-only state and its Smart Preview, and Reload or Recheck Preview-Only Photos build the
+/// replacement on their workers and promote it. The file probed is read from `abs`, where the
+/// catalog does not yet record the photo.
 #[cfg(not(target_arch = "wasm32"))]
 fn held_back(s: &mut Session, id: PhotoId, abs: &str, info: &ProbeInfo) -> HashMap<PhotoId, String> {
     let mut held = HashMap::new();
@@ -246,10 +247,14 @@ fn held_back(s: &mut Session, id: PhotoId, abs: &str, info: &ProbeInfo) -> HashM
         .map(|ph| ph.id)
         .collect();
     for photo in promoted {
-        if let Some(upgrade) = super::previews::promotion_upgrade(s, photo, false, Some(abs))
-            && let Err(reason) = upgrade(info, &std::sync::atomic::AtomicBool::new(false))
-        {
-            held.insert(photo, reason);
+        match super::previews::promotion_needs_replacement(s, photo, Some(abs), info) {
+            Ok(false) => {}
+            Ok(true) => {
+                held.insert(photo, RELINK_HELD.to_owned());
+            }
+            Err(reason) => {
+                held.insert(photo, reason);
+            }
         }
     }
     held
@@ -274,6 +279,11 @@ pub(crate) fn keep_stamp(op: Op, photo: &Photo, held: bool) -> Op {
     }
 }
 
+/// The warning for a photo [`held_back`] because its Smart Preview needs a replacement.
+#[cfg(not(target_arch = "wasm32"))]
+const RELINK_HELD: &str =
+    "Relinked, but still shown from its embedded preview: Reload or Recheck Preview-Only Photos decodes the raw once its Smart Preview is rebuilt.";
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     s.refuse_while_trashing(C)?;
@@ -291,9 +301,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops = vec![relink_op(id, &abs)];
     let probed =
         s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
-    // An old Smart Preview without decoder facts could hold the embedded preview's pixels, which a
-    // promotion would let the sensor identity adopt: a verified sensor proxy replaces it first, from
-    // the file just probed. A photo whose proxy cannot be replaced is relinked but not promoted.
+    // A Smart Preview the photo has now stops fitting once the sensor is decoded, and Relink builds no
+    // replacement: such a photo is relinked but not promoted (Reload or Recheck promotes it).
     #[cfg(not(target_arch = "wasm32"))]
     let held = probed.as_ref().map(|info| held_back(s, id, &abs, info)).unwrap_or_default();
     #[cfg(target_arch = "wasm32")]
@@ -1236,7 +1245,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted at once unless it has a Smart Preview the sensor can't use; such a photo is relinked but stays preview-only with it, with a warning, until Reload or Recheck Preview-Only Photos builds the sensor's Smart Preview and promotes it (Relink never decodes the raw). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
             always,
             relink
         ),

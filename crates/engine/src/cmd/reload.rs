@@ -272,7 +272,7 @@ pub fn probe(
 }
 
 /// The worker step after [`probe`] for photos Reload may promote from preview-only to sensor decoding:
-/// an old Smart Preview without decoder facts could hold the embedded preview's pixels, so a verified
+/// any Smart Preview the photo has (from the embedded preview, or an old one without decoder facts) stops fitting, so a verified
 /// sensor proxy replaces it first. A photo whose proxy cannot be replaced is held back ([`Item::held`]): the
 /// probe still counts, and [`apply`] gives the photo the file's other facts but leaves it preview-only, with the
 /// reason as a warning. Cancellation stops new replacements, and a photo left without its replacement is held

@@ -1816,12 +1816,105 @@ fn smart_run(
 /// the wrong interpretation: any Smart Preview the photo has now (one built from the embedded
 /// preview, or a content-only one without decoder facts that could hold the embedded preview's
 /// pixels) stops fitting once the catalog decodes the sensor, so a verified sensor proxy replaces
-/// it first. A failed replacement defers the promotion. A Reload leaves ORFs as they are
-/// (`with_orf`). A chosen folder that can't be read defers only an ORF, whose
-/// preview-derived proxy there is still to be moved: another RAW is promoted without a replacement,
-/// and the recorded promotion keeps a facts-less file there out of use. `destination` is the file
-/// the probe read when the photo is not yet recorded there (Relink); the original is read from it.
-/// Capture only file references here. All file checks and decoding run on the worker.
+/// it first. [`PromotionCheck::plan`] asks whether that is needed; [`promotion_upgrade`] also builds it.
+/// A Reload leaves ORFs as they are (`with_orf`). A chosen folder that can't be read defers only an
+/// ORF, whose preview-derived proxy there is still to be moved: another RAW is promoted without a
+/// replacement, and the recorded promotion keeps a facts-less file there out of use. `destination`
+/// is the file the probe read when the photo is not yet recorded there (Relink); the original is
+/// read from it. Capture only file references here.
+#[cfg(not(target_arch = "wasm32"))]
+struct PromotionCheck {
+    dir: PathBuf,
+    custom: bool,
+    photo: Arc<lightcraft_catalog::Photo>,
+    source: crate::media::SourceRef,
+    relink: bool,
+    folder: FolderEpoch,
+}
+
+/// The sensor identity a promotion gives the photo, the files that fence it, and whether a Smart
+/// Preview the photo has must be replaced before the promotion.
+#[cfg(not(target_arch = "wasm32"))]
+struct PromotionPlan {
+    path: crate::smart::PreviewPath,
+    candidates: Vec<PathBuf>,
+    before: Vec<Option<ProxyIdentity>>,
+    needs_replacement: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PromotionCheck {
+    /// `None` when the photo is not preview-only or the library has no Smart Previews folder.
+    fn new(s: &mut Session, id: lightcraft_catalog::PhotoId, destination: Option<&str>) -> Option<Self> {
+        let dir = s.media.smart_dir.clone()?;
+        let custom = s.smart_previews_dir.is_some();
+        let photo = s.catalog.photo(id)?.clone();
+        photo.preview_only.as_ref()?;
+        let max_edge = crate::media::SourceLevel::Preview.max_edge();
+        let mut source = s.media.origin_ref_of(&photo, max_edge);
+        let relink = destination.is_some();
+        if let Some(destination) = destination
+            && let crate::media::SourceRef::File { path, .. } = &mut source
+        {
+            *path = destination.to_owned();
+        }
+        Some(Self { dir, custom, photo, source, relink, folder: FolderEpoch::capture(s) })
+    }
+
+    /// The question alone, without a build: `Ok(None)` when the probed file promotes the photo with
+    /// nothing to check (it stays preview-only, an ORF a Reload leaves, a disconnected chosen folder
+    /// for another raw); `Err` holds the promotion back with the reason. File checks and one Smart
+    /// Preview load, no raw read.
+    fn plan(&self, info: &crate::media::ProbeInfo, with_orf: bool) -> std::result::Result<Option<PromotionPlan>, String> {
+        let format = if info.format.is_empty() { &self.photo.format } else { &info.format };
+        let orf = format.eq_ignore_ascii_case("ORF");
+        if info.preview_only.is_some() || (orf && !with_orf) || info.kind != lightcraft_catalog::MediaKind::Raw {
+            return Ok(None);
+        }
+        // A missing custom folder can be a disconnected drive, not evidence that no proxy exists.
+        if self.custom && std::fs::read_dir(&self.dir).is_err() {
+            return if orf { Err("Reconnect the Smart Previews folder and try again.".into()) } else { self.folder.check().map(|()| None) };
+        }
+        let mut sensor = (*self.photo).clone();
+        sensor.kind = info.kind;
+        sensor.format.clone_from(format);
+        sensor.preview_only = None;
+        sensor.content_hash.clone_from(&info.content_hash);
+        sensor.file_size = info.file_size;
+        if self.relink
+            && let crate::media::SourceRef::File { path, .. } = &self.source
+        {
+            sensor.source = lightcraft_catalog::Source::File { path: path.clone() };
+        }
+        let mut path = crate::smart::PreviewPath::new(&self.dir, &sensor);
+        path.require_facts();
+        // the photo's own identities as it is now: the preview interpretation and the content-only one
+        let old = crate::smart::PreviewPath::new(&self.dir, &self.photo);
+        let mut candidates = path.candidates();
+        candidates.extend(old.candidates());
+        let before = proxy_identities(&candidates)?;
+        let usable = path.load().is_ok();
+        // any file at the sensor identity or at the photo's own that the sensor can't use would stop fitting
+        let needs_replacement = !usable && (path.any_file_exists() || old.any_file_exists());
+        Ok(Some(PromotionPlan { path, candidates, before, needs_replacement }))
+    }
+}
+
+/// Whether promoting `id` to the probed file's sensor decoding needs a Smart Preview built first: the
+/// question [`promotion_upgrade`] asks, without the build (Relink asks it on the session's thread).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn promotion_needs_replacement(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    destination: Option<&str>,
+    info: &crate::media::ProbeInfo,
+) -> std::result::Result<bool, String> {
+    let Some(check) = PromotionCheck::new(s, id, destination) else { return Ok(false) };
+    Ok(check.plan(info, false)?.is_some_and(|plan| plan.needs_replacement))
+}
+
+/// The promotion's worker step: [`PromotionCheck::plan`], then the verified sensor proxy it needs. A
+/// failed replacement defers the promotion. All file checks and decoding run on the worker.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn promotion_upgrade(
     s: &mut Session,
@@ -1829,52 +1922,16 @@ pub(super) fn promotion_upgrade(
     with_orf: bool,
     destination: Option<&str>,
 ) -> Option<impl FnOnce(&crate::media::ProbeInfo, &AtomicBool) -> std::result::Result<(), String> + Send + use<>> {
-    let dir = s.media.smart_dir.clone()?;
-    let custom = s.smart_previews_dir.is_some();
-    let photo = s.catalog.photo(id)?.clone();
-    photo.preview_only.as_ref()?;
-    let max_edge = crate::media::SourceLevel::Preview.max_edge();
-    let mut source = s.media.origin_ref_of(&photo, max_edge);
-    let relink = destination.is_some();
-    if let Some(destination) = destination
-        && let crate::media::SourceRef::File { path, .. } = &mut source
-    {
-        *path = destination.to_owned();
-    }
+    let check = PromotionCheck::new(s, id, destination)?;
     let availability = s.media.smart_availability.clone();
-    let folder = FolderEpoch::capture(s);
     Some(move |info: &crate::media::ProbeInfo, cancel: &AtomicBool| {
-        let format = if info.format.is_empty() { &photo.format } else { &info.format };
-        let orf = format.eq_ignore_ascii_case("ORF");
-        if info.preview_only.is_some() || (orf && !with_orf) || info.kind != lightcraft_catalog::MediaKind::Raw {
+        let Some(PromotionPlan { path, candidates, before, needs_replacement }) = check.plan(info, with_orf)? else {
             return Ok(());
-        }
-        // A missing custom folder can be a disconnected drive, not evidence that no proxy exists.
-        if custom && std::fs::read_dir(&dir).is_err() {
-            return if orf { Err("Reconnect the Smart Previews folder and try again.".into()) } else { folder.check() };
-        }
-        let mut sensor = (*photo).clone();
-        sensor.kind = info.kind;
-        sensor.format.clone_from(format);
-        sensor.preview_only = None;
-        sensor.content_hash.clone_from(&info.content_hash);
-        sensor.file_size = info.file_size;
-        if relink && let crate::media::SourceRef::File { path, .. } = &source {
-            sensor.source = lightcraft_catalog::Source::File { path: path.clone() };
-        }
-        let mut path = crate::smart::PreviewPath::new(&dir, &sensor);
-        path.require_facts();
+        };
+        let PromotionCheck { dir, mut source, folder, .. } = check;
         if let crate::media::SourceRef::File { infrared, .. } = &mut source {
             *infrared = path.expected_infrared();
         }
-        // the photo's own identities as it is now: the preview interpretation and the content-only one
-        let old = crate::smart::PreviewPath::new(&dir, &photo);
-        let mut candidates = path.candidates();
-        candidates.extend(old.candidates());
-        let before = proxy_identities(&candidates)?;
-        let usable = path.load().is_ok();
-        // any file at the sensor identity or at the photo's own that the sensor can't use would stop fitting
-        let needs_replacement = !usable && (path.any_file_exists() || old.any_file_exists());
         let (generation, lens_key) = (crate::lens_profiles::generation(), crate::lens_profiles::cache_key());
         let bytes = if needs_replacement {
             if cancel.load(Ordering::Relaxed) {

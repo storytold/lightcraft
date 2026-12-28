@@ -385,11 +385,13 @@ fn relink_ignores_wrong_destination_pixels_and_preserves_undo_files() {
     );
     let legacy = old_path(&x.smart_dir(), x.s.catalog.photo(destination).unwrap(), true);
     let legacy_bytes = write_proxy(&legacy, Some(&Default::default()), false);
-    x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
+    let relinked = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
+    // the photo has a Smart Preview the sensor can't use, so Relink holds it (#7189) and Reload builds the replacement
+    assert!(!x.photo().develops_raw(), "{relinked}");
+    x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(x.photo().develops_raw());
-    // the promotion builds the sensor's own Smart Preview first (#7189): the preview pixels never stand in for it
+    // the preview pixels never stand in for the sensor's
     assert!(x.status());
-    assert_eq!(x.build()["built"], 1);
     let sensor = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
     let sensor_bytes = std::fs::read(&sensor).unwrap();
     assert!(crate::smart::load(&sensor).unwrap().info.unwrap().raw);
@@ -629,29 +631,34 @@ fn promotion_replaces_a_pre_facts_proxy_before_its_pixels_can_be_read_as_sensor(
 }
 
 #[test]
-fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
+fn relink_holds_a_pre_facts_proxy_until_reload_replaces_it() {
     let mut x = Lib::new("relink-promotes", false);
     let dir = x.smart_dir();
     let legacy = old_path(&dir, &x.photo(), true);
     let bytes = write_pre_facts_proxy(&legacy, Some(2));
     let moved = x.dir.join("moved.dng");
     std::fs::rename(&x.file, &moved).unwrap();
-    let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
 
-    // A sensor read that fails still relinks the photo, but it stays preview-only (with its old stamp),
-    // so the old file is never adopted.
+    // Relink never decodes the raw for a replacement (#7189): the photo is relinked but stays preview-only
+    // (with its old stamp), so the old file is never adopted.
     let before = x.photo();
-    let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
-    let held = x.s.execute("photo.relink", &params).unwrap();
-    assert!(held["warnings"][0].as_str().unwrap().contains("sensor read interrupted"), "{held}");
+    let held = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": moved.to_string_lossy()})).unwrap();
+    assert!(held["warnings"][0].as_str().unwrap().contains("Reload"), "{held}");
     let relinked = x.photo();
     assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
     assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked));
     assert!(!crate::smart::sharded_file_path(&dir, &before).exists());
+
+    // A sensor read that fails in Reload holds it again; the next Reload replaces the file and promotes.
+    let reload = json!({"ids": [x.id.0]});
+    let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+    let held = x.s.execute("photo.reload", &reload).unwrap();
+    assert!(held.to_string().contains("sensor read interrupted"), "{held}");
+    assert!(!x.photo().develops_raw());
     x.s.media.file_loader = loader;
 
-    let done = x.s.execute("photo.relink", &params).unwrap();
-    assert!(done.get("warnings").is_none(), "{done}");
+    let done = x.s.execute("photo.reload", &reload).unwrap();
+    assert!(!done.to_string().contains("warnings"), "{done}");
     let promoted = x.photo();
     assert!(promoted.develops_raw());
     assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
@@ -846,9 +853,12 @@ fn relink_checks_the_destination_format_when_the_old_photo_was_an_orf() {
     let moved = x.dir.join("moved.dng");
     std::fs::rename(&x.file, &moved).unwrap();
 
-    let done = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": moved.to_string_lossy()})).unwrap();
-    assert!(done.get("warnings").is_none(), "{done}");
+    // the destination is a DNG, so the old file needs a replacement: Relink holds the photo (#7189), Reload promotes it
+    let held = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": moved.to_string_lossy()})).unwrap();
+    assert!(held["warnings"][0].as_str().unwrap().contains("Reload"), "{held}");
     assert_eq!(x.photo().format, "DNG");
+    assert!(!x.photo().develops_raw());
+    x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(x.photo().develops_raw());
     let sensor = crate::smart::sharded_file_path(&dir, &x.photo());
     assert!(crate::smart::load(&sensor).unwrap().info.unwrap().raw);
@@ -1292,10 +1302,10 @@ fn status_job_names_its_invalid_command() {
 
 /// Issue #7189: a current Smart Preview built from a raw's embedded preview (decoder facts, preview interpretation)
 /// fits only while the photo stays preview-only. Every promotion builds the sensor one first, as for an old
-/// file without facts, and a failed build leaves the photo as it was.
+/// file without facts, and a failed build leaves the photo as it was. Relink: see the next test.
 #[test]
-fn promotion_replaces_a_current_preview_smart_preview_on_reload_recheck_and_relink() {
-    for (n, command) in ["photo.reload", "library.recheckPreviewOnly", "photo.relink"].into_iter().enumerate() {
+fn promotion_replaces_a_current_preview_smart_preview_on_reload_and_recheck() {
+    for (n, command) in ["photo.reload", "library.recheckPreviewOnly"].into_iter().enumerate() {
         for current in [true, false] {
             let mut x = Lib::new(&format!("promote-current-{n}-{current}"), false);
             let dir = x.smart_dir();
@@ -1310,14 +1320,7 @@ fn promotion_replaces_a_current_preview_smart_preview_on_reload_recheck_and_reli
                 write_pre_facts_proxy(&preview, Some(2))
             };
             let fitted = x.status();
-            let params = if command == "photo.relink" {
-                let moved = x.dir.join("moved.dng");
-                std::fs::rename(&x.file, &moved).unwrap();
-                x.file = moved;
-                json!({"id": x.id.0, "path": x.file.to_string_lossy()})
-            } else {
-                json!({"ids": [x.id.0], "all": true})
-            };
+            let params = json!({"ids": [x.id.0], "all": true});
 
             let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
             let held = x.s.execute(command, &params).unwrap();
@@ -1336,5 +1339,70 @@ fn promotion_replaces_a_current_preview_smart_preview_on_reload_recheck_and_reli
             assert!(source.from_proxy && source.info.unwrap().raw, "{command}: the sensor's pixels, not the embedded preview's");
             assert_eq!(std::fs::read(&preview).unwrap(), bytes, "{command}: the old file stays for Undo");
         }
+    }
+}
+
+/// Issue #7189: Relink runs on the desktop app's UI thread, so it never decodes a raw to replace a Smart Preview.
+/// A photo whose current or old Smart Preview the sensor can't use is relinked but held preview-only with it and a
+/// warning; Reload then builds the sensor's Smart Preview and promotes it. Without one, Relink promotes at once.
+#[test]
+fn relink_holds_a_promotion_whose_smart_preview_needs_a_raw_decode() {
+    for proxy in [Some(true), Some(false), None] {
+        let mut x = Lib::new(&format!("relink-hold-{proxy:?}"), false);
+        let dir = x.smart_dir();
+        let before = x.photo();
+        let preview = match proxy {
+            Some(true) => {
+                let path = crate::smart::sharded_file_path(&dir, &before);
+                write_proxy(&path, Some(&SourceInfo { raw: false, ..Default::default() }), false);
+                Some(path)
+            }
+            Some(false) => {
+                let path = old_path(&dir, &before, true);
+                write_pre_facts_proxy(&path, Some(2));
+                Some(path)
+            }
+            None => None,
+        };
+        let bytes = preview.as_ref().map(|p| std::fs::read(p).unwrap());
+        let fitted = x.status();
+        let original = x.file.clone();
+        let moved = x.dir.join("moved.dng");
+        std::fs::rename(&x.file, &moved).unwrap();
+        x.file = moved;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let loader = x.s.media.file_loader.replace(Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("Relink decoded the raw".into())
+        }));
+        let r = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": x.file.to_string_lossy()})).unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "{proxy:?}: Relink reads no raw for a build: {r}");
+        let relinked = x.photo();
+        assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: x.file.to_string_lossy().into() }, "{proxy:?}");
+        if proxy.is_none() {
+            assert!(relinked.develops_raw(), "{proxy:?}: nothing to replace, promoted at once: {r}");
+            assert!(r.get("warnings").is_none(), "{r}");
+            continue;
+        }
+        assert!(r["warnings"][0].as_str().unwrap().contains("Reload"), "{proxy:?}: {r}");
+        assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked), "{proxy:?}");
+        assert_eq!(x.status(), fitted, "{proxy:?}: the held photo keeps its Smart Preview as it was");
+
+        x.s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(x.photo().source, lightcraft_catalog::Source::File { path: original.to_string_lossy().into() }, "{proxy:?}");
+        assert_eq!(x.photo().preview_only, before.preview_only, "{proxy:?}");
+        assert_eq!(x.status(), fitted, "{proxy:?}: undo keeps the Smart Preview");
+        x.s.execute("edit.redo", &json!({})).unwrap();
+        assert!(!x.photo().develops_raw(), "{proxy:?}");
+
+        x.s.media.file_loader = loader;
+        x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
+        assert!(x.photo().develops_raw(), "{proxy:?}: Reload promotes the held photo");
+        std::fs::remove_file(&x.file).unwrap();
+        assert!(x.status(), "{proxy:?}: the promoted photo has a fitting Smart Preview");
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy && source.info.unwrap().raw, "{proxy:?}: the sensor's pixels, not the embedded preview's");
+        assert_eq!(preview.map(|p| std::fs::read(p).unwrap()), bytes, "{proxy:?}: the old file stays for Undo");
     }
 }

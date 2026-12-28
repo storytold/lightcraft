@@ -541,10 +541,13 @@ Older RAW Smart Previews may have a content-only name. LightCraft can still use 
 facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. For content-only
 previews made before version 3 of the Smart Preview format, LightCraft uses the catalog in place of missing
 decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a file cannot show whether it holds
-sensor pixels or the embedded preview's, so when Reload from Disk, Recheck Preview-Only Raws or Relink promotes a
-preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
+sensor pixels or the embedded preview's, so when Reload from Disk or Recheck Preview-Only Raws promotes a
+preview-only photo with such a file, or with a Smart Preview built from its embedded preview, to sensor decoding, a
+verified sensor Smart Preview is built from the original first. The
 promotion waits (the photo stays preview-only) if that build fails, or if the Smart Previews folder was
-changed meanwhile. A chosen folder that can't be read (an unplugged drive) does not hold back a RAW other than
+changed meanwhile. Relink never decodes the raw for that build: it relinks such a photo but leaves it preview-only
+with its Smart Preview, and the next Reload from Disk or Recheck Preview-Only Raws builds the replacement and
+promotes it. A chosen folder that can't be read (an unplugged drive) does not hold back a RAW other than
 ORF: it is promoted without a replacement, and a content-only preview there without decoder facts is not used
 afterwards. An ORF waits for that folder on Recheck Preview-Only Raws, because its preview-derived Smart Preview
 there is still to be moved. Only the promotion waits: Reload from Disk, Recheck Preview-Only Raws and Relink still give the
