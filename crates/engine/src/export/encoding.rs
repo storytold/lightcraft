@@ -169,13 +169,14 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
         ExportFormat::Jpeg => {
             // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-            return encode_jpeg_with_limit(o, |q| encode::encode_jpeg(&e, q, sub, &meta));
+            return encode_with_limit(o, |q| encode::encode_jpeg(&e, q, sub, &meta));
         }
         ExportFormat::Png => encode::encode_png_with(&e, &meta, o.png_compression),
         ExportFormat::Tiff => encode::encode_tiff(&e, o.tiff_compression, &meta),
         ExportFormat::Psd => encode::encode_psd(&e, &meta),
         ExportFormat::Webp => encode::encode_webp_lossless(&e, &meta),
         ExportFormat::Avif => encode::encode_avif(&e, o.quality, 8, &meta),
+        ExportFormat::Heic => return encode_with_limit(o, |q| encode::encode_heic(&e, q, &meta)),
         ExportFormat::Jxl => lightcraft_codecs::encode_jxl(&e, &o.jxl(space, false), &meta),
         f @ (ExportFormat::Original | ExportFormat::Dng) => return Err(format!("{f:?} export does not encode pixels")),
         ExportFormat::RenderedDng => return Err("Render to DNG needs a float render".into()),
@@ -183,19 +184,19 @@ fn encode_8bit(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Resul
     r.map(|bytes| (bytes, None)).map_err(|e| e.to_string())
 }
 
-/// Apply the same file-size policy to ordinary JPEGs and complete HDR gain map JPEGs: the file and,
+/// Apply the same file-size policy to ordinary JPEGs, complete HDR gain map JPEGs and HEICs: the file and,
 /// with `o.limit_kb`, the quality it was written at: a bisection up to `o.quality` for the highest
 /// that fits. It assumes the size grows with the quality, which holds but for slight dips (a few
 /// bytes, up to about 24 in measurements), so the result can be a little below the true highest. The
 /// quality returned is always that of the file returned.
-fn encode_jpeg_with_limit(o: &ExportOptions, jpeg: impl Fn(u8) -> lightcraft_codecs::Result<Vec<u8>>) -> Result<(Vec<u8>, Option<u8>), String> {
-    let Some(kb) = o.limit_kb else { return jpeg(o.quality).map(|b| (b, None)).map_err(|e| e.to_string()) };
+fn encode_with_limit(o: &ExportOptions, encode: impl Fn(u8) -> lightcraft_codecs::Result<Vec<u8>>) -> Result<(Vec<u8>, Option<u8>), String> {
+    let Some(kb) = o.limit_kb else { return encode(o.quality).map(|b| (b, None)).map_err(|e| e.to_string()) };
     let limit = u64::from(kb) * 1024;
     let (mut lo, mut hi) = (1u8, o.quality.min(100));
     let mut best = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let b = jpeg(mid).map_err(|e| e.to_string())?;
+        let b = encode(mid).map_err(|e| e.to_string())?;
         if b.len() as u64 <= limit {
             best = Some((b, Some(mid)));
             lo = mid + 1;
@@ -283,7 +284,7 @@ pub(super) fn encode_gain_map_with_quality(
     let xmp = meta.map(|m| lightcraft_meta::write_xmp(m, None));
     let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-    encode_jpeg_with_limit(o, |q| gainmap::encode_jpeg(&EncodeImage::rgba8(&base), &map, &gm, q, sub, &em))
+    encode_with_limit(o, |q| gainmap::encode_jpeg(&EncodeImage::rgba8(&base), &map, &gm, q, sub, &em))
 }
 
 /// The codecs' name of an output space (for its ICC profile).
@@ -413,6 +414,7 @@ fn encode_deep_with_alpha(img: &DeepImage, alpha: Option<&Plane>, o: &ExportOpti
             lightcraft_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())
         }
         (ExportFormat::Avif, _) => encode::encode_avif(&e, o.quality, 8, &meta),
+        (ExportFormat::Heic, _) => return encode_with_limit(o, |q| encode::encode_heic(&e, q, &meta)).map(|(bytes, _)| bytes),
         (ExportFormat::Jxl, DeepSamples::F32(_)) if img.space == OutputSpace::Rec2020 => {
             lightcraft_codecs::encode_jxl(&e, &o.jxl(img.space, true), &meta)
         }

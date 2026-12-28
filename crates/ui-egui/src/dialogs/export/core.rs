@@ -279,23 +279,21 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
     let before = opts.format;
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
     let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
-    choice_menu(
-        ui,
-        "Format",
-        "exportFormat",
-        &[
-            (F::Jpeg, "JPEG", "jpeg"),
-            (F::Png, "PNG", "png"),
-            (F::Tiff, "TIFF", "tiff"),
-            (F::Psd, "PSD", "psd"),
-            (F::Webp, "WebP", "webp"),
-            (F::Avif, "AVIF", "avif"),
-            (F::Jxl, "JPEG XL", "jxl"),
-            (F::Dng, "DNG", "dng"),
-            (F::Original, "Original files", "original"),
-        ],
-        &mut shown,
-    );
+    let mut formats = vec![
+        (F::Jpeg, "JPEG", "jpeg"),
+        (F::Png, "PNG", "png"),
+        (F::Tiff, "TIFF", "tiff"),
+        (F::Psd, "PSD", "psd"),
+        (F::Webp, "WebP", "webp"),
+        (F::Avif, "AVIF", "avif"),
+        (F::Heic, "HEIC", "heic"),
+        (F::Jxl, "JPEG XL", "jxl"),
+        (F::Dng, "DNG", "dng"),
+        (F::Original, "Original files", "original"),
+    ];
+    // (a preset from another build can name one this build can't write: it stays listed, and the export says why it fails)
+    formats.retain(|(f, _, _)| f.available() || *f == shown);
+    choice_menu(ui, "Format", "exportFormat", &formats, &mut shown);
     if shown != opts.format && !(shown == F::Dng && opts.format == F::RenderedDng) {
         opts.format = shown;
     }
@@ -402,7 +400,7 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
         let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
         check(ui, "check:exportJxlLossless", "Lossless", &mut opts.jxl_lossless).on_hover_text(crate::i18n::tr(tip));
     }
-    if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) {
+    if matches!(opts.format, F::Jpeg | F::Avif | F::Heic) || (opts.format == F::Jxl && !opts.jxl_lossless) {
         let mut q = opts.quality as f64;
         if num(ui, &QUALITY, &mut q) {
             opts.quality = q as u8;
@@ -414,7 +412,7 @@ fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, 
         let tip = "Shows a coarse version first and refines it as the file loads";
         check(ui, "check:exportJxlProgressive", "Progressive", &mut opts.jxl_progressive).on_hover_text(crate::i18n::tr(tip));
     }
-    if opts.format == F::Jpeg {
+    if matches!(opts.format, F::Jpeg | F::Heic) {
         let mut k = *limit_kb as f64;
         if num(ui, &LIMIT_KB, &mut k) {
             *limit_kb = k as u32;

@@ -367,7 +367,10 @@ const LOW_LIMIT_QUALITY: u64 = 40;
 /// settled on across `files`, and what to do when that is low. None when the limit lowered no file.
 pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
     let q = files.iter().filter_map(|f| f.get("quality").and_then(Value::as_u64)).filter(|&q| q < u64::from(requested)).min()?;
-    Some(if q < LOW_LIMIT_QUALITY {
+    let heic = |f: &Value| f["path"].as_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".heic"));
+    Some(if files.iter().any(heic) {
+        crate::i18n::tr_format!("HEIC quality {q} to fit the size limit", q = q)
+    } else if q < LOW_LIMIT_QUALITY {
         crate::i18n::tr_format!("JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)", q = q)
     } else {
         crate::i18n::tr_format!("JPEG quality {q} to fit the size limit", q = q)

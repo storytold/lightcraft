@@ -408,6 +408,47 @@ pub fn hlg_signal(rgb: [f32; 3]) -> [f32; 3] {
     fd.map(|v| lightcraft_color::transfer::hlg_encode(f64::from((v * scale).clamp(0.0, 1.0))).clamp(0.0, 1.0) as f32)
 }
 
+/// Whether [`encode_heic`] works in this build.
+pub const HEIC_AVAILABLE: bool = cfg!(all(feature = "heif", not(target_arch = "wasm32")));
+
+/// Encode a HEIC still (4:2:0 HEVC in tiles, as phones write it) with the ICC profile, EXIF and XMP of `meta`; alpha is
+/// dropped. 8-bit samples, or 16-bit ones of which 10 bits are kept. `quality` 1..=100. Returns [`Error::Encode`] without
+/// a profile, for other samples, on wasm32 or when built without the `heif` feature ([`HEIC_AVAILABLE`]).
+pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    img.validate()?;
+    #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+    {
+        use craft_heif::encode::{Colour, Depth, EncodeOptions, Pixels, encode};
+        // (`validate`: there are at least this many samples)
+        let samples = img.width as usize * img.height as usize * usize::from(img.channels);
+        fn rgb<T: Copy>(v: &[T], channels: u8) -> Result<std::borrow::Cow<'_, [T]>> {
+            Ok(match channels {
+                3 => v.into(),
+                4 => v.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>().into(),
+                _ => return Err(Error::Encode("HEIC needs RGB samples".into())),
+            })
+        }
+        let icc = meta.icc.ok_or_else(|| Error::Encode("HEIC needs a colour profile".into()))?;
+        let mut options = EncodeOptions::new(quality, Colour::Icc(icc));
+        options.exif = meta.exif;
+        options.xmp = meta.xmp.map(str::as_bytes);
+        match img.samples {
+            Samples::U8(v) => encode(img.width, img.height, Pixels::Rgb8(&rgb(&v[..samples], img.channels)?), &options),
+            Samples::U16(v) => {
+                options.depth = Depth::Ten;
+                encode(img.width, img.height, Pixels::Rgb16(&rgb(&v[..samples], img.channels)?), &options)
+            }
+            Samples::F32(_) => return Err(Error::Encode("HEIC needs 8- or 16-bit samples".into())),
+        }
+        .map_err(|e| Error::Encode(e.to_string()))
+    }
+    #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
+    {
+        let _ = (quality, meta);
+        Err(Error::Encode("HEIC export is not available in this build".into()))
+    }
+}
+
 /// Encode an HDR AVIF with the PQ curve (see [`encode_avif_hdr`]).
 pub fn encode_avif_pq(width: u32, height: u32, rgb: &[f32], quality: u8, speed: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
     encode_avif_hdr(width, height, rgb, quality, speed, meta, HdrTransfer::Pq)

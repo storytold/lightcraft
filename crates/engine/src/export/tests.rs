@@ -1688,6 +1688,41 @@ fn avif_ten_bit() {
     }
 }
 
+/// HEIC carries the colour space, the depth and the metadata asked for, in builds that have it; the others say so.
+#[test]
+fn heic_keeps_its_space_depth_and_metadata() {
+    for (depth, bits) in [(None, 8), (Some(10), 10)] {
+        let o = ExportOptions { format: ExportFormat::Heic, bit_depth: depth, color_space: OutputSpace::DisplayP3, ..Default::default() };
+        let r = ramp(o.effective_depth(), o.effective_space());
+        let meta = Metadata { title: Some("Ridge".into()), model: Some("X100".into()), ..Default::default() };
+        let bytes = match encode_rendered(&r, &o, Some(&meta)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                assert!(!ExportFormat::Heic.available() && e.contains("not available"), "{e}");
+                continue;
+            }
+        };
+        assert_eq!(lightcraft_codecs::sniff(&bytes), Some(lightcraft_codecs::Format::Heif));
+        let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap();
+        assert_eq!((d.width, d.height, d.bit_depth), (1024, 4, bits));
+        assert_eq!(icc::parse(d.icc.as_ref().unwrap()).unwrap().named, Some(named_space(OutputSpace::DisplayP3)));
+        assert_eq!(lightcraft_meta::read_exif(d.exif.as_ref().unwrap()).model, meta.model);
+        assert!(d.xmp.unwrap().contains("Ridge"));
+    }
+}
+
+/// A size limit holds for HEIC as for JPEG: the file fits, at the quality the export reports.
+#[test]
+fn heic_fits_a_size_limit() {
+    let noise = |x: usize, y: usize| (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) as u8;
+    let img = Rgba8::from_fn(512, 512, |x, y| [noise(x, y), noise(y, x), noise(x + y, x), 255]);
+    let o = ExportOptions { format: ExportFormat::Heic, quality: 95, ..Default::default() };
+    let Ok(free) = encode_image(&img, &o) else { return assert!(!ExportFormat::Heic.available()) };
+    let kb = (free.len() / 2048) as u32;
+    let fitted = encode_image(&img, &ExportOptions { limit_kb: Some(kb), ..o }).unwrap();
+    assert!(fitted.len() <= kb as usize * 1024 && fitted.len() > free.len() / 8, "{} of {}, limit {kb} KB", fitted.len(), free.len());
+}
+
 /// Issue #181: a command about to export refuses what `from_json` would silently default —
 /// unknown keys (naming the nearest known one) and values of the wrong kind or range.
 #[test]
