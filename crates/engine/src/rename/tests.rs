@@ -1934,6 +1934,25 @@ fn a_move_does_not_wait_for_a_destination_spelling_it_does_not_use() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Issue #4718: a photo with no packet of its own, arriving at the stem a photo with a packet leaves in the same batch, goes
+/// after it. Arriving first, it would share the stem, and the packet would be copied and left for it to read.
+#[test]
+fn a_photo_without_a_packet_waits_for_the_photo_leaving_its_stem() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) =
+        generated_library("packetless-arrival", &[("x.jpg", "J", Some(Image)), ("1.dng", "R", Some(Raw)), ("1.xmp", "R edits", None)]);
+    s.xmp.naming = SidecarNaming::Stem;
+    let before = files_under(&root);
+    let path = |name: &str| Some(root.join(name).to_string_lossy().into_owned());
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: path(from), to_path: path(to) };
+    s.apply_rename_with(&RealFs, &[plan(1, "x.jpg", "1.jpg"), plan(2, "1.dng", "2.dng")]).unwrap();
+    assert_eq!(std::fs::read(root.join("2.xmp")).unwrap(), b"R edits");
+    assert!(!root.join("1.xmp").exists());
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn an_identical_packet_must_wait_for_its_departing_owner() {
     use lightcraft_catalog::MediaKind::{Image, Raw};

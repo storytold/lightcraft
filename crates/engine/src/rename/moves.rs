@@ -822,10 +822,10 @@ pub(crate) fn move_all_guarded<'a>(
         if let Some(naming) = naming {
             for m in moves {
                 let mut names = wanted_destinations(fs, m, share(&m.0, &m.1), naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
-                // (an arriving photo that would displace another's stem packet waits for its owner, with or without a packet)
-                if displaces.contains_key(&m.1) {
-                    names.push(crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem));
-                }
+                // An arriving photo waits for the photo that vacates its stem sidecar, whether or not it has a packet
+                // of its own: arriving first, it would be a sibling there, and the packet of the photo that leaves
+                // after it would be copied, not moved, and stay for it to read.
+                names.push(crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem));
                 wanted.insert(m.0.as_str(), names);
             }
         }
