@@ -1792,7 +1792,8 @@ impl Session {
     ///
     /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
+    /// thing that's broken). A snapshot wanted only to restate the library's defaults, with everything
+    /// already in the flushed log, may fail without failing the close. Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
     /// Smart Previews folder for more than a moment then fails the close only after everything is saved
     /// and the rest of the cleanup (background preparation, preview sizes) is done.
@@ -1856,7 +1857,18 @@ impl Session {
             }
         }
         let snapshot = if !saved || !flushed || lib.journal.wants_snapshot_on_close() {
-            lib.journal.snapshot_with_unlogged(&self.catalog, unlogged)
+            // a snapshot wanted only to restate the header's defaults saves nothing the log doesn't
+            // hold (whole records, all flushed): its failure doesn't fail the close or a switch. Only
+            // a failure to write the snapshot is let go: one that landed (the header is whole) and
+            // then couldn't empty the log is still an error.
+            let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
+            match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
+                Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
+                    log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
+                    Ok(())
+                }
+                other => other,
+            }
         } else {
             // everything is in the log, which is short: the next open replays it
             Ok(())

@@ -801,6 +801,7 @@ pub(crate) fn move_all_guarded<'a>(
     // A full name for one photo can be the stem of another (b.jpg and b.jpg.dng).
     // Index actual packets, so either spelling waits for a move that vacates it.
     let mut departing = HashMap::<String, Vec<&Path>>::new();
+    let mut departing_stems = HashSet::new();
     // The names each move needs free, by its source path: it waits only for a move that vacates one of those.
     let mut wanted = HashMap::<&str, Vec<PathBuf>>::new();
     if guarded && moves.len() > 1 {
@@ -810,6 +811,9 @@ pub(crate) fn move_all_guarded<'a>(
                 let (_, dst) = sidecar_destination(to, decision, naming, upper);
                 let key = folded_path(&packet.to_string_lossy());
                 if key != folded_path(&dst.to_string_lossy()) {
+                    if naming == SidecarNaming::Stem {
+                        departing_stems.insert(key.clone());
+                    }
                     departing.entry(key).or_default().push(Path::new(from));
                 }
             }
@@ -822,10 +826,12 @@ pub(crate) fn move_all_guarded<'a>(
         if let Some(naming) = naming {
             for m in moves {
                 let mut names = wanted_destinations(fs, m, share(&m.0, &m.1), naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
-                // An arriving photo waits for the photo that vacates its stem sidecar, whether or not it has a packet
-                // of its own: arriving first, it would be a sibling there, and the packet of the photo that leaves
-                // after it would be copied, not moved, and stay for it to read.
-                names.push(crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem));
+                // Arriving first can make a departing photo copy its stem packet for the new sibling. A packet
+                // with the same path that the departing photo treats as its full-name packet still moves.
+                let stem = crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem);
+                if displaces.contains_key(&m.1) || departing_stems.contains(&folded_path(&stem.to_string_lossy())) {
+                    names.push(stem);
+                }
                 wanted.insert(m.0.as_str(), names);
             }
         }

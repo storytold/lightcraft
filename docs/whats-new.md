@@ -14,6 +14,18 @@
 - **Remove the Copy from Apple Photos** deletes a copy, which macOS asks you to confirm, and keeps the photo out of
   the sync. Details: [docs/apple-photos-sync.md](apple-photos-sync.md).
 
+### Large libraries
+- The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
+  settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
+  camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
+  file. Edits, history steps and versions are stored as what differs from the defaults.
+- Libraries are upgraded when first opened (catalog format 39) and can't be opened by earlier versions afterwards.
+  Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and most changes are written
+  in the full form until the upgrade can be. Changes that need a newer format than the library's (for example an
+  infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
+  saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
+  protect, a damaged log, or different stated defaults.
+
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
   in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
