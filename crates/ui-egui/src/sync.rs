@@ -747,18 +747,31 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
+    // what the notice says without the failed save, which the window's own notice of it tells too
+    let told = parts.clone();
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
-    let mut text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    // what the sidecars held that the photos didn't get, as after an import
-    if !r.warnings.is_empty() {
-        text.push_str("\n\n");
-        text.push_str(&crate::import::xmp_warnings_text(&r.warnings));
-    }
+    let say = |parts: &[String]| {
+        let mut text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
+        // what the sidecars held that the photos didn't get, as after an import
+        if !r.warnings.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&crate::import::xmp_warnings_text(&r.warnings));
+        }
+        format!("{name}: {text}")
+    };
+    let shown = say(&parts);
     if not_saved.is_empty() && !crashed && r.warnings.is_empty() {
-        app.toast(ctx, format!("{name}: {text}"));
+        app.toast(ctx, shown.clone());
     } else {
-        app.toast_for(ctx, format!("{name}: {text}"), 12.0);
+        app.toast_for(ctx, shown.clone(), 12.0);
     }
+    // Told with the rest here: the app's own notice of the failing save (`LightcraftApp::save_status`, later in this
+    // frame) would replace this one, with the warnings, and so would its "Library saved" when the save is retried.
+    if !not_saved.is_empty() {
+        app.ui.unsaved_seen = app.session.unsaved().is_some();
+    }
+    app.ui.toast_once_saved =
+        (!not_saved.is_empty() || app.ui.unsaved_seen).then(|| (shown, say(&told))).filter(|_| !told.is_empty() || !r.warnings.is_empty());
 }

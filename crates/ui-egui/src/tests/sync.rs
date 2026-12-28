@@ -750,6 +750,49 @@ fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
     assert!(toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
 }
 
+/// The first change of a run that can't be saved is the last one: the window's notice of the failing save, which runs
+/// later in the same frame, leaves the message with the warnings up, and keeps what it said of them once saving works.
+#[test]
+fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its_message() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_engine::import::{ImportWarning, ImportWarningCode};
+    let dir = Scratch::new("warnings-not-saved");
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: dir.0.join("lib"),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, false).unwrap();
+    let path = dir.path("trip/a.png");
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.clone() }, "a.png", "PNG", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    assert!(h.app.session.unsaved().is_none());
+    store.unplug();
+    let left_out =
+        ImportWarning { path: path.clone(), code: ImportWarningCode::UnmappedXmp, profile: None, mode: None, fields: vec!["CropAngle".into()] };
+    let read = lightcraft_engine::sidecar::SidecarData { rating: Some(3), warnings: vec![left_out], ..Default::default() };
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(lightcraft_engine::sync::SyncStep::Sidecars(vec![(id, path, None, Ok(read))])).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    // (`step_until` ran the frame that ended the run to its end: its `save_status` had its say)
+    assert!(h.app.session.unsaved().is_some());
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Not saved") && toast.contains("drive unplugged"), "{toast:?}");
+    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
+    assert!(!toast.contains("1 change saved in memory"), "the window's own notice of the save did not replace it: {toast:?}");
+    // once saving works again, the message goes on with what is not about saving
+    let (shown, rest) = h.app.ui.toast_once_saved.clone().expect("what holds once the library is saved");
+    assert_eq!(shown, toast);
+    assert!(!rest.contains("Not saved") && rest.contains("Metadata read 1") && rest.contains("CropAngle"), "{rest:?}");
+}
+
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
 /// `before` done to the app first.
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
