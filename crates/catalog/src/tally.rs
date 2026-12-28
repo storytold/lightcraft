@@ -104,6 +104,11 @@ impl Members {
     }
 }
 
+/// How many photos the grid shows of `held`: a collapsed stack is one.
+fn shown(cat: &Catalog, held: &Members) -> usize {
+    held.len().saturating_sub(cat.folded(|p| held.holds(p.id)))
+}
+
 /// [`Catalog::album_count`] of every album, as of one revision of the catalog. Folders of albums are not counted:
 /// the sidebar shows them no count, and theirs would cost a pass each.
 #[derive(Clone, Debug)]
@@ -147,7 +152,7 @@ impl AlbumTally {
         let pass = AlbumPass::begin();
         for id in with_height {
             let held = held_by(*id);
-            counts.insert(*id, held.len());
+            counts.insert(*id, shown(cat, &held));
             if let Some(height) = height_of(*id) {
                 pass.remember(*id, height, held);
             }
@@ -155,7 +160,7 @@ impl AlbumTally {
         members.extend(pass.finish());
         for id in without {
             let held = held_by(*id);
-            counts.insert(*id, held.len());
+            counts.insert(*id, shown(cat, &held));
             members.insert(*id, held);
         }
         for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
@@ -199,10 +204,15 @@ impl AlbumTally {
     /// is an op on the album, and not followed).
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
+            let mut moved = false;
             for id in touched {
-                held.set(*id, cat.photo(*id).is_some_and(|p| cat.album_contains(*album, p)));
+                let holds = cat.photo(*id).is_some_and(|p| cat.album_contains(*album, p));
+                moved |= holds != held.holds(*id);
+                held.set(*id, holds);
             }
-            self.counts.insert(*album, held.len());
+            if moved {
+                self.counts.insert(*album, shown(cat, held));
+            }
         }
         if changed.any_of(Aspects::PRESENCE) {
             for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {

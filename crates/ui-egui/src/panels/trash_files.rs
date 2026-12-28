@@ -143,8 +143,9 @@ fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool) -> Re
     let photos: Vec<_> = if emptying {
         cat.photos().filter(|p| p.deleted && !p.local).collect()
     } else {
-        app.session
-            .targets(p)
+        // (Local shows no stacks: its files are the ones picked)
+        let targets = if local_folder { app.session.targets(p) } else { app.session.delete_targets(p) };
+        targets
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter_map(|id| cat.photo(id))

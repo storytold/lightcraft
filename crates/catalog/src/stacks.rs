@@ -179,6 +179,28 @@ impl Catalog {
         Some(Op::SetStack { id: s.id, photos, collapsed: s.collapsed })
     }
 
+    /// By `key`, how many photos collapsed stacks fold away: of a stack's photos with one key, all but the one the grid
+    /// shows for them. A count of photos less this is how many the grid shows. Photos without a key are left out.
+    pub fn folded_by<K: std::hash::Hash + Eq>(&self, key: impl Fn(&crate::Photo) -> Option<K>) -> HashMap<K, usize> {
+        let mut folded = HashMap::new();
+        for stack in self.stacks.values().filter(|s| s.collapsed) {
+            let mut shown = HashSet::new();
+            for k in stack.photos.iter().filter_map(|id| self.photo(*id)).filter_map(|p| key(p)) {
+                if shown.contains(&k) {
+                    *folded.entry(k).or_default() += 1;
+                } else {
+                    shown.insert(k);
+                }
+            }
+        }
+        folded
+    }
+
+    /// How many of the photos `counted` picks are folded away in collapsed stacks ([`Catalog::folded_by`]).
+    pub fn folded(&self, counted: impl Fn(&crate::Photo) -> bool) -> usize {
+        self.folded_by(|p| counted(p).then_some(())).remove(&()).unwrap_or(0)
+    }
+
     /// Ops that collapse or expand stacks.
     pub fn set_collapsed_ops(&self, stacks: &[StackId], collapsed: bool) -> Vec<Op> {
         stacks

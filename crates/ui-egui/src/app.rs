@@ -583,7 +583,7 @@ impl LightcraftApp {
         };
         if kept > 0 {
             text = i18n::tr_format!(
-                "{n} JPEG{} deleted, {kept} kept: their raws show only the embedded preview",
+                "{n} JPEG{} deleted, {kept} kept: their raws may show only the embedded preview",
                 i18n::plural_s(n as usize),
                 n = n,
                 kept = kept

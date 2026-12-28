@@ -3822,7 +3822,7 @@ impl Session {
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
-    /// them; `None` where that is not a separate number (Missing Photos).
+    /// them, a collapsed stack counted once; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
         self.reconcile_view();
         if self.source == LibrarySource::Missing {
@@ -3832,10 +3832,8 @@ impl Session {
             // nothing narrows the source: what the view lists is all of it, and is counted already (not a view
             // that holds photos that stopped matching: those are not of the source any more)
             let _ = self.visible();
-            if let Some((_, revision, ids)) = &self.base
-                && *revision == self.catalog.revision
-            {
-                return Some(ids.len());
+            if self.base.as_ref().is_some_and(|(_, revision, _)| *revision == self.catalog.revision) {
+                return Some(self.visible.len());
             }
         }
         let cached_minute = self.total.as_ref().and_then(|total| total.2.as_deref());
@@ -3969,6 +3967,23 @@ impl Session {
         } else {
             self.selection.ids.iter().copied().filter(there).collect()
         }
+    }
+
+    /// [`Self::targets`] as deleting takes them: a RAW+JPEG pair in a collapsed stack shows as one photo and is one
+    /// picture, so both files go with it. Of any other collapsed stack (a burst) only the photo shown goes, and ids named
+    /// outright stay as they are.
+    pub fn delete_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+        let targets = self.targets(p)?;
+        if named {
+            return Ok(targets);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let pair = |id: PhotoId| {
+            let collapsed = self.catalog.stack_of(id).is_some_and(|st| st.collapsed);
+            self.catalog.raw_jpeg_pair_stack(id).filter(|_| collapsed).map(|pair| [pair.raw, pair.jpeg])
+        };
+        Ok(targets.into_iter().flat_map(|id| std::iter::once(id).chain(pair(id).into_iter().flatten())).filter(|id| seen.insert(*id)).collect())
     }
 
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the

@@ -332,6 +332,9 @@ pub struct ImportReport {
     /// [`ImportOptions::pair_raw_jpeg`]: the RAW+JPEG pairs stacked as one photo.
     #[serde(skip_serializing_if = "is_zero")]
     pub paired: usize,
+    /// Why the pairs could not be stacked: the photos are in the library, each on its own.
+    #[serde(rename = "pairError", skip_serializing_if = "Option::is_none")]
+    pub pair_error: Option<String>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.

@@ -53,14 +53,19 @@ fn fix_active(s: &mut Session) {
 /// After stacking RAW+JPEG pairs or putting another photo on top of one: each selected photo now
 /// hidden in a collapsed stack is replaced by the stack's visible photo (once), the active one
 /// too, so an edit (or Auto Sync) never reaches a photo the grid doesn't show. A photo hidden for
-/// another reason (a filter) is left as it is.
+/// another reason (a filter) is left as it is, and so is the selection a drag under way edits.
 pub(crate) fn fix_selection(s: &mut Session) {
+    if s.interaction.is_some() {
+        return;
+    }
     let vis: std::collections::HashSet<PhotoId> = s.visible_cloned().into_iter().collect();
+    // (what the view holds before stacks are arranged: a photo that isn't in it is hidden by a filter)
+    let held: std::collections::HashSet<PhotoId> = s.base.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
     let shown = |s: &Session, id: PhotoId| -> PhotoId {
-        if vis.contains(&id) {
+        if vis.contains(&id) || !held.contains(&id) {
             return id;
         }
-        s.catalog.stack_of(id).and_then(|st| st.photos.iter().copied().find(|p| vis.contains(p))).unwrap_or(id)
+        s.catalog.stack_of(id).filter(|st| st.collapsed).and_then(|st| st.photos.iter().copied().find(|p| vis.contains(p))).unwrap_or(id)
     };
     let mut ids: Vec<PhotoId> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -357,6 +362,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if bool_or(p, "preview", false) {
                     return Ok(out);
                 }
+                // an open drag ends first, as its own undo step (the selection may move on)
+                s.end_interaction()?;
                 let ops = s.catalog.raw_jpeg_stack_ops(&pairs);
                 commit_ops(s, crate::import::RAW_JPEG_UNDO, ops)?;
                 fix_selection(s);
@@ -368,7 +375,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keep RAW+JPEG Pairs Stacked",
             ["View", "Stacks"],
             None,
-            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs imports and folder.synchronize add from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has changes nothing",
+            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs imports and folder.synchronize add from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has brings the stacks in line with it",
             always,
             |s, p| {
                 let was = s.import_defaults.pair_raw_jpeg;
@@ -377,14 +384,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(Value::Bool(on)) => *on,
                     Some(_) => return Err(bad("stack.keepRawJpegPairs", "on must be true or false")),
                 };
-                if on == was {
-                    return Ok(json!({"on": on, "stacks": 0}));
-                }
-                s.import_defaults.pair_raw_jpeg = on;
-                if let Err(e) = s.save_prefs() {
-                    // not kept, so not changed: asking again does what was asked
-                    s.import_defaults.pair_raw_jpeg = was;
-                    return Err(e);
+                s.end_interaction()?;
+                // (asked for the state it has, the stacks are still brought in line with it: a call that was cut short
+                // after the preference was saved is finished by the next one)
+                if on != was {
+                    s.import_defaults.pair_raw_jpeg = on;
+                    s.save_prefs_or_undo(|s| s.import_defaults.pair_raw_jpeg = was)?;
                 }
                 let (label, ops) = if on {
                     let ids: Vec<PhotoId> = s.catalog.photos().map(|ph| ph.id).collect();

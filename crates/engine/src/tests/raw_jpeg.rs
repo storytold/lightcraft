@@ -108,8 +108,11 @@ fn the_library_preference_is_the_imports_default() {
     let r = import(&mut s, &dir, json!({}));
     assert_eq!(r["paired"], 1);
     // an explicit param wins over the preference
-    let dir2 = shoot("pref-off");
+    let dir2 = temp_dir("pref-off");
+    write_raw_n(&dir2.join("DSC_0001.DNG"), 30);
+    write_jpeg(&dir2.join("DSC_0001.JPG"), 30);
     let r = import(&mut s, &dir2, json!({"pairRawJpeg": false}));
+    assert_eq!(r["imported"].as_array().unwrap().len(), 2);
     assert!(r.get("paired").is_none());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
@@ -498,5 +501,99 @@ fn an_edited_raw_is_on_top_of_its_pair() {
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
     s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
     assert_eq!(s.catalog.stack_of(raw).unwrap().photos, vec![raw, jpg]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raw that moved beside a JPEG new in the same run is stacked with it.
+#[test]
+fn a_raw_moved_beside_a_new_jpeg_is_paired_by_the_same_synchronize() {
+    let dir = temp_dir("sync-moved");
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    write_raw(&old.join("DSC_0001.DNG"));
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let raw = id_named(&s, &old, "DSC_0001.DNG");
+    std::fs::rename(old.join("DSC_0001.DNG"), new.join("DSC_0001.DNG")).unwrap();
+    write_jpeg(&new.join("DSC_0001.JPG"), 31);
+    s.execute("library.preferences", &json!({"import": {"pairRawJpeg": true}})).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert_eq!((&r["relinked"], &r["paired"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(s.catalog.stack_of(raw).unwrap().photos, vec![raw, id_named(&s, &new, "DSC_0001.JPG")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A selected photo that a filter hides stays selected; only the collapse of its stack moves the selection.
+#[test]
+fn a_photo_hidden_by_a_filter_stays_selected() {
+    let dir = shoot("filter-hidden");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    s.execute("photo.rate", &json!({"ids": [jpg.0], "rating": 5})).unwrap();
+    s.filter.rating = 5;
+    s.selection = crate::Selection::single(raw);
+    assert_eq!(s.visible_cloned(), vec![jpg]);
+    s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+    assert_eq!(s.selection.active, Some(raw));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every count the sidebar and the grid's header show goes down by the photos a collapsed stack hides, and back up
+/// when it is expanded.
+#[test]
+fn a_collapsed_pair_counts_as_one_photo() {
+    let dir = shoot("counts");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({}));
+    let album = s.execute("album.create", &json!({"name": "Pairs"})).unwrap()["id"].as_u64().unwrap();
+    let all: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": all})).unwrap();
+    let counts = |s: &mut Session| {
+        let tally = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
+        let folders: usize = s.catalog.folder_tree().iter().map(|n| n.count).sum();
+        let days: usize = s.catalog.date_groups().iter().map(|g| g.count).sum();
+        let shown = s.visible_cloned().len();
+        (shown, s.source_total(), tally.counts()[&lightcraft_catalog::AlbumId(album)], folders, days)
+    };
+    let (apart, _, _, _, dated) = counts(&mut s);
+    assert_eq!(counts(&mut s), (apart, Some(apart), apart, apart, dated));
+    s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+    let both_dated = usize::from(dated == apart);
+    assert_eq!(counts(&mut s), (apart - 1, Some(apart - 1), apart - 1, apart - 1, dated - both_dated));
+    s.execute("stack.expandAll", &json!({})).unwrap();
+    assert_eq!(counts(&mut s), (apart, Some(apart), apart, apart, dated));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Delete on a collapsed pair takes both files; on an expanded one, on ids named outright, and on any other collapsed
+/// stack, only what is picked.
+#[test]
+fn deleting_a_collapsed_pair_deletes_both_files() {
+    let dir = shoot("delete-pair");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let id = |name: &str| id_named(&s, &dir, name);
+    let (raw, jpg, lone) = (id("IMG_0001.DNG"), id("img_0001.jpg"), id("IMG_0002.JPG"));
+    let delete = |s: &mut Session, params: Value| {
+        s.selection = crate::Selection::single(raw);
+        s.execute("photo.delete", &params).unwrap();
+        let mut gone: Vec<PhotoId> = s.catalog.photos().filter(|p| p.deleted).map(|p| p.id).collect();
+        gone.sort();
+        s.execute("edit.undo", &json!({})).unwrap();
+        gone
+    };
+    let mut both = vec![raw, jpg];
+    both.sort();
+    assert_eq!(delete(&mut s, json!({})), both);
+    assert!(s.catalog.stack_of(raw).is_some_and(|st| st.collapsed), "undo brings the pair back");
+    assert_eq!(delete(&mut s, json!({"ids": [raw.0]})), vec![raw]);
+    s.execute("stack.expandAll", &json!({})).unwrap();
+    assert_eq!(delete(&mut s, json!({})), vec![raw]);
+    s.execute("stack.ungroup", &json!({"ids": [raw.0]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [raw.0, lone.0]})).unwrap();
+    s.execute("stack.collapseAll", &json!({})).unwrap();
+    assert_eq!(delete(&mut s, json!({})), vec![raw]);
     let _ = std::fs::remove_dir_all(&dir);
 }

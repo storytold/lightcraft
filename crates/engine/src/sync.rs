@@ -1296,6 +1296,11 @@ fn still_of(s: &Session, id: PhotoId, path: &str, failed: &mut Vec<(String, Stri
     same
 }
 
+/// What `failed` says when RAW+JPEG pairs could not be stacked.
+fn not_paired(why: &str) -> String {
+    format!("RAW+JPEG pairs could not be stacked (Stack RAW+JPEG Pairs does it later): {why}")
+}
+
 /// How often the user changed photo `id`'s detected regions, which [`same_for_sync`] leaves out.
 fn region_edits(s: &Session, id: PhotoId) -> u64 {
     s.detector_region_edits.get(&id).copied().unwrap_or(0)
@@ -1333,27 +1338,37 @@ impl SyncCommit {
     }
 
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
+        // (turned off while the work ran: no pair is stacked after that)
+        self.opts.pair_raw_jpeg = s.import_defaults.pair_raw_jpeg;
         let report = &mut self.report;
         match step {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.paired += r.paired;
+                    report.failed.extend(r.pair_error.map(|e| (String::new(), not_paired(&e))));
                     report.failed.extend(r.failed);
                     report.warnings.extend(r.warnings);
                 }
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> = moved
-                    .iter()
-                    .filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed))
-                    .map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to))
-                    .collect();
+                let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
+                let ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
                 let n = ops.len();
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
-                        Ok(()) => report.relinked += n,
+                        Ok(()) => {
+                            report.relinked += n;
+                            // a raw that moved to where a new JPEG was just imported, or the other way round
+                            if self.opts.pair_raw_jpeg {
+                                let ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
+                                match crate::import::stack_raw_jpeg_pairs(s, &ids) {
+                                    Ok(n) => report.paired += n,
+                                    Err(e) => report.failed.push((String::new(), not_paired(&e.to_string()))),
+                                }
+                            }
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }

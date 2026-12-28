@@ -999,11 +999,13 @@ impl Catalog {
         ids
     }
 
-    /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.
+    /// How many photos the grid shows for `filter`: [`Catalog::query`]'s length without its sorting, a collapsed stack
+    /// counted once.
     pub fn count(&self, filter: &Filter) -> usize {
         let prepared = filter.prepare(self);
         // one pass: a folder of albums it asks about is gathered once
-        crate::gathering(|| self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count())
+        let counted = |p: &Photo| filter.matches_in(p, self, &prepared);
+        crate::gathering(|| self.photos().filter(|p| counted(p)).count() - self.folded(counted))
     }
 
     /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
@@ -1022,7 +1024,7 @@ impl Catalog {
         out
     }
 
-    /// Year → month → day counts for the "By Date" section (newest first).
+    /// Year → month → day counts for the "By Date" section (newest first); a collapsed stack counts once a day.
     pub fn date_groups(&self) -> Vec<DateGroup> {
         use std::collections::BTreeMap;
         let mut years: BTreeMap<&str, (BTreeMap<&str, usize>, BTreeMap<&str, usize>)> = BTreeMap::new();
@@ -1035,6 +1037,17 @@ impl Catalog {
                 let (months, days) = years.entry(year).or_default();
                 *months.entry(month).or_default() += 1;
                 *days.entry(day).or_default() += 1;
+            }
+        }
+        // (photos of a stack from two days are shown under each)
+        let day_of = |p: &Photo| p.captured.as_deref().filter(|_| p.in_library()).and_then(|d| d.get(..10)).map(str::to_owned);
+        for (d, n) in self.folded_by(day_of) {
+            if let (Some(year), Some(month)) = (d.get(..4), d.get(..7))
+                && let Some((months, days)) = years.get_mut(year)
+            {
+                for count in months.get_mut(month).into_iter().chain(days.get_mut(d.as_str())) {
+                    *count -= n;
+                }
             }
         }
         let newest_first = |m: BTreeMap<&str, usize>| m.into_iter().rev().map(|(k, n)| (k.to_string(), n)).collect::<Vec<_>>();

@@ -55,6 +55,8 @@ pub struct ImportTask {
     pub duplicates: usize,
     /// RAW+JPEG pairs stacked as one photo (`pairRawJpeg`).
     pub paired: usize,
+    /// Why pairs could not be stacked (`pairError`).
+    pair_error: Option<String>,
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
@@ -615,6 +617,9 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
             task.imported += len("imported");
             task.restored += len("restored");
+            if let Some(why) = v["pairError"].as_str() {
+                task.pair_error = Some(why.to_owned());
+            }
             task.paired += v["paired"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
@@ -953,7 +958,16 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 /// copied as DNG, and scans that were converted without a measurement. Empty when there is nothing.
 fn import_notes(task: &ImportTask) -> String {
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
-    warnings.into_iter().chain(not_converted_text(&task.not_converted)).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+    let unpaired = task.pair_error.as_ref().map(|why| {
+        crate::i18n::tr_format!("RAW+JPEG pairs could not be stacked: {why}. Photo → Stack → Stack RAW+JPEG Pairs tries again.", why = why)
+    });
+    warnings
+        .into_iter()
+        .chain(unpaired)
+        .chain(not_converted_text(&task.not_converted))
+        .chain(not_measured_text(&task.not_measured))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The toast for the raws Copy as DNG copied as they are: how many, and why when that is the same for all.

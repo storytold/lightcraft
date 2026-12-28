@@ -80,7 +80,13 @@ fn pair_key(p: &Photo) -> Option<(String, String)> {
     if !may_pair(p) {
         return None;
     }
-    let folder = folder_of(p)?;
+    let folder = match &p.source {
+        // (a `\\` in a Unix path is a character of a name: `/a\\b/X.NEF` is not beside `/a/b/X.JPG`)
+        crate::Source::File { path } if !cfg!(windows) && path.starts_with('/') && path.contains('\\') => {
+            crate::query::folder_key(&path.rsplit_once('/')?.0.replace('\\', "\0"))
+        }
+        _ => folder_of(p)?,
+    };
     // the stored path's own file name: a copy is catalogued under its new name
     let (stem, _) = stem_and_extension(&p.file_name)?;
     Some((folder, stem))

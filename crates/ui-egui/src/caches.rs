@@ -706,7 +706,7 @@ impl Caches {
             }
         }
     }
-    /// All Photos / Picks / Recently Deleted counts.
+    /// All Photos / Picks / Recently Deleted counts, a collapsed stack counted once.
     pub fn counts(&mut self, cat: &lightcraft_catalog::Catalog) -> LibraryCounts {
         if let Some((r, c)) = self.counts
             && still_right(cat, r, READS_FLAG)
@@ -725,6 +725,8 @@ impl Caches {
                 c.deleted += 1;
             }
         }
+        c.total -= cat.folded(|p| p.in_library());
+        c.picks -= cat.folded(|p| p.in_library() && p.flag == lightcraft_catalog::Flag::Pick);
         self.counts = Some((cat.revision, c));
         c
     }

@@ -350,7 +350,7 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         ui,
         t,
         crate::i18n::tr(
-            "A raw and the JPEG or HEIF of the same name in the same folder show as one photo, in the library and in later imports. The raw is on top, or the JPEG when the raw shows only its embedded preview and has no edits. Ratings, flags and deletes still apply to each file on its own.",
+            "A raw and the JPEG or HEIF of the same name in the same folder show as one photo, in the library and in later imports. The raw is on top, or the JPEG when the raw shows only its embedded preview and has no edits. Deleting the photo deletes both files. Ratings and flags still apply to each file on its own.",
         ),
     );
     if !cfg!(target_arch = "wasm32") {

@@ -248,18 +248,23 @@ impl Catalog {
     }
 
     /// The library's volumes with their folders and photo counts: volumes by name
-    /// (case-insensitive), each folder with its subfolders the same way.
+    /// (case-insensitive), each folder with its subfolders the same way. A collapsed stack counts once in each folder
+    /// that holds photos of it.
     pub fn folder_tree(&self) -> Vec<FolderNode> {
         // photos per containing folder, as spelled (sorted, so the spelling that names a folder
         // never depends on hash order)
         let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.in_library()) {
-            if let Source::File { path } = &p.source
-                && let Some(i) = path.rfind(['/', '\\'])
-                // a photo straight in the root has an empty folder part: the root itself
-                && let Some(dir) = path.get(..i.max(1))
-            {
-                *dirs.entry(dir).or_default() += 1;
+        fn dir_of(p: &crate::Photo) -> Option<&str> {
+            let Source::File { path } = &p.source else { return None };
+            // a photo straight in the root has an empty folder part: the root itself
+            path.get(..path.rfind(['/', '\\'])?.max(1)).filter(|_| p.in_library())
+        }
+        for dir in self.photos().filter_map(|p| dir_of(p)) {
+            *dirs.entry(dir).or_default() += 1;
+        }
+        for (dir, n) in self.folded_by(|p| dir_of(p).map(str::to_owned)) {
+            if let Some(count) = dirs.get_mut(dir.as_str()) {
+                *count -= n;
             }
         }
         let mut levels: HashMap<String, Level> = HashMap::new();

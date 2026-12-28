@@ -51,6 +51,10 @@ fn different_folders_never_pair() {
     let raw = add(&mut c, "/shoot/DSC_0001.NEF", true);
     let jpg = add(&mut c, "/shoot/exported/DSC_0001.JPG", false);
     assert!(pairs(&c, &[raw, jpg]).is_empty());
+    // a `\\` is part of a name on Unix, and a separator on Windows
+    let raw = add(&mut c, "/photos/a\\b/X.NEF", true);
+    add(&mut c, "/photos/a/b/X.JPG", false);
+    assert_eq!(pairs(&c, &[raw]).is_empty(), !cfg!(windows));
 }
 
 #[test]
