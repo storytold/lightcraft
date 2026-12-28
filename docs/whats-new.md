@@ -14,6 +14,13 @@
   saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
   protect, a damaged log, or different stated defaults.
 
+### Rename and Move to Folder keep a photo's metadata with it
+- Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
+  in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
+  other file. LightCraft now refuses, names both files and changes nothing. Choose a different name or folder and
+  try again. Undo and redo check too; their names and folders are fixed, so move the file in the way to a safe
+  place outside the folder, without replacing any file, and try again (issue #4718).
+
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
   and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”
@@ -454,6 +461,12 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Open Original no longer holds up the window
+- Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
+  keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check
+  that takes long shows in the activity list, where ✕ stops it and nothing is opened. When some of the photos can't
+  be opened, the message now says how many were skipped and why (issue #7163).
+
 ### Read Metadata from Files
 
 - Read Metadata from Files for a folder no longer runs forever when reading one of the photos fails unexpectedly: that
@@ -470,6 +483,11 @@
 ### Soft proofing uses exactly the profile you picked
 - When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
   it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
+
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
 
 ## 0.24.0 (2026-12-24)
 
