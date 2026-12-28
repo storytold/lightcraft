@@ -870,7 +870,7 @@ fn merge_auto_undo(app: &mut LightcraftApp, task: &ImportTask, label: &str) {
     let is_own = |entry: &lightcraft_engine::UndoEntry| entry.label.ends_with(&tag);
     let n = app.session.undo.iter().filter(|entry| is_own(entry)).count();
     if n >= 2
-        && let Some(target) = auto_undo_target(&app.session.undo, &is_own)
+        && let Some(target) = auto_undo_target(&app.session.undo, is_own)
     {
         let old_len = app.session.undo.len();
         let mut was_own = Vec::with_capacity(old_len);
