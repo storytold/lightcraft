@@ -380,6 +380,11 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
