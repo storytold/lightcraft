@@ -48,6 +48,10 @@ pub fn openable(path: &str, label: &str) -> Result<String, String> {
     let absolute = target;
     #[cfg(windows)]
     let absolute = std::path::absolute(p).map_err(|e| format!("{name}: {e}"))?;
+    handoff_path(absolute, &name)
+}
+
+fn handoff_path(absolute: std::path::PathBuf, name: &str) -> Result<String, String> {
     absolute.into_os_string().into_string().map_err(|_| format!("{name}: the path is not valid UTF-8"))
 }
 
@@ -146,14 +150,8 @@ mod tests {
     #[test]
     fn a_non_utf8_target_is_never_replaced_with_another_name() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = std::env::temp_dir().join(format!("lc-openable-bytes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join(std::ffi::OsStr::from_bytes(b"real\xff.jpg"));
-        std::fs::write(&target, b"x").unwrap();
-        let link = dir.join("holiday.jpg");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(openable(link.to_str().unwrap(), "").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        // Some filesystems reject non-UTF-8 entries at creation time.
+        let path = Path::new("/photos").join(std::ffi::OsStr::from_bytes(b"real\xff.jpg"));
+        assert!(handoff_path(path, "holiday.jpg").is_err());
     }
 }
