@@ -274,12 +274,13 @@ fn reads_the_same(theirs: &Value) -> bool {
 /// Whether a library that states `theirs` as its defaults states every setting this build has
 /// (a build that adds a setting is the one this is for): a record written from now on leaves out
 /// what equals this build's default of that setting, so the library must state it first.
+/// A list with entries states nothing: [`prune`] drops it, leaving the setting with no default.
 pub(crate) fn states_every_setting(theirs: &Value) -> bool {
     fn has(theirs: &Value, ours: &Value) -> bool {
         match (theirs, ours) {
             (Value::Object(t), Value::Object(o)) => o.iter().all(|(k, y)| t.get(k).is_some_and(|x| has(x, y))),
             (Value::Object(_), _) | (_, Value::Object(_)) => false,
-            _ => true,
+            _ => !theirs.as_array().is_some_and(|a| !a.is_empty()),
         }
     }
     has(theirs, &base().1)

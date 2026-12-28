@@ -3,12 +3,14 @@
 ## Unreleased
 
 ### Large libraries
-- The catalog on disk is several times smaller: a photo's record states only what was set (no empty fields, no default
-  develop settings), about 0.2 kB for a photo with no metadata where it was 3.2 kB (a photo with camera metadata also
-  stores that, as before). Edits, history steps and versions are stored as what differs from the defaults.
+- The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
+  settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
+  camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
+  file. Edits, history steps and versions are stored as what differs from the defaults.
 - Libraries are upgraded when first opened (catalog format 38) and can't be opened by earlier versions afterwards.
-  A library that can't be upgraded yet (a full disk, a folder that can't be written to) still opens and is saved as
-  before until there is room.
+  Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and changes are written in
+  the full form until the upgrade can be. That doesn't make saving work on a full disk. Some must be upgraded before
+  they open: newer settings their old format can't protect, a damaged log, or different stated defaults.
 
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”

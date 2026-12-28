@@ -79,7 +79,9 @@ opens and stays in its old format, and a new library whose first `catalog.snap` 
 snapshot is written, their log gets whole records, as earlier formats wrote them, so nothing is left out that the
 files don't state and earlier versions can still read what was added (except where the rules below log a change under
 a tag they refuse). The same goes for a format 38 library whose `"defaults"` lack a setting this version has (next
-section) while they can't be restated.
+section) while they can't be restated. The exception is a library that must be rewritten before it is used, which is
+refused until that can be written: one holding settings or sensor promotion history its old format doesn't protect,
+one with a damaged log, or one that states other develop defaults than this version's.
 
 Two rules keep what is left out safe:
 

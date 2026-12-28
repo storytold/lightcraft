@@ -607,6 +607,22 @@ fn a_stated_list_with_entries_is_put_into_no_record() {
     }
 }
 
+/// Given a library that states a list with entries for a setting and is otherwise this build's, when it is opened, then
+/// that setting counts as not stated: the defaults are restated before anything is appended.
+#[test]
+fn a_stated_list_with_entries_does_not_state_its_setting() {
+    let mut theirs = stored::base().1.clone();
+    theirs["light"]["exposure"] = serde_json::json!([1]);
+    for snap in both_layouts(&theirs, serde_json::json!({"1": stored_record(1, serde_json::json!({}))})) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert!(r.defaults_added && !r.other_defaults, "{r:?}");
+        assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base());
+        assert_eq!(stated_defaults(&m), stored::base().1, "restated");
+    }
+}
+
 /// Given stated defaults that would put more into each record than any build states, when the
 /// library is opened, then it is refused as corrupt and left as it is. What only takes up room
 /// under keys this build doesn't have is put nowhere, so it refuses nothing.
