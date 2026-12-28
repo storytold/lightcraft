@@ -499,6 +499,12 @@
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
 
+### A mask of the whole photo
+- Masking ▸ Whole Photo makes a mask that covers everything, in one click. Its adjustments go on top of the photo's
+  own, so a preset can carry them without touching the sliders, and Subtract or Intersect takes parts out of it: all
+  but the sky, for example. Agents and scripts use `mask.add {"kind": "wholePhoto"}`. An older version of LightCraft
+  can't open a library this one wrote; the library as it was before is kept beside it (issue #7298).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

@@ -254,6 +254,17 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         });
         ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Curve".into(), edited: Some("2026-10-11T10:30:00".into()) });
     }
+    if version >= crate::journal::WHOLE_PHOTO_MASK_FORMAT_VERSION {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+
+        let settings = edited(|d| {
+            let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::WholePhoto };
+            let mut mask = Mask { id: 1, components: vec![component], ..Default::default() };
+            mask.adjust.exposure = 0.5;
+            d.masks.push(mask);
+        });
+        ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Add Mask".into(), edited: Some("2026-10-11T10:45:00".into()) });
+    }
     ops
 }
 

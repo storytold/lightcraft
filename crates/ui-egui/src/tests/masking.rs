@@ -3471,7 +3471,8 @@ fn adding_a_gradient_to_a_brush_mask_disarms_the_brush() {
 /// disarms it, so that component's handles can be dragged (review of #3475).
 #[test]
 fn adding_a_component_disarms_the_tools_of_other_kinds() {
-    const KINDS: [&str; 10] = ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt"];
+    const KINDS: [&str; 11] =
+        ["brush", "linear", "radial", "sky", "subject", "background", "luminanceRange", "colorRange", "object", "prompt", "wholePhoto"];
     const AI: [&str; 5] = ["sky", "subject", "background", "object", "prompt"];
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.5], "rx": 0.1, "ry": 0.1}));
@@ -4470,6 +4471,15 @@ fn a_gradient_is_drawn_by_dragging_on_the_photo() {
     assert!(h.app.ui.tool.is_empty());
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).masks.len(), 1, "one undo removes the drawn ellipse");
+}
+
+/// The Whole Photo tile makes its mask at once: there is nothing to draw or pick, and no tool is left armed.
+#[test]
+fn the_whole_photo_tile_makes_its_mask_at_once() {
+    let mut h = detail("panel.masking");
+    click(&mut h, "maskNew:wholePhoto");
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::WholePhoto);
+    assert!(h.app.ui.tool.is_empty());
 }
 
 /// #2311: a click that doesn't drag makes no gradient, keeps the tool, and says again how to draw one, rather than
