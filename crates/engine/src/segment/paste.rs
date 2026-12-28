@@ -37,8 +37,9 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 
 impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
-    /// ([`Session::carried_onto`]), and `from` its size as oriented, which refits a pasted crop to each photo's shape
-    /// ([`crate::cmd::paste_items`]). The reply is `{changed}` with the photos a conversion could not be measured on
+    /// ([`Session::carried_onto`]), `from` its size as oriented, which refits a pasted crop to each photo's shape
+    /// ([`crate::cmd::paste_items`]), and `upright` the photo itself, for its Upright correction
+    /// ([`crate::upright_transfer::settle`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
     pub(crate) fn paste_settings(
         &mut self,
@@ -47,6 +48,7 @@ impl Session {
         mut partial: Value,
         from: Option<(f64, f64)>,
         label: &str,
+        upright: Option<&crate::upright_transfer::UprightSource>,
     ) -> Result<Value> {
         if ids.is_empty() {
             return Ok(json!({"changed": 0}));
@@ -62,15 +64,15 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let paste = crate::cmd::paste_items(self, ids, source, &partial, from);
-        let keep = crate::LensBlurKeep::of_partial(&partial);
+        let paste = crate::cmd::paste_items(self, ids, source, &partial, from, upright);
+        let supplied = crate::Supplied::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
             let ops: Vec<_> = paste
                 .settings
                 .into_iter()
-                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)))
+                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, supplied, paste.kept_profiles.contains(&id)))
                 .collect();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
@@ -85,7 +87,7 @@ impl Session {
         {
             let listed = paste.failed.listed.clone();
             let mut pending = Pending::new(self, paste.settings, label).map_err(crate::EngineError::Other)?;
-            pending.keep = keep;
+            pending.supplied = supplied;
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
             let targets = pending.targets.len();
@@ -165,9 +167,6 @@ struct Target {
     before: Arc<DevelopSettings>,
     content: String,
     settings: DevelopSettings,
-    /// The model input's key and settings ([`Session::segment_key_for`]), built at this target's
-    /// first selection. Selections change only masks, which the model input leaves out.
-    model: Option<(u64, DevelopSettings)>,
 }
 
 #[cfg(feature = "sam")]
@@ -245,8 +244,8 @@ pub(super) struct Pending {
     done: u64,
     library: Arc<()>,
     validated_revision: Option<u64>,
-    /// The Lens Blur fields the paste supplied ([`Session::develop_op_carried`]).
-    keep: crate::LensBlurKeep,
+    /// The corrections the paste supplied ([`Session::develop_op_carried`]).
+    supplied: crate::Supplied,
     /// Photos that kept their own profile when this paste was prepared.
     kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on, noted once the paste is committed.
@@ -299,7 +298,7 @@ impl Pending {
                 let drawn = settings.clone();
                 s.attach_masks(id, &drawn, &mut settings);
             }
-            targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings, model: None });
+            targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings });
         }
         let task = s.activity.start("segment", "Recomputing AI masks", Cancel::Yes);
         if let Some(photo) = targets.first().and_then(|t| s.catalog.photo(t.id)) {
@@ -317,7 +316,7 @@ impl Pending {
             done: 0,
             library: s.library_identity.clone(),
             validated_revision: None,
-            keep: crate::LensBlurKeep::default(),
+            supplied: crate::Supplied::default(),
             kept_profiles: HashSet::new(),
             failed: Default::default(),
             #[cfg(test)]
@@ -360,22 +359,19 @@ impl Pending {
             };
             let id = target.id;
             let target = self.targets.get_mut(selection.target).ok_or("no such paste target")?;
-            if target.model.is_none() {
-                // Leave the masks out while building it: cloning every component per selection
-                // would make a paste with many components quadratic.
-                let masks = std::mem::take(&mut target.settings.masks);
-                let model = s.segment_key_for(id, &target.settings);
-                target.settings.masks = masks;
-                target.model = Some(model.ok_or("no such photo")?);
-            }
-            let key = target.model.as_ref().map(|(key, _)| *key).ok_or("no such photo")?;
+            // Built again for each selection: importing a new version of the photo's profile while the paste runs
+            // changes the pixels below, so an earlier key would name another picture. The masks stay out meanwhile:
+            // cloning every component per selection would make a paste with many components quadratic.
+            let masks = std::mem::take(&mut target.settings.masks);
+            let model = s.segment_key_for(id, &target.settings);
+            target.settings.masks = masks;
+            let (key, settings) = model.ok_or("no such photo")?;
             let memo = (key, request);
             if let Some(seg) = s.segmenter.memo.get(&memo) {
                 self.store(selection, seg)?;
                 continue;
             }
-            let settings = self.targets.get(selection.target).and_then(|t| t.model.as_ref()).map(|(_, d)| d).ok_or("no such photo")?;
-            let render = s.preview_job(id, super::INPUT_EDGE, super::INPUT_EDGE, false, settings).ok_or("no such photo")?;
+            let render = s.preview_job(id, super::INPUT_EDGE, super::INPUT_EDGE, false, &settings).ok_or("no such photo")?;
             let photo = s.catalog.photo(id).ok_or("no such photo")?;
             self.task.detail(&photo.file_name);
             let missing = match &photo.source {
@@ -438,7 +434,7 @@ impl Pending {
         let ops: Vec<_> = self
             .targets
             .into_iter()
-            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep, self.kept_profiles.contains(&t.id)))
+            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.supplied, self.kept_profiles.contains(&t.id)))
             .collect();
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history

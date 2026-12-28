@@ -1003,7 +1003,8 @@ pub(super) fn color_range_pick(app: &mut LightcraftApp, ui: &egui::Ui, resp: &eg
         // (where it was let go: the pointer may be on the next press by now)
         if let Some(q) = released.or_else(|| resp.interact_pointer_pos()) {
             let n = map.norm(q);
-            if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
+            let component = crate::panels::masking::color_range_component(app);
+            if let Err(e) = app.run("mask.sampleColor", json!({"component": component, "x": n.x, "y": n.y, "add": add})) {
                 app.toast(ui.ctx(), e);
             }
         }
@@ -1046,7 +1047,8 @@ fn sample_color_area(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, a:
         return;
     }
     let (a, b) = (map.norm(a), map.norm(b));
-    match app.run("mask.sampleColor", json!({"x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
+    let component = crate::panels::masking::color_range_component(app);
+    match app.run("mask.sampleColor", json!({"component": component, "x": a.x, "y": a.y, "x2": b.x, "y2": b.y, "add": add})) {
         Ok(v) if v["added"].as_u64() == Some(0) => {
             let text = if v["leftOut"].as_bool() == Some(true) {
                 crate::i18n::tr("The new colours are too small here: click them or drag a tighter area")

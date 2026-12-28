@@ -47,12 +47,21 @@ impl Dialog {
             name,
             rules,
             parent,
+            library: None,
             original: original.map(|(library, album)| (library, std::sync::Arc::new(album))),
             pending_edit: None,
             allow_matching: false,
             cleared: ClearedAlbumFilters::default(),
             instance: new_smart_rules_instance(),
         }
+    }
+
+    /// The smart album dialog, recording the library it was opened in (`Session::library_generation`).
+    pub(crate) fn asked_in(mut self, asked: u64) -> Dialog {
+        if let Dialog::SmartRules { library, .. } = &mut self {
+            *library = Some(asked);
+        }
+        self
     }
 }
 
@@ -154,6 +163,10 @@ pub enum Dialog {
     RenameAlbum {
         id: u64,
         name: String,
+        /// The library it was opened in (`Session::library_generation`): albums are numbered per
+        /// library, so in another one `id` is another album. `None`: not recorded, so not checked.
+        #[serde(default)]
+        library: Option<u64>,
     },
     /// One text field; OK runs `command` with `params` plus `{key: value}` (rename a preset or a
     /// version, move a preset to a new group…).
@@ -182,6 +195,12 @@ pub enum Dialog {
     /// The import review (File → Import Photos…).
     Import {
         opts: Box<crate::import::ImportDialog>,
+    },
+    /// Import from Immich (File ▸ Import from Immich…). Native only — the client crate does not
+    /// exist in the browser build.
+    #[cfg(not(target_arch = "wasm32"))]
+    Immich {
+        opts: Box<crate::immich::ImmichDialog>,
     },
     /// Edit the colour label names (red, yellow, green, blue, purple; empty = the colour's name).
     LabelNames {
@@ -335,6 +354,11 @@ pub enum Dialog {
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// The library it was opened in (`Session::library_generation`): albums are numbered per
+        /// library, so in another one `id`, `parent` and the albums the rules name are other albums.
+        /// `None`: not recorded, so not checked.
+        #[serde(default)]
+        library: Option<u64>,
         /// Which dialog this is: two dialogs holding the same rules can't be told apart by them, and a drag
         /// in the editor belongs to the dialog it began in. Made with the dialog ([`Dialog::smart_rules`]),
         /// never saved.
@@ -373,7 +397,8 @@ pub enum Dialog {
     Merge {
         opts: crate::merge::MergeDialog,
     },
-    /// Settings (preferences): `tab` = general | import | performance | interface.
+    /// Settings (preferences): `tab` = general | import | performance | interface | integrations
+    /// | faces | denoise.
     Settings {
         tab: String,
     },
@@ -469,6 +494,8 @@ pub enum Dialog {
         /// meanwhile can have a group of that name.
         library: u64,
     },
+    /// Ask before photos' files go to the Trash or are erased.
+    TrashFiles(crate::panels::trash_files::TrashAsk),
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,

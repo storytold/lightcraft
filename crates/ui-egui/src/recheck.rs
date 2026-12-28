@@ -49,7 +49,7 @@ fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Sess
                         message.push('\n');
                     }
                     message.push_str(crate::i18n::tr(
-                        "Some ORF photos still use their previous Smart Previews. Check that the Smart Previews folder is connected and writable, then recheck the photos.",
+                        "Some raw photos still use their embedded previews. Check that the Smart Previews folder is connected and writable, then recheck the photos.",
                     ));
                     app.toast_error(ctx, message);
                 } else if !message.is_empty() {
