@@ -587,6 +587,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
+    // other photos of the selection, and a copy made before would hold the look they no longer have.
+    s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
     let mut copies = Vec::new();
     // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
     // so they are the result, with the photos that got none (#6116)
