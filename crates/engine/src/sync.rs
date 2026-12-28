@@ -796,6 +796,17 @@ impl Session {
 /// The library a sidecar is read in: its colour label names and its imported profiles.
 type Library<'a> = (&'a Catalog, &'a [crate::cmd::lut_profiles::LutProfile]);
 
+/// Whether a file saved at `saved` (Unix seconds) is newer than the latest of the library's `dates`. Those are local
+/// civil times, so each is read back as an instant by `instant` ([`crate::import::local_instant`]). A time in the hour
+/// that repeats when summer time ends reads as the first of the two, so a later save is never taken for an older one
+/// (one saved up to an hour before can be).
+fn saved_since(saved: i64, dates: [Option<&str>; 2], instant: impl Fn(&str) -> Option<i64>) -> bool {
+    let seen = dates.into_iter().flatten().filter_map(lightcraft_catalog::stacks::iso_seconds);
+    // (a time the zone skips is no instant: taken as it stands)
+    let seen = seen.map(|t| instant(&crate::import::civil(t)).unwrap_or(t)).max();
+    seen.is_none_or(|t| saved > t)
+}
+
 /// Whether `p`'s XMP sidecar file was saved after the library last had its say about the photo
 /// (imported, or edited here) and says something the library doesn't.
 fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLookup, listing: &Listing) -> bool {
@@ -813,11 +824,8 @@ fn sidecar_has_news((labels, luts): Library<'_>, p: &Photo, naming: SidecarLooku
         return false;
     }
     let saved = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    // (the library's dates are local times, so the file's is compared as one too)
-    let saved = saved.and_then(|s| i64::try_from(s).ok()).map(crate::import::local_civil);
-    let Some(saved) = saved.as_deref().and_then(lightcraft_catalog::stacks::iso_seconds) else { return false };
-    let seen = [Some(p.imported.as_str()), p.edited.as_deref()].into_iter().flatten().filter_map(lightcraft_catalog::stacks::iso_seconds).max();
-    if seen.is_some_and(|t| saved <= t) {
+    let Some(saved) = saved.and_then(|s| i64::try_from(s).ok()) else { return false };
+    if !saved_since(saved, [Some(p.imported.as_str()), p.edited.as_deref()], crate::import::local_instant) {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return false };
@@ -1173,3 +1181,19 @@ mod tests_listing;
 #[cfg(test)]
 #[path = "sync/tests_browsed.rs"]
 mod tests_browsed;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_saved_since {
+    use super::saved_since;
+
+    /// Imported at 01:50 in summer time, the sidecar saved twenty minutes later, when the clock read 01:10 again.
+    #[test]
+    fn a_save_after_summer_time_ended_is_newer_than_an_import_just_before() {
+        let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("a POSIX zone");
+        let instant = |civil: &str| crate::import::instant_in(civil, &zone);
+        let utc = |iso: &str| lightcraft_meta::DateTime::parse_iso(iso).expect("a test timestamp").unix_seconds();
+        let imported = [Some("2026-11-01T01:50:00"), None];
+        assert!(saved_since(utc("2026-11-01T06:10:00Z"), imported, instant), "saved after");
+        assert!(!saved_since(utc("2026-11-01T05:40:00Z"), imported, instant), "saved before");
+    }
+}

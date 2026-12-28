@@ -1240,12 +1240,20 @@ fn run_subcommand_chains_commands_and_persists_a_library() {
 #[test]
 fn folder_scan_finds_newer_sidecars_east_and_west_of_utc() {
     use std::time::{Duration, SystemTime};
+    // (removes the folder also when an assertion fails)
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     // (POSIX zones, which need no time zone database: their sign is the reverse of the name's)
     for (name, zone) in [("east", "<+08>-8"), ("west", "<-08>8")] {
         let dir = tmp(&format!("sync-zone-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         let photos = dir.join("photos");
         std::fs::create_dir_all(&photos).unwrap();
+        let _gone = Gone(dir.clone());
         for (file, width) in [("older.png", 40), ("newer.png", 50)] {
             let img = lightcraft_raster::Rgba8::from_fn(width, 30, |x, y| [(x * 5) as u8, (y * 8) as u8, 100, 255]);
             let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
@@ -1267,7 +1275,6 @@ fn folder_scan_finds_newer_sidecars_east_and_west_of_utc() {
         let scan = run(&["folder.scanChanges", &format!("path={}", photos.display())]);
         let listed: Vec<&str> = scan["result"]["metadata"].as_array().unwrap().iter().filter_map(|p| p["path"].as_str()).collect();
         assert!(listed.len() == 1 && listed[0].ends_with("newer.png"), "{name} of UTC, only the newer sidecar is an update: {listed:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

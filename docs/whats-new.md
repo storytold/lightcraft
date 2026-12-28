@@ -93,6 +93,10 @@
 - Synchronize Folder now tells an XMP sidecar saved after the import from an older one whatever the computer's time
   zone. Before, east of UTC it missed a sidecar another app saved within the first hours after the import (eight in
   Singapore), and west of UTC it offered sidecars older than the import as updates.
+- Dates are compared in the computer's current time zone. Photos imported or edited with version 0.21 or earlier have
+  dates stored in UTC, which this reads as local: for that many hours after the import, east of UTC an older sidecar
+  can be listed and west of UTC a newer one can be missed. **Photo ▸ Metadata ▸ Read Metadata from File** reads a
+  sidecar whatever its date.
 
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to

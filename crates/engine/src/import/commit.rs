@@ -1581,7 +1581,7 @@ pub fn local_instant(civil: &str) -> Option<i64> {
 /// a different time and so is not an inverse at all. An hour a fall-back repeats takes the first
 /// of the two.
 #[cfg(not(target_arch = "wasm32"))]
-fn instant_in(civil: &str, zone: &jiff::tz::TimeZone) -> Option<i64> {
+pub(crate) fn instant_in(civil: &str, zone: &jiff::tz::TimeZone) -> Option<i64> {
     let when: jiff::civil::DateTime = civil.trim().parse().ok()?;
     let ambiguous = zone.to_ambiguous_zoned_datetime(when);
     match ambiguous.offset() {
