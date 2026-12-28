@@ -1491,7 +1491,16 @@ fn ui_json_save_waits_for_a_file_another_program_has_open_for_a_moment() {
     std::fs::write(&path, b"{}").unwrap();
     // (shared for reading and writing, not for deleting)
     let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+    // The file is let go a moment after the save has staged its temp file (which it renames over
+    // `ui.json` next), not after a fixed time from here: the save then really meets the held file,
+    // however long this thread waited to start it. (After 10 s it is let go anyway.)
+    let watched = d.clone();
     let release = std::thread::spawn(move || {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let staged = || std::fs::read_dir(&watched).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+        while !staged() && std::time::Instant::now() < give_up {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(held);
     });
