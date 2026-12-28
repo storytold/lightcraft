@@ -4,14 +4,14 @@
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
-use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
 
 use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
 
 /// Entries per tone-curve table (`lightcraft_pipeline::finish` builds them at this size).
-pub const CURVE_N: u32 = 1024;
+pub const CURVE_N: u32 = CURVE_LUT_N as u32;
 
 /// Set on every deep output word to distinguish a written zero from a missing sample.
 pub const DEEP_WRITTEN: u32 = 1 << 31;
@@ -29,6 +29,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("SRGB_OFF", 1),
     ("CURVE_OFF", 1),
     ("CURVES", 1),
+    // the masks' local Curves in `aux`: per mask a slot per colour channel (its table, or −1: none), then the tables
+    ("LCURVE_OFF", 1),
+    ("LCURVES", 1),
     ("STAGE", 1),
     ("STAGE_OFF", 1),
     ("STAGE_REFINE", 1),
@@ -37,6 +40,11 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    // process V41's Vibrance before the tone map (0 = off)
+    ("VSTAGE", 1),
+    ("VSTAGE_GAIN", 1),
+    ("VSTAGE_FADE", 1),
+    ("VSTAGE_DARKEN", 1),
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
@@ -342,6 +350,43 @@ fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]])
     Some(total > 0)
 }
 
+/// The masks of a render as [`finish_block`] packs them, each list in the order the masks are evaluated: their local
+/// adjustments' terms, their Point Color samples and their local Curves
+/// ([`lightcraft_pipeline::finish::local_curve_luts`]).
+#[derive(Clone, Copy)]
+pub struct MaskTables<'a> {
+    pub terms: &'a [[f32; MASK_TERMS]],
+    pub points: &'a [&'a [PointK]],
+    pub curves: &'a [Option<LocalCurve>],
+}
+
+/// Appends the masks' local Curves to `aux` and says whether any mask has one: three slots per mask (red, green, blue:
+/// the number of the channel's table, or −1 where its curve is linear), then the tables. `None` fails the render
+/// ([`FailKind::Fatal`]): a table is not [`CURVE_N`] long, which would shift every offset after it.
+fn local_curve_tables(aux: &mut Vec<f32>, masks: usize, curves: &[Option<LocalCurve>]) -> Option<bool> {
+    let tables = || curves.iter().take(masks).flatten().flatten().flatten();
+    if tables().next().is_none() {
+        return Some(false);
+    }
+    if let Some(l) = tables().find(|l| l.v.len() != CURVE_N as usize) {
+        fail(FailKind::Fatal, format!("local curve table has {} entries, expected {CURVE_N}", l.v.len()));
+        return None;
+    }
+    let mut next = 0.0f32;
+    for mask in 0..masks {
+        let channels = curves.get(mask).and_then(Option::as_ref);
+        aux.extend((0..3).map(|c| {
+            if channels.is_none_or(|channels| channels[c].is_none()) {
+                return -1.0;
+            }
+            next += 1.0;
+            next - 1.0
+        }));
+    }
+    aux.extend(tables().flat_map(|l| l.v.iter().copied()));
+    Some(true)
+}
+
 fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
     if let Some(map) = haze {
         let (w, h) = map.size();
@@ -356,22 +401,21 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 }
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
-/// `fp` with `masks` (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same
-/// order). The crystal
+/// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
+/// LUT profile | haze compensation) for `fp` with `masks`. The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
-/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
+/// A curve or local-Curve table whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
 pub fn finish_block(
     fp: &FinishParams,
-    masks: &[[f32; MASK_TERMS]],
-    mask_points: &[&[PointK]],
+    masks: &MaskTables<'_>,
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
     haze: Option<&HazeMap>,
 ) -> (Vec<u32>, Vec<f32>) {
+    let MaskTables { terms: masks, points: mask_points, curves: local_curves } = *masks;
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -424,6 +468,11 @@ pub fn finish_block(
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
     let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+        return (Vec::new(), aux);
+    };
+    // the masks' local Curves: three slots per mask (red, green, blue), then the tables they name
+    let lcurve_off = aux.len();
+    let Some(has_lcurves) = local_curve_tables(&mut aux, masks.len(), local_curves) else {
         return (Vec::new(), aux);
     };
     let light_off = aux.len();
@@ -484,6 +533,8 @@ pub fn finish_block(
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
     p.b("CURVES", fp.curves.is_some());
+    p.u("LCURVE_OFF", lcurve_off as u32);
+    p.b("LCURVES", has_lcurves);
     p.b("STAGE", fp.curve_stage.is_some());
     p.u("STAGE_OFF", stage_off as u32);
     p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
@@ -493,6 +544,12 @@ pub fn finish_block(
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    if let Some(v) = &fp.vibrance {
+        p.f("VSTAGE", v.amount);
+        p.f("VSTAGE_GAIN", v.gain);
+        p.f("VSTAGE_FADE", v.fade);
+        p.f("VSTAGE_DARKEN", v.darken);
+    }
     p.b("HS_RANGE", fp.hs_range.is_some());
     p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
     p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));

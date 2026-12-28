@@ -7,6 +7,7 @@ use serde_json::json;
 use super::EmptyAction;
 use crate::LightcraftApp;
 use crate::shortcuts::Keymap;
+use crate::theme::Tokens;
 
 /// The library holds no photos: none, or only ones in Recently Deleted or browsed under Local.
 pub fn is_empty(session: &lightcraft_engine::Session) -> bool {
@@ -65,15 +66,21 @@ const IMPORT_LIGHTROOM: EmptyAction =
 /// The empty library's message and buttons, centred in `rect`. A click runs the command as its
 /// menu item does; a refusal shows as a toast.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    let t = Tokens::get(ui.ctx());
+    show_in(app, ui, &t, rect);
+}
+
+/// `show` with its text in the colours of `t`: the Detail view's, on its Loupe Background.
+pub fn show_in(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect) {
     // the browser build can't read a Lightroom catalog from disk: only offer what works there
     let actions: &[EmptyAction] = if cfg!(target_arch = "wasm32") { &[IMPORT_PHOTOS] } else { &[IMPORT_PHOTOS, IMPORT_LIGHTROOM] };
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let hint = hint(&app.ui.settings.keymap, mac);
-    let clicked = super::empty_state(
+    let clicked = super::empty_state_in(
         ui,
+        t,
         rect,
-        "Your library is empty",
-        "Photos you import show up here. Nothing is copied or moved unless you choose to.",
+        ["Your library is empty", "Photos you import show up here. Nothing is copied or moved unless you choose to."],
         actions,
         Some(&hint),
     );

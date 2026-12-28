@@ -354,7 +354,7 @@ impl WorkerCore {
                         let outliers = job.settings.removes_hot_pixels();
                         let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref() };
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref(), ..Default::default() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         if infrared && !info.raw {
                             return Err("infrared requires the original RAW sensor data".into());

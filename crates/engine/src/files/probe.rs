@@ -1,5 +1,5 @@
 use super::load::WbScaleOf;
-use super::preview::embedded_preview_size;
+use super::preview::embedded_preview_frame;
 use super::{MediaKind, Meta, Orientation, ProbeInfo};
 
 /// How a damaged file's preview-only reason starts: what [`lightcraft_raw::RawError::Corrupt`] displays, and what
@@ -217,11 +217,23 @@ fn ext_upper(name: &str) -> String {
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+    let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+    describe(name, bytes, raw_probe(bytes), Some(hash))
+}
+
+/// What [`lightcraft_raw::probe_info`] says about a raw file (`None`: not a raw).
+pub(super) type RawProbe = Option<(lightcraft_raw::RawFormat, lightcraft_raw::Result<lightcraft_raw::RawInfo>)>;
+
+pub(super) fn raw_probe(bytes: &[u8]) -> RawProbe {
+    lightcraft_raw::probe(bytes).map(|format| (format, lightcraft_raw::probe_info(bytes)))
+}
+
+/// Describe the bytes, with a hash only when the caller read the whole file.
+pub(super) fn describe(name: &str, bytes: &[u8], raw: RawProbe, content_hash: Option<String>) -> Result<ProbeInfo, String> {
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
-    if let Some(detected) = lightcraft_raw::probe(bytes) {
+    if let Some((detected, raw)) = raw {
         // ORF decoder and legacy-preview identities must follow the container even after a rename.
         let extension = ext_upper(name);
         let format = if detected == lightcraft_raw::RawFormat::Orf || extension == "ORF" || extension.is_empty() {
@@ -229,11 +241,11 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         } else {
             extension
         };
-        let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let raw = match raw.map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
-                let (w, h) = embedded_preview_size(bytes).ok_or_else(|| no_preview_error(&why))?;
+                let (w, h, orientation) = embedded_preview_frame(bytes).ok_or_else(|| no_preview_error(&why))?;
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
@@ -249,6 +261,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     orientation: m.orientation,
                     stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
+                    frame_orientation: Some(orientation),
                     ..Default::default()
                 });
             }
@@ -281,6 +294,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             file_size: bytes.len() as u64,
             captured,
             file_modified: None,
+            file_modified_stamp: None,
+            sparse_header: false,
             meta,
             focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
@@ -289,6 +304,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
             preview_only: None,
+            frame_orientation: Some(raw.orientation),
             generated_dng,
         });
     }
@@ -335,6 +351,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         file_size: bytes.len() as u64,
         captured,
         file_modified: None,
+        file_modified_stamp: None,
+        sparse_header: false,
         meta,
         focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
@@ -346,6 +364,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        frame_orientation: Some(o),
         generated_dng: false,
     })
 }
