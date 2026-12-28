@@ -442,6 +442,12 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Open Original no longer holds up the window
+- Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
+  keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check
+  that takes long shows in the activity list, where ✕ stops it and nothing is opened. When some of the photos can't
+  be opened, the message now says how many were skipped and why (issue #7163).
+
 ### Read Metadata from Files
 
 - Read Metadata from Files for a folder no longer runs forever when reading one of the photos fails unexpectedly: that
@@ -458,6 +464,11 @@
 ### Soft proofing uses exactly the profile you picked
 - When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
   it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
+
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
 
 ### Locate Missing File says when a raw keeps its embedded preview
 - A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
