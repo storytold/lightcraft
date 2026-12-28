@@ -135,8 +135,9 @@ impl State {
         if let Some(previous) = self.description.replace(next) {
             previous.destroy();
         }
+        // Keep the previous levels until the replacement completes (`Done` replaces them; `Failed`
+        // and dispatch errors clear them), so a changed description does not flash to SDR.
         self.info = None;
-        self.levels = None;
     }
 }
 

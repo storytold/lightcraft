@@ -117,7 +117,8 @@ fn choose_with(
     hdr_vulkan: bool,
     probe: impl FnOnce() -> Result<(), String>,
 ) -> WindowBackend {
-    if preference == Some(OsStr::new("1")) {
+    // without a Wayland display, winit picks the backend that exists
+    if preference == Some(OsStr::new("1")) && wayland {
         return WindowBackend::ForceWayland;
     }
     if !display || preference.is_some_and(|p| p != OsStr::new("0")) {
@@ -208,6 +209,7 @@ mod tests {
         };
         assert_eq!(choose_with(false, true, None, true, unreachable_server), Native);
         assert_eq!(choose_with(true, true, Some(OsStr::new("1")), true, unreachable_server), ForceWayland);
+        assert_eq!(choose_with(true, false, Some(OsStr::new("1")), true, unreachable_server), Native, "no Wayland display to force");
         assert_eq!(choose_with(true, false, None, true, unreachable_server), ForceX11);
         assert!(!asked.get());
         assert_eq!(choose_with(true, true, None, false, unreachable_server), WaylandFallback);

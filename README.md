@@ -679,7 +679,7 @@ Restart LightCraft to request native Wayland when WGPU uses Vulkan. The setting 
 available if HDR is off, if the renderer uses OpenGL, or if automatic Wayland startup cannot open the display or create a compatible GPU surface.
 Native Wayland supports HDR and fractional scaling. To drag photos from the file manager into LightCraft, use XWayland.
 On native Wayland, use **Import** to open the files.
-`LIGHTCRAFT_WAYLAND=1` forces native Wayland. `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available.
+`LIGHTCRAFT_WAYLAND=1` forces native Wayland when the session has a Wayland display; otherwise winit picks the backend. `LIGHTCRAFT_WAYLAND=0` selects XWayland when X11 is available.
 LightCraft also uses native Wayland when the X server can't be reached.
 
 ### FreeBSD

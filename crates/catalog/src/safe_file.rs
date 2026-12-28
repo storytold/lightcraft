@@ -571,7 +571,11 @@ pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io
 
 /// [`write_atomic`] for a secret (an API key): the temp file is created readable by its owner only
 /// (`0600` on Unix) before any byte is written, so the content is never readable by other users,
-/// not even while it is written. Elsewhere the folder's permissions apply.
+/// not even while it is written. On Unix the open temp file is also checked before the first byte:
+/// when the file system did not make it owned by the current user and closed to group and others (a
+/// mount that supplies its own mode or owner, such as FAT/exFAT or CIFS with `file_mode`), the write
+/// fails with `PermissionDenied` and nothing is stored, rather than keeping a secret readable by
+/// others. Elsewhere the folder's permissions apply.
 pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
     replace_with(path, true, true, &mut |w| w.write_all(data)).map(|_| ())
 }

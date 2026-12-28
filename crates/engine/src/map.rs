@@ -294,7 +294,7 @@ impl MapState {
     }
 }
 
-/// Write the key file atomically, readable by its owner only where the system has such modes.
+/// Write the key file atomically, readable by its owner only. A file system that does not grant that refuses the save (`PermissionDenied`), so the key is never stored readable by others.
 fn write_key_file(path: &std::path::Path, file: &KeyFile) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

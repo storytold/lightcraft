@@ -570,7 +570,7 @@ RISC-V（riscv64）：`lightcraft-<ver>-linux-riscv64.tar.gz`，僅提供壓縮�
 在 Linux 上，HDR 顯示預設為關閉。在「設定」的「效能」頁面啟用 HDR 顯示後，請重新啟動 LightCraft。
 使用 Vulkan 時，LightCraft 會優先使用原生 Wayland。若未啟用 HDR、使用 OpenGL，或自動啟動時無法開啟 Wayland 顯示或建立相容的 GPU 繪圖表面，LightCraft 會在可用時改用 XWayland。
 原生 Wayland 支援 HDR 與分數縮放。若要從檔案管理員將相片拖入 LightCraft，請使用 XWayland。在原生 Wayland 下，請使用「匯入」開啟檔案。
-設定 `LIGHTCRAFT_WAYLAND=1` 可強制使用原生 Wayland；設定 `LIGHTCRAFT_WAYLAND=0` 可在 X11 可用時使用 XWayland。
+設定 `LIGHTCRAFT_WAYLAND=1` 可在工作階段有 Wayland 顯示時強制使用原生 Wayland，否則由 winit 選擇後端；設定 `LIGHTCRAFT_WAYLAND=0` 可在 X11 可用時使用 XWayland。
 
 ### FreeBSD
 
