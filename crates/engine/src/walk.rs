@@ -43,8 +43,11 @@ pub struct Walked {
     pub entries: usize,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
-    /// entry inside a listed folder that couldn't be examined.
+    /// entry inside a listed folder that couldn't be examined ([`Walked::unexamined`]).
     pub unreadable: usize,
+    /// Entries of listed folders that were left out because they couldn't be examined: the listing broke off
+    /// or skipped one, or its kind or a link's folder couldn't be read. Not one that was deleted meanwhile.
+    pub unexamined: usize,
     /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
     /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
     pub inaccessible: usize,
@@ -409,6 +412,7 @@ fn walk(
         let mut complete = true;
         for e in rd {
             let Ok(e) = e else {
+                out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
                 continue;
             };
@@ -450,7 +454,13 @@ fn walk(
             if is_hidden {
                 continue;
             }
-            let Ok(ft) = ft else { continue };
+            let ft = match ft {
+                Ok(ft) => ft,
+                Err(e) => {
+                    out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                    continue;
+                }
+            };
             let dir = if ft.is_symlink() {
                 if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
                     continue;
@@ -463,7 +473,13 @@ fn walk(
                         if !enter(&p) {
                             continue;
                         }
-                        let Ok(c) = std::fs::canonicalize(&p) else { continue };
+                        let c = match std::fs::canonicalize(&p) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                                continue;
+                            }
+                        };
                         if !linked.insert(c) {
                             continue;
                         }

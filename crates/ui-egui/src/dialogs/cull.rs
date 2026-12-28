@@ -285,7 +285,7 @@ mod cull_dialog_tests {
     use serde_json::json;
 
     use super::{clamp_cull_burst, cull_params};
-    use crate::headless::Headless;
+    use crate::headless::{Headless, typed_decimal};
     use crate::state::Dialog;
     use crate::{LightcraftApp, Services};
 
@@ -342,7 +342,7 @@ mod cull_dialog_tests {
         assert_eq!(burst(&h), (10.0, 0.93));
         // half an hour and "only identical shots": past the sliders' 10 min and 0.99
         type_value(&mut h, "field:cullGap", "30 min");
-        type_value(&mut h, "field:cullSimilar", "1.0");
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("1.0"));
         assert_eq!(burst(&h), (1800.0, 1.0));
         // a day is as far as photo.analyze goes; more is held there
         type_value(&mut h, "field:cullGap", "2 days");
@@ -352,11 +352,14 @@ mod cull_dialog_tests {
         type_value(&mut h, "field:cullGap", "1800");
         assert_eq!(burst(&h).0, 1800.0);
         // a similarity between the slider's hundredths is kept to the thousandth
-        type_value(&mut h, "field:cullSimilar", "0.995");
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("0.995"));
         assert_eq!(burst(&h).1, 0.995);
-        type_value(&mut h, "field:cullSimilar", "0.9951");
+        // each entry moves the value, so a refused one cannot pass for the one before it
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("0.93"));
+        assert_eq!(burst(&h).1, 0.93);
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("0.9951"));
         assert_eq!(burst(&h).1, 0.995);
-        type_value(&mut h, "field:cullSimilar", "1.0");
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("1.0"));
         assert_eq!(burst(&h).1, 1.0);
         // OK hands them to photo.analyze as typed (it refuses values out of its range)
         let r = h.request("ui.dialog.confirm", json!({}), T);

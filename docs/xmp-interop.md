@@ -165,6 +165,16 @@ have appeared since the original move. If the JPEG acquired `b.xmp` while the RA
 to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
 `b.xmp` to a safe location outside the folder before retrying.
 
+Rename Photos and Move to Folder refuse a move if a different file would hide the photo’s XMP edits or
+prevent a sidecar from following it (issue #4718). This also protects a second sidecar that the current
+naming preference does not read. Choose a different name or folder to keep both files. If two selected
+photos need the same sidecar name, give them distinct names or move them to separate folders. Undo and Redo
+cannot choose another name or folder. If one is refused for this reason, move the file at the destination
+to a safe place outside the folder without replacing any file, then try Undo or Redo again.
+
+An identical packet can stay in place. Undo and Redo also leave both packets in place when reversing
+a copy of a stem sidecar that another photo still shares. A photo leaving in the same batch does not count.
+
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).
