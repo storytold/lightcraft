@@ -2470,16 +2470,32 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if new_dir == current {
         return Ok(location_json(s));
     }
+    let existing = str_param(p, "existing")
+        .map(|x| crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard")))
+        .transpose()?;
     let whites = s.smart_whites.clone();
     let gate = whites.try_publication()?;
+    // The folder in use by another name that the system recognises (a link, letter case, `..`):
+    // nothing to move, only the name is saved. Other names (a share under another host name) go
+    // through migrate, which never removes a preview that is its own destination (issue #6896). Only
+    // an identity that is known to be the same counts: a folder whose identity can't be read, or
+    // that only a lower-case path comparison would equate, goes through migrate too.
+    if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
+        crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+        retire_smart_folder(s, &gate);
+        s.smart_previews_dir = custom;
+        s.media.smart_dir = Some(new_dir);
+        drop(gate);
+        s.save_prefs()?;
+        let mut r = location_json(s);
+        r["handled"] = json!(0);
+        r["failed"] = json!([]);
+        return Ok(r);
+    }
     // the new place must work before anything moves; there is no fallback to another drive
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
-    let existing = match str_param(p, "existing") {
-        Some(x) => Some(crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard"))?),
-        None if held == 0 => Some(crate::smart::Existing::Leave),
-        None => None,
-    };
+    let existing = existing.or((held == 0).then_some(crate::smart::Existing::Leave));
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
@@ -2539,7 +2555,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Previews Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed",
             always,
             smart_location
         ),

@@ -113,6 +113,7 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         "id": a.id.0,
         "name": a.name,
         "folder": a.folder,
+        // (the tally leaves folders out: the sidebar shows them none; an agent is told their photos' number)
         "count": counts.get(&a.id).copied().unwrap_or(0),
         "cover": a.cover.map(|c| c.0),
         "children": children,
@@ -509,9 +510,12 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(read "albums.list", "List Albums", [], None, "{}", always, |s, _| {
             let all: Vec<Album> = s.catalog.albums().cloned().collect();
-            // every album counted in one pass, so a smart album tested by others is worked out once
-            let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
-            Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
+            // every album but the folders counted in one pass, so a smart album tested by others is worked out once
+            // (a folder's photos are counted on their own, as the whole count leaves folders out)
+            let mut counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog).counts().clone();
+            // the folders' too, all in one pass over the photos rather than one pass per folder
+            counts.extend(s.catalog.folder_counts());
+            Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, &counts, &s.catalog, 0)).collect()))
         }),
         cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `deleted_at`: when a photo in Recently Deleted was moved there (absent for one moved there before the date was kept); `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;

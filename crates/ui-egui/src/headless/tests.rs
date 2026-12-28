@@ -2368,6 +2368,81 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
 }
 
+/// A control caller of Export with Previous to a saved folder is answered once the folder has been checked: with the
+/// files written, the Export dialog it opened, or the error, which the window still shows (issue #5729).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_answers_a_control_caller_when_the_folder_check_ends() {
+    use crate::control::{ControlRequest, Outcome};
+    use std::sync::{Arc, Mutex};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<String>::new()));
+    let writer = written.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |path, _| {
+            writer.lock().unwrap().push(path.to_owned());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let last = json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32});
+    app.session.last_export = Some(last.clone());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    let ctx = egui::Context::default();
+    let t = Duration::from_secs(10);
+    let ask = |app: &mut LightcraftApp| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "app.exportPrevious"}));
+        let outcome = crate::control::handle(app, &ctx, &request);
+        assert!(matches!(outcome, Outcome::Later), "answered when the check ends, not with a background marker");
+        reply
+    };
+
+    // the folder is there: the answer names the files written
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let files = answer["result"]["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 1, "{answer}");
+    assert!(written.lock().unwrap().iter().any(|w| Some(w.as_str()) == files[0]["path"].as_str()), "{answer}");
+
+    // the settings change during the check: the caller gets the refusal, and the window still says it
+    written.lock().unwrap().clear();
+    app.ui.toast = None;
+    let reply = ask(&mut app);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "jpeg"}));
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(!toast.is_empty() && answer["error"].as_str() == Some(toast.as_str()), "{answer} / {toast}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the saved folder is now a file: the caller gets the error, and the window still says it
+    std::fs::remove_dir(&previous).unwrap();
+    std::fs::write(&previous, b"not a folder").unwrap();
+    app.session.last_export = Some(last.clone());
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert!(app.ui.toast.take().is_some_and(|t| answer["error"].as_str() == Some(t.0.as_str())), "{answer}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the folder is gone: the caller is told the Export dialog opened to choose another
+    std::fs::remove_file(&previous).unwrap();
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["result"]["dialog"], "export", "{answer}");
+    assert!(app.ui.dialog.is_some());
+}
+
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
 /// progress, and reports the result when the files are written.
 #[test]
