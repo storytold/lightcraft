@@ -1480,11 +1480,11 @@ fn a_paced_folder_read_goes_on_after_a_photo_whose_read_panics() {
     let src = temp_dir("upright-folder-read-panic");
     let mut s = Session::new().with_fs();
     let packet = crop_packet(r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
-    let bad = import_jpeg(&mut s, &src, "a", 6, Some(&packet));
-    let good = import_jpeg(&mut s, &src, "b", 6, Some(&packet));
+    // (a good photo on either side, so that one comes after the bad one in any order)
+    let [first, bad, last] = ["a", "b", "c"].map(|name| import_jpeg(&mut s, &src, name, 6, Some(&packet)));
     let (_, fs_probe) = crate::files::fs_hooks();
     let probe: crate::media::FileProbe = std::sync::Arc::new(move |p: &str| {
-        assert!(!p.ends_with("a.jpg"), "a file that can't be read");
+        assert!(!p.ends_with("b.jpg"), "a file that can't be read");
         fs_probe(p)
     });
     (s.media.frame_probe, s.media.file_probe) = (Some(probe.clone()), Some(probe));
@@ -1498,7 +1498,9 @@ fn a_paced_folder_read_goes_on_after_a_photo_whose_read_panics() {
         assert!(std::time::Instant::now() < until, "the read never ended: {r}");
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
-    assert_eq!((&r["read"][0]["id"], &r["failed"][0]["id"]), (&json!(good.0), &json!(bad.0)), "{r}");
+    let mut read: Vec<_> = r["read"].as_array().unwrap().iter().filter_map(|p| p["id"].as_u64()).collect();
+    read.sort_unstable();
+    assert_eq!((read, &r["failed"][0]["id"]), (vec![first.0, last.0], &json!(bad.0)), "{r}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("a file that can't be read")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
