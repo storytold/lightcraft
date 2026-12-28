@@ -76,14 +76,14 @@ pub(crate) fn total_ram() -> Option<usize> {
 
 /// Memory the system can give now without swapping (bytes), when the platform tells us: free and reclaimable memory
 /// on Linux, held to the room left under the process's cgroup limit when that is smaller; elsewhere the installed
-/// memory ([`total_ram`]: on Windows held to the job object's memory limit; macOS compresses and purges memory, so
-/// "free" says little there). `None` when it is not known: the caller then applies its own fallback bound.
+/// memory ([`total_ram`]; macOS compresses and purges memory, so "free" says little there). `None` when it is not
+/// known, as on Windows, where only the total is read: the caller then applies its own fallback bound.
 pub(crate) fn available_ram() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         lightcraft_sysmem::available()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         total_ram().map(|b| b as u64)
     }
@@ -539,6 +539,13 @@ mod tests {
             return;
         };
         assert!(ram as u64 <= limit, "total_ram {ram} above the job memory limit {limit}");
+    }
+
+    /// The Windows total is not passed off as free memory: the face cache would load up to all of it.
+    #[test]
+    #[cfg(windows)]
+    fn available_ram_is_not_the_total_on_windows() {
+        assert_eq!(available_ram(), None);
     }
 
     /// The budget stays a quarter of a small limit, not raised to a floor above it (#3072).
