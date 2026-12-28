@@ -7,8 +7,9 @@
 use super::claims::ImportLibrary;
 #[cfg(test)]
 use super::claims::hooks;
-use super::{HashMap, Path, PathBuf, Session, Source};
+use super::{HashMap, Path, PathBuf, Photo, Session, Source};
 use crate::import_move::{FileId, Spare, Written, compare_key_in, find_spare};
+use lightcraft_catalog::Aspects;
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
@@ -178,10 +179,14 @@ impl ImportLeftovers {
                 Ok(Answer::File { key, spare }) => {
                     let Some(file) = worker.files.pop_front() else { break };
                     let Some(spare) = spare else { continue };
+                    // (photos can have joined since the worker started)
                     let now = catalog_state(s);
-                    if std::mem::replace(&mut worker.read_at, now) != now {
-                        // (photos can have joined since the worker started)
-                        catalog_files(s).for_each(|p| worker.catalog.add(p));
+                    let then = std::mem::replace(&mut worker.read_at, now);
+                    if then != now {
+                        match s.catalog.photos_changed_since(then.1, Aspects::ALL).filter(|_| then.0 == now.0) {
+                            Some(ids) => ids.iter().filter_map(|id| file_of(s.catalog.photo(*id)?)).for_each(|p| worker.catalog.add(p)),
+                            None => catalog_files(s).for_each(|p| worker.catalog.add(p)),
+                        }
                     }
                     self.waiting.extend(settle(s, file, key, &spare, &worker.catalog));
                 }
@@ -250,7 +255,11 @@ fn catalog_state(s: &Session) -> (u64, u64) {
 fn catalog_files(s: &Session) -> impl Iterator<Item = &str> {
     #[cfg(test)]
     hooks::CATALOG_PATH_SCANS.with(|n| n.set(n.get() + 1));
-    s.catalog.photos().filter_map(|p| if let Source::File { path } = &p.source { Some(path.as_str()) } else { None })
+    s.catalog.photos().filter_map(|p| file_of(p))
+}
+
+fn file_of(photo: &Photo) -> Option<&str> {
+    if let Source::File { path } = &photo.source { Some(path) } else { None }
 }
 
 /// The worker: resolve the catalog's `paths`, then read each file the catalog doesn't have. It ends when nobody listens.
