@@ -177,9 +177,10 @@ impl MigrationCheck {
             let batch = batch?;
             for photo in &batch.photos {
                 let src = &photo.src;
-                if let lightroom_catalog::Original::Refused(why) = &src.original {
-                    preview.warnings.push(format!("image {}: skipped because its original path was refused ({why})", src.source_id));
-                } else if is_master(src) {
+                if matches!(src.original, lightroom_catalog::Original::Refused(_)) {
+                    continue; // The catalog reader already reported the refused path or its root.
+                }
+                if is_master(src) {
                     let path = key(&src.path);
                     if batch.missing_sources.contains(&path) {
                         preview.warnings.push(format!("image {}: original is missing or unavailable ({})", src.source_id, src.path));
@@ -192,6 +193,9 @@ impl MigrationCheck {
             // No caller can undo or persist the scratch import.
             scratch.undo.clear();
             scratch.pending_log.clear();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::EngineError::Cancelled("Lightroom catalog inspection cancelled".into()));
         }
         let report = import.finish(&mut scratch, true)?.report;
         preview.additions = report["imported"].as_u64().unwrap_or_default() as usize;
@@ -207,7 +211,7 @@ impl MigrationCheck {
                     if photo.deleted {
                         preview.warnings.push(format!("image {image}: {} stays in Recently Deleted", photo.file_name));
                     }
-                    if !self.update_existing && photo.edited.is_some() && !photo.local {
+                    if !self.update_existing && photo.edited.is_some() {
                         preview.warnings.push(format!("image {image}: keeping the library's develop edits for {}", photo.file_name));
                     }
                 }
@@ -271,7 +275,15 @@ impl MigrationDestination {
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             }
         }
-        lightroom_catalog::load_index(index.as_deref())
-            .map_err(|e| index.as_ref().map_or_else(|| e.to_string(), |path| format!("{}: {e}", path.display())))
+        lightroom_catalog::load_index(index.as_deref()).map_err(|e| {
+            let reason = match e {
+                crate::EngineError::BadParams { msg, .. } => msg,
+                e => e.to_string(),
+            };
+            match &index {
+                Some(path) => format!("{}: {reason}", path.display()),
+                None => reason,
+            }
+        })
     }
 }

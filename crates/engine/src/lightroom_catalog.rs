@@ -2126,6 +2126,11 @@ impl LightroomApply {
         cloud_only: usize,
     ) -> crate::Result<()> {
         let mut warnings = Vec::new();
+        for warning in &files.warnings {
+            warnings.extend(
+                catalog_notes(std::slice::from_ref(warning)).into_iter().map(|note| format!("{}: unsupported develop setting {note}", warning.path)),
+            );
+        }
         let duplicates: HashMap<_, _> =
             files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
         let mut by_path = HashMap::new();

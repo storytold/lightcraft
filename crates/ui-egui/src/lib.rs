@@ -512,6 +512,8 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Recent migration checks for control clients polling by check ID.
+    pub(crate) lightroom_checks: std::collections::VecDeque<(u64, Value)>,
     /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
     /// the other drives while a search for missing photos (on the other drives or in a folder) runs or a Lightroom
     /// import is under way ([`lightroom_import::search_other_drives`]), and the library (its generation) they are in.

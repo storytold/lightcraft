@@ -57,6 +57,7 @@ struct NewLibraryImport {
 /// A Lightroom task in flight.  The receiver is polled from the egui owner thread; the activity stack shows it.
 pub struct LightroomTask {
     kind: Kind,
+    check_id: Option<u64>,
     /// When the dialog that asked closes, its inspection can stop.
     inspection_result: Option<std::sync::Weak<std::sync::OnceLock<Value>>>,
     /// Set on a type count that decides whether a new library is made for a filtered import.
@@ -108,6 +109,7 @@ impl LightroomTask {
             phase: Phase::Reading,
             cancelled: false,
             guard,
+            check_id: None,
             inspection_result: None,
             new_library: None,
             import: None,
@@ -252,7 +254,12 @@ fn spawn_inspect(
     std::thread::Builder::new()
         .name("lc-lightroom-inspect".into())
         .spawn(move || {
-            let result = lightcraft_engine::guard::catch("Lightroom inspect", || inspection.run(&cancel)).and_then(|r| r.map_err(|e| e.to_string()));
+            let result = lightcraft_engine::guard::catch("Lightroom inspect", || inspection.run(&cancel)).and_then(|r| {
+                r.map_err(|e| match e {
+                    lightcraft_engine::EngineError::BadParams { msg, .. } => msg,
+                    e => e.to_string(),
+                })
+            });
             let _ = tx.send(Message::Inspected(result));
             ctx.request_repaint();
         })
@@ -432,6 +439,12 @@ fn store_result(app: &mut LightcraftApp, task: &LightroomTask, value: Value) {
             let _ = result.set(value);
         }
     } else {
+        if let Some(id) = task.check_id {
+            if app.lightroom_checks.len() == 4 {
+                app.lightroom_checks.pop_front();
+            }
+            app.lightroom_checks.push_back((id, value.clone()));
+        }
         app.lightroom_last = Some(value);
     }
 }
@@ -604,6 +617,9 @@ fn settle(app: &mut LightcraftApp, ctx: &egui::Context, task: &LightroomTask, mu
         && crate::lightroom_destination::keeps_open_on_error(app, dialog)
     {
         app.ui.dialog = Some(dialog.clone());
+    }
+    if let Some(id) = task.check_id {
+        value["checkId"] = json!(id);
     }
     for waiting in std::mem::take(&mut app.lightroom_waiting) {
         let _ = waiting.send(crate::control::success(value.clone()));
@@ -789,8 +805,16 @@ fn start_inspect(app: &mut LightcraftApp, path: PathBuf, params: &Value, ctx: &e
     let (tx, rx) = mpsc::channel();
     spawn_inspect(inspection, cancel.clone(), tx, ctx.clone())?;
     app.lightroom_last = None;
-    app.lightroom = Some(LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx));
-    Ok(json!({"running": true, "kind": "inspect", "path": path}))
+    let mut task = LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx);
+    let mut result = json!({"running": true, "kind": "inspect", "path": path});
+    if params["migrationPreview"] == true {
+        static NEXT_CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_CHECK.fetch_add(1, Ordering::Relaxed);
+        task.check_id = Some(id);
+        result["checkId"] = json!(id);
+    }
+    app.lightroom = Some(task);
+    Ok(result)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -826,6 +850,29 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
         let path = p.get("path").and_then(Value::as_str).map(PathBuf::from);
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
         let status = p.get("status").and_then(Value::as_bool).unwrap_or(false) || path.is_none();
+        if let Some(check) = p.get("checkId") {
+            if id != "library.inspectLightroom" || !status {
+                return Err("checkId requires a library.inspectLightroom status request".into());
+            }
+            let check = check.as_u64().ok_or("checkId must be a check number")?;
+            if let Some(task) = app.lightroom.as_mut().filter(|task| task.check_id == Some(check)) {
+                if p["cancel"] == true {
+                    task.cancel();
+                }
+                if wait {
+                    return wait_for(app, ctx, std::time::Duration::from_secs(600));
+                }
+                let mut status = task.status();
+                status["checkId"] = json!(check);
+                return Ok(status);
+            }
+            return app
+                .lightroom_checks
+                .iter()
+                .find(|(id, _)| *id == check)
+                .map(|(_, result)| result.clone())
+                .ok_or_else(|| format!("unknown or expired check {check}"));
+        }
         if status {
             if p.get("cancel").and_then(Value::as_bool).unwrap_or(false)
                 && let Some(task) = app.lightroom.as_mut()
@@ -854,12 +901,12 @@ pub fn ask(app: &mut LightcraftApp, id: &str, p: &Value, reply: std::sync::mpsc:
     let mut now = p.clone();
     now["wait"] = json!(false);
     match app.run(id, now) {
-        Ok(_) if app.lightroom.is_some() => {
+        Ok(v) if v["running"] == true => {
             app.lightroom_waiting.push(reply);
             Outcome::Later
         }
         // (nothing running: the same answer `wait_for` gives, the last result, or what the command said)
-        Ok(v) => Outcome::Done(success(app.lightroom_last.clone().unwrap_or(v))),
+        Ok(v) => Outcome::Done(success(v)),
         Err(e) => Outcome::Done(failure(e)),
     }
 }

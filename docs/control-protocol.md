@@ -433,7 +433,7 @@ For a single catalog, **Check before import** (`button:lightroomCheck`) estimate
 
 Call `library.inspectLightroom` with `migrationPreview: true` to get a `migrationPreview` object with numeric `additions` and `existing` counts, and `warnings` and `blockingErrors` arrays of human-readable messages. Use `fileTypes` and `updateExisting` as for import. With `into: "open"` (the default), the check uses the library open now. With `into: "new"`, `destination` is required and must be the absolute path of the proposed library folder, including its name. Checking leaves the source catalog, originals and library unchanged. `typesOnly: true` on its own remains the quick file-type count.
 
-Send the preview through `engine.executeWithMigrationPreview`. The desktop starts the job in the background by default. Poll `library.inspectLightroom {status: true}` or pass `wait: true` to receive the finished report. To cancel a running check, send `library.inspectLightroom {status: true, cancel: true}`. Use another connection if a request with `wait: true` is still pending.
+Send the preview through `engine.executeWithMigrationPreview`. The desktop starts the job in the background by default and returns a `checkId`. Poll `library.inspectLightroom {status: true, checkId}` or start the check with `wait: true` to receive the finished report. To cancel that check, send `library.inspectLightroom {status: true, checkId, cancel: true}`. The desktop keeps the four most recent control check results. An unknown or expired ID returns an error.
 
 Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
 Case and a leading dot are optional. The job skips excluded originals before any original file checks,

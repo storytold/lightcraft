@@ -472,8 +472,10 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
             _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
         }
     }
-    if req.method == "engine.executeWithMigrationPreview" && (id != "library.inspectLightroom" || params.get("migrationPreview").is_none()) {
-        return Err("expected library.inspectLightroom with migrationPreview");
+    if req.method == "engine.executeWithMigrationPreview"
+        && (id != "library.inspectLightroom" || (params.get("migrationPreview").is_none() && params.get("checkId").is_none()))
+    {
+        return Err("expected library.inspectLightroom with migrationPreview or checkId");
     }
     if req.method == "engine.executeWithColorArea" {
         let corner = ["x2", "y2"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));

@@ -367,6 +367,16 @@ fn connected_migration_inspection_reaches_the_engine() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["migrationPreview"]["additions"], 0);
     assert!(reply["result"]["migrationPreview"]["blockingErrors"][0].is_string());
+    let first = reply["result"]["checkId"].as_u64().unwrap();
+    let mut another = f.root.join("other");
+    another.set_extension("lrcat");
+    std::fs::write(&another, b"not a catalog").unwrap();
+    let request = json!({"command":"library.inspectLightroom", "params":{"path":another,"migrationPreview":true,"wait":true}});
+    let second = h.request("engine.executeWithMigrationPreview", request, T);
+    assert_ne!(second["result"]["checkId"], first);
+    let status = json!({"command":"library.inspectLightroom", "params":{"status":true,"checkId":first,"cancel":true,"wait":true}});
+    let polled = h.request("engine.executeWithMigrationPreview", status, T);
+    assert_eq!(polled["result"], reply["result"], "{polled}");
     assert!(h.app.ui.dialog.is_none());
 }
 

@@ -2659,15 +2659,17 @@ fn excluded_file_types_are_never_probed_or_imported() {
 fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     use SqlValue::{Integer as I, Null as N, Text as T};
 
-    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-migration-preview-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::tests::TestDir::new("lrcat-migration-preview");
     let library = root.join("Library");
     let source = root.join("source.lrcat");
     let original = root.join("Photos/test.ARW");
     let sidecar = root.join("Photos/test.xmp");
     std::fs::create_dir_all(original.parent().unwrap()).unwrap();
     std::fs::write(&original, b"synthetic raw").unwrap();
-    std::fs::write(&sidecar, b"synthetic sidecar").unwrap();
+    let sidecar_bytes = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:CameraProfile="Sidecar profile"/>
+</rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, sidecar_bytes).unwrap();
     std::fs::write(root.join("Photos/excluded.PSD"), b"excluded original").unwrap();
     let mut tables = one_row(photo_tables((root.to_str().unwrap(), "")));
     tables[2].2.extend([vec![N, I(1), T("missing.ARW".into())], vec![N, I(1), T("excluded.PSD".into())]]);
@@ -2716,6 +2718,7 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     let warnings = report["warnings"].as_array().unwrap();
     for (record, reason) in [
         ("image 1", "CameraProfile"),
+        ("test.ARW", "CameraProfile"),
         ("image 3", "missing.ARW"),
         ("image 5", "skipped"),
         ("Picks", "smart rules"),
@@ -2728,10 +2731,18 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     assert!(!index.exists());
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
     assert_eq!(std::fs::read(&original).unwrap(), b"synthetic raw");
-    assert_eq!(std::fs::read(&sidecar).unwrap(), b"synthetic sidecar");
+    assert_eq!(std::fs::read(&sidecar).unwrap(), sidecar_bytes);
     let imported = s.execute("library.importLightroom", &request).unwrap();
     assert_eq!(report["additions"], imported["imported"]);
     assert_eq!(preview["missing"], imported["missing"]);
+    assert!(
+        imported["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().is_some_and(|line| { line.contains("test.ARW") && line.contains("CameraProfile") })),
+        "{imported}"
+    );
     assert!(imported["mapping"]["2"].is_u64(), "virtual copy follows the selected master");
     assert!(imported["mapping"]["4"].is_null(), "excluded image is absent");
     assert_eq!(album_named(&s, "Picks").photos.len(), 1);
@@ -2759,14 +2770,14 @@ fn migration_preview_matches_selected_import_and_reimport_without_saving() {
     let blocked = s.execute("library.inspectLightroom", &request).unwrap();
     let failure = blocked["migrationPreview"]["blockingErrors"][0].as_str().unwrap();
     assert!(failure.contains("lightroom-index.json") && failure.contains("invalid Lightroom import index"), "{blocked}");
+    assert!(!failure.contains("library.importLightroom"), "{blocked}");
     assert_eq!(std::fs::read(&index).unwrap(), b"corrupt index");
     s.close_library().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn migration_preview_reports_blockers_and_cancels_during_original_probes() {
-    let root = std::env::temp_dir().join(format!("lightcraft-lrcat-migration-cancel-{}", std::process::id()));
+    let root = crate::tests::TestDir::new("lrcat-migration-cancel");
     let source = root.join("source.lrcat");
     catalog_with_files(&source, &root, &["test.ARW"]);
     let mut s = crate::Session::new();
@@ -2776,7 +2787,7 @@ fn migration_preview_reports_blockers_and_cancels_during_original_probes() {
     let no_match = s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "fileTypes": ["jpg"]})).unwrap();
     assert!(no_match["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("no originals"));
     let blocked =
-        s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": root})).unwrap();
+        s.execute("library.inspectLightroom", &json!({"path": source, "migrationPreview": true, "into": "new", "destination": &*root})).unwrap();
     assert!(blocked["migrationPreview"]["blockingErrors"][0].as_str().unwrap().contains("empty folder"));
     let request = json!({"path": source, "migrationPreview": true});
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2789,7 +2800,6 @@ fn migration_preview_reports_blockers_and_cancels_during_original_probes() {
     assert_eq!(job.run(&cancel).unwrap_err().kind(), crate::ErrorKind::Cancelled);
     assert!(s.catalog.is_empty());
     assert!(s.undo.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A failed import leaves the photos its file step touched as they were: the one it added is gone, the one browsed in
