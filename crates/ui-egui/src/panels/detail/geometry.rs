@@ -227,11 +227,12 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
     let fit_pct = fit.width() * ppp * 100.0 / native[0].max(1) as f32;
-    let mut zoom = app.ui.zoom;
+    let mut params = json!({});
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
         let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
-        zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
+        let zoom = if pct <= fit_pct { Zoom::Fit } else { Zoom::Percent(pct) };
+        params["zoom"] = json!(zoom);
         fit_rect(area, aspect, zoom, native, ppp, (0.5, 0.5)).size()
     } else {
         img.size()
@@ -240,7 +241,8 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     let point = (anchor - img.min) / img.size();
     let offset = area.center() - anchor - delta;
     let pan = bounded_pan(area, size, (point.x + offset.x / size.x.max(1.0), point.y + offset.y / size.y.max(1.0)));
-    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+    params["pan"] = json!(pan);
+    app.navigate_image(ui.ctx(), factor, params);
     ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
     ui.ctx().request_repaint();
     true

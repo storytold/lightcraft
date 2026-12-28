@@ -428,6 +428,9 @@ impl<'a> Placer<'a> {
                 if let Some(q) = e.limit_quality {
                     entry["quality"] = json!(q);
                 }
+                if let Some(warning) = e.transparency_warning {
+                    entry["transparencyWarning"] = json!(warning);
+                }
                 self.out.push(entry);
             }
             Err(err) if self.stop_on_error => return Err(err),

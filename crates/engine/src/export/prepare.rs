@@ -24,6 +24,8 @@ pub struct Exported {
     /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
     /// the result can be slightly below the true highest. None without a limit.
     pub limit_quality: Option<u8>,
+    /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
+    pub transparency_warning: Option<&'static str>,
 }
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
@@ -62,10 +64,20 @@ pub struct PreparedExport {
     pub(super) weight: usize,
 }
 
+const SMART_PREVIEW_TRANSPARENCY: &str =
+    "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";
+
 struct RenderWork {
     job: crate::media::RenderJob,
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
     hdr_job: Option<crate::media::RenderJob>,
+    warn_on_proxy: bool,
+    /// The export asks for alpha and the file can carry it (as charged to its weight): if the source
+    /// has transparency, the render stays on the CPU (`develop_image` skips the GPU for it).
+    keeps_alpha: bool,
+    /// Why the export is refused if the decoded source turns out to have transparency that is kept:
+    /// with its alpha planes it needs more memory than the computer has.
+    alpha_refusal: Option<String>,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
@@ -81,11 +93,18 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
-        let result = job.run_staged(before_develop);
+        // A job with its source already loaded does not return it again in the result.
+        let loaded_proxy = matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
+        let result = job.run_staged(&mut |transparent| match &alpha_refusal {
+            Some(why) if transparent => Err(why.clone()),
+            _ => before_develop(),
+        });
         let r = result.rendered?;
+        let used_proxy = loaded_proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
+        let transparency_warning = (warn_on_proxy && used_proxy).then_some(SMART_PREVIEW_TRANSPARENCY);
         let gpu_fallback = result.gpu_fallback;
         let (width, height) = if deep_only {
             let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
@@ -111,6 +130,7 @@ impl RenderWork {
                 gpu_fallback,
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
+                transparency_warning,
             })
         })
     }
@@ -335,14 +355,25 @@ fn prepare_guarded(
             wm.expand_text(p, opts.rights.as_deref());
         }
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
-        let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
+        // (HDR files are written without alpha: their transparent areas stay on white)
+        let alpha = o.format.keeps_alpha() && !o.hdr_output();
+        let alpha_file = can_carry_alpha(&p.format);
+        let mut job = session.export_job_with_alpha(id, w, h, o.effective_space(), o.effective_depth(), alpha)?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
-        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+        // Whether the source has transparency is only known once it is decoded. So refuse here only what
+        // the opaque render can't hold; the render refuses a source with transparency that needs too much.
+        let ram = crate::memory::total_ram();
+        if let Some(why) = too_big_for_memory((w, h), native_px, weight, ram) {
             return Err(format!("{label}: {why}"));
         }
+        let with_alpha = weight.saturating_add(alpha_weight(full_px, long, job.level, w.saturating_mul(h)));
+        let alpha_refusal = too_big_for_memory((w, h), native_px, with_alpha, ram).map(|why| format!("{label}: {why}"));
+        // a file that can carry transparency, exported to a format that keeps it, is scheduled with its
+        // alpha planes
+        let weight = if alpha && alpha_file { with_alpha } else { weight };
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
@@ -351,7 +382,19 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
+        (
+            Work::Render(Box::new(RenderWork {
+                job,
+                hdr_job,
+                warn_on_proxy: alpha && alpha_file,
+                keeps_alpha: alpha && alpha_file,
+                alpha_refusal,
+                meta,
+                opts,
+                locations_unknown,
+            })),
+            weight,
+        )
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -414,6 +457,21 @@ pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: 
     ))
 }
 
+/// What keeping a transparent source's alpha adds to [`render_weight`] (issue #2976): the source's
+/// alpha plane and its oriented or prefiltered copy (8 bytes a source pixel), and at the output the
+/// colour and alpha resampled side by side, the alpha plane and the RGBA image encoded (24 bytes
+/// a pixel).
+fn alpha_weight(full_px: usize, long: usize, level: crate::media::SourceLevel, out_px: usize) -> usize {
+    let src_px = render_weight(full_px, long, level, 0) / 12;
+    src_px.saturating_mul(8).saturating_add(out_px.saturating_mul(24))
+}
+
+/// Whether a photo of catalog format `format` (its upper-case extension, `Photo::format`) is a
+/// kind of file whose decoder can give it transparency ([`lightcraft_codecs::Format::can_carry_alpha`]).
+pub(super) fn can_carry_alpha(format: &str) -> bool {
+    lightcraft_codecs::Format::from_extension(format).is_some_and(lightcraft_codecs::Format::can_carry_alpha)
+}
+
 /// Working memory of rendering a photo of `full_px` pixels (long edge `long`) from source level
 /// `level` into `out_px` output pixels: the decoded source (linear RGB f32, 12 B/px) plus the
 /// pipeline's planes and the encoded output (~36 B per output pixel). Measured: a 24 MP export
@@ -458,10 +516,13 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 impl PreparedExport {
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
-    /// CPU renders.
+    /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
+    /// count: if it has any, its render stays on the CPU (whether it has is only known once it is
+    /// decoded), and holding the slot would serialise it.
     pub(super) fn is_deep_render(&self) -> bool {
         matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
             && w.hdr_job.is_none()
+            && !w.keeps_alpha
             && lightcraft_gpu::will_try(&w.job.request))
     }
 
@@ -501,7 +562,7 @@ impl PreparedExport {
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
-        let RenderWork { job, opts, .. } = *work;
+        let RenderWork { mut job, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
@@ -514,6 +575,8 @@ impl PreparedExport {
                 .filter(|path| !path.is_empty())
                 .map(super::watermark::watermark_logo_checked)
                 .transpose()?;
+            // the clipboard image is opaque: transparency stays composited onto white
+            job.request.alpha = false;
             let mut image = job.run().rendered?.image;
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
             Ok(Some(image))
@@ -570,6 +633,7 @@ impl PreparedExport {
                         gpu_fallback: None,
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,
+                        transparency_warning: None,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
@@ -600,6 +664,7 @@ impl PreparedExport {
                     gpu_fallback: None,
                     location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
+                    transparency_warning: None,
                 })
             }
         }
