@@ -406,6 +406,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     s.media.forget(id);
     let mut result = json!({"id": id.0, "path": abs});
     if !held.is_empty() {
+        // which photos stay preview-only, and why: the relinked one first, then its copies
+        let mut kept: Vec<_> = held.iter().collect();
+        kept.sort_by_key(|(photo, _)| (**photo != id, photo.0));
+        result["heldBack"] = kept.into_iter().map(|(photo, reason)| json!({"id": photo.0, "reason": reason})).collect();
         let mut warnings: Vec<_> = held.into_values().collect();
         warnings.sort();
         warnings.dedup();

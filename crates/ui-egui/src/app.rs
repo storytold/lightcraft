@@ -569,26 +569,28 @@ impl LightcraftApp {
         }
     }
 
-    /// A located raw that could be developed now but stays on its embedded preview, or a copy of it already at that
-    /// file that does, because the old Smart Preview couldn't be replaced: says which and why. The reload tries that
+    /// Raws that could be developed now but stay on their embedded preview, because their old Smart Preview couldn't be
+    /// replaced: the located photo, or copies of it already at that file. Says which and why. The reload tries that
     /// again; it takes the selected photos, and Locate also works on one that isn't.
     fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
         if id != "photo.relink" {
             return;
         }
-        let Some((v, why)) = r.as_ref().ok().and_then(|v| Some((v, v["warnings"][0].as_str()?))) else { return };
-        let Some(photo) = v["id"].as_u64().and_then(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id))) else { return };
-        let name = photo.file_name.clone();
-        let text = if photo.preview_only.is_some() {
+        let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        let Some(why) = held.first().and_then(|h| h["reason"].as_str()) else { return };
+        let photos = held.iter().filter_map(|h| self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?)));
+        // (a copy by its own name too: it shares the photo's file name)
+        let names: Vec<_> = photos.map(|p| p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name))).collect();
+        let text = if let [name] = names.as_slice() {
             i18n::tr_format!(
-                "{name} was located, but is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+                "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
                 name = name,
                 why = why
             )
         } else {
             i18n::tr_format!(
-                "A copy of {name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
-                name = name,
+                "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+                names = names.join(", "),
                 why = why
             )
         };
