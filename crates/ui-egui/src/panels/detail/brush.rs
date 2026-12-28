@@ -1,4 +1,4 @@
-use super::geometry::CanvasMap;
+use super::geometry::{CanvasMap, swiped};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
 use super::{LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
@@ -128,22 +128,8 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
         // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
-        let swipe = ui.input(|i| i.events.iter().filter_map(swiped).fold(egui::Vec2::ZERO, |a, b| a + b));
+        let swipe = swiped(ui).unwrap_or_default();
         ui.input_mut(|i| i.smooth_scroll_delta = swipe);
-    }
-}
-
-/// The points a two-finger swipe, or its glide, moved by in this event (⌘-swipe zooms instead).
-fn swiped(e: &egui::Event) -> Option<egui::Vec2> {
-    match e {
-        egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta,
-            modifiers,
-            source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
-            ..
-        } if delta.is_finite() && !modifiers.command => Some(*delta),
-        _ => None,
     }
 }
 

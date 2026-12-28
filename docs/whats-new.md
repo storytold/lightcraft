@@ -7,6 +7,7 @@
   the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
   under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
   whether a scroll is a swipe, so there it still resizes.
+- On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
