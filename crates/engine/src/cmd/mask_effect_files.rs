@@ -444,14 +444,17 @@ fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
         dir: &std::path::Path,
         base: &std::path::Path,
         depth: usize,
-        seen: &mut std::collections::HashSet<std::path::PathBuf>,
+        seen: &mut std::collections::HashMap<std::path::PathBuf, usize>,
         out: &mut Vec<(String, Option<String>, bool)>,
     ) {
-        // a folder reached again through a link is read once (links that branch would multiply the walk)
-        if !std::fs::canonicalize(dir).is_ok_and(|c| seen.insert(c)) {
+        // A shallower visit can reach children beyond the previous depth limit.
+        // Revisit only those directories, without importing the same files twice.
+        let Ok(key) = std::fs::canonicalize(dir) else { return };
+        if seen.get(&key).is_some_and(|&best| best <= depth) {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let first = seen.insert(key, depth).is_none();
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
@@ -459,14 +462,14 @@ fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
                 if depth < 8 {
                     walk(&p, base, depth + 1, seen, out);
                 }
-            } else if p.extension().is_some_and(|e| ["lrtemplate", EFFECT_EXT, "xmp", "zip"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
+            } else if first && p.extension().is_some_and(|e| ["lrtemplate", EFFECT_EXT, "xmp", "zip"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
                 let rel = p.parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string());
                 out.push((p.to_string_lossy().to_string(), rel.and_then(|d| effect_group_from_dir(&d)), false));
             }
         }
     }
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::new();
     for x in paths {
         let p = std::path::Path::new(x);
         if p.is_dir() {

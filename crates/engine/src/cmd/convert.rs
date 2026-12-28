@@ -972,7 +972,14 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 fn copy_new(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut from = crate::read_file::open_regular(src)?;
     let permissions = from.metadata()?.permissions();
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut to = options.open(dst)?;
     let done = std::io::copy(&mut from, &mut to).and_then(|_| to.set_permissions(permissions));
     if done.is_err() {
         drop(to);

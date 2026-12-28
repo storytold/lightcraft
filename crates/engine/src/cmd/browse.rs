@@ -923,8 +923,11 @@ mod tests {
     #[test]
     fn a_rename_onto_a_distinct_folder_that_differs_in_case_is_refused() {
         let dir = std::env::temp_dir().join(format!("lc-folder-case-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("Foo")).unwrap();
-        if std::fs::create_dir(dir.join("foo")).is_err() {
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("Foo")).unwrap();
+        if let Err(e) = std::fs::create_dir(dir.join("foo")) {
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(super::same_dir_entry(&dir.join("Foo"), &dir.join("foo")));
             // a case-insensitive volume: the two names are one folder, nothing to check
             std::fs::remove_dir_all(&dir).ok();
             return;
