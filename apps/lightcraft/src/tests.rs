@@ -366,6 +366,26 @@ fn the_desktop_session_adds_to_apple_photos_in_the_background() {
     assert!(!lightcraft_engine::Session::new().apple_photos_background);
 }
 
+/// The Photo Servers are the user's, not a library's: a desktop session that opens no library (the launch that asks, a
+/// `--memory` session, a library that failed to open) lists them too, so Settings ▸ Integrations shows them and File ▸
+/// Import from Photo Server can be enabled.
+#[test]
+fn a_session_that_opens_no_library_still_lists_the_saved_photo_servers() {
+    let d = dir("no-library-servers");
+    let store = d.join("immich.json");
+    let mut writer = Session::new().with_fs();
+    writer.immich_store = Some(store.clone());
+    writer.execute("immich.servers", &serde_json::json!({"add": {"url": "http://127.0.0.1:9", "apiKey": "secret", "name": "Home"}})).unwrap();
+    let missing = Launch::Open { dir: Some(d.join("gone").join("Lib")), alt_asks: true, remembered: true };
+    let launches = [(false, Launch::Ask), (true, Launch::Open { dir: None, alt_asks: false, remembered: false }), (false, missing)];
+    for (in_memory, launch) in launches {
+        let (s, _) = crate::session::open_session_with_servers(in_memory, &launch, false, Some(store.clone()));
+        assert!(s.library.is_none() || in_memory, "no library is open");
+        assert_eq!(s.immich_servers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Home"], "{launch:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Issue #1290: with Settings ▸ At launch ▸ Ask me nothing is opened (nor seeded with demo
 /// photos) before the user chooses, and the settings are still saved while the list shows (a
 /// removed entry is kept), unlike the failed-library window's temporary session.

@@ -129,6 +129,11 @@ pub fn decode_prefs_migrating(bytes: &[u8]) -> Result<(crate::UiState, bool, Opt
 /// Encodes disk preferences with a readable fallback for builds that predate scope panels.
 /// Those builds ignore `scopedDocking` and may discard it when they save preferences.
 pub fn encode_prefs(ui: &crate::UiState) -> serde_json::Result<Vec<u8>> {
+    // Older builds read `showClipping` as true or false and refuse the whole file for anything else. The warnings are
+    // off whenever settings load, so those of one end alone are saved as off.
+    if matches!(ui.show_clipping, crate::state::ClippingWarnings::One(_)) {
+        return encode_prefs(&crate::UiState { show_clipping: crate::state::ClippingWarnings::Both(false), ..ui.clone() });
+    }
     let Some(workspace) = &ui.docking else { return serde_json::to_vec_pretty(ui) };
     let scoped = serde_json::to_value(workspace)?;
     if !contains_scope_id(&scoped) {
@@ -1798,13 +1803,11 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         #[cfg(test)]
         crate::widgets::register(ui, "panel:photoView", ui.max_rect());
         crate::panels::bottombar::show(app, ui);
-        let bg = if matches!(
-            app.ui.view,
-            crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
-        ) {
-            t.canvas
-        } else {
-            t.grid_bg
+        let bg = match app.ui.view {
+            // View ▸ Appearance ▸ Loupe Background: the colour behind the photo in the Detail view
+            crate::state::ViewMode::Detail => app.ui.settings.loupe_background.color().unwrap_or(t.canvas),
+            crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => t.canvas,
+            _ => t.grid_bg,
         };
         crate::panels::compare::prepare(app);
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
