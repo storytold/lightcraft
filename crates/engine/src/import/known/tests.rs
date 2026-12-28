@@ -276,3 +276,44 @@ fn a_record_whose_file_cant_be_looked_at_makes_a_thorough_lookup_cant_tell() {
     let mut known = KnownFiles::new(Some(library(&[(&s(&dir.join("gone").join("a.png")), true, false)])));
     assert_eq!(known.find(&s(&source), true), Ok(Vec::new()), "a missing record's file is not this one");
 }
+
+/// A library with one photo record per `(path, file size)`, ids from 1.
+fn library_sized(records: &[(&str, u64)]) -> Arc<Catalog> {
+    let mut cat = Catalog::new();
+    for (i, (path, size)) in records.iter().enumerate() {
+        let mut p = Photo::new(PhotoId(i as u64 + 1), Source::File { path: (*path).to_owned() }, "a.png", "PNG", 4, 4, "");
+        p.file_size = *size;
+        cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    Arc::new(cat)
+}
+
+/// A record whose file can't be looked at counts against an asked file only when it could be that file: the size the
+/// library has for it is the asked file's, or unknown, or the file names are the same (case aside). An unrelated one
+/// (another name and another size) leaves the lookup as it was.
+#[test]
+fn an_unreadable_record_counts_only_when_it_could_be_the_asked_file() {
+    let dir = TestDir::new("known-unreadable-which");
+    let (lib, hidden) = (dir.join("lib"), dir.join("no-identity"));
+    std::fs::create_dir_all(&lib).unwrap();
+    let source = lib.join("IMG_0001.png");
+    std::fs::write(&source, b"seven b").unwrap();
+    let asked = std::fs::metadata(&source).unwrap().len();
+    let other = s(&hidden.join("DSC_9999.nef"));
+    for (record, size, cant_tell) in [
+        (other.clone(), asked + 1, false),
+        (other.clone(), asked - 1, false),
+        (other.clone(), asked, true),
+        (other.clone(), 0, true),
+        (s(&hidden.join("img_0001.PNG")), asked + 1, true),
+    ] {
+        let mut known = KnownFiles::new(Some(library_sized(&[(&record, size)])));
+        let want = if cant_tell { Err(CantTell) } else { Ok(Vec::new()) };
+        assert_eq!(known.find(&s(&source), true), want, "{record} of size {size}, the asked file's {asked}");
+    }
+    // nor do many unrelated ones
+    let many: Vec<(String, u64)> = (0..50).map(|i| (s(&hidden.join(format!("o{i}.nef"))), asked + 1 + i)).collect();
+    let refs: Vec<(&str, u64)> = many.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    let mut known = KnownFiles::new(Some(library_sized(&refs)));
+    assert_eq!(known.find(&s(&source), true), Ok(Vec::new()));
+}

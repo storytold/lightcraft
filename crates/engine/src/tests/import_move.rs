@@ -1553,3 +1553,29 @@ fn a_backup_file_that_is_the_same_file_on_disk_is_refused() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// A library photo whose file can't be looked at (a share that is down) and that can't be the imported file (another
+/// name, another size) leaves a Move and a tick as they are: the source is removed, the ticked copy is imported.
+#[test]
+fn an_unrelated_unreadable_library_photo_leaves_a_move_and_a_tick_as_they_are() {
+    let base = temp_dir("unrelated-unreadable");
+    let (card, dest) = (base.join("card"), base.join("lib"));
+    let src = card.join("IMG_0001.png");
+    write_png(&src, 1);
+    let mut s = session();
+    let id = s.catalog.alloc_photo_id();
+    let offline = base.join("no-identity").join("DSC_9999.nef").to_string_lossy().into_owned();
+    let mut p = lightcraft_catalog::Photo::new(id, lightcraft_catalog::Source::File { path: offline }, "DSC_9999.nef", "NEF", 6, 4, "");
+    p.file_size = std::fs::metadata(&src).unwrap().len() + 1;
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let r = import_move(&mut s, &[&src], &dest, json!({}));
+    assert_eq!((len(&r, "imported"), len(&r, "kept")), (1, 0), "{r}");
+    assert!(!src.exists(), "the source is removed: {r}");
+    // a second name of the moved photo's bytes, ticked, is imported anyway
+    let moved = files_under(&dest);
+    let copy = base.join("other").join("copy.png");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(dest.join(&moved[0]), &copy).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [copy], "importAnyway": [copy]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+}

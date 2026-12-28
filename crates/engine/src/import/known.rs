@@ -35,6 +35,7 @@ pub(crate) enum Unread {
     /// The file may be there but can't be looked at (no permission on a folder on the way, a share that fails).
     Unreadable,
     /// The host has no file system: the path is a logical one ([`FileIdentity::Logical`]).
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), expect(dead_code, reason = "only the web build has no file system"))]
     NoFileSystem,
 }
 
@@ -42,6 +43,8 @@ impl From<std::io::Error> for Unread {
     fn from(e: std::io::Error) -> Self {
         match e.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Self::Missing,
+            // (only the web build has no file system; elsewhere an unsupported call is a file that can't be looked at)
+            #[cfg(target_arch = "wasm32")]
             std::io::ErrorKind::Unsupported => Self::NoFileSystem,
             _ => Self::Unreadable,
         }
@@ -155,6 +158,8 @@ pub(crate) struct KnownFile {
     pub(crate) local: bool,
     /// The record is in Recently Deleted.
     pub(crate) deleted: bool,
+    /// The record's file size as the library has it (0: unknown, or not a record).
+    size: u64,
 }
 
 /// The files known so far, by file: the library's records and the files of this import met so far, in the order met.
@@ -194,9 +199,9 @@ pub(crate) struct KnownFiles {
     identified: usize,
     /// The library photos' files that have only their resolved path for an identity ([`FileIdentity::names_only`]).
     names_only: Vec<FileIdentity>,
-    /// A library record's file (browsed ones included) may be there but its identity can't be read
-    /// ([`Unread::Unreadable`]): any file may be that one.
-    unreadable: bool,
+    /// The library records (browsed ones included) whose file may be there but whose identity can't be read
+    /// ([`Unread::Unreadable`]): an asked file may be one of them, unless both its size and its name differ.
+    unreadable: Vec<usize>,
     /// How a file's identity is read: [`FileIdentity::read`], or in tests a file system that gives none.
     identity: Reader,
     /// How many identities were read so far.
@@ -222,7 +227,7 @@ impl KnownFiles {
             by_identity: HashMap::new(),
             identified: 0,
             names_only: Vec::new(),
-            unreadable: false,
+            unreadable: Vec::new(),
             identity: FileIdentity::read,
             #[cfg(test)]
             identities_read: 0,
@@ -247,7 +252,7 @@ impl KnownFiles {
 
     /// Note `path`, a file of this import met now: a later spelling of it is that file.
     pub(crate) fn note(&mut self, path: &str) {
-        self.push(KnownFile { path: path.to_owned(), record: None, local: false, deleted: false });
+        self.push(KnownFile { path: path.to_owned(), record: None, local: false, deleted: false, size: 0 });
     }
 
     fn list_library(&mut self) {
@@ -255,7 +260,7 @@ impl KnownFiles {
         let library = &*library;
         for p in library.photos() {
             if let Source::File { path } = &p.source {
-                self.push(KnownFile { path: path.clone(), record: Some(p.id), local: p.local, deleted: p.deleted });
+                self.push(KnownFile { path: path.clone(), record: Some(p.id), local: p.local, deleted: p.deleted, size: p.file_size });
             }
         }
     }
@@ -312,7 +317,7 @@ impl KnownFiles {
                         self.by_identity.entry(id).or_default().push(i);
                     }
                     // (a record's file that may be there, under a folder that can't be looked at: a Move source may be it)
-                    Err(Unread::Unreadable | Unread::NoFileSystem) if record => self.unreadable = true,
+                    Err(Unread::Unreadable) if record => self.unreadable.push(i),
                     // (nothing there: no file at hand is that one; a file of this import is none of the library's)
                     Err(_) => {}
                 }
@@ -331,7 +336,7 @@ impl KnownFiles {
                     if thorough
                         && !others(&self.files, &same)
                         && !others(&self.files, &found)
-                        && (self.unreadable || self.names_only.iter().any(|known| compare(&id, known).is_err()))
+                        && (self.names_only.iter().any(|known| compare(&id, known).is_err()) || self.may_be_unreadable(path))
                     {
                         return Err(CantTell);
                     }
@@ -346,6 +351,21 @@ impl KnownFiles {
             found.dedup();
         }
         Ok(found.iter().filter_map(|i| self.files.get(*i)).cloned().collect())
+    }
+
+    /// Whether the file at `path` may be one of the records whose file can't be looked at: it is not when both the
+    /// size the library has for it and its name differ. (Its file may have been rewritten since, metadata saved into
+    /// it, so the size alone may miss it; a link of another name to it keeps its size.) One read of `path`'s size.
+    fn may_be_unreadable(&self, path: &str) -> bool {
+        if self.unreadable.is_empty() {
+            return false;
+        }
+        let size = std::fs::metadata(path).map(|m| m.len()).ok();
+        let name = name_of(Path::new(path));
+        self.unreadable
+            .iter()
+            .filter_map(|i| self.files.get(*i))
+            .any(|f| f.size == 0 || size.is_none_or(|s| s == f.size) || (name.is_some() && name == name_of(Path::new(&f.path))))
     }
 
     /// The file `path` is under another path (`a/./b.jpg`, `..`, a link to it or its folder, a hard link): a library
