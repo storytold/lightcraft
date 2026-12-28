@@ -862,6 +862,27 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, until, None));
             }
         }
+        // a raw Convert to DNG left as it was, with the reason: nothing else in the window would tell (one of many
+        // stands for the rest, with their number). Virtual copies, DNGs and other files were never to be converted.
+        if id == "photo.convertToDng"
+            && let Some(skipped) = r.as_ref().ok().and_then(|v| v["skipped"].as_array())
+        {
+            let left = skipped
+                .iter()
+                .filter_map(|s| Some((self.session.catalog.photo(lightcraft_catalog::PhotoId(s[0].as_u64()?))?, s[1].as_str()?)))
+                .filter(|(p, _)| p.kind == lightcraft_catalog::MediaKind::Raw && p.copy_of.is_none() && !p.format.eq_ignore_ascii_case("DNG"))
+                .collect::<Vec<_>>();
+            if let Some((photo, why)) = left.first() {
+                let more = if left.len() > 1 { format!(" (+{})", left.len() - 1) } else { String::new() };
+                let mut message = format!("{}: {why}{more}", photo.file_name);
+                // (the Smart Preview warning just above stays readable)
+                if let Some((warning, ..)) = self.ui.toast.take().filter(|_| r.as_ref().is_ok_and(|v| v["warnings"].is_array())) {
+                    message = format!("{warning}\n{message}");
+                }
+                let until = self.tick_now() + ERROR_TOAST_SECONDS;
+                self.ui.toast = Some((message, until, None));
+            }
+        }
         self.toast_unmoved(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)

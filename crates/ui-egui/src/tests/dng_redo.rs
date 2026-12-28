@@ -118,3 +118,29 @@ fn a_redo_refusal_that_nobody_waits_for_is_toasted() {
     let said = toast(&mut h);
     assert!(said.contains("Another library was opened"), "{said}");
 }
+
+/// A raw Convert to DNG leaves as it was is named with the reason, which the window would not show otherwise.
+#[test]
+fn a_photo_convert_to_dng_skips_is_named_with_the_reason() {
+    let dir = std::env::temp_dir().join(format!("lc-dng-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, _, dng) = converted_and_undone(&dir);
+    h.app.ui.toast = None;
+    // a raw that can't be read stays a raw
+    let raw = dir.join("shot.nef");
+    let good = std::fs::read(&raw).unwrap();
+    std::fs::write(&raw, b"not a raw").unwrap();
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    let why = r["skipped"][0][1].as_str().unwrap();
+    assert_eq!(h.app.ui.toast.take().map(|t| t.0), Some(format!("shot.nef: {why}")));
+    // converted, and then already a DNG: nothing to say
+    std::fs::write(&raw, good).unwrap();
+    let _ = std::fs::remove_file(&dng);
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+    let r = h.app.run("photo.convertToDng", json!({})).unwrap();
+    assert_eq!(r["skipped"][0][1], "already a DNG");
+    assert!(h.app.ui.toast.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
