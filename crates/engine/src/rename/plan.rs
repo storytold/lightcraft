@@ -1,11 +1,13 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem,
-    rest_after_move_back, set_file_ops_to, share_key,
+    BatchMoveError, OccupiedPackets, StemShare, StemShares, has_stem_packet, move_all_guarded, other_file_of_stem, rest_after_move_back,
+    reverse_completed, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
-use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
+use super::{
+    CatalogError, CompletedMove, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source,
+};
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
@@ -235,7 +237,7 @@ impl Session {
             .collect();
         let (shares, displaces) = self.stem_shares(fs, &moves);
         let steps = self.commits();
-        let moves = match move_all_guarded(fs, &moves, &shares, &displaces, OccupiedPackets::Refuse) {
+        let completed = match move_all_guarded(fs, &moves, &shares, &displaces, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
             Err(e) => {
                 let message = self.follow_stuck(&op, e, true).0;
@@ -247,7 +249,7 @@ impl Session {
             && let Err(err) = self.commit(&label(n), op)
         {
             let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
-            let (moved_back, corrections) = self.move_back_after_rejection(fs, &moves, &shares, targets, !partial);
+            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
             // decisions; a step that was not committed is not there to take them)
             if partial && let Some(rest) = self.undo.last().map(|step| step.op.clone()) {
@@ -296,15 +298,13 @@ impl Session {
     pub(crate) fn move_back_after_rejection(
         &mut self,
         fs: &dyn MoveFs,
-        moves: &[(String, String)],
-        shares: &StemShares,
+        completed: Vec<CompletedMove<'_>>,
         targets: Vec<(PhotoId, impl AsRef<str>, impl AsRef<str>)>,
         undoable: bool,
     ) -> (std::result::Result<(), BatchMoveError>, Vec<Op>) {
-        let back: Vec<_> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-        let mut result = move_all_shared(fs, &back, shares);
+        let origins: HashMap<_, _> = completed.iter().map(|m| (m.to, m.from)).collect();
+        let mut result = reverse_completed(fs, completed);
         let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
-        let origins: HashMap<_, _> = moves.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
         let mut fixes = Vec::new();
         for (id, to, planned_name) in targets {
             let to = to.as_ref();
@@ -346,7 +346,10 @@ impl Session {
                 let reason = format!("the library could not follow the files ({err})");
                 match &mut result {
                     Err(failure) => failure.message.push_str(&format!("; {reason}")),
-                    Ok(()) => result = Err(BatchMoveError { message: reason, stuck: back, pending_sidecars: Vec::new(), files_back: true }),
+                    Ok(()) => {
+                        let stuck = origins.into_iter().map(|(to, from)| (to.to_owned(), from.to_owned())).collect();
+                        result = Err(BatchMoveError { message: reason, stuck, pending_sidecars: Vec::new(), files_back: true });
+                    }
                 }
                 Vec::new()
             }

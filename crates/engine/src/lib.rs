@@ -2618,7 +2618,8 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
-        let moves = match rename::move_all_guarded(fs, &moves, &shares, &displaces, rename::OccupiedPackets::RefuseUnlessCopied) {
+        let completed = match rename::move_all_guarded(fs, &moves, &shares, &displaces, rename::OccupiedPackets::RefuseUnlessCopied(self.xmp.naming))
+        {
             Ok(completed) => completed,
             Err(mut e) => {
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
@@ -2636,7 +2637,7 @@ impl Session {
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
-                if !moves.is_empty() {
+                if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
                 match folder {
@@ -2661,7 +2662,7 @@ impl Session {
                     self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
+                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
