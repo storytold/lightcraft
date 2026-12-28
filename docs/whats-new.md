@@ -380,6 +380,10 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Dropping an import never removes another program's file
+- When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
+  file in a copy's place just while the copy was being checked, that file was removed. It stays now (issue #7208).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

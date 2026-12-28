@@ -556,7 +556,8 @@ impl<'a> HeldOriginal<'a> {
 
 #[cfg(test)]
 thread_local! {
-    /// Called with the original's path once a file and its original were compared, before the file is removed (tests only).
+    /// Called with the original's path once a file and its original were compared, before the file is removed; with the
+    /// file's own path when its original is gone (tests only).
     pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -671,9 +672,12 @@ fn remove_orphan(w: &Written) -> bool {
     if fs::symlink_metadata(&w.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return true;
     }
-    FileId::of(&w.path).as_ref() == Some(&w.made)
-        && hash_file(&w.path).is_ok_and(|h| h == w.content)
-        && fs::remove_file(&w.path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", w.path.display())).is_ok()
+    let is_made = || FileId::of(&w.path).as_ref() == Some(&w.made);
+    let same = is_made() && hash_file(&w.path).is_ok_and(|h| h == w.content);
+    #[cfg(test)]
+    COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(&w.path)));
+    // (looked at again after the content, as in `remove_ours`: another program can replace the file during the read)
+    same && is_made() && fs::remove_file(&w.path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", w.path.display())).is_ok()
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
