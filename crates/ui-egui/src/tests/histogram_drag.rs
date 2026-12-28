@@ -576,3 +576,27 @@ fn a_measuring_pass_does_not_finish_the_drag() {
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
     assert_eq!(h.app.session.undo.len() - undo, 1, "the whole drag is one undo step");
 }
+
+/// `view.clipping` with `which` has a method of its own, so an app from before it refuses the request instead of
+/// switching both ends and answering success.
+#[test]
+fn the_clipping_end_method_runs_only_a_view_clipping_with_which() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [480.0, 320.0], 1.0);
+    let method = "engine.executeWithClippingEnd";
+    let r = h.request(method, json!({"command": "view.clipping", "params": {"which": "shadows"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["showClipping"], json!("shadows"), "{r}");
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows));
+    for request in [
+        json!({"command": "view.clipping", "params": {}}),
+        json!({"command": "view.clipping", "params": {"which": null}}),
+        json!({"command": "view.clipping"}),
+        json!({"command": "view.compositionGrid", "params": {"which": "shadows"}}),
+    ] {
+        let r = h.request(method, request, T);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows), "a refused request changes nothing");
+    assert!(!h.app.ui.composition_grid);
+}
