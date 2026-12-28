@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Rename and Move to Folder keep a photo's metadata with it
+- Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
+  in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
+  other file. LightCraft now refuses, names both files and changes nothing. Choose a different name or folder and
+  try again. Undo and redo check too; their names and folders are fixed, so move the file in the way to a safe
+  place outside the folder, without replacing any file, and try again (issue #4718).
+
+### The two keyword lists say what they do
+- The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
+  and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”
+  because clicking it clears the keyword filter. Your saved sidebar arrangement stays in place.
+- In the Keywords panel's Keyword List, a tick box says “Add … to the selected photos (3)” or “Take … off …”
+  once all of them have the keyword. With no photo selected it says “Select photos to tick”.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
@@ -145,6 +159,12 @@
   its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
   way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
 
+### AI masks on Intel Macs and older macOS
+- On an Intel Mac or a macOS before 15, AI masks now skip the model library's Metal path, which before macOS 15 fails.
+  Recent builds fell back to the processor when it failed; LightCraft 0.9.1 could instead close on macOS before 15.
+  They use the graphics card as on Linux and Windows, or the processor; Settings ▸
+  Performance ▸ AI masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
@@ -258,6 +278,18 @@
   `.set`, `.delete` and `.clear`. The samples apply inside the mask, fading with its edges and Amount, like Lightroom
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
+
+### A Curve in every mask
+- Masks have a Curve of their own (issue #1932): open the Curve group under Light in a mask's adjustments. It is the
+  Tone Curve's editor with the RGB, Red, Green and Blue point curves (click to add a point, drag it, double-click to
+  remove it, double-click a channel to reset it) and the same Point Curve presets, so a curve saved from the Tone
+  Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
+  Amount, on the rendered tones after the photo's own curves. The group's eye switches it off without losing its
+  points. Local adjustment presets don't keep it yet.
+- The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
+  versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
+  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
+  copy of the curves, so they come back after an older version has saved the file.
 
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
@@ -385,6 +417,24 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### A Photo Server without encryption says so
+- **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
+  servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
+  loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
+
+### Dropping an import looks at its copies again before removing them
+- When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
+  file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
+  right before it is removed, and a file that is no longer the copy stays (issue #7208).
+
+### Resetting Lens Blur puts the bokeh shape back
+- `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
+  Circle with them (issue #7206).
+
+### Importing mask effects when the disk is full
+- Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
+  been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
+
 ### Soft proofing with a printer profile whose file is gone
 - When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
   proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
@@ -410,6 +460,34 @@
   photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
 - The same goes for a folder's metadata read in the background: a photo read before such a change is left as it is
   (issue #7271).
+
+### Open Original no longer holds up the window
+- Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
+  keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check
+  that takes long shows in the activity list, where ✕ stops it and nothing is opened. When some of the photos can't
+  be opened, the message now says how many were skipped and why (issue #7163).
+
+### Read Metadata from Files
+
+- Read Metadata from Files for a folder no longer runs forever when reading one of the photos fails unexpectedly: that
+  photo is listed as failed, with the reason, and the others are read (issue #7259).
+
+### Build Previews no longer keeps the plain picture of a denoised photo
+- When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
+  its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
+
+### Virtual copies from a Lightroom catalog
+- A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
+  own.
+
+### Soft proofing uses exactly the profile you picked
+- When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
+  it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
+
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
 
 ## 0.24.0 (2026-12-24)
 

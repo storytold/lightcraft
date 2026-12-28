@@ -2056,6 +2056,125 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     h.settle(SETTLE);
 }
 
+/// Issue #7163: the window doesn't wait for a slow drive while Open Original looks for the files. The editor starts
+/// when the check is done, what was left out is said, a control caller is answered with the outcome, and stopping the
+/// check opens nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_original_checks_the_files_off_the_window_thread() {
+    use crate::control::{ControlRequest, Outcome};
+    use lightcraft_catalog::{Op, Photo, Source};
+    const COMMAND: &str = "photo.openOriginalInExternal";
+    let dir = tempfile::tempdir().unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = opened.clone();
+    let services = Services {
+        open_with: Some(Box::new(move |path: &str, _: &str| {
+            o.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let mut record = |name: &str| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        let id = session.catalog.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.clone() }, name, "NEF", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id.0, path)
+    };
+    let (here, path) = record("DSC_0001.NEF");
+    let (gone, _) = record("DSC_0002.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let mut app = LightcraftApp::new(session, services);
+    let ctx = egui::Context::default();
+
+    // the call returns before the editor starts, and a second one is refused while the check runs
+    assert_eq!(app.run(COMMAND, json!({"ids": [here, gone]})).unwrap()["background"], true);
+    assert!(opened.lock().unwrap().is_empty(), "the files were looked at before the call returned");
+    assert!(app.run(COMMAND, json!({"ids": [here]})).is_err());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&path));
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("DSC_0001.NEF") && toast.contains("DSC_0002.NEF"), "what opened and what was left out: {toast}");
+
+    // a control caller is answered when it is done, with the outcome or the error
+    let ask = |app: &mut LightcraftApp, ids: serde_json::Value| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": COMMAND, "params": {"ids": ids}}));
+        assert!(matches!(crate::control::handle(app, &ctx, &request), Outcome::Later));
+        assert!(crate::tasks::wait(app, &ctx, T));
+        reply.try_recv().unwrap()
+    };
+    let r = ask(&mut app, json!([here, gone]));
+    assert_eq!((&r["result"]["opened"][0]["id"], &r["result"]["skipped"][0]["id"]), (&json!(here), &json!(gone)), "{r}");
+    let r = ask(&mut app, json!([gone]));
+    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("missing")), "{r}");
+
+    // stopped from the activity list
+    let before = opened.lock().unwrap().len();
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    assert_eq!(app.session.activity.cancel_all(), 1);
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a stopped check opened the editor");
+
+    // the photo is given another file before the check is done: the one it had is not opened
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    let relink = |app: &mut LightcraftApp, path: String| {
+        let id = lightcraft_catalog::PhotoId(here);
+        app.session
+            .catalog
+            .apply(Op::Relink { id, file_name: "DSC_0001.NEF".into(), source: Source::File { path }, format: None, kind: None })
+            .unwrap();
+    };
+    relink(&mut app, dir.path().join("moved/DSC_0001.NEF").to_string_lossy().into_owned());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the file the photo had before was opened");
+    relink(&mut app, path.clone());
+
+    // one photo is removed from the library before the check is done: only the other one opens. One that was already
+    // in Recently Deleted when it was asked for opens as before
+    let (kept, kept_path) = (here, path);
+    let removed_path = dir.path().join("DSC_0003.NEF").to_string_lossy().into_owned();
+    std::fs::write(&removed_path, b"raw sensor data").unwrap();
+    let removed = app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(removed, Source::File { path: removed_path.clone() }, "DSC_0003.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let leave: [fn(lightcraft_catalog::PhotoId) -> Op; 2] =
+        [|id| Op::SetDeleted { id, deleted: true, deleted_at: None }, |id| Op::SetLocal { id, local: true }];
+    for op in leave {
+        app.session.catalog.apply(Op::SetDeleted { id: removed, deleted: false, deleted_at: None }).unwrap();
+        app.session.catalog.apply(Op::SetLocal { id: removed, local: false }).unwrap();
+        opened.lock().unwrap().clear();
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": COMMAND, "params": {"ids": [kept, removed.0]}}));
+        assert!(matches!(crate::control::handle(&mut app, &ctx, &request), Outcome::Later));
+        app.session.catalog.apply(op(removed)).unwrap();
+        assert!(crate::tasks::wait(&mut app, &ctx, T));
+        let r = reply.try_recv().unwrap();
+        assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&kept_path), "a photo removed during the check was opened");
+        assert_eq!(r["result"]["skipped"][0]["id"], json!(removed.0), "{r}");
+
+        // asked for as it is now, it opens
+        opened.lock().unwrap().clear();
+        app.run(COMMAND, json!({"ids": [removed.0]})).unwrap();
+        assert!(crate::tasks::wait(&mut app, &ctx, T));
+        assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&removed_path), "a photo asked for where it is was left out");
+    }
+    let before = opened.lock().unwrap().len();
+
+    // the user chooses another editor, then opens another library, before the check is done: neither the editor that
+    // was taken out nor the other library's photos are used
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.ui.settings.external_editor = "Another Editor".into();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the editor before the change was started");
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.session.open_library(dir.path().join("other"), true).unwrap();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a photo of the library before was opened");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("Another library"), "{toast}");
+}
+
 /// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only
 /// name the editor set in Settings ▸ External Editing again, or PhotoCraft: anything else is
 /// refused before a copy is made or anything starts, and `ui.set` changes neither setting.
@@ -5675,4 +5794,48 @@ fn ui_set_keeps_an_open_component_rename() {
     let r = h.request("ui.set", json!({"filmstrip": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.renaming_component, Some((1, 0, "Sk".into())));
+}
+
+/// Issue #7051: Intersect > Brush is offered in the masking component menu, arms the brush
+/// in positive mode on a new `MaskOp::Intersect` brush component, and painted strokes keep
+/// only the overlap with the existing mask (with undo removing the stroke, then the component).
+#[test]
+fn intersect_with_brush_adds_intersecting_brush_component_and_paints_into_it() {
+    use lightcraft_develop::MaskOp;
+
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.4, "ry": 0.4}));
+    let undo_before = h.app.session.undo.len();
+
+    h.step();
+    click(&mut h, "button:maskIntComp");
+    click(&mut h, "maskComp:intersect:brush");
+
+    assert_eq!(h.app.ui.tool, "brush");
+    assert!(!h.app.ui.brush_erase);
+    let m = &develop(&h).masks[0];
+    assert_eq!(m.components.len(), 2);
+    assert_eq!(m.components[1].op, MaskOp::Intersect);
+    assert!(matches!(&m.components[1].shape, MaskShape::Brush { strokes } if strokes.is_empty()));
+
+    // Paint positively at the center of the radial mask; the stroke lands on the Intersect brush component.
+    brush_at(&mut h, 0.5, 0.5);
+    let d = develop(&h);
+    let comp = &d.masks[0].components[1];
+    assert_eq!(comp.op, MaskOp::Intersect);
+    match &comp.shape {
+        MaskShape::Brush { strokes } => {
+            assert_eq!(strokes.len(), 1);
+            assert!(!strokes[0].erase);
+        }
+        other => panic!("expected brush component, got {other:?}"),
+    }
+    assert!(mask_coverage(&h, 0, 50, 50) > 0.25, "painted center inside radial stays covered");
+    assert!(mask_coverage(&h, 0, 15, 50) < 0.01, "unpainted region inside radial is excluded");
+
+    // Undo removes the stroke, then the Intersect brush component.
+    assert_eq!(h.app.session.undo.len(), undo_before + 2);
+    exec(&mut h, "edit.undo", json!({}));
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks[0].components.len(), 1);
 }

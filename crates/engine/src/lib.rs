@@ -797,6 +797,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
+    /// when the save at its end writes them.
+    pub(crate) prefs_not_saved_told: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -1159,6 +1162,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1524,6 +1528,7 @@ impl Session {
             self.reconcile_view();
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
+        let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1533,7 +1538,14 @@ impl Session {
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
-            if let Err(e @ EngineError::NotSaved(_)) = self.persist()
+            let saved = self.persist();
+            if prefs_told
+                && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none())
+                && let Ok(Value::Object(o)) = &mut r
+            {
+                o.remove("notSaved");
+            }
+            if let Err(e @ EngineError::NotSaved(_)) = saved
                 && produced
                 && let Ok(v) = &mut r
             {
@@ -2596,7 +2608,7 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
         // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
         // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
         let decided: rename::StemShares = entry
@@ -2606,22 +2618,32 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
-        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
-            entry.retry_sidecars.append(&mut e.pending_sidecars);
-            if e.stuck.is_empty() {
-                undo_folder();
+        let completed = match rename::move_all_guarded(
+            fs,
+            &moves,
+            &shares,
+            &displaces,
+            &arrives_owning,
+            rename::OccupiedPackets::RefuseUnlessCopied(self.xmp.naming),
+        ) {
+            Ok(completed) => completed,
+            Err(mut e) => {
+                entry.retry_sidecars.append(&mut e.pending_sidecars);
+                if e.stuck.is_empty() {
+                    undo_folder();
+                }
+                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                // A later successful retry observes the corrected paths. Retain their old paths
+                // now, so the opposite history direction still restores the entire original step.
+                inverses.append(&mut entry.retry_inverse);
+                entry.retry_inverse = inverses;
+                return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
-            let (message, mut inverses) = self.follow_stuck(op, e, false);
-            // A later successful retry observes the corrected paths. Retain their old paths
-            // now, so the opposite history direction still restores the entire original step.
-            inverses.append(&mut entry.retry_inverse);
-            entry.retry_inverse = inverses;
-            return Err(EngineError::Other(format!("can't move the files back: {message}")));
-        }
+        };
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
-                if !moves.is_empty() {
+                if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
                 match folder {
@@ -2646,7 +2668,7 @@ impl Session {
                     self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
+                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {

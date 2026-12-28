@@ -5,7 +5,7 @@ use super::dates::browse_all_photos;
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open,
 };
-use super::{KeywordNode, LightcraftApp, json};
+use super::{KeywordNode, LightcraftApp, SidebarSection, json};
 
 /// The widget id of a keyword's row: `keyword:<path>`.
 fn row_id(path: &str) -> String {
@@ -34,7 +34,7 @@ fn flatten(
         let has_children = !n.children.is_empty();
         let open = has_children && tree_open(ui, open_key(&n.path), false, above);
         let inside = if has_children { tree_inside(ui, open_key(&n.path), above) } else { None };
-        let tip = keyword_tip(&n.path, has_children);
+        let tip = keyword_tip(&n.path, has_children, false);
         let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
             row = row.group(open, format!("keywordToggle:{}", n.path));
@@ -48,8 +48,8 @@ fn flatten(
     }
 }
 
-/// "Keywords": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
-/// filters the grid by the keyword (children included), the triangle opens a level, and the
+/// "By Keyword": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
+/// shows the photos with the keyword (children included), the triangle opens a level, and the
 /// context menu renames, merges or deletes the keyword across the library.
 pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[KeywordNode]) {
     let chosen = app.session.filter.keyword.clone();
@@ -58,11 +58,15 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
     let mut branches = HashSet::new();
     flatten(ui, nodes, 0, &mut rows, &mut paths, &mut branches, None);
     // the chosen keyword's row, however its path is cased
-    let selected = rows
-        .iter()
-        .find(|row| paths.get(&row.key).zip(chosen.as_deref()).is_some_and(|(path, k)| k.eq_ignore_ascii_case(path)))
-        .map(|row| row.key.clone());
-    let spec = SideSpec::new("keywords", crate::i18n::tr("Keywords"), app.ui.show_counts).selected(selected.as_deref());
+    let selected = rows.iter_mut().find_map(|row| {
+        let (path, chosen) = paths.get(&row.key).zip(chosen.as_deref())?;
+        if !lightcraft_catalog::keywords::same(chosen, path) {
+            return None;
+        }
+        row.tip = Some(keyword_tip(path, row.group, true));
+        Some(row.key.clone())
+    });
+    let spec = SideSpec::new("keywords", crate::i18n::tr(SidebarSection::Keywords.title()), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
     if let Some(key) = out.focused_key.as_deref() {
         let target = paths
@@ -131,9 +135,15 @@ fn keyword_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
 
 /// A keyword row's hover text, on one line like the row's name (a path holding line breaks must not
 /// spill into a tall tooltip).
-fn keyword_tip(path: &str, has_children: bool) -> String {
-    let path = lightcraft_catalog::keywords::one_line(path);
-    if has_children { format!("{path} (includes the keywords below it)") } else { path.into_owned() }
+fn keyword_tip(path: &str, has_children: bool, selected: bool) -> String {
+    let path = lightcraft_catalog::keywords::one_line(path).replace('|', " › ");
+    if selected {
+        crate::i18n::tr_format!("Stop showing only photos with {path}", path = path)
+    } else if has_children {
+        crate::i18n::tr_format!("Show photos with {path} (includes the keywords below it)", path = path)
+    } else {
+        crate::i18n::tr_format!("Show photos with {path}", path = path)
+    }
 }
 
 #[cfg(test)]
@@ -143,8 +153,10 @@ mod tests {
     fn a_keyword_path_with_line_breaks_is_hovered_on_one_line() {
         let path = "Wedding|Bride\r\nGroom\u{2028}Guests\u{2029}Cake";
         for children in [false, true] {
-            let tip = super::keyword_tip(path, children);
-            assert!(!tip.contains(['\r', '\n', '\u{2028}', '\u{2029}']), "{tip:?}");
+            for selected in [false, true] {
+                let tip = super::keyword_tip(path, children, selected);
+                assert!(!tip.contains(['\r', '\n', '\u{2028}', '\u{2029}']), "{tip:?}");
+            }
         }
     }
 }

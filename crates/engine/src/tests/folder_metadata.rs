@@ -73,6 +73,12 @@ impl Drop for Fixture {
     }
 }
 
+/// The activity rows of folder jobs. (Opening a library can show rows of its own for a moment: the free disk space, the
+/// thumbnail cache.)
+fn metadata_rows(s: &Session) -> Vec<crate::activity::TaskInfo> {
+    s.activity.list().into_iter().filter(|row| matches!(row.kind, "saveMetadata" | "readMetadata")).collect()
+}
+
 fn count(v: &Value, key: &str) -> usize {
     v[key].as_array().map_or(usize::MAX, Vec::len)
 }
@@ -98,7 +104,7 @@ fn saving_a_folder_writes_its_photos_and_the_folders_inside_only() {
     assert_eq!((r["total"].as_u64(), count(&r, "written")), (Some(1), 1), "{r}");
     assert!(!f.sidecar("a/one.xmp").exists(), "a/one.png is not in a/sub");
     // the row ends with the command
-    assert!(f.s.activity.list().is_empty());
+    assert!(metadata_rows(&f.s).is_empty());
 }
 
 #[test]
@@ -154,10 +160,10 @@ fn cancelling_a_save_stops_between_photos_and_reports_what_was_done() {
     let mut f = Fixture::new("save-cancel");
     let mut job = FolderMetadataJob::plan(&f.s, Direction::Save, &f.folder("a")).unwrap();
     assert_eq!((job.total(), job.done()), (3, 0));
-    let rows = f.s.activity.list();
+    let rows = metadata_rows(&f.s);
     assert_eq!((rows.len(), rows[0].kind, rows[0].total, rows[0].cancellable), (1, "saveMetadata", 3, true), "{rows:?}");
     assert!(job.step(&mut f.s), "more photos are left");
-    assert_eq!(f.s.activity.list()[0].done, 1);
+    assert_eq!(metadata_rows(&f.s)[0].done, 1);
     f.s.execute("activity.cancel", &json!({"id": job.task_id()})).unwrap();
     assert!(!job.step(&mut f.s), "no photo is started once cancelled");
     let r = job.finish(&mut f.s).unwrap();
@@ -165,7 +171,7 @@ fn cancelling_a_save_stops_between_photos_and_reports_what_was_done() {
     assert_eq!(count(&r, "written"), 1, "the file in hand was finished: {r}");
     let written = ["a/one.xmp", "a/two.xmp", "a/sub/three.xmp"].iter().filter(|rel| f.sidecar(rel).exists()).count();
     assert_eq!(written, 1, "the sidecars written before the cancel stay, no others are written");
-    assert!(f.s.activity.list().is_empty(), "the row ends with the job");
+    assert!(metadata_rows(&f.s).is_empty(), "the row ends with the job");
 }
 
 /// Save every sidecar with rating 3, then give every photo rating 1 in the catalog only (auto-write off).
@@ -194,7 +200,7 @@ fn reading_a_folder_is_one_undo_step_and_only_that_folder() {
     for n in ["one.png", "two.png", "three.png", "four.png"] {
         assert_eq!(f.rating(n), 1, "one undo restores {n}");
     }
-    assert!(f.s.activity.list().is_empty());
+    assert!(metadata_rows(&f.s).is_empty());
 }
 
 #[test]
@@ -238,7 +244,7 @@ fn cancelling_a_read_commits_what_was_read_as_one_undo_step() {
     saved_at_three(&mut f);
     let before = f.s.commits();
     let mut job = FolderMetadataJob::plan(&f.s, Direction::Read, &f.folder("a")).unwrap();
-    assert_eq!(f.s.activity.list()[0].kind, "readMetadata");
+    assert_eq!(metadata_rows(&f.s)[0].kind, "readMetadata");
     assert!(job.step(&mut f.s));
     assert!(job.step(&mut f.s));
     f.s.execute("activity.cancel", &json!({"all": true})).unwrap();
@@ -309,7 +315,7 @@ fn hostile_input_is_an_error_never_a_panic_or_a_write() {
         }
     }
     assert!(!f.sidecar("a/one.xmp").exists() && !f.sidecar("b/four.xmp").exists(), "nothing was written");
-    assert!(f.s.activity.list().is_empty(), "no row is left behind");
+    assert!(metadata_rows(&f.s).is_empty(), "no row is left behind");
     assert!(f.s.execute("folder.saveMetadata", &json!({"path": empty})).is_err());
     // and a good call still works after them
     assert_eq!(f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b")})).unwrap()["total"], 1);
@@ -365,7 +371,7 @@ fn a_background_save_is_done_by_the_pump_and_shows_its_row() {
     let r = f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
     assert_eq!(r, json!({"started": true, "total": 3}));
     assert!(!f.sidecar("a/one.xmp").exists(), "starting writes nothing");
-    let rows = f.s.activity.list();
+    let rows = metadata_rows(&f.s);
     assert_eq!((rows.len(), rows[0].kind, rows[0].done, rows[0].total), (1, "saveMetadata", 0, 3), "{rows:?}");
     // a second one is refused while the first is waiting, plain or not
     assert!(f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b")})).is_err());
@@ -373,7 +379,7 @@ fn a_background_save_is_done_by_the_pump_and_shows_its_row() {
     let r = pump_until_done(&mut f, 100);
     assert_eq!((r["result"]["total"].as_u64(), count(&r["result"], "written"), r["result"]["cancelled"].as_bool()), (Some(3), 3, Some(false)), "{r}");
     assert!(f.sidecar("a/sub/three.xmp").is_file() && !f.sidecar("b/four.xmp").exists());
-    assert!(f.s.activity.list().is_empty(), "the row ends with the job");
+    assert!(metadata_rows(&f.s).is_empty(), "the row ends with the job");
     assert_eq!(f.s.execute("folder.metadataPump", &json!({})).unwrap(), json!({"running": false}));
     // and the next one starts
     f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b"), "background": true})).unwrap();
@@ -388,7 +394,7 @@ fn stopping_a_background_read_between_pumps_commits_what_was_read_once() {
     // a pump with a zero budget does no more than one photo
     let r = pump_photos(&mut f, 1);
     assert_eq!((r["running"].as_bool(), r["done"].as_u64(), r["total"].as_u64()), (Some(true), Some(1), Some(3)), "{r}");
-    let row = f.s.activity.list();
+    let row = metadata_rows(&f.s);
     assert_eq!((row[0].kind, row[0].done), ("readMetadata", 1));
     f.s.execute("activity.cancel", &json!({"id": row[0].id})).unwrap();
     let r = f.s.execute("folder.metadataPump", &json!({})).unwrap();
@@ -396,7 +402,7 @@ fn stopping_a_background_read_between_pumps_commits_what_was_read_once() {
     assert_eq!(count(&r["result"], "read"), 1, "{r}");
     assert_eq!(f.s.commits(), before + 1, "one undo step");
     assert_eq!(["one.png", "two.png", "three.png"].iter().filter(|n| f.rating(n) == 3).count(), 1);
-    assert!(f.s.activity.list().is_empty());
+    assert!(metadata_rows(&f.s).is_empty());
     f.s.execute("edit.undo", &json!({})).unwrap();
     assert!(["one.png", "two.png", "three.png"].iter().all(|n| f.rating(n) == 1));
 }
@@ -439,7 +445,7 @@ fn opening_another_library_drops_a_waiting_job() {
     f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
     let other = temp_dir("fm-switch-other");
     f.s.open_library(&other, false).unwrap();
-    assert!(f.s.activity.list().is_empty(), "its row ended");
+    assert!(metadata_rows(&f.s).is_empty(), "its row ended");
     assert_eq!(f.s.execute("folder.metadataPump", &json!({})).unwrap(), json!({"running": false}));
     assert!(!f.sidecar("a/one.xmp").exists());
     let _ = std::fs::remove_dir_all(&other);
@@ -484,7 +490,7 @@ fn a_stopped_background_job_nobody_pumps_does_not_block_the_next_one() {
     assert_eq!((r["total"].as_u64(), count(&r, "written")), (Some(1), 1), "{r}");
     assert_eq!(f.s.commits(), before + 1, "the stopped read kept what it had read");
     assert_eq!(["one.png", "two.png", "three.png"].iter().filter(|n| f.rating(n) == 3).count(), 1);
-    assert!(f.s.activity.list().is_empty());
+    assert!(metadata_rows(&f.s).is_empty());
     // a job that was not stopped still blocks
     f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b"), "background": true})).unwrap();
     assert!(f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a")})).is_err());
@@ -522,7 +528,7 @@ fn a_background_job_nobody_pumps_for_long_does_not_block_the_next_one() {
     f.s.folder_metadata.as_mut().unwrap().pretend_idle();
     let r = f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b")})).unwrap();
     assert_eq!(count(&r, "written"), 1, "{r}");
-    assert!(f.s.activity.list().is_empty(), "the idle job's row ended");
+    assert!(metadata_rows(&f.s).is_empty(), "the idle job's row ended");
 }
 
 #[test]
