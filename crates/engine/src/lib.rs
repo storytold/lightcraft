@@ -1296,7 +1296,9 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let r = self.dispatch(id, params, true);
         // a task this command freed the lane of starts now, not at the next frame
-        self.start_waiting();
+        if !lightroom_job::LightroomInspection::is_migration_preview(id, params) {
+            self.start_waiting();
+        }
         r
     }
 
@@ -1326,7 +1328,14 @@ impl Session {
         } else {
             params
         };
-        self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
+        let result = if lightroom_job::LightroomInspection::is_migration_preview(id, params) {
+            // A migration check must leave the destination alone, including any edits queued
+            // before the check. The usual command lifecycle can flush them and compact the log.
+            guard::catch(&format!("`{id}`"), || (spec.run)(self, params)).unwrap_or_else(|e| Err(EngineError::Other(e)))
+        } else {
+            self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params))
+        };
+        result.map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },
             e => e,

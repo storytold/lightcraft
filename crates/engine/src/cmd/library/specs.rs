@@ -1962,15 +1962,10 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         // ---- import
         cmd!(query "library.inspectLightroom", "Inspect Lightroom Catalog", [], None,
-        "{path: .lrcat, or a Lightroom catalog backup .zip, typesOnly?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings}; typesOnly skips checks on originals and omits missing",
+        "{path: .lrcat or backup .zip, typesOnly?: bool, migrationPreview?: bool, fileTypes?: [extension, ...], into?: open|new, destination?: absolute new library folder, updateExisting?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings, migrationPreview?: {additions, existing, warnings, blockingErrors}}; typesOnly omits missing and skips checking originals unless migrationPreview is true",
         always, |s, p| {
             let path = str_param(p,"path").ok_or_else(|| bad("library.inspectLightroom","missing path"))?;
-            let types_only = crate::lightroom_catalog::types_only(p).map_err(|why| bad("library.inspectLightroom", why))?;
-            let (cancel, total, done) = Default::default();
-            let temp = crate::lightroom_catalog::backup_temp_root(s);
-            let data = crate::lightroom_catalog::read_source(std::path::Path::new(path), temp.as_deref(), &cancel, &total, &done)
-                .map_err(|e| bad("library.inspectLightroom",e))?;
-            Ok(data.inspection(types_only))
+            crate::lightroom_job::LightroomInspection::new(s, path.into(), p)?.run(&Default::default())
         }),
         cmd!(
             "library.importLightroom",

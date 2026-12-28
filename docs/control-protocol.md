@@ -121,6 +121,7 @@ filmstrip is visible.
 | `engine.execute` (alias `ui.menu.invoke`) | `{command, params?}` | Run any engine or UI command (see `engine.commands`). `develop.beginInteraction` returns `{interaction: number}` (the interaction's serial). Interaction-scoped commands (`develop.set`, `crop.*` drags, `develop.endInteraction`, `develop.cancelInteraction`, and any other command run during an interaction) accept an optional `interaction` integer; when supplied, the engine rejects the request without applying it or ending the live interaction if that serial was replaced (`interaction <n> was replaced by interaction <m>`) or has already ended (`interaction <n> has ended`). Omitting `interaction` keeps the unscoped behaviour. A serial that was never issued is rejected as `unknown interaction <n>`. The check is made by the engine for the commands it runs; the desktop app handles some commands itself (UI commands, and `develop.auto`) without it, so `interaction` has no effect there. |
 | `engine.executeWithTrash` | `{command, params}` | Use for `library.emptyRecentlyDeleted` with `files: "trash"` so older desktops reject the request before removing records. |
 | `engine.executeWithFileTypes` | `{command, params}` | Same as `engine.execute`, only for `library.importLightroom` / `file.importLightroom` with `fileTypes` or `library.inspectLightroom` with `typesOnly`; an older app refuses the method instead of ignoring the option |
+| `engine.executeWithMigrationPreview` | `{command, params}` | Runs `library.inspectLightroom` with `migrationPreview`. An older desktop rejects the method. Connected CLI and MCP clients use it automatically. |
 | `engine.executeWithColorArea` | `{command, params}` | Same as `engine.execute`, only for `mask.sampleColor` with `x2` or `y2` (the opposite corner of an area); an older app refuses the method instead of sampling the first corner alone. The CLI and MCP use it automatically for such a call; do not retry a refused one with `engine.execute` |
 | `engine.commands` | — | Engine + UI commands: id, label, menu, shortcut, params doc, enabled. Engine entries also include `read_only`. UI-only entries omit it; treat missing as an edit. `read_only: true` means the command itself makes no edit, but a call can still advance queued work, such as retrying an earlier save. Internal caches may refresh. |
 | `ui.menu.list` | — | Menu entries (flat: id, label, menu path, shortcut, enabled) |
@@ -425,6 +426,13 @@ command result for clients checking import status.
 
 `library.inspectLightroom {path, typesOnly: true}` returns `fileTypes` (for example `{"arw": 4, "mov": 2}`)
 from the catalog without checking the originals. Omit `typesOnly` to also get the `missing` list.
+
+For a single catalog, **Check before import** (`button:lightroomCheck`) estimates the import for the selected file types and destination. The same button becomes **Cancel Check** while the inspection runs. **Check details** (`field:lightroomCheckDetails`) contains the full text of the warnings and blocking errors.
+
+Call `library.inspectLightroom` with `migrationPreview: true` to get a `migrationPreview` object with numeric `additions` and `existing` counts, and `warnings` and `blockingErrors` arrays of human-readable messages. Use `fileTypes` and `updateExisting` as for import. With `into: "open"` (the default), the check uses the library open now. With `into: "new"`, `destination` is required and must be the absolute path of the proposed library folder, including its name. Checking leaves the source catalog, originals and library unchanged. `typesOnly: true` on its own remains the quick file-type count.
+
+Send the preview through `engine.executeWithMigrationPreview`. The desktop starts the job in the background by default. Poll `library.inspectLightroom {status: true}` or pass `wait: true` to receive the finished report. To cancel a running check, send `library.inspectLightroom {status: true, cancel: true}`. Use another connection if a request with `wait: true` is still pending.
+
 Both import commands accept `fileTypes`, a nonempty array of extensions such as `["arw","mov"]`.
 Case and a leading dot are optional. The job skips excluded originals before any original file checks,
 reports the number of skipped image records (including copies) as `excludedImages`, and fails if
@@ -439,7 +447,7 @@ The recovery archive still covers the source catalog, including rows for exclude
 The usual archive size and retention limits apply. An unchanged catalog can reuse the same
 archive across different selections.
 
-Connected clients should send these options via `engine.executeWithFileTypes`, with the same
+Connected clients should send the file-type options via `engine.executeWithFileTypes`, with the same
 `command` and `params` as `engine.execute`. The current CLI does this automatically. An older
 desktop rejects the method before reading any originals. Do not retry an unsupported request
 with `engine.execute`, since older versions can silently ignore the selection.

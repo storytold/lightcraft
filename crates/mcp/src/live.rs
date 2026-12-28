@@ -218,7 +218,7 @@ impl Backend for Live {
         }
         match self.shared.resolve()? {
             Route::Window(window) => {
-                // the app reports its own export progress
+                // the app tracks its own work
                 self.progress = None;
                 window.call(method, params)
             }
@@ -298,8 +298,7 @@ impl Backend for Live {
     }
 
     fn runs_exports_here(&self) -> bool {
-        // an export may go to a session without a window, which needs the hook to report progress
-        // and to stop on `notifications/cancelled`; the window ignores it
+        // The command may go to the headless session, which uses the hook to stop on `notifications/cancelled`.
         true
     }
 

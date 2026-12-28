@@ -65,6 +65,42 @@ impl Headless {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_lightroom(&mut self, p: &Value, mut hook: ProgressHook) -> Result<Value, String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        use std::time::Duration;
+
+        self.session.check_interaction_param("library.inspectLightroom", p).map_err(|e| e.to_string())?;
+        let path = p["path"].as_str().ok_or("library.inspectLightroom: missing path")?;
+        let inspection = lightcraft_engine::lightroom_job::LightroomInspection::new(&self.session, path.into(), p).map_err(|e| e.to_string())?;
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (tx, rx) = sync_channel(1);
+            let flag = &cancel;
+            let _worker = std::thread::Builder::new()
+                .name("mcp-lightroom-inspect".into())
+                .spawn_scoped(scope, move || {
+                    let checked =
+                        lightcraft_engine::guard::catch("Lightroom inspect", || inspection.run(flag)).and_then(|r| r.map_err(|e| e.to_string()));
+                    let _ = tx.send(checked);
+                })
+                .map_err(|e| e.to_string())?;
+            loop {
+                if !hook(0, 0, "") {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err("Lightroom catalog inspection cancelled".into());
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(result) if hook(0, 0, "") => return result,
+                    Ok(_) => return Err("Lightroom catalog inspection cancelled".into()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err("Lightroom inspection worker stopped unexpectedly".into()),
+                }
+            }
+        })
+    }
+
     /// Render `id` (or the active photo) so its long edge is at most `size` pixels.
     pub fn render(&mut self, p: &Value, default_size: u64) -> Result<Rgba8, String> {
         let id = self.photo_or_active(p)?;
@@ -156,6 +192,13 @@ impl Backend for Headless {
                 if id == "app.export" {
                     return self.export(&params);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if id == "library.inspectLightroom"
+                    && params["migrationPreview"] == true
+                    && let Some(hook) = self.progress.take()
+                {
+                    return self.check_lightroom(&params, hook);
+                }
                 // This backend never polls the engine's background Immich job, so the worker
                 // would finish its downloads without ever committing them. The synchronous
                 // path is the one that can complete here.
@@ -204,6 +247,17 @@ impl Backend for Headless {
     fn describe(&self) -> String {
         "headless".into()
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn headless_catalog_preview_accepts_cancellation() {
+    let mut backend = Headless::new(Session::new());
+    backend.set_progress(Some(Box::new(|_, _, _| false)));
+    let request = json!({"command":"library.inspectLightroom", "params":{"path":"missing.lrcat","migrationPreview":true}});
+    assert!(backend.call("engine.execute", request.clone()).unwrap_err().contains("cancelled"));
+    let report = backend.call("engine.execute", request).unwrap();
+    assert!(report["migrationPreview"]["blockingErrors"][0].is_string(), "a later check runs normally: {report}");
 }
 
 /// Whether `method` only the desktop window can answer: the headless session refuses it. The

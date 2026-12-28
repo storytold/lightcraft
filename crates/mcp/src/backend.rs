@@ -23,15 +23,15 @@ pub trait Backend {
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "remote 127.0.0.1:7980").
     fn describe(&self) -> String;
-    /// Progress/cancellation for the next headless batch export. Other backends ignore it.
+    /// Progress/cancellation for the next headless export or catalog migration preview.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
     /// Start what waited for a task that has ended since. True while something still waits: the server asks again in a
     /// moment, as the next call may be long in coming. Only a session in this process needs it.
     fn pump(&mut self) -> bool {
         false
     }
-    /// Whether a long export may run in this process, so the server gives it a progress hook
-    /// ([`Self::set_progress`]): a session without a window does, an app's window reports its own.
+    /// Whether an export may run in this process. The server also uses this to decide whether
+    /// a catalog check can receive an in-process cancellation hook ([`Self::set_progress`]).
     fn runs_exports_here(&self) -> bool {
         !self.has_ui()
     }
@@ -190,6 +190,7 @@ pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
         match id {
             Some("library.emptyRecentlyDeleted") if options["files"] == "trash" => return "engine.executeWithTrash",
             Some("library.importLightroom" | "file.importLightroom") if options.get("fileTypes").is_some() => return "engine.executeWithFileTypes",
+            Some("library.inspectLightroom") if options.get("migrationPreview").is_some() => return "engine.executeWithMigrationPreview",
             Some("library.inspectLightroom") if options.get("typesOnly").is_some() => return "engine.executeWithFileTypes",
             // an older app samples the first corner alone and answers success
             Some("mask.sampleColor") if ["x2", "y2"].iter().any(|k| options.get(k).is_some_and(|v| !v.is_null())) => {
@@ -310,6 +311,7 @@ mod tests {
             ("engine.execute", "library.importLightroom", json!({"path":"filtered", "fileTypes":["arw"]})),
             ("ui.menu.invoke", "file.importLightroom", json!({"path":"filtered", "fileTypes":["psd"]})),
             ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),
+            ("command", "library.inspectLightroom", json!({"path":"preview", "migrationPreview":true, "typesOnly":false})),
         ] {
             assert!(remote.call(method, json!({"command":command,"params":options})).is_err());
         }

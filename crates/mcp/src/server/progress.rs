@@ -1,4 +1,4 @@
-//! Stdio progress and cancellation between photos. The backend keeps its session on the
+//! Stdio progress and cancellation. The backend keeps its session on the
 //! serving thread; only stdin and stdout move to transport threads. Other calls wait in order.
 
 use std::collections::VecDeque;
@@ -241,9 +241,8 @@ impl Server {
         lock(&wire.inbox).recv().map_err(|_| disconnected())
     }
 
-    /// Called at photo boundaries, including completion. EOF finishes the pending export;
-    /// cancellation stops before the next photo. No file scan or output deletion is needed:
-    /// the existing writer replaces each whole file atomically.
+    /// Exports call this at photo boundaries and report progress. A catalog inspection polls it
+    /// with a zero total to receive cancellation. EOF lets the running command finish.
     pub(super) fn progress_hook(&self) -> Option<ProgressHook> {
         let wire = self.wire.clone()?;
         let (id, token) = self.current.clone()?;
