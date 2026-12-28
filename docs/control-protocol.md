@@ -353,6 +353,7 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
 So do `mask.importEffects` and `preset.import` when the mask effects they added could not be written: their rows come back.
+So do `app.export` and `export.contactSheet` when the History boundaries of the files they wrote could not be saved.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -695,7 +696,7 @@ one pixel.
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In, erased-files, preset import or mask effect
+  run — but the exit status is non-zero when any request failed (an Edit In, export, erased-files, preset import or mask effect
   import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without

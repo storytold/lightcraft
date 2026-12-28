@@ -803,6 +803,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
+    /// a failed save is that command's too, though it added no record of its own. Consumed when the command ends.
+    pub(crate) boundary_to_save: bool,
     /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
     /// when the save at its end writes them.
     pub(crate) prefs_not_saved_told: bool,
@@ -1170,6 +1173,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            boundary_to_save: false,
             prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
@@ -1537,6 +1541,7 @@ impl Session {
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
+        let boundary_to_save = self.depth == 0 && std::mem::take(&mut self.boundary_to_save);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1544,8 +1549,9 @@ impl Session {
             // and answers with an object succeeds with the save's error as `notSaved` in its result. Either way the
             // change stays applied in memory and queued, and the next save (any later command, or the frame loop)
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
-            // a command that changed nothing) doesn't fail the command; `library.info` reports it.
-            let produced = self.pending_log.len() > log_start;
+            // a command that changed nothing) doesn't fail the command; `library.info` reports it. A queued History
+            // boundary of files this command published counts as its own record.
+            let produced = boundary_to_save || self.pending_log.len() > log_start;
             let saved = self.persist();
             if prefs_told
                 && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none())

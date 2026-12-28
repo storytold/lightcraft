@@ -241,6 +241,51 @@ fn an_export_during_a_drag_commits_it_so_the_published_look_is_protected() {
     assert_eq!(exposures, [1.0, 3.0]);
 }
 
+/// The photo Auto Sync carries the drag to is listed first: it is still written as synced.
+#[test]
+fn an_export_during_an_auto_sync_drag_captures_every_photo_after_the_sync() {
+    use crate::export::{Destination, Disk, ExportOptions, export_batch, write_file};
+
+    let mut s = Session::with_demo();
+    let source = s.active().unwrap();
+    let recipient = s.catalog.photos().find(|p| p.id != source).unwrap().id;
+    s.execute("library.select", &json!({"ids": [recipient.0], "active": recipient.0})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
+    s.execute("library.select", &json!({"ids": [source.0, recipient.0], "active": source.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    let dir = super::TestDir::new("history-export-sync-drag");
+    let to = Destination { dir: dir.join("out").to_string_lossy().into_owned(), exact: None };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "unique"}));
+    let mut written = |ids: &[lightcraft_catalog::PhotoId]| {
+        let files = export_batch(&mut s, ids, &options, &to, &mut write_file, Disk::native()).unwrap();
+        std::fs::read(files[0]["path"].as_str().unwrap()).unwrap()
+    };
+    let during_the_drag = written(&[recipient, source]);
+    assert!(during_the_drag == written(&[recipient]), "the recipient's file holds the look it has now");
+}
+
+#[test]
+fn an_export_refused_while_it_is_prepared_leaves_the_drag_open() {
+    use crate::export::{Destination, Disk, ExportOptions, export_batch, write_file};
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let missing = lightcraft_catalog::PhotoId(u64::MAX);
+    let dir = super::TestDir::new("history-export-refused");
+    let to = Destination { dir: dir.join("out").to_string_lossy().into_owned(), exact: None };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32}));
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    assert!(export_batch(&mut s, &[id, missing], &options, &to, &mut write_file, Disk::native()).is_err());
+    let sheet = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    assert!(s.execute("export.contactSheet", &json!({"path": sheet, "ids": [id.0, missing.0]})).is_err());
+    let exact = Destination { dir: String::new(), exact: Some(dir.join("one.png").to_string_lossy().into_owned()) };
+    assert!(export_batch(&mut s, &[id, id], &options, &exact, &mut write_file, Disk::native()).is_err());
+    assert!(s.interaction.is_some(), "nothing was written, so the drag can still be cancelled");
+}
+
 #[test]
 fn a_batch_that_names_a_photo_twice_records_the_look_that_was_written() {
     use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};

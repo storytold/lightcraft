@@ -92,16 +92,16 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     if ids.len().div_ceil(options.columns * options.rows) > 100 {
         return Err("contact sheets are limited to 100 pages; increase the grid size or select fewer photos".into());
     }
-    for &id in &ids {
-        session.settle_interaction_for_export(id)?;
-    }
-    let mut items = Vec::with_capacity(ids.len());
-    let history = ids.iter().filter_map(|&id| session.prepare_history_export(id)).collect();
-    for id in ids {
-        let name = session.catalog.photo(id).ok_or("no such photo")?.file_name.clone();
-        let job = session.export_job(id, l.cell_w - 16, l.cell_h - 48, OutputSpace::Srgb, OutputDepth::U8)?;
-        items.push((name, job));
-    }
+    let (items, history) = session.prepare_settled(&ids, |session| {
+        let mut items = Vec::with_capacity(ids.len());
+        let history = ids.iter().filter_map(|&id| session.prepare_history_export(id)).collect();
+        for &id in &ids {
+            let name = session.catalog.photo(id).ok_or("no such photo")?.file_name.clone();
+            let job = session.export_job(id, l.cell_w - 16, l.cell_h - 48, OutputSpace::Srgb, OutputDepth::U8)?;
+            items.push((name, job));
+        }
+        Ok((items, history))
+    })?;
     Ok(Prepared { options, items, history })
 }
 

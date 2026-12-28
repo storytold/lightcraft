@@ -1380,6 +1380,9 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
 fn an_import_that_could_not_be_saved_counts_as_failed() {
     assert!(crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": [], "notSaved": "disk full"})));
     assert!(!crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": []})));
+    // so does an export that wrote its files or sheet but could not save their History boundaries
+    assert!(crate::result_failed(&json!({"files": [{"path": "a.jpg"}], "notSaved": "disk full"})));
+    assert!(crate::result_failed(&json!({"path": "sheet.pdf", "pages": 1, "notSaved": "disk full"})));
 }
 
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch

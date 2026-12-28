@@ -133,6 +133,9 @@ fn a_contact_sheet_that_cannot_save_its_boundary_still_replies() {
     assert_eq!(reply["path"], json!(path));
     assert!(std::path::Path::new(&path).is_file());
     assert!(s.unsaved().is_some(), "the boundary stays queued");
+    // the same sheet again adds no record, but the boundary is still not saved
+    let again = s.execute("export.contactSheet", &json!({"path": path})).unwrap();
+    assert!(again["notSaved"].is_string(), "{again}");
     store.set_failing(false);
     s.execute("library.info", &json!({})).unwrap();
     assert_eq!(s.unsaved(), None);

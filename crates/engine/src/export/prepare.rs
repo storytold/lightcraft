@@ -285,8 +285,9 @@ fn album_warning(
     Some(w.to_string())
 }
 
-/// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
-/// [`prepare_batch`]: it looks at the library's originals once.)
+/// Set up the export of photo `id` at 1-based position `seq` of a batch, as the catalog holds it. An edit in progress
+/// on it stays open: files to be published are prepared with [`prepare_batch`], which commits it and looks at the
+/// library's originals once.
 pub fn prepare_export(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
@@ -298,13 +299,16 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
+/// on one of them; a batch that can't be prepared leaves it open.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    session.prepare_settled(ids, |session| {
+        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    })
 }
 
 fn prepare_guarded(
@@ -316,7 +320,6 @@ fn prepare_guarded(
     now: Option<chrono::NaiveDateTime>,
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
-    session.settle_interaction_for_export(id)?;
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
@@ -838,6 +841,8 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // (refused here too, before preparing commits an edit in progress)
+    to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
     let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
     if let Err(e) = session.record_history_exports(history) {

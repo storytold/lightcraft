@@ -103,6 +103,8 @@ impl Headless {
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
             &ids,
         );
+        // refused before preparing commits an edit in progress
+        Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }.validate_count(ids.len())?;
         let items = prepare_batch(&mut self.session, &ids, &opts)?;
         let total = items.len();
         let stop_on_error = total == 1;

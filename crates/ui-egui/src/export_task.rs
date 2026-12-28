@@ -84,10 +84,7 @@ pub fn start(
         app.services.write_shared.as_ref().ok_or("no background writer")?;
         // ✕ pressed on waiting exports since the last frame: they no longer count
         app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
-        // each waiting export holds its prepared photos: as many as the activity line takes, no more
-        if app.export_queue.len() >= MAX_WAITING {
-            return Err(format!("{MAX_WAITING} exports are waiting already"));
-        }
+        check_room(app)?;
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
         // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
@@ -97,6 +94,15 @@ pub fn start(
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
     }
     start_now(app, items, opts, to, after, warning)
+}
+
+/// Each waiting export holds its prepared photos: as many wait as the activity line takes, no more. Asked before an
+/// export is prepared too, as preparing commits an edit in progress.
+pub(crate) fn check_room(app: &LightcraftApp) -> Result<(), String> {
+    if waiting(app) >= MAX_WAITING {
+        return Err(format!("{MAX_WAITING} exports are waiting already"));
+    }
+    Ok(())
 }
 
 /// Why Print to PDF or a contact sheet can't start now: an export runs, or one waits its turn (it would jump it).
