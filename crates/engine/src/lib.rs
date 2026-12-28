@@ -2477,20 +2477,28 @@ impl Session {
             self.redo.push(e);
             return Err(err);
         }
-        // (the drag's sidecar is written here: the command writes none when the step fails, or is one that leaves them)
-        if self.xmp.auto_write {
-            self.auto_write_sidecars_since(log_start);
-        }
+        let dragged = self.photos_changed_since(log_start);
+        // (the photos of a step that leaves the sidecars alone: the drag's edit is not written to them either)
+        let left_alone = if e.leave_sidecars { changed_photos(&e.op) } else { HashSet::new() };
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
-                match self.rest_of_partial_step(&mut e, &err) {
+                let rest = self.rest_of_partial_step(&mut e, &err);
+                // (the command writes no sidecar when it fails, so the drag's is written here)
+                let kept = |id: &PhotoId| rest.is_some() && left_alone.contains(id);
+                self.auto_write_dragged(dragged.into_iter().filter(|id| !kept(id)).collect());
+                match rest {
                     Some(rest) => self.undo.push(rest),
                     None => self.redo.push(e),
                 }
                 return Err(err);
             }
         };
+        // (nor when the step leaves the sidecars alone. After the step, so that a photo whose shared sidecar the step gave
+        // to another one writes its own)
+        if e.leave_sidecars {
+            self.auto_write_dragged(dragged.into_iter().filter(|id| !left_alone.contains(id)).collect());
+        }
         let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);

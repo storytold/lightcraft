@@ -2363,11 +2363,24 @@ impl Session {
 
     /// Gather changed IDs before the saves mutate retained physical repair queues.
     pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) {
+        let ids = self.photos_changed_since(log_start);
+        self.auto_write_sidecar_ids(ids);
+    }
+
+    /// The photos whose sidecar the changes logged since `log_start` belong in.
+    pub(crate) fn photos_changed_since(&self, log_start: usize) -> Vec<PhotoId> {
         let mut ids = Vec::new();
         if let Some(ops) = self.pending_log.get(log_start..) {
             ops.iter().for_each(|o| op_photos(o, &mut ids));
         }
-        self.auto_write_sidecar_ids(ids);
+        ids
+    }
+
+    /// Auto-write for a drag that a Redo ended: the sidecars of the photos `ids`, which the drag changed.
+    pub(crate) fn auto_write_dragged(&mut self, ids: Vec<PhotoId>) {
+        if self.xmp.auto_write {
+            self.auto_write_sidecar_ids(ids);
+        }
     }
 
     /// Cancellation and an unchanged drag make no new log entry. The earlier
