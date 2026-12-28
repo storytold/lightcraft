@@ -821,37 +821,50 @@ fn a_queued_framed_sidecar_is_checked_when_the_window_commits_it() {
     use lightcraft_engine::sync::{SyncChoice, SyncJob, SyncProgress, SyncStep, scan};
     use std::path::Path;
 
-    let dir = Scratch::new("queued-sidecar-frame");
-    let mut h = imported_folder(&dir, || {});
-    let path = dir.path("trip/a.png");
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
     xmp:Rating="5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.6" crs:CropTop="0.2" crs:CropBottom="0.9"/>
 </rdf:RDF></x:xmpmeta>"#;
-    let packet = Path::new(&path).with_extension("xmp");
-    std::fs::write(&packet, xmp).unwrap();
-    let saved = std::time::SystemTime::now() + Duration::from_secs(60);
-    std::fs::File::options().write(true).open(packet).unwrap().set_modified(saved).unwrap();
-    let changes = scan(&mut h.app.session, &dir.path("trip"), false).unwrap();
-    let choice = SyncChoice { read_metadata: true, ..Default::default() };
-    let (work, _) = SyncJob::start(&mut h.app.session, changes, choice).unwrap();
-    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
-    work.run(&SyncProgress::default(), |step| {
-        assert!(matches!(&step, SyncStep::Sidecars(read) if read[0].3.as_ref().is_ok_and(|sc| sc.frame.is_some())));
-        worker.send(step).is_ok()
-    });
-    drop(worker);
 
-    let before = h.app.session.catalog.to_snapshot();
-    let original = std::fs::File::options().write(true).open(path).unwrap();
-    let modified = original.metadata().unwrap().modified().unwrap();
-    original.set_modified(modified + Duration::from_secs(2)).unwrap();
-    crate::sync::poll_run(&mut h.app, &h.view.ctx);
+    for changed in [false, true] {
+        let dir = Scratch::new(&format!("queued-sidecar-frame-{changed}"));
+        let mut h = imported_folder(&dir, || {});
+        let path = dir.path("trip/a.png");
+        let packet = Path::new(&path).with_extension("xmp");
+        std::fs::write(&packet, xmp).unwrap();
+        let saved = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(packet).unwrap().set_modified(saved).unwrap();
+        let changes = scan(&mut h.app.session, &dir.path("trip"), false).unwrap();
+        let choice = SyncChoice { read_metadata: true, ..Default::default() };
+        let (work, _) = SyncJob::start(&mut h.app.session, changes, choice).unwrap();
+        let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+        work.run(&SyncProgress::default(), |step| {
+            assert!(matches!(&step, SyncStep::Sidecars(read) if read[0].3.as_ref().is_ok_and(|sc| sc.frame.is_some())));
+            worker.send(step).is_ok()
+        });
+        drop(worker);
 
-    assert!(h.app.sync_run.is_none(), "the queued read is resolved in the commit poll");
-    assert_eq!(h.app.session.catalog.to_snapshot(), before);
-    let (toast, ..) = h.app.ui.toast.as_ref().expect("synchronize completion");
-    assert!(toast.contains("Failed 1"), "{toast}");
+        let before = h.app.session.catalog.to_snapshot();
+        if changed {
+            let original = std::fs::File::options().write(true).open(path).unwrap();
+            let modified = original.metadata().unwrap().modified().unwrap();
+            original.set_modified(modified + Duration::from_secs(2)).unwrap();
+        }
+        crate::sync::poll_run(&mut h.app, &h.view.ctx);
+        assert!(h.app.sync_run.is_some(), "the run waits for verification even after the read queue closes");
+        assert_eq!(h.app.session.catalog.to_snapshot(), before);
+        assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
+
+        let (toast, ..) = h.app.ui.toast.as_ref().expect("synchronize completion");
+        if changed {
+            assert_eq!(h.app.session.catalog.to_snapshot(), before);
+            assert!(toast.contains("Failed 1"), "{toast}");
+        } else {
+            let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap();
+            assert_eq!(photo.rating, 5);
+            assert!(toast.contains("Metadata read 1"), "{toast}");
+        }
+    }
 }
 
 #[test]

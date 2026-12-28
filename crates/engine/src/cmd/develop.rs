@@ -2272,10 +2272,10 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit_keeping_wb(
-        &label,
-        Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
-    )?;
+    let mask_meta = crate::removed_sidecar_mask_meta(ph, &st.settings);
+    let mut ops = vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }];
+    ops.extend(mask_meta);
+    s.commit_keeping_wb(&label, Op::Batch { ops })?;
     ok()
 }
 

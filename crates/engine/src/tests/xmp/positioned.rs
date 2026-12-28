@@ -197,7 +197,8 @@ fn mixed_masks_add_only_whole_coordinate_free_groups_when_the_original_is_unread
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
     let original = s.catalog.photo(id).unwrap().develop.masks[0].clone();
 
-    let corrections = [correction(RANGE), correction(GRADIENT), correction(&format!("{GRADIENT}{RANGE}"))].concat();
+    let overlapping = RANGE.replace("0.4 0.5 0.8 0.9", "0.3 0.4 0.7 0.8");
+    let corrections = [correction(RANGE), correction(&overlapping), correction(GRADIENT), correction(&format!("{GRADIENT}{RANGE}"))].concat();
     let packet = packet_with_masks("", &corrections);
     let mut parsed = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
     let held = parsed.prepare_frame(None).unwrap();
@@ -210,19 +211,22 @@ fn mixed_masks_add_only_whole_coordinate_free_groups_when_the_original_is_unread
     std::fs::write(&sidecar, packet).unwrap();
     let report = reread(&mut s, id, &sidecar);
     let masks = s.catalog.photo(id).unwrap().develop.masks.clone();
-    let [kept, range] = masks.as_slice() else { panic!("expected the catalog mask and the range mask: {report}") };
+    let [kept, range, second_range] = masks.as_slice() else { panic!("expected the catalog mask and both range masks: {report}") };
     assert_eq!(*kept, original);
     assert_ne!(kept.id, range.id);
     assert!(matches!(range.components[0].shape, MaskShape::LuminanceRange { .. }));
+    s.execute("mask.move", &json!({"id": original.id, "to": 1})).unwrap();
 
     let changed = corrections.replacen(r#"crs:LocalExposure2012="-0.38""#, r#"crs:LocalExposure2012="0.47""#, 1);
     std::fs::write(&sidecar, packet_with_masks("", &changed)).unwrap();
     let report = reread(&mut s, id, &sidecar);
     let updated = s.catalog.photo(id).unwrap().develop.masks.clone();
-    let [kept, new_range] = updated.as_slice() else { panic!("expected the catalog mask and the updated range mask: {report}") };
+    let [new_range, kept, unchanged] = updated.as_slice() else { panic!("expected the catalog mask between the range masks: {report}") };
     assert_eq!(*kept, original);
+    assert_eq!(new_range.id, range.id);
     assert_eq!(new_range.components, range.components);
     assert!(new_range.adjust.exposure > range.adjust.exposure);
+    assert_eq!(unchanged, second_range);
 
     reread(&mut s, id, &sidecar);
     assert_eq!(s.catalog.photo(id).unwrap().develop.masks, updated);
@@ -247,13 +251,14 @@ fn partial_sidecar_rereads_keep_a_locally_edited_range_after_reopening() {
     let id = import(&mut s, &file);
     s.selection = crate::Selection::single(id);
     std::fs::write(&file, b"unreadable original").unwrap();
-    let corrections = [correction(RANGE), correction(GRADIENT)].concat();
+    let overlapping = RANGE.replace("0.4 0.5 0.8 0.9", "0.3 0.4 0.7 0.8");
+    let corrections = [correction(RANGE), correction(&overlapping), correction(GRADIENT)].concat();
     std::fs::write(&sidecar, packet_with_masks("", &corrections)).unwrap();
     reread(&mut s, id, &sidecar);
     let original = s.catalog.photo(id).unwrap().develop.masks[0].clone();
     s.execute("mask.adjust", &json!({"id": original.id, "values": {"exposure": 0.75}})).unwrap();
     let edited = s.catalog.photo(id).unwrap().develop.masks.clone();
-    assert_eq!(edited.len(), 1);
+    assert_eq!(edited.len(), 2);
     assert!(edited[0].adjust.exposure > original.adjust.exposure);
 
     reread(&mut s, id, &sidecar);
@@ -265,11 +270,54 @@ fn partial_sidecar_rereads_keep_a_locally_edited_range_after_reopening() {
         assert_eq!(s.catalog.photo(id).unwrap().develop.masks, edited);
     }
 
-    std::fs::write(&sidecar, packet_with_masks("", "")).unwrap();
+    let unsupported = correction(&RANGE.replace("Mask/RangeMask", "Mask/Unsupported"));
+    std::fs::write(&sidecar, packet_with_masks("", &unsupported)).unwrap();
     reread(&mut s, id, &sidecar);
     assert_eq!(s.catalog.photo(id).unwrap().develop.masks, edited);
+
+    let disabled = corrections.replace(r#"crs:CorrectionActive="true""#, r#"crs:CorrectionActive="False""#);
+    for list in [disabled.as_str(), ""] {
+        std::fs::write(&sidecar, packet_with_masks("", list)).unwrap();
+        reread(&mut s, id, &sidecar);
+        assert_eq!(s.catalog.photo(id).unwrap().develop.masks, vec![edited[0].clone()]);
+    }
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(lib);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_pasted_mask_survives_an_empty_partial_sidecar_read_after_local_deletion() {
+    let dir = temp_dir("partial-mask-paste");
+    let file = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    write_turned_jpeg(&file, None);
+    let mut s = Session::new().with_fs();
+    let id = import(&mut s, &file);
+    s.selection = crate::Selection::single(id);
+    std::fs::write(&file, b"unreadable original").unwrap();
+    let corrections = [correction(RANGE), correction(GRADIENT)].concat();
+    std::fs::write(&sidecar, packet_with_masks("", &corrections)).unwrap();
+    let masks = |s: &Session| s.catalog.photo(id).unwrap().develop.masks.clone();
+    reread(&mut s, id, &sidecar);
+    let original = masks(&s);
+    assert_eq!(original.len(), 1);
+    let owned = s.catalog.photo(id).unwrap().meta.sidecar_additive_masks.clone();
+    assert_eq!(owned.len(), 1);
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("mask.delete", &json!({"id": original[0].id})).unwrap();
+    assert!(masks(&s).is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(masks(&s), original);
+    assert_eq!(s.catalog.photo(id).unwrap().meta.sidecar_additive_masks, owned);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(masks(&s).is_empty());
+
+    s.execute("develop.paste", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(masks(&s), original);
+    std::fs::write(&sidecar, packet_with_masks("", "")).unwrap();
+    reread(&mut s, id, &sidecar);
+    assert_eq!(masks(&s), original);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -292,7 +292,7 @@ pub struct SidecarData {
     pub unframed_geometry: Option<Value>,
     /// Coordinate-free masks from a packet with held masks. `Some([])` means all groups were held.
     pub additive_masks: Option<Vec<Mask>>,
-    /// The packet explicitly supplies empty correction arrays.
+    /// The packet lists corrections but leaves none active (empty or explicitly disabled).
     pub empty_mask_corrections: bool,
     /// The stored image the packet's crop, masks and saved Upright refer to, when the caller knows it.
     /// A frame without a size (width and height 0) can place a crop that isn't straightened.
@@ -359,11 +359,6 @@ fn mask_needs_frame(mask: &Value) -> bool {
 
 fn masks_need_frame(partial: &Value) -> bool {
     partial.get("masks").and_then(Value::as_array).is_some_and(|masks| masks.iter().any(mask_needs_frame))
-}
-
-fn explicitly_empty_corrections(values: &crate::crs_masks::Values) -> bool {
-    let mut lists = crate::crs_masks::CONTAINERS.iter().filter_map(|name| values.get(*name)).peekable();
-    lists.peek().is_some() && lists.all(|value| matches!(value, lightcraft_meta::XmpValue::Array(items) if items.is_empty()))
 }
 
 /// The stored image of the file at `path` as it is now, through the session's file probe `probe`
@@ -461,7 +456,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
         None if crate::crs::has_adjustments(&d.properties) => {
             let (mut partial, mut unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
-            out.empty_mask_corrections = explicitly_empty_corrections(&d.values);
+            out.empty_mask_corrections = crate::crs_masks::corrections_explicitly_off(&d.values);
             if let Some(look) = &out.look
                 && let crate::profile_refs::Resolved::BuiltIn(id) = crate::profile_refs::resolve(look, &[])
                 && let Some(settings) = partial.as_object_mut()
@@ -744,8 +739,10 @@ fn reconcile_additive_masks(develop: &mut DevelopSettings, incoming: &[Mask], pr
         .collect();
     let mut retained = vec![false; previous.len()];
     let mut matched = vec![false; develop.masks.len()];
+    let mut tracked = vec![None; incoming.len()];
+    let mut anchors = Vec::new();
     let mut additions = Vec::new();
-    for mask in incoming {
+    for (position, mask) in incoming.iter().enumerate() {
         let mut mask = mask.clone();
         mask.id = 0;
         mask.on_photo = false;
@@ -766,7 +763,8 @@ fn reconcile_additive_masks(develop: &mut DevelopSettings, incoming: &[Mask], pr
         {
             matched[i] = true;
             retained[owner] = true;
-            provenance.push(SidecarMaskFingerprint::Tracked { sidecar, catalog: previous[owner].catalog().to_owned() });
+            anchors.push((position, owner));
+            tracked[position] = Some(SidecarMaskFingerprint::Tracked { sidecar, catalog: previous[owner].catalog().to_owned() });
         } else if let Some(owner) = previous
             .iter()
             .enumerate()
@@ -774,27 +772,69 @@ fn reconcile_additive_masks(develop: &mut DevelopSettings, incoming: &[Mask], pr
         {
             // The incoming group was read before, and the catalog copy was changed or removed locally.
             retained[owner] = true;
-            provenance.push(previous[owner].clone());
+            anchors.push((position, owner));
+            tracked[position] = Some(previous[owner].clone());
         } else if let Some(i) = matching {
             // An equal local mask can satisfy the read without becoming owned by the sidecar.
             matched[i] = true;
         } else {
-            additions.push((mask, sidecar));
+            additions.push((position, mask, sidecar));
         }
+    }
+    let mut catalog_positions = vec![None; previous.len()];
+    for (index, owner) in owners.iter().enumerate() {
+        if let Some(owner) = *owner {
+            catalog_positions[owner] = Some(index);
+        }
+    }
+    let replacements = additive_replacements(incoming.len(), previous.len(), &anchors, &additions);
+    for ((position, mut mask, sidecar), owner) in additions.into_iter().zip(replacements) {
+        let replacement = owner.and_then(|owner| catalog_positions[owner].map(|index| (owner, index)));
+        mask.on_photo = true;
+        let saved = if let Some((owner, index)) = replacement {
+            retained[owner] = true;
+            mask.id = develop.masks[index].id;
+            develop.masks[index] = mask;
+            &develop.masks[index]
+        } else {
+            mask.id = develop.next_mask_id();
+            let index = develop.masks.len();
+            develop.masks.push(mask);
+            &develop.masks[index]
+        };
+        tracked[position] = mask_fingerprint(saved).map(|catalog| SidecarMaskFingerprint::Tracked { sidecar, catalog });
     }
     let mut owners = owners.into_iter();
     develop.masks.retain(|_| owners.next().flatten().is_none_or(|owner| retained[owner]));
-    for (mut mask, sidecar) in additions {
-        mask.id = develop.next_mask_id();
-        mask.on_photo = true;
-        if let Some(catalog) = mask_fingerprint(&mask) {
-            provenance.push(SidecarMaskFingerprint::Tracked { sidecar, catalog });
-        }
-        develop.masks.push(mask);
-    }
+    provenance.extend(tracked.into_iter().flatten());
 }
 
-fn mask_fingerprint(mask: &Mask) -> Option<String> {
+/// Pair changed groups between unchanged groups when their counts line up in sidecar order.
+fn additive_replacements(
+    incoming_len: usize,
+    previous_len: usize,
+    anchors: &[(usize, usize)],
+    additions: &[(usize, Mask, String)],
+) -> Vec<Option<usize>> {
+    let mut replacements = vec![None; additions.len()];
+    if !anchors.windows(2).all(|pair| pair[0].1 < pair[1].1) {
+        return replacements;
+    }
+    let (mut first_addition, mut first_owner) = (0, 0);
+    for (position, owner) in anchors.iter().copied().chain(std::iter::once((incoming_len, previous_len))) {
+        let end = additions.partition_point(|(i, ..)| *i < position);
+        if end - first_addition == owner - first_owner {
+            for (replacement, owner) in replacements[first_addition..end].iter_mut().zip(first_owner..owner) {
+                *replacement = Some(owner);
+            }
+        }
+        first_addition = end;
+        first_owner = owner + 1;
+    }
+    replacements
+}
+
+pub(crate) fn mask_fingerprint(mask: &Mask) -> Option<String> {
     serde_json::to_vec(mask).ok().map(|bytes| lightcraft_preview::hash_bytes(&bytes).to_string())
 }
 
@@ -1437,6 +1477,17 @@ pub fn sidecar_packet_with(
     rights: Option<&crate::export::RightsOverride>,
     policy: crate::export::MetadataPolicy,
 ) -> String {
+    sidecar_packet_for(p, cat, remove_location, rights, policy, true)
+}
+
+fn sidecar_packet_for(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+    policy: crate::export::MetadataPolicy,
+    include_develop: bool,
+) -> String {
     use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
@@ -1473,13 +1524,17 @@ pub fn sidecar_packet_with(
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
-    let settings = serde_json::to_string(&*p.develop).unwrap_or_default();
+    let settings = include_develop.then(|| serde_json::to_string(&*p.develop).unwrap_or_default());
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
         Flag::Reject => "reject",
     };
-    let mut lc = vec![("settings", settings.as_str()), ("flag", flag)];
+    let mut lc = Vec::new();
+    if let Some(settings) = settings.as_deref() {
+        lc.push(("settings", settings));
+    }
+    lc.push(("flag", flag));
     if !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
     }
@@ -1695,7 +1750,7 @@ pub struct SidecarSaved {
 /// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
-    fresh: String,
+    make_packet: impl FnOnce(Option<&str>) -> String,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
@@ -1703,16 +1758,17 @@ fn sidecar_contents(
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((make_packet(None), false, None)),
         // can't see what is there: never overwrite it blindly
         Err(e) => return Err(e),
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((fresh, false, None));
+        return Ok((make_packet(None), false, None));
     }
-    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
+    let fresh = make_packet(text.ok().map(|old| old.strip_prefix('\u{feff}').unwrap_or(old)));
+    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
+    if owned.iter().any(|p| DEVELOP_OWNED.contains(p)) && (!profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile))) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
@@ -1979,23 +2035,25 @@ fn read_all(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
     }
 }
 
-/// Photo ids touched by an op (for auto-write).
-pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
-    match op {
-        Op::SetRating { id, .. }
-        | Op::SetFlag { id, .. }
-        | Op::SetLabel { id, .. }
-        | Op::SetDevelop { id, .. }
-        | Op::SetMeta { id, .. }
-        | Op::SetCaptured { id, .. }
-            if !out.contains(id) =>
-        {
-            out.push(*id);
+/// Photos changed by an op, with whether each needs to save its develop settings.
+fn op_photos(op: &Op, out: &mut Vec<(PhotoId, bool)>) {
+    let (id, develop) = match op {
+        Op::SetDevelop { id, .. } => (id, true),
+        Op::SetRating { id, .. } | Op::SetFlag { id, .. } | Op::SetLabel { id, .. } | Op::SetMeta { id, .. } | Op::SetCaptured { id, .. } => {
+            (id, false)
         }
         // (a change of the country code alone: a sidecar would be rewritten for what it cannot carry)
-        Op::SetCountryCode { id, .. } if lightcraft_catalog::Meta::COUNTRY_CODE_IN_FILES && !out.contains(id) => out.push(*id),
-        Op::Batch { ops } => ops.iter().for_each(|o| op_photos(o, out)),
-        _ => {}
+        Op::SetCountryCode { id, .. } if lightcraft_catalog::Meta::COUNTRY_CODE_IN_FILES => (id, false),
+        Op::Batch { ops } => {
+            ops.iter().for_each(|o| op_photos(o, out));
+            return;
+        }
+        _ => return,
+    };
+    if let Some((_, queued_develop)) = out.iter_mut().find(|entry| entry.0 == *id) {
+        *queued_develop |= develop;
+    } else {
+        out.push((*id, develop));
     }
 }
 
@@ -2322,6 +2380,10 @@ impl Session {
     }
 
     pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+        self.save_sidecar_for(id, owners, true)
+    }
+
+    fn save_sidecar_for(&mut self, id: PhotoId, owners: &StemOwners, develop: bool) -> Result<SidecarSaved> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
@@ -2333,15 +2395,8 @@ impl Session {
         }
         let naming = owners.naming(p, self.xmp.naming);
         let preferred = sidecar_path(orig, naming);
-        let other = if naming == SidecarNaming::Stem { SidecarNaming::Full } else { SidecarNaming::Stem };
-        let candidates: Vec<PathBuf> = [naming, other]
-            .into_iter()
-            .filter(|n| *n != SidecarNaming::Stem || owners.naming(p, SidecarNaming::Stem) == SidecarNaming::Stem)
-            .flat_map(|n| {
-                let path = sidecar_path(orig, n);
-                [path.clone(), path.with_extension("XMP")]
-            })
-            .collect();
+        let lookup = SidecarLookup { naming, owns_stem: owners.owns(p), region_frame: self.xmp.region_frame };
+        let candidates: Vec<PathBuf> = lookup.candidates(orig).collect();
         // A separated packet is still the photo's metadata. Repair it before a fresh write
         // occupies its destination; a failure preserves the queue and both existing packets.
         self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
@@ -2361,12 +2416,26 @@ impl Session {
         let read = p.sidecar_read_profile.is_some();
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
-        let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+        let mut wrote_develop = true;
+        let make_packet = |existing: Option<&str>| {
+            // These foreign settings may still need to be read when the frame becomes available.
+            // A metadata edit leaves them authoritative even across a library close or a write retry.
+            wrote_develop =
+                develop || !existing.is_some_and(|old| parse_sidecar(old, crate::crs::Target::for_photo(p)).is_ok_and(|sc| sc.needs_frame()));
+            if wrote_develop {
+                self.sidecar_packet_of(p)
+            } else {
+                sidecar_packet_for(p, &self.catalog, false, None, crate::export::MetadataPolicy::All, false)
+            }
+        };
+        let (data, merged, backup) = sidecar_contents(&path, make_packet, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
-        if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
+        if wrote_develop
+            && read
+            && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None })
+        {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup })
@@ -2541,27 +2610,34 @@ impl Session {
 
     /// Cancellation and an unchanged drag make no new log entry. The earlier
     /// commit still needs its sidecar, now from the restored settings.
-    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool) {
+    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool, develop: bool) {
         if deferred && self.xmp.auto_write {
-            self.auto_write_sidecar_ids(vec![id]);
+            self.auto_write_sidecar_ids(vec![(id, develop)]);
         }
     }
 
-    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+    fn auto_write_sidecar_ids(&mut self, mut writes: Vec<(PhotoId, bool)>) {
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
         if let Some(drag) = &mut self.interaction {
-            let before = ids.len();
-            ids.retain(|id| *id != drag.photo);
-            drag.deferred_sidecar |= ids.len() != before;
+            writes.retain(|&(id, develop)| {
+                if id == drag.photo {
+                    drag.deferred_sidecar = true;
+                    drag.deferred_sidecar_develop |= develop;
+                    return false;
+                }
+                true
+            });
         }
-        if ids.is_empty() {
+        if writes.is_empty() {
             return;
         }
+        let ids: Vec<_> = writes.iter().map(|&(id, _)| id).collect();
         let owners = StemOwners::among(&self.catalog, &ids);
-        for id in ids {
+        for (id, develop) in writes {
             if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
-                match self.save_sidecar_with(id, &owners) {
+                let develop = develop || self.unsaved_sidecars.get(&id).copied().unwrap_or(false);
+                match self.save_sidecar_for(id, &owners, develop) {
                     Ok(_) => {
                         self.unsaved_sidecars.remove(&id);
                     }
@@ -2569,7 +2645,7 @@ impl Session {
                         // kept for a retry once the file is reachable: a network share that dropped out mustn't leave
                         // the sidecar silently behind the edit
                         log::warn!("auto-write XMP: {e}");
-                        self.unsaved_sidecars.insert(id);
+                        self.unsaved_sidecars.insert(id, develop);
                     }
                 }
             }
@@ -2590,7 +2666,7 @@ impl Session {
             return 0;
         }
         let mut ready = Vec::new();
-        for id in self.unsaved_sidecars.clone() {
+        for (id, develop) in self.unsaved_sidecars.clone() {
             // A retry reads the current settings too. Leave a live preview
             // queued until it has been committed or cancelled.
             if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
@@ -2600,17 +2676,18 @@ impl Session {
                 None => {
                     self.unsaved_sidecars.remove(&id);
                 }
-                Some(path) if self.media.availability.exists(&path) == Some(true) => ready.push(id),
+                Some(path) if self.media.availability.exists(&path) == Some(true) => ready.push((id, develop)),
                 Some(_) => {}
             }
         }
         if ready.is_empty() {
             return 0;
         }
-        let owners = StemOwners::among(&self.catalog, &ready);
+        let ids: Vec<_> = ready.iter().map(|&(id, _)| id).collect();
+        let owners = StemOwners::among(&self.catalog, &ids);
         let mut written = 0;
-        for id in ready {
-            match self.save_sidecar_with(id, &owners) {
+        for (id, develop) in ready {
+            match self.save_sidecar_for(id, &owners, develop) {
                 Ok(_) => {
                     self.unsaved_sidecars.remove(&id);
                     written += 1;
@@ -3066,8 +3143,15 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                |_| fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -3085,7 +3169,7 @@ mod tests {
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         let (data, merged, backup) = super::sidecar_contents(
             &path,
-            fresh.clone(),
+            |_| fresh.clone(),
             "t",
             false,
             false,
@@ -3112,8 +3196,15 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                |_| fresh,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -3350,7 +3441,7 @@ mod tests {
             },
             &mut v,
         );
-        assert_eq!(v, vec![PhotoId(1), PhotoId(3)]);
+        assert_eq!(v, vec![(PhotoId(1), false), (PhotoId(3), false)]);
         // Edit Capture Time (and its undo), alone and in a batch
         let mut v = Vec::new();
         op_photos(&Op::SetCaptured { id: PhotoId(4), captured: None }, &mut v);
@@ -3363,7 +3454,7 @@ mod tests {
             },
             &mut v,
         );
-        assert_eq!(v, vec![PhotoId(4), PhotoId(5)]);
+        assert_eq!(v, vec![(PhotoId(4), false), (PhotoId(5), false)]);
     }
 }
 

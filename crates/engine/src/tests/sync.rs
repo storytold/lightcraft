@@ -1473,6 +1473,64 @@ fn a_partial_manual_read_can_be_retried_by_sync_if_the_sidecar_is_newer() {
 }
 
 #[test]
+fn a_rating_auto_write_preserves_foreign_crop_for_a_read_after_reopening() {
+    for retry_write in [false, true] {
+        let dir = Scratch::new(if retry_write { "rating-sidecar-retry" } else { "rating-sidecar-reopen" });
+        let library = dir.path("library");
+        let folder = dir.path("trip");
+        let original = dir.path("trip/a.png");
+        let packet = dir.path("trip/a.Xmp");
+        write_png(&original, 1);
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        s.clock = Box::new(|| "2001-01-01T00:00:00".to_string());
+        s.execute("library.import", &json!({"paths": [&original]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let crop = s.catalog.photo(id).unwrap().develop.crop;
+        let external = write_external_crop_sidecar(&packet);
+
+        s.media.file_probe = None;
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["read"].as_array().unwrap().len(), 1, "{read}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.develop.light.exposure, 1.0);
+        assert_eq!(photo.develop.crop, crop);
+
+        let unavailable = dir.path("held.png");
+        if retry_write {
+            std::fs::rename(&original, &unavailable).unwrap();
+        }
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+        if retry_write {
+            assert_eq!(s.unsaved_sidecars(), 1);
+            assert_eq!(std::fs::read_to_string(&packet).unwrap(), external);
+            std::fs::rename(&unavailable, &original).unwrap();
+            let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+            assert_eq!(retry, json!({"written": 1, "waiting": 0}));
+        }
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&packet).unwrap()).unwrap();
+        assert_eq!(saved.metadata.rating, Some(2));
+        assert!(saved.lc_settings.is_none());
+        s.close_library().unwrap();
+        drop(s);
+
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let synced = s.execute("folder.synchronize", &json!({"path": folder, "readMetadata": true})).unwrap();
+        assert_eq!(synced["read"], 1, "{synced}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.rating, 2);
+        assert_ne!(photo.develop.crop, crop);
+        s.selection = crate::Selection::single(id);
+
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.contrast", "value": 25})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&packet).unwrap()).unwrap();
+        assert!(saved.lc_settings.is_some(), "a develop edit writes the native settings");
+    }
+}
+
+#[test]
 fn synchronizing_reads_the_external_sidecar_without_auto_writing_it() {
     for mode in ["command", "ui", "direct"] {
         let dir = Scratch::new(&format!("sync-no-write-{mode}"));

@@ -15,8 +15,8 @@
 //!
 //! [`synchronize`] then imports the new files (in place), relinks the moved photos, moves the
 //! missing photos to Recently Deleted and reads the metadata updates — each only when chosen — as
-//! one undo step. In the app, the worker reads and probes files ([`SyncJob`]). The UI thread
-//! checks source stamps for framed sidecars and reloads at commit. The metadata read leaves
+//! one undo step. In the app, workers read and probe files ([`SyncJob`]) and check source stamps
+//! for framed sidecars and reloads just before the UI commits them. The metadata read leaves
 //! the sidecars intact, even with automatic XMP writing enabled.
 //!
 //! The scan runs without the session ([`SyncInput`] + [`scan_with`]), so the app can run it on a
@@ -87,6 +87,10 @@ impl FileStamp {
     pub(crate) fn read(path: &str) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         Some(Self { len: meta.len(), modified: meta.modified().ok()? })
+    }
+
+    fn matches(path: &str, expected: Option<&Self>) -> bool {
+        expected.is_some_and(|stamp| Self::read(path).as_ref() == Some(stamp))
     }
 }
 
@@ -967,8 +971,9 @@ pub fn synchronize(s: &mut Session, changes: FolderChanges, choice: SyncChoice) 
 
 /// [`SyncJob::start`] takes what it needs from the session without accessing the file system.
 /// [`SyncWork`] reads and probes files on a worker thread in the app and hands over
-/// [`SyncStep`]s. [`SyncCommit::apply`] checks any needed source stamps and puts each step into
-/// the catalog. [`SyncCommit::finish`] makes them one undo step.
+/// [`SyncStep`]s. [`SyncCommit::apply`] verifies and applies a step synchronously, or callers can
+/// verify on a worker with [`SyncCommit::prepare_step`] before applying it in the catalog.
+/// [`SyncCommit::finish`] makes the steps one undo step.
 pub struct SyncJob;
 
 /// The file-system half of a synchronize (see [`SyncJob`]).
@@ -1079,6 +1084,47 @@ pub enum SyncStep {
     Reloads(Vec<(PhotoId, SidecarReload)>),
     /// Sidecars read ([`SidecarRead`]). Held geometry is acknowledged for the file's stamp they carry.
     Sidecars(Vec<SidecarRead>),
+}
+
+/// A step and the sidecar sources to check at the commit boundary.
+pub struct SyncVerification {
+    step: SyncStep,
+    sources: Vec<usize>,
+}
+
+/// A step after verification, with the results for the sidecar sources it depends on.
+pub struct VerifiedSyncStep {
+    step: SyncStep,
+    current: Vec<bool>,
+}
+
+impl SyncVerification {
+    /// Whether this step needs to check original files.
+    pub fn needs_verification(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    /// Check original file stamps. Run this off the UI thread after any queue wait.
+    pub fn verify(self) -> VerifiedSyncStep {
+        let mut current = Vec::new();
+        if let SyncStep::Sidecars(read) = &self.step
+            && !self.sources.is_empty()
+        {
+            current.resize(read.len(), false);
+            for index in self.sources {
+                let (_, path, stamp, _) = &read[index];
+                current[index] = FileStamp::matches(path, stamp.as_ref());
+            }
+        }
+        VerifiedSyncStep { step: self.step, current }
+    }
+}
+
+impl VerifiedSyncStep {
+    /// Recover the step for fresh verification if commit was deferred.
+    pub fn into_step(self) -> SyncStep {
+        self.step
+    }
 }
 
 impl SyncJob {
@@ -1306,9 +1352,34 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
 }
 
 impl SyncCommit {
+    /// Identify which sources need verification, after applying any preceding reload step.
+    /// This only inspects the step and the state of the commit.
+    pub fn prepare_step(&self, step: SyncStep) -> SyncVerification {
+        let sources = match &step {
+            SyncStep::Sidecars(read) => read
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _, stamp, sc))| stamp.is_some() && sc.as_ref().is_ok_and(|sc| sc.frame.is_some() || self.reloads.contains_key(id)))
+                .map(|(index, _)| index)
+                .collect(),
+            _ => Vec::new(),
+        };
+        SyncVerification { step, sources }
+    }
+
     /// Put a step into the catalog, checking sources needed by sidecars after any wait in the queue.
     /// A failed part is reported at the end and the rest still runs.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+        self.apply_with(s, step, |_, path, stamp| FileStamp::matches(path, stamp));
+    }
+
+    /// Apply a step just verified by a worker. Catalog membership and edits are checked here.
+    pub fn apply_verified(&mut self, s: &mut Session, step: VerifiedSyncStep) {
+        let VerifiedSyncStep { step, current } = step;
+        self.apply_with(s, step, |index, _, _| current.get(index).copied().unwrap_or(false));
+    }
+
+    fn apply_with(&mut self, s: &mut Session, step: SyncStep, source_current: impl Fn(usize, &str, Option<&FileStamp>) -> bool) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
             self.report.library_changed = true;
@@ -1318,14 +1389,14 @@ impl SyncCommit {
         if self.after_last.is_some_and(|last| last != (commits, s.undo.len())) {
             self.interleaved = true;
         }
-        self.apply_step(s, step);
+        self.apply_step(s, step, source_current);
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
             self.after_last = Some((s.commits(), s.undo.len()));
         }
     }
 
-    fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
+    fn apply_step(&mut self, s: &mut Session, step: SyncStep, source_current: impl Fn(usize, &str, Option<&FileStamp>) -> bool) {
         let report = &mut self.report;
         match step {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
@@ -1366,12 +1437,12 @@ impl SyncCommit {
                 }
             }
             SyncStep::Reloads(found) => self.reloads.extend(found),
-            SyncStep::Sidecars(read) => self.apply_sidecars(s, read),
+            SyncStep::Sidecars(read) => self.apply_sidecars(s, read, source_current),
         }
     }
 
     /// Apply the sidecars read, as one commit; the files that changed are reloaded with them.
-    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>) {
+    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>, source_current: impl Fn(usize, &str, Option<&FileStamp>) -> bool) {
         let report = &mut self.report;
         // Only count kept profiles if the commit goes through, matching a failed nested command.
         let before = s.take_kept_own_profile();
@@ -1379,14 +1450,14 @@ impl SyncCommit {
         let mut held = Vec::new();
         // an entry's warnings and held geometry count only once its metadata is in the library
         let mut warnings = Vec::new();
-        for (id, path, stamp, sc) in read {
+        for (index, (id, path, stamp, sc)) in read.into_iter().enumerate() {
             let reload = self.reloads.remove(&id);
             if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
                 continue;
             }
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
                 // A replacement may have a different frame even when its path is unchanged.
-                if (sc.frame.is_some() || reload.is_some()) && (stamp.is_none() || FileStamp::read(&path) != stamp) {
+                if (sc.frame.is_some() || reload.is_some()) && !source_current(index, &path, stamp.as_ref()) {
                     return Err(EngineError::Other("the original changed or could not be verified. Synchronize the folder again".into()));
                 }
                 // as Read Metadata from File: changed content is reloaded first, for pixels and geometry

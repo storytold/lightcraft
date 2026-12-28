@@ -281,13 +281,16 @@ Neither form of a full-image crop needs a frame probe by itself.
 Synchronize Folder probes sidecar geometry without hashing the source. Supported raw layouts read only
 header ranges; layouts whose dimensions depend on samples and other image formats retain a whole-file
 fallback. The session reuses a frame while the source size and modification time match.
-Before applying a prepared frame or reload, Synchronize Folder checks both values again. If they
-changed or cannot be verified, it skips that photo and reports that you can synchronize again.
+Before applying a prepared frame or reload, Synchronize Folder checks both values again. The app
+runs this check on a worker thread. If either value changed or cannot be verified, the app skips
+that photo and reports that you can synchronize again.
 
 Read Metadata from File and Synchronize Folder can apply exposure even when they skip a crop or
 mask. Both preserve the previous edit time on a partial read. A later full scan can retry the unchanged
 sidecar once the original is readable, provided the sidecar is newer than the import and the last
-local edit. Neither command automatically writes the partial settings back to the sidecar.
+local develop edit. Neither command automatically writes the partial settings back to the sidecar.
+With automatic XMP writing enabled, changing a rating still saves the rating without hiding the
+settings that need the original.
 
 Within a session, Synchronize Folder reports the same skipped settings only once for an unchanged source. A change to the
 source or skipped settings, or reopening the library, allows the warning to appear again.
@@ -471,10 +474,11 @@ available, these masks replace the photo's masks. A mask made entirely of range 
 frame. If the original is unreadable, LightCraft skips each mask that depends on coordinates, including
 any range selections combined with a gradient or brush in that mask. It keeps the photo's existing
 masks and applies independent range masks from the same packet. While the original remains
-unreadable, a reread updates the ranges added by the previous partial read. An explicitly empty
-correction list removes those ranges. A packet that omits corrections leaves them alone.
+unreadable, a reread updates imported ranges in place so overlapping masks keep their order.
+Emptying the correction list or disabling every correction removes unchanged imported ranges.
+A packet that omits corrections leaves them alone.
 If you edit an imported range in LightCraft, rereading the unchanged sidecar keeps your edit
-without adding another copy. Local duplicates remain independent.
+without adding another copy. Local duplicates and masks pasted back after deletion remain independent.
 
 ## Local adjustment presets (mask effects)
 

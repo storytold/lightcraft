@@ -35,6 +35,16 @@ fn flag(v: &XmpValue, k: &str) -> Option<bool> {
     text(v, k).map(|s| s.eq_ignore_ascii_case("true") || s == "1")
 }
 
+/// Whether the packet supplies correction lists and every listed correction is explicitly disabled.
+pub(crate) fn corrections_explicitly_off(values: &Values) -> bool {
+    let mut lists = CONTAINERS.iter().filter_map(|name| values.get(*name)).peekable();
+    lists.peek().is_some()
+        && lists.all(|list| {
+            let XmpValue::Array(items) = list else { return false };
+            items.iter().all(|item| text(item, "crs:CorrectionActive").is_some_and(|active| active.eq_ignore_ascii_case("false") || active == "0"))
+        })
+}
+
 /// Local slider fields → (our `adjust` field, scale from the stored fraction).
 const LOCAL: &[(&str, &str, f64)] = &[
     ("LocalExposure2012", "exposure", 4.0),
