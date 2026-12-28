@@ -15,8 +15,8 @@ All algorithms are our own implementations from published papers (cited in the m
   at about 31 MP"), and *Merge* works only once *Merge at the smaller size* is ticked; a panorama that can't be made
   at all says why, and *Merge* stays off. *Merge* waits for a panorama's preview, which works out that size. When it
   can't be worked out (the preview failed, the photos' sizes are unknown, or the computer's memory can't be read:
-  Windows, for now) nothing is said, and the merge runs as it did before: smaller to fit memory if need be, never
-  under 40 MP, the toast afterwards saying so. *Merge* runs the full merge
+  Windows, for now) nothing is said, and the merge runs as it did before: smaller to fit memory if need be, or
+  refused at its 40 MP floor, the toast afterwards saying so. *Merge* runs the full merge
   in the background (a row in the activity stack shows its progress, with ✕ to stop it). The result is written next to the first photo as
   `<name>-HDR.dng`, `-Pano.dng` or `-HDR-Pano.dng`, imported and selected. *Photo Merge ▸ HDR for Each Bracket Set*
   merges many brackets in one go with the last HDR options: one HDR per stack among the selected photos, then per
@@ -210,7 +210,8 @@ RGB space.
   allowance. It suggests freeing memory when measured availability limits the merge and the measured total RAM
   ceiling can accommodate the peak. It also gives the largest smaller `maxMegapixels` that fits, if any
   (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it).
-- A panorama is never made under 40 MP to fit memory unasked: Merge with Last Settings and the commands refuse it.
+- Merge with Last Settings and the commands without `fitMemory` keep that floor: a panorama memory can't hold at it is
+  refused. (One of photos decoded smaller can still come out under it, below; a preview's forecast says so.)
   `fitMemory: true` lowers the floor to 1 MP, as a preview's, and a merge whose memory can't hold even that is refused.
 - A panorama preview's `forecast` says what the full-size merge is expected to make: `megapixels`,
   `nativeMegapixels`, `limit` (as in the result), `photoEdge` (the long edge its photos are decoded at, `null` for

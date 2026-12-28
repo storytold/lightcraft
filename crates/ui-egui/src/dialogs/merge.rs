@@ -304,7 +304,7 @@ pub fn confirm(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value, Str
 }
 
 /// Start the full-resolution merge without the dialog's notice (Merge with Last Settings, HDR for
-/// Each Bracket Set): never made smaller than 40 MP to fit memory, which nobody agreed to.
+/// Each Bracket Set): nobody agreed to a smaller panorama, so one memory can't hold at its 40 MP floor is refused.
 pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value, String> {
     start(app, opts, &Value::Null)
 }
@@ -673,7 +673,7 @@ pub(crate) fn smaller_notice(forecast: &Value) -> Option<String> {
 /// Why the dialog's Merge doesn't work yet (`None`: it does): a panorama's preview is still
 /// working out the size the merge makes, the merge can't be made, or it will be made smaller to
 /// fit memory and the user hasn't agreed to that. Without a preview (it failed) the merge runs
-/// as the command does, never made under 40 MP unasked.
+/// as the command does, at its 40 MP floor.
 pub(crate) fn holdup(app: &LightcraftApp, opts: &MergeDialog) -> Option<String> {
     if !opts.is_pano() {
         return None;
