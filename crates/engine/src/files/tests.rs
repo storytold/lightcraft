@@ -2392,9 +2392,10 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
     let imported = sparse_cr3_with_preview();
     let mut other = imported.clone();
     *other.last_mut().unwrap() = 1;
-    let write_at = |bytes: &[u8], secs| {
-        std::fs::write(&path, bytes).unwrap();
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let to = path.clone();
+    let write_at = move |bytes: &[u8], secs: u64| {
+        std::fs::write(&to, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&to).unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
     };
     write_at(&imported, 1_700_000_000);
@@ -2407,6 +2408,18 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
     let allowed = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), allow_preview_only: true, ..Default::default() };
 
     prepare_export(&mut s, id, &allowed, 1).unwrap().run().unwrap();
+    // another file takes its place between the look at its size and time and the read of its bytes
+    let (from, aside, replace, bytes) = (path.clone(), dir.join("aside.cr3"), write_at.clone(), other.clone());
+    crate::export::BEFORE_HASH.set(Some(Box::new(move || {
+        std::fs::rename(&from, &aside).unwrap();
+        replace(&bytes, 1_700_000_000);
+    })));
+    let waiting = prepare_export(&mut s, id, &allowed, 1).unwrap();
+    assert!(std::fs::read(&path).unwrap() == other, "the file was replaced while the export was prepared");
+    let error = waiting.run().err().expect("another file was exported");
+    assert!(error.contains("replaced") && error.contains("headers.cr3"), "{error}");
+    write_at(&imported, 1_700_000_000);
+
     let waiting = prepare_export(&mut s, id, &allowed, 1).unwrap();
     // (the same size and time: only the bytes tell)
     write_at(&other, 1_700_000_000);
@@ -2418,6 +2431,58 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
     assert!(error.contains("headers.cr3"), "{error}");
     s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
     prepare_export(&mut s, id, &allowed, 1).unwrap().run().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raw imported from its headers alone can turn out to have only its embedded preview when the export decodes it: the
+/// library has neither a hash of its file nor that reason. The permission holds for it, given for every photo of the
+/// export or for this one by its id, and still only for the file it had then.
+#[test]
+fn allowing_the_preview_covers_a_header_only_import_found_to_need_it_by_the_export() {
+    use crate::export::{ExportFormat, ExportOptions, Resize, prepare_export};
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-unlisted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("unlisted.cr3");
+    let imported = sparse_cr3_with_preview();
+    let mut other = imported.clone();
+    *other.last_mut().unwrap() = 1;
+    std::fs::write(&path, &imported).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let write = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    };
+    let mut s = crate::Session::new().with_fs();
+    let headers = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[path.to_string_lossy().into_owned()], &headers).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert!(p.content_hash.is_none(), "a real sparse import");
+    s.apply_system(lightcraft_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    })
+    .unwrap();
+
+    let refused = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), ..Default::default() };
+    assert!(prepare_export(&mut s, id, &refused, 1).unwrap().run().is_err(), "it needs permission");
+    for ids in [None, Some(vec![id])] {
+        let allowed = ExportOptions { allow_preview_only: true, preview_only_photos: ids.clone(), ..refused.clone() };
+        if let Err(e) = prepare_export(&mut s, id, &allowed, 1).unwrap().run() {
+            panic!("allowed for {ids:?}: {e}");
+        }
+        let waiting = prepare_export(&mut s, id, &allowed, 1).unwrap();
+        write(&other);
+        let error = waiting.run().err().expect("another file was exported");
+        assert!(error.contains("replaced"), "{ids:?}: {error}");
+        write(&imported);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

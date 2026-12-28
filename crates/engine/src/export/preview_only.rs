@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+use lightcraft_catalog::{Catalog, MediaKind, Photo, PhotoId, Source};
 use lightcraft_preview::Hash128;
 
 use super::ExportOptions;
@@ -76,8 +76,9 @@ impl PreviewUse {
         let allowed = o.allows_preview_of(p.id);
         let known = match crate::cmd::missing::stored_hash(p) {
             Some(hash) => Hash128::parse(hash),
-            // (allowing a whole batch doesn't read every raw of a Lightroom import twice: only a photo known to need it)
-            None if allowed && (p.preview_only.is_some() || o.preview_only_photos.is_some()) => fingerprint(p),
+            // (also a raw the library doesn't list as preview-only: that can turn out while it is exported, when another file
+            // can be in its place)
+            None if allowed && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some()) => fingerprint(p),
             None => None,
         };
         PreviewUse { file_name: p.file_name.clone(), allowed, known, refused: OnceLock::new() }
@@ -86,8 +87,6 @@ impl PreviewUse {
     /// Asked with the bytes of a raw that can't be decoded, before its embedded JPEG is used instead.
     pub(crate) fn check(&self, bytes: &[u8]) -> Result<(), String> {
         const RELOAD: &str = "Reload it from disk, then export again.";
-        // (a reload leaves an unchanged Lightroom import without a hash; naming the photo has its file read)
-        const EITHER: &str = "Reload it from disk or name this photo's id in `allowPreviewOnly`, then export again.";
         const ALLOW: &str = "To export from the preview, name this photo's id in `allowPreviewOnly`.";
         let (why, then) = match (self.allowed, self.known.map(|hash| lightcraft_preview::hash_bytes(bytes) == hash)) {
             (true, Some(true)) => return Ok(()),
@@ -95,7 +94,7 @@ impl PreviewUse {
                 "the file was replaced or changed after the library read it, so the choice to export from its embedded JPEG preview doesn't hold",
                 RELOAD,
             ),
-            (true, None) => ("it can't be told whether this is still the file whose embedded JPEG preview was to be exported", EITHER),
+            (true, None) => ("it can't be told whether this is still the file whose embedded JPEG preview was to be exported", RELOAD),
             (false, Some(false)) => (
                 "the file was replaced or changed after the library read it, and only the camera's embedded JPEG preview can be read from it now, not the raw data",
                 RELOAD,
@@ -147,14 +146,33 @@ impl ExportOptions {
 /// describes a raw from its headers), read when its embedded JPEG is allowed. `None` when the file can't be read, or is
 /// not the one imported any more by its size or modification time.
 fn fingerprint(p: &Photo) -> Option<Hash128> {
+    use std::io::Read;
     let Source::File { path } = &p.source else { return None };
-    let file = std::fs::metadata(path).ok()?;
-    let modified = file.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    // opened once: another file put at the path from here on is neither looked at nor read
+    let file = crate::read_file::open_regular(path).ok()?;
     let imported = p.header_probe_source.as_ref().filter(|imported| imported.path == *path);
-    if file.len() != p.file_size || imported.is_some_and(|imported| Some(imported.modified) != modified) {
+    let is_imported = || {
+        file.metadata().is_ok_and(|now| {
+            let modified = now.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+            now.len() == p.file_size && imported.is_none_or(|imported| Some(imported.modified) == modified)
+        })
+    };
+    if !is_imported() {
         return None;
     }
-    crate::cmd::missing::file_hash(path).as_deref().and_then(Hash128::parse)
+    #[cfg(test)]
+    if let Some(change) = BEFORE_HASH.take() {
+        change();
+    }
+    let hash = crate::cmd::missing::hash_reader((&file).take(p.file_size))?;
+    // (asked again: the file can be written in place while it is read)
+    if is_imported() { Hash128::parse(&hash) } else { None }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called once, when [`fingerprint`] has looked at a file's size and time and is about to read its bytes (tests only).
+    pub(crate) static BEFORE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Refuse the whole export, before anything is written, when `o` doesn't allow a photo of it that has only its preview.

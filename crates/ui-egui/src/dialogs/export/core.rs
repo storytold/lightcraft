@@ -1297,20 +1297,17 @@ mod sdk_export_tests {
         b
     }
 
-    /// The dialog's permission is for the photos it names: another raw of the batch that turns out to have only its
-    /// embedded JPEG while it is exported fails, and the photo that was asked about is written.
-    #[test]
-    fn a_raw_the_dialog_did_not_name_takes_no_permission_from_the_batch() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A library of two raws that have only their embedded JPEG: one listed as such, and one it takes for a raw that can be
+    /// decoded.
+    fn named_and_unlisted(dir: &std::path::Path) -> (lightcraft_engine::Session, [lightcraft_catalog::PhotoId; 2]) {
         let mut session = lightcraft_engine::Session::new().with_fs();
         let mut import = |name: &str, width: u16| {
-            let path = dir.path().join(name);
+            let path = dir.join(name);
             std::fs::write(&path, cr3_with_preview(width, 64)).unwrap();
             let r = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
             lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
         };
         let (named, unlisted) = (import("named.cr3", 96), import("unlisted.cr3", 80));
-        // (the library took this one for a raw that can be decoded)
         let p = session.catalog.photo(unlisted).unwrap().clone();
         let op = lightcraft_catalog::Op::SetContent {
             id: unlisted,
@@ -1322,6 +1319,15 @@ mod sdk_export_tests {
             preview_checked: String::new(),
         };
         session.catalog.apply(op).unwrap();
+        (session, [named, unlisted])
+    }
+
+    /// The dialog's permission is for the photos it names: another raw of the batch that turns out to have only its
+    /// embedded JPEG while it is exported fails, and the photo that was asked about is written.
+    #[test]
+    fn a_raw_the_dialog_did_not_name_takes_no_permission_from_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, [named, unlisted]) = named_and_unlisted(dir.path());
         let (mut h, writes) = fixture_of(session);
         ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [named.0, unlisted.0]}}));
         h.settle(T);
@@ -1402,6 +1408,31 @@ mod sdk_export_tests {
             h.settle(T);
             assert_eq!(h.view.clipboard_image.take().is_some(), copied, "{:?}", h.app.ui.toast);
         }
+    }
+
+    /// Copy Active Photo of a raw that turns out to have only its embedded JPEG while it is rendered: the dialog didn't ask
+    /// about it, so it isn't copied. The command by itself copies the photo as it is shown.
+    #[test]
+    fn copy_active_photo_takes_no_permission_for_a_raw_the_dialog_did_not_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, [named, unlisted]) = named_and_unlisted(dir.path());
+        let (mut h, _) = fixture_of(session);
+        let params = json!({"ids": [named.0, unlisted.0], "active": unlisted.0});
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": params}));
+        assert_eq!(h.app.session.active(), Some(unlisted));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+        let copied = |h: &mut Headless| {
+            assert!(h.step_until(T, |h| !crate::export_task::is_copying(&h.app)), "the copy ends");
+            h.settle(T);
+            let copy = h.app.clipboard_photo.take().expect("a copy was started");
+            (copy["status"].clone(), h.view.clipboard_image.take().is_some())
+        };
+        click(&mut h, "button:exportClipboard");
+        assert_eq!(copied(&mut h), (json!("failed"), false), "{:?}", h.app.ui.toast);
+        h.app.run("app.copyPhoto", json!({})).unwrap();
+        assert_eq!(copied(&mut h), (json!("sent"), true), "{:?}", h.app.ui.toast);
     }
 
     /// `app.export {id}` sent straight to the app exports that photo, not the selected one, and a list beside it wins.

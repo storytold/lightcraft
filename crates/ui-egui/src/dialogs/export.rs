@@ -24,6 +24,8 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
     if let Some(fields) = params.as_object_mut() {
         fields.retain(|key, _| crate::export_task::clipboard_option(key));
+        // (a raw the check above knows nothing about can turn out to have only its embedded JPEG while it is rendered)
+        fields.insert(lightcraft_engine::export::ALLOW_PREVIEW_ONLY.into(), allow_preview_only.into());
     }
     if let Err(e) = app.run("app.copyPhoto", params) {
         app.toast_error(ctx, e);

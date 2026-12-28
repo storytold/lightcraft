@@ -24,6 +24,7 @@ pub(crate) fn is_copying(app: &LightcraftApp) -> bool {
 /// The dialog and the command accept the same pixel options. `rights` is accepted
 /// only for the creator and copyright a text watermark shows; the export validator
 /// rejects any other rights field, as the clipboard never receives file metadata.
+/// `allowPreviewOnly` is on when it is left out.
 pub(crate) fn clipboard_option(key: &str) -> bool {
     matches!(
         key,
@@ -40,6 +41,7 @@ pub(crate) fn clipboard_option(key: &str) -> bool {
             | "sharpen"
             | "sharpenAmount"
             | "watermark"
+            | export::ALLOW_PREVIEW_ONLY
     )
 }
 
@@ -51,6 +53,8 @@ fn options(p: &Value) -> Result<ExportOptions, String> {
     if let Some(key) = fields.keys().find(|key| !clipboard_option(key)) {
         return Err(format!("app.copyPhoto does not accept `{key}`"));
     }
+    // the photo as it is on screen, also one shown from its embedded preview
+    fields.entry(export::ALLOW_PREVIEW_ONLY).or_insert(json!(true));
     // Let the export parser apply dontEnlarge to the default too. An explicit
     // zero still requests full size.
     if !ExportOptions::has_size_param(&params) {
@@ -60,8 +64,7 @@ fn options(p: &Value) -> Result<ExportOptions, String> {
     params["metadata"] = json!(MetadataPolicy::None);
     params["removeLocation"] = json!(true);
     ExportOptions::validate("app.copyPhoto", &params).map_err(|e| e.to_string())?;
-    // the photo as it is on screen, also one shown from its embedded preview
-    Ok(ExportOptions { allow_preview_only: true, ..ExportOptions::from_json(&params) })
+    Ok(ExportOptions::from_json(&params))
 }
 
 pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
