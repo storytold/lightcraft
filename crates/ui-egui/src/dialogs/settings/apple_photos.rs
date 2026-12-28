@@ -54,7 +54,11 @@ pub(super) fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("applePhotos.sync", json!({}));
         }
     }
-    hint(ui, t, "Copies update when you leave a photo, and when LightCraft starts. The first sync, when macOS asks for your Photos library, is started with Sync Now.");
+    hint(
+        ui,
+        t,
+        "Copies update when you leave a photo, and when LightCraft starts. The first sync, when macOS asks for your Photos library, is started with Sync Now.",
+    );
 
     row(ui, t, "Album", |ui| {
         let id = egui::Id::unique(("apple-photos-album", app.session.library_generation()));

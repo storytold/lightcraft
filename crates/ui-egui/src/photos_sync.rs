@@ -107,11 +107,12 @@ pub(crate) fn outcome(last: &Value) -> Option<(String, bool)> {
     Some((format!("{}: {}", tr("Apple Photos"), parts.join(", ")), failed > 0))
 }
 
-/// The photo the user has open for editing: the active one, in a view of one photo or with an editing panel out.
+/// The photo the user has open: the active one, in a view of one photo. Back in the grid it has been left, also while
+/// an editing panel stays out.
 fn open_photo(app: &LightcraftApp) -> Option<u64> {
     use crate::state::ViewMode;
-    let editing = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference) || app.ui.right.is_edit_tool();
-    app.session.active().filter(|_| editing).map(|id| id.0)
+    let one = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference);
+    app.session.active().filter(|_| one).map(|id| id.0)
 }
 
 /// Called every frame: cheap while nothing runs.

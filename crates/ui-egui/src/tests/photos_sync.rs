@@ -224,6 +224,8 @@ fn going_back_to_the_grid_sends_the_edited_photo() {
     keep(&mut h, &[a]);
     h.app.run("library.select", json!({"ids": [a.0]})).unwrap();
     h.app.ui.view = crate::state::ViewMode::Detail;
+    // (the Edit panel stays out in the grid: going back still leaves the photo)
+    h.app.ui.right = crate::state::RightPanel::Edit;
     h.settle(T);
     h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.8})).unwrap();
     h.step();
@@ -237,7 +239,6 @@ fn going_back_to_the_grid_sends_the_edited_photo() {
     }
     assert_eq!(crate::photos_sync::mark(&mut h.app, a), PhotosMark::Pending);
     h.app.ui.view = crate::state::ViewMode::PhotoGrid;
-    h.app.ui.right = crate::state::RightPanel::None;
     let started = std::time::Instant::now();
     while crate::photos_sync::mark(&mut h.app, a) != PhotosMark::Current {
         assert!(started.elapsed() < T, "not sent on leaving");

@@ -30,9 +30,9 @@ build doesn't include it.
 
 ### When it syncs by itself
 
-- The photo you have open (a photo view, or an editing panel) is sent when you leave it: back to the grid, or to another
-  photo. If you stay on it, two minutes after its last change.
-- A photo edited without being open (quick develop in the grid, settings pasted to many) is sent five seconds after its
+- The photo you have open in a photo view is sent when you leave it: back to the grid, or to another photo. If you
+  stay on it, two minutes after its last change.
+- A photo edited from the grid (its Edit panel, quick develop, settings pasted to many) is sent five seconds after its
   last edit.
 - When LightCraft starts, or the library is opened, whatever is left over is sent, including an edit made just before
   quitting.
