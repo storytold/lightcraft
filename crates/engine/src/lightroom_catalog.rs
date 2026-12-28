@@ -452,7 +452,7 @@ pub enum SkipReason {
     MissingMaster,
     /// A virtual copy whose master is itself a virtual copy (or the copy itself).
     MasterIsCopy,
-    /// An image whose id an earlier image of the catalog has: the first one is imported.
+    /// An image whose id an earlier image of the catalog has.
     DuplicateId,
 }
 
@@ -539,15 +539,17 @@ impl CatalogImport {
 pub(crate) fn skip_inconsistent_records(data: &mut CatalogImport) {
     let mut seen = HashSet::new();
     data.skip_where(|p| (!seen.insert(p.source_id)).then_some(SkipReason::DuplicateId));
-    // whether each image is a virtual copy (`masterImage` is 0 for a master)
-    let is_copy: HashMap<i64, bool> = data.photos.iter().map(|p| (p.source_id, number(&p.image, "masterImage") != 0)).collect();
+    // (`masterImage` is 0 for a master)
+    let ids = |photos: &[CatalogPhoto], copies: bool| -> HashSet<i64> {
+        photos.iter().filter(|p| (number(&p.image, "masterImage") != 0) == copies).map(|p| p.source_id).collect()
+    };
+    let (masters, copies, skipped_copies) = (ids(&data.photos, false), ids(&data.photos, true), ids(&data.skipped_photos, true));
     data.skip_where(|p| match number(&p.image, "masterImage") {
         0 => None,
-        master => match is_copy.get(&master) {
-            Some(false) => None,
-            Some(true) => Some(SkipReason::MasterIsCopy),
-            None => Some(SkipReason::MissingMaster),
-        },
+        master if masters.contains(&master) => None,
+        // (a copy already skipped with its own master is still a copy, not a missing record)
+        master if copies.contains(&master) || skipped_copies.contains(&master) => Some(SkipReason::MasterIsCopy),
+        _ => Some(SkipReason::MissingMaster),
     });
 }
 
@@ -750,7 +752,7 @@ pub fn read_source(
     total: &AtomicUsize,
     done: &AtomicUsize,
 ) -> crate::Result<CatalogImport> {
-    // 13 catalog tables, the optional IPTC table (captions, #4043) and one validation stage; ImportJob adds one unit
+    // 13 catalog tables, the optional IPTC table (captions, #4043) and one last stage (archive, index); ImportJob adds one unit
     // per original path.
     total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
@@ -875,7 +877,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
                 let p = (!parts.is_empty()).then(|| parts.join("|"));
                 if cut {
                     let name = keyword_rows.get(&tag).map_or("", |k| text(k, "name"));
-                    let outcome = p.as_ref().map_or("not imported: none of them has a name".into(), |p| format!("imported as “{p}”"));
+                    let outcome = p.as_ref().map_or("none of them has a name, so it is left out".into(), |p| format!("its path is cut to “{p}”"));
                     warnings.push(format!("keyword “{name}”: its parent keywords form a loop or are nested more than 64 deep; {outcome}"));
                 }
                 paths.insert(tag, p.clone());

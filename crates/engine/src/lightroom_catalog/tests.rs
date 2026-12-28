@@ -3596,13 +3596,19 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
             vec![N, T("master".into()), I(2), N, T("ARW".into()), I(20), I(10), I(5), I(1)],
             // … and its virtual copy goes with it, although its own file record is there
             vec![N, T("copy".into()), I(1), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)],
+            // (a copy of that copy names a record that is there, so its master is not "missing")
+            vec![N, T("copy of copy".into()), I(1), I(2), T("ARW".into()), I(20), I(10), I(3), I(0)],
         ],
     );
     let catalog = read_tables(&tables, "skipped-copy");
     assert!(catalog.photos.is_empty());
     assert_eq!(
         catalog.skipped,
-        [SkippedImage { image: 1, reason: SkipReason::MissingFile }, SkippedImage { image: 2, reason: SkipReason::MasterSkipped }]
+        [
+            SkippedImage { image: 1, reason: SkipReason::MissingFile },
+            SkippedImage { image: 2, reason: SkipReason::MasterSkipped },
+            SkippedImage { image: 3, reason: SkipReason::MasterIsCopy },
+        ]
     );
     let mut again = catalog.clone();
     skip_inconsistent_records(&mut again);
@@ -3623,7 +3629,10 @@ fn a_looping_keyword_hierarchy_is_cut_not_fatal() {
     tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(1)], vec![N, I(1), I(1)]]));
     let catalog = read_tables(&tables, "keyword-loop");
     assert_eq!(catalog.photos[0].keywords, ["Goa|Travel", "Goa|Travel"]);
-    assert_eq!(catalog.warnings, ["keyword “Travel”: its parent keywords form a loop or are nested more than 64 deep; imported as “Goa|Travel”"]);
+    assert_eq!(
+        catalog.warnings,
+        ["keyword “Travel”: its parent keywords form a loop or are nested more than 64 deep; its path is cut to “Goa|Travel”"]
+    );
     assert!(catalog.skipped.is_empty());
 }
 
