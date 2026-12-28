@@ -2340,7 +2340,8 @@ fn paint_brush(
         work += stroke_work(&d, w, h);
         if total > MAX_BRUSH_DABS || (total > MAX_DABS && work > MAX_BRUSH_WORK) {
             // the CPU paints it from here on: what this component kept can't be used again
-            if keep && let Some(c) = kept.as_mut() {
+            // (also when this render keeps none: planes of an earlier one may still be there)
+            if let Some(c) = kept.as_mut() {
                 c.painted.retain(|p| p.by != by);
             }
             return None;
