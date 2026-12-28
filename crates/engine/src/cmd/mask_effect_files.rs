@@ -400,15 +400,24 @@ pub fn assign_groups(found: Vec<Found>, group: Option<&str>) -> (Vec<Found>, Vec
     (effects.into_iter().map(|(f, _)| f).collect(), dividers)
 }
 
+/// What [`add_found`] did, as rows for the command's answer.
+pub struct Added {
+    pub imported: Vec<Value>,
+    pub dividers: Vec<Value>,
+    /// Why the preferences that hold the effects could not be written, for the answer's `notSaved`. The effects are in
+    /// the session all the same, and the next save writes them (the one at the command's end takes `notSaved` out).
+    pub not_saved: Option<String>,
+}
+
 /// Add the found effects (grouped; same-named ones replaced; effects left from an earlier import
-/// of a divider dropped) and save → the report rows `(imported, dividers)`.
-pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> Result<(Vec<Value>, Vec<Value>)> {
+/// of a divider dropped) and save.
+pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> Added {
     let (effects, dividers) = assign_groups(found, group);
     let rows: Vec<Value> =
         effects.iter().map(|f| json!({"name": f.effect.name, "group": f.effect.group, "file": f.file, "unmapped": f.unmapped})).collect();
     let div_rows: Vec<Value> = dividers.iter().map(|(f, g)| json!({"name": f.effect.name, "group": g, "file": f.file})).collect();
     if dry || (effects.is_empty() && dividers.is_empty()) {
-        return Ok((rows, div_rows));
+        return Added { imported: rows, dividers: div_rows, not_saved: None };
     }
     s.mask_effects.retain(|e| !(e.is_empty() && dividers.iter().any(|(d, _)| d.effect.name.eq_ignore_ascii_case(&e.name))));
     // as `upsert`, with the names indexed once: a file of many effects doesn't scan the list per effect
@@ -431,8 +440,9 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
             }
         }
     }
-    s.save_prefs()?;
-    Ok((rows, div_rows))
+    let not_saved = s.save_prefs().err().map(|e| e.to_string());
+    s.prefs_not_saved_told |= not_saved.is_some();
+    Added { imported: rows, dividers: div_rows, not_saved }
 }
 
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
@@ -496,8 +506,13 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => failed.push((f, e)),
         }
     }
-    let (imported, dividers) = add_found(s, found, group, dry)?;
-    Ok(json!({"imported": imported, "dividers": dividers, "failed": failed.into_iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}))
+    let added = add_found(s, found, group, dry);
+    let failed: Vec<Value> = failed.into_iter().map(|(f, e)| json!([f, e])).collect();
+    let mut v = json!({"imported": added.imported, "dividers": added.dividers, "failed": failed});
+    if let Some(e) = added.not_saved {
+        v["notSaved"] = json!(e);
+    }
+    Ok(v)
 }
 
 pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {

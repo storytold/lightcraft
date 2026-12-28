@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, ClippingEnd, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
@@ -98,6 +98,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
+        /// of the drag moves nothing.
+        held: Option<retouch::HeldSpot>,
     },
     CropHandle {
         handle: u8,
@@ -2071,8 +2074,9 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return Overlay::HdrRange;
     }
     // Clipping warnings (J): clipped highlights red, clipped shadows blue, on the photo itself
-    if app.ui.show_clipping {
-        return Overlay::ClipWarnings;
+    let warnings = app.ui.show_clipping;
+    if warnings.any() {
+        return Overlay::ClipWarnings { shadows: warnings.shows(ClippingEnd::Shadows), highlights: warnings.shows(ClippingEnd::Highlights) };
     }
     Overlay::None
 }
