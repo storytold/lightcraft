@@ -35,11 +35,16 @@ enum WriteTargetState {
     Existing(FileIdentity),
 }
 
+/// The volume and file ID of the file `path` names, following a symlink.
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u64, [u8; 16])> {
+    lightcraft_catalog::safe_file::open_file_id(&std::fs::File::open(path).ok()?)
+}
+
 /// Best-effort identity of a directory entry, from `symlink_metadata`: replacing the entry with a
 /// different file or a symlink changes it, but a hard link to the same file (another name for the
 /// pinned file) does not. Unix uses device + inode; Windows uses the canonical path, length and
-/// creation time plus the volume serial number and file index; other platforms use a
-/// canonical/len/mtime fallback.
+/// creation time plus the file ID; other platforms use a canonical/len/mtime fallback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
@@ -52,13 +57,13 @@ struct FileIdentity {
     len: u64,
     #[cfg(windows)]
     created: u64,
-    /// Volume serial number and file index of the file the entry names (through a symlink), or
-    /// `None` when the file system reports none. NTFS tunneling gives a file created under a name
-    /// deleted or renamed away seconds earlier the old creation time, but not the old index. It
-    /// only adds to the fields above: FAT can reuse an index and ReFS's 64-bit one is not unique.
-    /// An index readable at admission and not at write time (or the reverse) is a change.
+    /// The ID of the file the entry names (through a symlink), or `None` when the file system
+    /// reports none. NTFS tunneling gives a file created under a name deleted or renamed away
+    /// seconds earlier the old creation time, but not the old ID. It only adds to the fields
+    /// above: FAT can reuse one. An ID readable at admission and not at write time (or the
+    /// reverse) is a change.
     #[cfg(windows)]
-    file_id: Option<(u64, u64)>,
+    file_id: Option<(u64, [u8; 16])>,
     #[cfg(not(any(unix, windows)))]
     canonical: PathBuf,
     #[cfg(not(any(unix, windows)))]
@@ -84,7 +89,7 @@ impl FileIdentity {
                 canonical: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
                 len: meta.len(),
                 created: meta.creation_time(),
-                file_id: lightcraft_catalog::safe_file::file_id(path).ok(),
+                file_id: windows_file_id(path),
             }
         }
         #[cfg(not(any(unix, windows)))]
@@ -791,18 +796,18 @@ mod tests {
         let s = crate::Session::new();
         let shot = d.join("shot.png");
         std::fs::write(&shot, b"old").unwrap();
-        let Ok(old_id) = lightcraft_catalog::safe_file::file_id(&shot) else {
+        let Some(old_id) = windows_file_id(&shot) else {
             let _ = std::fs::remove_dir_all(&d);
-            lightcraft_testkit::skip!(System, "the temp volume reports no file index");
+            lightcraft_testkit::skip!(System, "the temp volume reports no file ID");
             return;
         };
 
         // A different file of the same length created under the deleted name within NTFS's
-        // tunneling window inherits the old creation time, but not the old file index.
+        // tunneling window inherits the old creation time, but not the old file ID.
         let pinned = s.pin_write_target(&shot.to_string_lossy()).expect("ordinary file");
         assert!(
             matches!(&pinned.state, WriteTargetState::Existing(identity) if identity.file_id == Some(old_id)),
-            "the pin records the file index: {:?}",
+            "the pin records the file ID: {:?}",
             pinned.state
         );
         let before = std::fs::metadata(&shot).unwrap().creation_time();
@@ -815,17 +820,17 @@ mod tests {
             lightcraft_testkit::skip!(System, "the temp volume did not tunnel the creation time ({before} -> {after})");
             return;
         }
-        // Without a usable index on both files the refusal would only show that one side is
-        // missing, not that two different indexes are told apart.
-        let Ok(new_id) = lightcraft_catalog::safe_file::file_id(&shot) else {
+        // Without a usable ID on both files the refusal would only show that one side is
+        // missing, not that two different IDs are told apart.
+        let Some(new_id) = windows_file_id(&shot) else {
             let _ = std::fs::remove_dir_all(&d);
-            lightcraft_testkit::skip!(System, "the temp volume reports no file index for the new file");
+            lightcraft_testkit::skip!(System, "the temp volume reports no file ID for the new file");
             return;
         };
-        // FAT can give the new file the old one's index; that case is not caught, by design.
+        // FAT can give the new file the old one's ID; that case is not caught, by design.
         if new_id == old_id {
             let _ = std::fs::remove_dir_all(&d);
-            lightcraft_testkit::skip!(System, "the temp volume reused the file index for the new file");
+            lightcraft_testkit::skip!(System, "the temp volume reused the file ID for the new file");
             return;
         }
         let refused = s.revalidate_write_target(&pinned).unwrap_err();

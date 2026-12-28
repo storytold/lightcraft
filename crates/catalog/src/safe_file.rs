@@ -1338,16 +1338,6 @@ pub fn has_multiple_links(path: &Path) -> bool {
     }
 }
 
-/// The volume serial number and file index of the file `path` names (following symlinks), or an
-/// error when the file system reports no usable index (0 or `u64::MAX`). On NTFS a different file
-/// created under the same name gets a different index; FAT can reuse one for a new file in the
-/// same directory slot, and ReFS's 64-bit index is not unique, so it is not an identity alone.
-#[cfg(windows)]
-pub fn file_id(path: &Path) -> io::Result<(u64, u64)> {
-    let id = windows_file_id(winapi_util::Handle::from_path_any(path)?)?;
-    if id.1 == 0 || id.1 == u64::MAX { Err(io::Error::other("file identity is unavailable")) } else { Ok(id) }
-}
-
 /// Full Windows file identity (`FileIdInfo` plus legacy 64-bit fallback), so ReFS 64-bit index
 /// collisions cannot alias distinct files.
 #[cfg(any(windows, test))]
