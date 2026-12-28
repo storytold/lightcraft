@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::crs::Props;
-use crate::preset_import::{Imported, build, group_from_dir, read_zip};
+use crate::preset_import::{Imported, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, build, group_from_dir, read_zip_spending};
 
 // ----------------------------------------------------------------------------- property lists
 
@@ -62,185 +62,43 @@ impl Plist {
     }
 }
 
-struct Parser<'a> {
-    s: &'a str,
-    i: usize,
-    /// Nesting of the element being read (bounded: a hostile file must not overflow the stack).
-    depth: usize,
-}
-
-/// Deepest `<dict>` / `<array>` nesting read (real looks nest a handful of levels).
-const MAX_DEPTH: usize = 64;
-
-fn unescape(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    let mut rest = t;
-    while let Some(p) = rest.find('&') {
-        out.push_str(&rest[..p]);
-        rest = &rest[p..];
-        let Some(end) = rest.find(';') else { break };
-        let ent = &rest[1..end];
-        let c = match ent {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => ent
-                .strip_prefix("#x")
-                .or_else(|| ent.strip_prefix("#X"))
-                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| ent.strip_prefix('#').filter(|d| d.bytes().all(|b| b.is_ascii_digit())).and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match c {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-impl Parser<'_> {
-    fn err<T>(&self, what: &str) -> Result<T, String> {
-        Err(format!("property list: {what} at byte {}", self.i))
-    }
-    /// Skip whitespace, the XML declaration, the doctype and comments.
-    fn skip(&mut self) {
-        loop {
-            let r = &self.s[self.i..];
-            let t = r.trim_start();
-            self.i += r.len() - t.len();
-            let close = if t.starts_with("<?") {
-                "?>"
-            } else if t.starts_with("<!--") {
-                "-->"
-            } else if t.starts_with("<!") {
-                ">"
-            } else {
-                return;
-            };
-            match t.find(close) {
-                Some(e) => self.i += e + close.len(),
-                None => {
-                    self.i = self.s.len();
-                    return;
-                }
-            }
-        }
-    }
-    /// The next tag: (name, closing, self-closing).
-    fn tag(&mut self) -> Result<(String, bool, bool), String> {
-        self.skip();
-        let r = &self.s[self.i..];
-        if !r.starts_with('<') {
-            return self.err("expected a tag");
-        }
-        let Some(end) = r.find('>') else { return self.err("unterminated tag") };
-        let inner = &r[1..end];
-        self.i += end + 1;
-        let closing = inner.starts_with('/');
-        let selfc = inner.ends_with('/');
-        let name = inner.trim_start_matches('/').trim_end_matches('/').split_whitespace().next().unwrap_or("").to_string();
-        Ok((name, closing, selfc))
-    }
-    fn peek_close(&mut self, name: &str) -> bool {
-        self.skip();
-        let r = &self.s[self.i..];
-        let t = format!("</{name}>");
-        if r.starts_with(&t) {
-            self.i += t.len();
-            true
-        } else {
-            false
-        }
-    }
-    fn text(&mut self, name: &str) -> Result<String, String> {
-        let r = &self.s[self.i..];
-        let t = format!("</{name}>");
-        let Some(end) = r.find(&t) else { return self.err(&format!("missing {t}")) };
-        self.i += end + t.len();
-        Ok(unescape(&r[..end]))
-    }
-    fn value(&mut self) -> Result<Plist, String> {
-        if self.depth >= MAX_DEPTH {
-            return self.err("nested too deeply");
-        }
-        self.depth += 1;
-        let v = self.value_inner();
-        self.depth -= 1;
-        v
-    }
-    fn value_inner(&mut self) -> Result<Plist, String> {
-        let (name, closing, selfc) = self.tag()?;
-        if closing {
-            return self.err(&format!("unexpected </{name}>"));
-        }
-        let leaf = |p: &mut Self, f: &dyn Fn(String) -> Result<Plist, String>| if selfc { f(String::new()) } else { p.text(&name).and_then(f) };
-        match name.as_str() {
-            "plist" => {
-                if selfc {
-                    return Ok(Plist::Dict(Vec::new()));
-                }
-                let v = self.value()?;
-                self.peek_close("plist");
-                Ok(v)
-            }
-            "dict" => {
-                let mut m = Vec::new();
-                if !selfc {
-                    while !self.peek_close("dict") {
-                        let (k, c, sc) = self.tag()?;
-                        if k != "key" || c {
-                            return self.err("expected <key>");
-                        }
-                        let key = if sc { String::new() } else { self.text("key")? };
-                        m.push((key, self.value()?));
-                    }
-                }
-                Ok(Plist::Dict(m))
-            }
-            "array" => {
-                let mut a = Vec::new();
-                if !selfc {
-                    while !self.peek_close("array") {
-                        a.push(self.value()?);
-                    }
-                }
-                Ok(Plist::Array(a))
-            }
-            "string" | "date" => leaf(self, &|t| Ok(Plist::Str(t))),
-            "real" | "integer" => {
-                leaf(self, &|t| t.trim().parse::<f64>().map(Plist::Num).map_err(|_| format!("property list: bad number {:?}", t.trim())))
-            }
-            "data" => leaf(self, &|_| Ok(Plist::Data)),
-            "true" | "false" => {
-                if !selfc {
-                    self.text(&name)?;
-                }
-                Ok(Plist::Bool(name == "true"))
-            }
-            _ => self.err(&format!("unknown element <{name}>")),
-        }
-    }
-}
-
-/// Parse an XML property list.
+/// Parse XML through the shared bounded codec; binary presets remain unsupported.
 pub fn parse_plist(bytes: &[u8]) -> Result<Plist, String> {
     if bytes.starts_with(b"bplist") {
         return Err("binary property lists are not supported".into());
     }
-    let text = String::from_utf8_lossy(bytes);
-    let mut p = Parser { s: text.trim_start_matches('\u{feff}'), i: 0, depth: 0 };
-    p.value()
+    // The existing wrapped-plist limit counts the <plist> wrapper and root value.
+    // ZIP expansion remains charged separately by preset_import before this parser runs.
+    let limits = craft_plist::Limits {
+        max_input_bytes: MAX_ZIP_ENTRY,
+        max_expanded_bytes: MAX_ZIP_ENTRY.saturating_mul(2),
+        max_depth: 62,
+        ..craft_plist::Limits::default()
+    };
+    let value =
+        craft_plist::parse_xml_with_options(bytes, limits, craft_plist::XmlOptions { trim_date_text: false }).map_err(|error| match error {
+            craft_plist::FormatError::TooLarge(_) => format!("property list: nested too deeply or exceeds resource limits: {error}"),
+            _ => format!("property list: {error}"),
+        })?;
+    map_plist(value)
+}
+
+// Luminar mapping deliberately keeps its existing value policy: dates are strings, integer
+// settings are f64, and data is a presence marker rather than an app-owned binary payload.
+fn map_plist(value: craft_plist::Value) -> Result<Plist, String> {
+    use craft_plist::{DateValue, Value};
+    Ok(match value {
+        Value::Dict(entries) => {
+            Plist::Dict(entries.into_iter().map(|(key, value)| map_plist(value).map(|value| (key, value))).collect::<Result<_, _>>()?)
+        }
+        Value::Array(values) => Plist::Array(values.into_iter().map(map_plist).collect::<Result<_, _>>()?),
+        Value::String(value) | Value::Date(DateValue::Text(value)) => Plist::Str(value),
+        Value::Integer(value) => Plist::Num(value as f64),
+        Value::Real(value) => Plist::Num(value),
+        Value::Bool(value) => Plist::Bool(value),
+        Value::Data(_) => Plist::Data,
+        _ => return Err("property list: unsupported XML value".into()),
+    })
 }
 
 // ------------------------------------------------------------------------------------ mapping
@@ -324,6 +182,71 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
     ok.then_some(pts)
 }
 
+/// How far from a moved-in end `faded()` puts its helper points: more than the curve editor's minimum gap between
+/// points (0.01), so the end has room to move on both sides.
+const HELPER_GAP: f64 = 0.02;
+
+/// The curve editor's minimum gap between points.
+const POINT_GAP: f64 = 0.01;
+
+/// How far the stored curve of a faded look may stray from the faded curve before `faded()` adds points, where the
+/// new points keep `POINT_GAP` from their neighbours; and where they would not (a segment under twice `POINT_GAP`).
+const FADE_TOLERANCE: f64 = 0.002;
+const NARROW_TOLERANCE: f64 = 0.004;
+
+/// The curve `pts` (sorted by x) at a layer's `opacity`: its points fade toward the identity. A curve that stops short
+/// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
+/// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve;
+/// they sit `HELPER_GAP` from the end (less only where the room is short), and a helper that would come closer than
+/// `POINT_GAP` to another point is left out, so the points can still be dragged. Where the stored curve still strays
+/// from the faded one by more than `FADE_TOLERANCE` (a steep segment next to a moved-in end), points are added there;
+/// in a segment under twice `POINT_GAP` wide that only happens past `NARROW_TOLERANCE`, and the new points may then sit
+/// closer than `POINT_GAP`: the fade is kept over the editor's spacing.
+fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
+    use lightcraft_color::spline::MonotoneCurve;
+    let curve = MonotoneCurve::new(pts);
+    let target = |x: f64| x + (curve.eval(x) - x) * opacity;
+    let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
+        let near = |room: f64| (room / 2.0).min(HELPER_GAP);
+        // the corners are kept; a helper only where it leaves `POINT_GAP` to every point already there
+        let mut helpers = Vec::new();
+        if first.0 > 0.0 {
+            xs.push(0.0);
+            helpers.extend([first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
+        }
+        if last.0 < 1.0 {
+            xs.push(1.0);
+            helpers.extend([last.0 - near(last.0 - before.0), last.0 + near(1.0 - last.0)]);
+        }
+        for x in helpers {
+            if xs.iter().all(|&o| (o - x).abs() >= POINT_GAP - 1e-9) {
+                xs.push(x);
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        // bisect the segments where the stored curve strays from the faded one
+        for _ in 0..8 {
+            let stored = MonotoneCurve::new(&xs.iter().map(|&x| (x, target(x))).collect::<Vec<_>>());
+            let strays = |w: &[f64]| {
+                // a segment too narrow to split and keep `POINT_GAP` is split only for a visible error
+                let tolerance = if w[1] - w[0] < 2.0 * POINT_GAP { NARROW_TOLERANCE } else { FADE_TOLERANCE };
+                (1..8).any(|k| {
+                    let x = w[0] + (w[1] - w[0]) * f64::from(k) / 8.0;
+                    (stored.eval(x) - target(x)).abs() > tolerance
+                })
+            };
+            let split: Vec<f64> = xs.windows(2).filter(|w| w[1] - w[0] > 1e-4 && strays(w)).map(|w| (w[0] + w[1]) / 2.0).collect();
+            if split.is_empty() || xs.len() + split.len() > 256 {
+                break;
+            }
+            xs.extend(split);
+            xs.sort_by(f64::total_cmp);
+        }
+    }
+    xs.into_iter().map(|x| (x, target(x))).collect()
+}
+
 /// `MIPLSmartContrastEffect` → `SmartContrast`.
 fn short(effect: &str) -> &str {
     let e = effect.strip_prefix("MIPL").unwrap_or(effect);
@@ -335,11 +258,13 @@ struct Acc {
     sums: BTreeMap<String, (f64, (f64, f64))>,
     curves: BTreeMap<String, Vec<(f64, f64)>>,
     unmapped: Vec<String>,
+    /// What `unmapped` holds, for the look-up (a look names each unsupported setting once).
+    seen: std::collections::HashSet<String>,
 }
 
 impl Acc {
     fn skip(&mut self, what: String) {
-        if !self.unmapped.contains(&what) {
+        if self.seen.insert(what.clone()) {
             self.unmapped.push(what);
         }
     }
@@ -377,8 +302,7 @@ impl Acc {
                         if let (Some(crs), Some(pts)) = (crs, curve_points(pv))
                             && !self.curves.contains_key(crs)
                         {
-                            // a curve at partial opacity: the points fade toward the identity
-                            self.curves.insert(crs.to_string(), pts.into_iter().map(|(x, y)| (x, x + (y - x) * opacity)).collect());
+                            self.curves.insert(crs.to_string(), faded(&pts, opacity));
                             continue;
                         }
                         if pv.get("OptionalData").is_some() {
@@ -432,7 +356,13 @@ pub fn read_lmp(path: &str, bytes: &[u8], group: Option<String>) -> Result<Impor
     acc.layers(layers.array(), 1.0);
     let mut props = Props::new();
     for (k, (v, (lo, hi))) in &acc.sums {
-        props.insert(format!("crs:{k}"), vec![format!("{}", v.clamp(*lo, *hi))]);
+        let mut v = v.clamp(*lo, *hi);
+        if k == "IncrementalTemperature" {
+            // Luminar's relative Temperature keeps our mired-shift scale (0.8 mired per step around
+            // 6500 K); `crs:IncrementalTemperature` counts 100 K per step, so carry the Kelvin over.
+            v = (crate::crs::mired_to_kelvin(v) - 6500.0) / 100.0;
+        }
+        props.insert(format!("crs:{k}"), vec![format!("{v}")]);
     }
     for (k, pts) in &acc.curves {
         props.insert(format!("crs:{k}"), pts.iter().map(|(x, y)| format!("{}, {}", x * 255.0, y * 255.0)).collect());
@@ -455,7 +385,18 @@ pub fn read_lmp(path: &str, bytes: &[u8], group: Option<String>) -> Result<Impor
 /// Read a Luminar looks collection (`.mplumpack`, a zip): every look, grouped by the pack's
 /// `GroupName` (else the pack's file name).
 pub fn read_mplumpack(path: &str, bytes: &[u8]) -> Result<Vec<Imported>, String> {
-    let entries = read_zip(bytes)?;
+    let mut budget = MAX_ZIP_TOTAL;
+    read_mplumpack_within(path, bytes, &mut budget)
+}
+
+/// [`read_mplumpack`] unpacking at most `budget` bytes, which it spends: packs inside one zip
+/// share the zip's budget.
+pub(crate) fn read_mplumpack_within(path: &str, bytes: &[u8], budget: &mut usize) -> Result<Vec<Imported>, String> {
+    // spent as each entry unpacks: a pack that fails part way still used its budget
+    let mut spent = 0;
+    let entries = read_zip_spending(bytes, MAX_ZIP_ENTRY, *budget, &mut spent);
+    *budget = budget.saturating_sub(spent);
+    let entries = entries?;
     let info = entries
         .iter()
         .find(|(n, _)| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("PresetsInfo.plist")))
@@ -482,9 +423,26 @@ pub fn read_mplumpack(path: &str, bytes: &[u8]) -> Result<Vec<Imported>, String>
 
 #[cfg(test)]
 mod tests {
+    fn unescape(text: &str) -> String {
+        let xml = format!("<string>{text}</string>");
+        super::parse_plist(xml.as_bytes()).unwrap().str().unwrap().to_string()
+    }
     use super::*;
     use crate::preset_import::read_presets;
     use serde_json::json;
+
+    #[test]
+    fn many_ampersands_before_one_semicolon_are_read_once() {
+        let hostile = format!("{};&amp;", "&".repeat(200_000));
+        assert_eq!(unescape(&hostile), format!("{};&", "&".repeat(200_000)));
+        assert_eq!(unescape("&lt;a&gt; &#x10FFFF; &unknownreference;"), "<a> \u{10FFFF} &unknownreference;");
+    }
+
+    #[test]
+    fn zero_padded_numeric_references_decode() {
+        assert_eq!(unescape("C&#0000000097;non &#x0000041; &#000000065;"), "Canon A A");
+        assert_eq!(unescape("&abc&#xyz;&;"), "&abc&#xyz;&;");
+    }
 
     #[test]
     fn unescape_rejects_signed_numeric_references() {
@@ -593,13 +551,67 @@ mod tests {
         assert_eq!(s["mixer"]["green"]["lum"], json!(4.0));
         assert_eq!(s["vignette"]["amount"], json!(-20.0));
         assert_eq!(s["vignette"]["midpoint"], json!(40.0));
-        assert!(s["wb"]["temp"].as_f64().unwrap() > 6500.0, "a warm shift: {}", s["wb"]);
+        let temp = s["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7050.0).abs() < 1.0, "Temperature +15 keeps the 0.8 mired per step shift: {}", s["wb"]);
         let c = s["curve"]["master"].as_array().unwrap();
         assert_eq!(c.len(), 3);
         assert!((c[0]["y"].as_f64().unwrap() - 0.1).abs() < 1e-9 && (c[2]["y"].as_f64().unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(i.unmapped, ["AIStructure.Boost", "OrtonFilter.Amount", "Contrast.Contrast", "Screened: blend mode Screen"]);
         assert!(s["light"]["contrast"] == json!(12.0), "the screen-blended layer isn't folded in");
         lightcraft_develop::DevelopSettings::default().merged(s).expect("valid develop settings");
+    }
+
+    #[test]
+    fn a_layers_opacity_fades_the_whole_curve() {
+        // a curve on a layer at `amount`, as the preset holds it
+        let curve = |pts: &[(f64, f64)], amount: f64| {
+            let data: String = pts.iter().map(|(x, y)| format!("<real>{x}</real><real>{y}</real>")).collect();
+            let rgb = format!("<key>RGB</key><dict><key>OptionalData</key><array><real>0.5</real>{data}</array></dict>");
+            let lmp = look(&layer("CurveLayer", amount, "Normal", &[("MIPLCurveEffect", rgb)], ""), "");
+            let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+            let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
+            let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
+            (held.clone(), lightcraft_color::spline::MonotoneCurve::new(&held))
+        };
+        // the editor keeps points at least 0.01 apart: the stored points must leave room to edit
+        let roomy = |pts: &[(f64, f64)], amount: f64| {
+            let (held, c) = curve(pts, amount);
+            assert!(held.windows(2).all(|w| w[1].0 - w[0].0 >= 0.01 - 1e-9), "{pts:?} at {amount}: points too close: {held:?}");
+            c
+        };
+        // ends close to a corner or to each other: helpers that would crowd another point are left out
+        for pts in [&[(0.015, 0.2), (0.8, 0.8)][..], &[(0.2, 0.2), (0.23, 0.23)], &[(0.2, 0.2), (0.215, 0.22), (0.8, 0.8)]] {
+            for amount in [0.5, 0.9] {
+                roomy(pts, amount);
+            }
+        }
+        // a steep segment next to a moved-in end: the stored curve follows the fade inside it too
+        for pts in [&[(0.4, 0.1), (0.41, 0.9)][..], &[(0.2, 0.1), (0.5, 0.2), (0.51, 0.9)]] {
+            for amount in [0.5, 0.9] {
+                let (full, faded) = (curve(pts, 1.0).1, curve(pts, amount).1);
+                for x in (0..=10_000).map(|i| f64::from(i) / 10_000.0) {
+                    let (want, got) = (x + (full.eval(x) - x) * amount, faded.eval(x));
+                    assert!((want - got).abs() < 0.005, "{pts:?} at {amount}, x = {x}: {got}, not {want}");
+                }
+            }
+        }
+        // ends moved in from the corners, on one side or both, and a curve from corner to corner
+        for pts in [&[(0.2, 0.2), (0.8, 0.8)][..], &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], &[(0.0, 0.1), (0.7, 0.9)], &[(0.0, 0.1), (1.0, 0.9)]] {
+            let (full, half) = (roomy(pts, 1.0), roomy(pts, 0.5));
+            for x in (0..=100).map(|i| f64::from(i) / 100.0) {
+                let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
+                assert!((want - got).abs() < 0.005, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
+            }
+        }
+    }
+
+    #[test]
+    fn relative_temperature_keeps_the_mired_scale() {
+        let lmp =
+            look(&layer("Wb", 1.0, "Normal", &[("MIPLWhiteBalanceEffect", param("Temperature", 20.0))], ""), "<key>Name</key><string>Warm</string>");
+        let i = read_presets("whatever.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+        let temp = i.preset.settings["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7254.0).abs() < 1.0, "+20 is 0.8 mired per step around 6500 K, not 100 K per step: {temp}");
     }
 
     #[test]
@@ -691,5 +703,23 @@ mod tests {
         let r = s.execute("preset.import", &json!({"paths": [dir.join("Wild/Vintage.lmp").to_string_lossy()], "dryRun": true})).unwrap();
         assert_eq!(r["imported"][0]["group"], json!("Imported Presets"), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_plist_adapter_keeps_luminar_value_mapping() {
+        let p = parse_plist(
+            b"<dict><key>date</key><date> 2026-01-01T00:00:00Z </date><key>integer</key><integer>-3</integer><key>data</key><data>AAEC</data></dict>",
+        )
+        .unwrap();
+        assert_eq!(p.get("date").and_then(Plist::str), Some(" 2026-01-01T00:00:00Z "));
+        assert_eq!(p.get("integer").and_then(Plist::num), Some(-3.0));
+        assert_eq!(p.get("data"), Some(&Plist::Data));
+    }
+    #[test]
+    fn shared_plist_refuses_malformed_values_instead_of_repairing_them() {
+        for xml in ["<data>not base64!</data>", "<integer>1.5</integer>", "<real>NaN</real>", "<plist><string>x</string>", "<string>x</string>junk"] {
+            assert!(parse_plist(xml.as_bytes()).is_err(), "{xml}");
+        }
+        assert!(parse_plist(b"<string>\xff</string>").is_err());
     }
 }

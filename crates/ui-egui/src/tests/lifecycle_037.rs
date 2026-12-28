@@ -86,7 +86,7 @@ fn temp_png(name: &str) -> std::path::PathBuf {
 
 /// Bind a pending request to the geometry/library generation a real issue would have used.
 fn issue_into_slot(ctx: &egui::Context, shot: &mut PendingShot, issued: ShotGeometry, library: u64) -> egui::ScreenshotCallback {
-    let (slot, callback) = craft_ui::capture::CaptureSlot::new(ctx, egui::ViewportId::ROOT, MAX_SHOT_BYTES);
+    let (slot, callback) = craft::ui::runtime::windows::ScreenshotSlot::detached(ctx, egui::ViewportId::ROOT, MAX_SHOT_BYTES);
     shot.slot = Some(slot);
     shot.sent_at_ms = Some(0.0);
     shot.issued = Some(issued);
@@ -105,13 +105,21 @@ fn bundled_faces_include_monochrome_emoji() {
     }
     let ctx = egui::Context::default();
     ctx.set_fonts(definitions);
+    assert_emoji_glyphs(&ctx);
+    let served = egui::Context::default();
+    crate::theme::install_fonts_with_served(&served, None, &[], &[], None);
+    assert_emoji_glyphs(&served);
+}
+
+fn assert_emoji_glyphs(ctx: &egui::Context) {
     // `Fonts` needs a first pass for its pixels-per-point before `fonts_mut` may inspect glyphs.
-    frame(&ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
+    frame(ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
         // U+1F600 and U+1F44D are in the bundled font cmaps. The older bundled subset
         // does not contain U+1F642, so it cannot serve as a feature-wiring oracle.
-        ui.label("😀👍");
+        ui.label("😀👍🔒");
     });
     let font = egui::FontId::proportional(16.0);
+    assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '🔒')), "private map lock must be paintable");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F600}')), "😀 must be paintable from the bundled faces");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F44D}')), "👍 must be paintable from the bundled faces");
 }
@@ -529,6 +537,7 @@ impl egui::DroppedFile for TestDropped {
 #[test]
 fn one_synthetic_batch_until_a_completed_pass_and_drops_wait_for_the_ui_phase() {
     let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut app = app();
     app.fonts_ready = true;
     app.synthetic.push(egui::Event::PointerMoved(egui::pos2(4.0, 4.0)));
@@ -609,7 +618,21 @@ fn hidden_slideshow_pauses_and_keeps_its_remaining_time() {
         let tex = ctx.load_texture(format!("slide-{}", id.0), egui::ColorImage::filled([2, 2], egui::Color32::WHITE), Default::default());
         app.renderer.textures.insert(
             Slot::Slide(Item::Photo(id)),
-            Tex { look: None, key: 0, photo: id, tex, native: None, size: [2, 2], histogram: None, ms: 0.0, quick: None, pixels: None },
+            Tex {
+                look: None,
+                key: 0,
+                photo: id,
+                tex,
+                native: None,
+                size: [2, 2],
+                histogram: None,
+                ms: 0.0,
+                quick: None,
+                full_res: false,
+                first_pixel: None,
+                pixels: None,
+                slide_photo: None,
+            },
         );
     }
     let first = app.ui.slideshow.as_ref().unwrap().play.current();
@@ -647,21 +670,23 @@ fn text_field_inherits_ime_delete_surrounding_bytes_exactly() {
     // `ImeEvent::DeleteSurroundingBytes`; the app's `TextField` wraps the built-in `TextEdit`,
     // so it must apply the range exactly (not extend it to a grapheme cluster).
     let ctx = egui::Context::default();
+    // (the framework's runtime routes the input method's events to the field that has its focus)
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let id = crate::text_field::id("ime-bytes");
     let mut text = String::from("abc");
     let pass = |events: Vec<egui::Event>, text: &mut String| {
         let raw =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
         frame(&ctx, raw, |ui| {
-            ui.memory_mut(|memory| memory.request_focus(id));
+            crate::text_field::focus(ui.ctx(), "ime-bytes");
             let _ = crate::text_field::TextField::singleline("ime-bytes", text).show(ui);
         });
     };
     pass(vec![], &mut text);
     pass(vec![], &mut text);
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+    let mut state = egui::text_edit::TextEditState::load(&ctx, crate::text_field::text_id(id)).unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(3))));
-    state.store(&ctx, id);
+    state.store(&ctx, crate::text_field::text_id(id));
     pass(vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 2, after_bytes: 0 })], &mut text);
     assert_eq!(text, "a", "the reported UTF-8 range is deleted exactly");
 
@@ -669,9 +694,9 @@ fn text_field_inherits_ime_delete_surrounding_bytes_exactly() {
     let mut text = String::from("aé🙂z");
     pass(vec![], &mut text);
     pass(vec![], &mut text);
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+    let mut state = egui::text_edit::TextEditState::load(&ctx, crate::text_field::text_id(id)).unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(3)))); // after 🙂
-    state.store(&ctx, id);
+    state.store(&ctx, crate::text_field::text_id(id));
     pass(vec![egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 4, after_bytes: 0 })], &mut text);
     assert_eq!(text, "aéz", "the whole emoji is removed without touching the combining-free neighbours");
 }
@@ -679,21 +704,23 @@ fn text_field_inherits_ime_delete_surrounding_bytes_exactly() {
 #[test]
 fn text_field_ime_commit_replaces_the_selection() {
     let ctx = egui::Context::default();
+    // (the framework's runtime routes the input method's events to the field that has its focus)
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let id = crate::text_field::id("ime-commit");
     let mut text = String::from("abc");
     let pass = |events: Vec<egui::Event>, text: &mut String| {
         let raw =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0))), events, ..Default::default() };
         frame(&ctx, raw, |ui| {
-            ui.memory_mut(|memory| memory.request_focus(id));
+            crate::text_field::focus(ui.ctx(), "ime-commit");
             let _ = crate::text_field::TextField::singleline("ime-commit", text).show(ui);
         });
     };
     pass(vec![], &mut text);
     pass(vec![], &mut text);
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+    let mut state = egui::text_edit::TextEditState::load(&ctx, crate::text_field::text_id(id)).unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(2))));
-    state.store(&ctx, id);
+    state.store(&ctx, crate::text_field::text_id(id));
     pass(vec![egui::Event::Ime(egui::ImeEvent::Commit("é".into()))], &mut text);
     assert_eq!(text, "éc", "the committed text replaces the selected range once");
 }
@@ -979,6 +1006,7 @@ fn synthetic_pointer_requests_bound_clicks_and_drag_steps() {
 fn a_gesture_never_uses_the_previous_widget_registry() {
     let ctx = egui::Context::default();
     let mut app = app();
+    app.install_framework(&ctx);
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
     assert!(app.fonts_ready);
@@ -991,6 +1019,7 @@ fn a_gesture_never_uses_the_previous_widget_registry() {
         app.logic(ui.ctx());
         app.ui(ui);
     });
+    app.drain_ui_completions(&ctx);
     let reply = rx.try_recv().expect("the resolution error answers once");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap_or_default().contains("no widget"), "{reply}");
@@ -1002,6 +1031,7 @@ fn a_gesture_never_uses_the_previous_widget_registry() {
 fn a_gesture_cancels_when_the_view_changes_before_the_fresh_layout() {
     let ctx = egui::Context::default();
     let mut app = app();
+    app.install_framework(&ctx);
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
     assert!(app.fonts_ready);
@@ -1013,6 +1043,7 @@ fn a_gesture_cancels_when_the_view_changes_before_the_fresh_layout() {
         app.logic(ui.ctx());
         app.ui(ui);
     });
+    app.drain_ui_completions(&ctx);
     let reply = rx.try_recv().expect("the cancel error answers once");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(reply["error"].as_str().unwrap_or_default().contains("canceled"), "{reply}");
@@ -1022,6 +1053,7 @@ fn a_gesture_cancels_when_the_view_changes_before_the_fresh_layout() {
 #[test]
 fn a_widget_gesture_cancels_if_its_target_moves_between_resolution_and_the_press() {
     let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut app = app();
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
@@ -1745,13 +1777,17 @@ fn prompt_queue_and_kind_transitions_shield_the_first_frame() {
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the transition frame did not click Settings");
     // Dismiss Unsaved, then switch from one settings notice to the next in a pointer frame.
     assert_eq!(h.request("ui.key", serde_json::json!({"key": "Escape"}), Duration::from_secs(20))["ok"], true);
-    h.app.notices = vec!["first notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "first notice")];
     h.step();
     h.step();
     h.events.extend([egui::Event::PointerMoved(at), pointer_event(at, true), pointer_event(at, false)]);
-    h.app.notices = vec!["second notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")];
     h.step();
-    assert_eq!(h.app.notices, vec!["second notice".to_string()], "the queued notice is still shown");
+    assert_eq!(
+        h.app.notices,
+        vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")],
+        "the queued notice is still shown"
+    );
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the notice transition did not click Settings");
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings survived both transitions");
 }
@@ -1811,7 +1847,10 @@ fn a_settings_notice_blocks_background_input_and_its_ok_button_works() {
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings is open");
     h.app.ui.settings.close_dialogs_outside = true;
     let confirm_delete = h.app.ui.settings.confirm_delete;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "button:noticeOk"), "the notice is laid out");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "check:settings.confirmDelete"), "the covered checkbox is laid out");
@@ -1896,6 +1935,19 @@ fn a_timeout_cancels_only_its_own_gesture_and_preserves_a_later_queue() {
     assert!(rx2.try_recv().is_err(), "the later gesture is still waiting");
     assert_eq!(app.pending_gestures.len(), 1);
     assert_eq!(app.pending_gestures[0].target.as_ref().map(|target| target.id.as_str()), Some("second:test"));
+
+    // logic() above starts process-wide GPU warm-up. Even when every gesture assertion passes,
+    // nextest must not exit while a driver is still initializing (guard against the #4282 race).
+    // Keep the GPU enabled and all original assertions; fail explicitly if bounded cleanup stalls.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::enabled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lightcraft_engine::gpu::ready() || !lightcraft_engine::gpu::enabled(), "GPU warm-up did not finish");
+        assert!(lightcraft_engine::gpu::wait_idle(Duration::from_secs(30)), "GPU work did not finish");
+    }
 }
 
 #[test]
@@ -2028,6 +2080,7 @@ fn a_discarded_layout_does_not_publish_its_widget_registry() {
 #[test]
 fn a_gesture_replies_only_after_the_completed_pass_consumed_its_event() {
     let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut app = app();
     // a headless host never gains the first-run tour: its modal would sit over the passes this
     // test drives (screenshot tests elsewhere in this file need the host not headless)
@@ -2059,6 +2112,7 @@ fn a_gesture_replies_only_after_the_completed_pass_consumed_its_event() {
 #[test]
 fn a_delivered_gesture_may_change_the_state_it_acted_on() {
     let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut app = app();
     // a headless host never gains the first-run tour: its modal would take the dialog this
     // delivered gesture opens (screenshot tests elsewhere in this file need the host not
@@ -2091,6 +2145,7 @@ fn a_delivered_gesture_may_change_the_state_it_acted_on() {
 #[test]
 fn a_gesture_cancels_when_the_view_changes_before_its_batch_is_injected() {
     let ctx = egui::Context::default();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut app = app();
     frame(&ctx, raw(egui::vec2(1000.0, 700.0)), |ui| app.logic(ui.ctx()));
     app.logic(&ctx);
@@ -2149,17 +2204,26 @@ fn hidden_paint_requests_only_queued_shots_not_issued_ones() {
 
 #[test]
 fn disclosure_rows_publish_expanded_not_toggled() {
+    // the framework's runtime builds the header's accessibility node
     let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
     ctx.enable_accesskit();
+    crate::app::install_runtime(&ctx).expect("the UI runtime installs");
     let mut seen = Vec::new();
-    frame(&ctx, raw(egui::vec2(400.0, 300.0)), |ui| {
-        let (resp, _) = crate::widgets::section_header(ui, "test-section", "Light", true, None);
-        seen.push(ui.ctx().accesskit_node_builder(resp.id, |node| node.is_expanded()).flatten());
-    });
-    frame(&ctx, raw(egui::vec2(400.0, 300.0)), |ui| {
-        let (resp, _) = crate::widgets::section_header(ui, "test-section", "Light", false, None);
-        seen.push(ui.ctx().accesskit_node_builder(resp.id, |node| node.is_expanded()).flatten());
-    });
+    for open in [true, false] {
+        let mut expanded = None;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(raw(egui::vec2(400.0, 300.0)), |ui| {
+                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None, false);
+            });
+            output.textures_delta.clear();
+            if let Some(update) = output.platform_output.accesskit_update.take() {
+                expanded = update.nodes.iter().find(|(_, node)| node.label() == Some("Light")).map(|(_, node)| node.is_expanded());
+            }
+        }
+        seen.push(expanded.flatten());
+    }
     assert_eq!(seen, vec![Some(true), Some(false)], "the disclosure reports Expanded, not Toggled");
 }
 
@@ -2340,42 +2404,196 @@ fn synthetic_modifier_ownership_follows_host_changes_across_frames() {
     assert!(!app.synthetic_mods_release);
 }
 
-/// Background preparation is advanced on every logic pass, the hidden ones too (CodeRabbit on
-/// #3077): a minimised window keeps preparing the view's previews, and a shown frame ticks it once.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn background_preparation_advances_while_the_window_is_hidden() {
+fn background_preparation_advances_once_per_logic_pass_with_visible_or_unknown_visibility() {
     let mut app = app();
     let ctx = egui::Context::default();
     let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    assert_eq!(app.prep_ticks, 2, "each hidden pass advances it");
+    assert_eq!(app.prep_ticks, 0, "hidden passes defer speculative preparation");
     let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
     let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
-    assert_eq!(app.prep_ticks, 3, "a shown pass advances it once");
+    assert_eq!(app.prep_ticks, 1, "a shown pass advances it once");
+    let unknown = raw(egui::vec2(800.0, 600.0));
+    let _ = ctx.run_logic(&unknown, |ctx| app.logic(ctx));
+    assert_eq!(app.prep_ticks, 2, "unknown visibility advances it once");
 }
+
+/// #3947: the background preparation builds previews at Build Standard-Sized Previews' size (a
+/// chosen limit, else the standard 2560 px), so that build skips them instead of rendering them again.
+#[test]
+fn background_preparation_builds_at_the_standard_build_size() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, crate::state::STANDARD_PREVIEW_EDGE as usize);
+    app.ui.settings.preview_limit = 1600;
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, 1600, "a chosen limit");
+}
+
+/// #3947: the grid can resume interrupted work without a visit to the loupe.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unfinished_background_build_is_taken_up_again_in_the_grid() {
+    let files = SyntheticLibrary::with_photos("prep-resume-grid", 3);
+    let mut app = files.on_disk_app();
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    assert!(!app.ui.fullscreen && app.ui.view != crate::state::ViewMode::Detail, "the grid is showing");
+    let ctx = egui::Context::default();
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    app.session.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    assert!(app.session.preview_build.is_none(), "nothing unfinished: the grid starts nothing");
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let seen = delays.clone();
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
+    app.session.prep.unfinished = true;
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    let wait = app.session.prep_retry_in().expect("waiting for the view to settle");
+    assert!(delays.lock().unwrap().iter().any(|delay| *delay >= wait / 2 && *delay <= wait * 2), "the idle grid requests a wake");
+
+    // Disabling preparation discards the old deadline. Resume immediately on re-enable.
+    let settings = app.session.prep_settings();
+    let mut disabled = settings;
+    disabled.library.previews = false;
+    disabled.culling.previews = false;
+    app.session.set_prep_settings(disabled, false).unwrap();
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    app.session.set_prep_settings(settings, false).unwrap();
+    app.session.prep.settle = Some(Duration::ZERO);
+    app.quit_prompt = Some(crate::QuitPrompt::Unsaved("Unsaved changes".into()));
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    assert!(app.session.preview_build.is_none(), "the grid waits for the quit decision");
+    app.quit_prompt = None;
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    let build = app.session.preview_build.clone().expect("the unfinished build is taken up again");
+    assert!(build.background);
+    assert_eq!(build.total, 3, "the photos in view");
+    // its workers stop before their library is removed under them
+    build.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while build.running() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!build.running(), "a cancelled build stops");
+    drop(app);
+}
+
 /// CodeRabbit on #3077/#3080: a background build that couldn't start asks for a frame at its retry
 /// time, so the retry happens with no input and no other timed frame.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_build_waiting_to_retry_asks_for_a_frame_at_its_time() {
     let mut app = app();
     let ctx = egui::Context::default();
     let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = delays.clone();
-    ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
     let wait = std::time::Duration::from_secs(7);
     let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
-    // (the first passes ask for frames at once, which would hide a later request)
-    for _ in 0..3 {
-        let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    }
-    delays.lock().unwrap().clear();
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
     app.session.prep.retry_at = Some((0, std::time::Instant::now() + wait));
-    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    let got = delays.lock().unwrap().clone();
-    assert!(got.iter().any(|d| *d > std::time::Duration::from_secs(6) && *d <= wait), "a frame at the retry time: {got:?}");
+    let asks_for_retry = |app: &mut LightcraftApp, raw: &egui::RawInput| {
+        delays.lock().unwrap().clear();
+        let _ = ctx.run_logic(raw, |ctx| app.logic(ctx));
+        delays.lock().unwrap().iter().any(|d| *d > Duration::from_secs(6) && *d <= wait)
+    };
+    assert!(!asks_for_retry(&mut app, &hidden), "no retry wake while hidden");
+    assert!(asks_for_retry(&mut app, &visible), "restoring schedules the retry");
     app.session.prep.retry_at = None;
-    delays.lock().unwrap().clear();
-    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    assert!(!delays.lock().unwrap().iter().any(|d| *d > std::time::Duration::from_secs(6) && *d <= wait), "none without a retry waiting");
+    assert!(!asks_for_retry(&mut app, &visible), "no wake without a retry waiting");
+}
+
+/// A library opened while the app runs waits for its denoise index before its view is prepared
+/// (#5145): with no input after the photos stepped through, the window still wakes for the denoise
+/// pump and then for the pass that looks at the view. That view was prepared before, so nothing is
+/// built again, and once it was looked at nothing more is asked for. The passes run what
+/// `logic_background` runs for it, in its order, without the app's other timers.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
+    use lightcraft_engine::prep::Mode;
+    let photos = SyntheticLibrary::with_photos("prep-index-wake", 5);
+    let lib = std::env::temp_dir().join(format!("lc-prep-index-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&lib);
+    let paths: Vec<String> = photos.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    // the view prepared in an earlier session, and remembered
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    // (at the size the app asks for: `background_prep` sets it on every pass, #3947)
+    s.prep.edge = crate::state::STANDARD_PREVIEW_EDGE as usize;
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
+    s.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
+    let ids: Vec<_> = s.visible().to_vec();
+    assert!(ids.len() >= 3);
+    for id in &ids[..3] {
+        s.prep_tick(Mode::Library, Some(*id), false);
+    }
+    let build = s.preview_build.clone().expect("the view is prepared");
+    for _ in 0..1500 {
+        if !build.running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!build.running(), "built");
+    s.prep_tick(Mode::Library, Some(ids[2]), false);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let seen = delays.clone();
+    // (every request, also one later than a frame already asked for)
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
+    let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    let pass = |app: &mut LightcraftApp, now: f64, raw: &egui::RawInput| {
+        app.set_simulated_clock(Some(now));
+        delays.lock().unwrap().clear();
+        let _ = ctx.run_logic(raw, |ctx| {
+            app.background_prep(ctx);
+            crate::panels::denoise::pump_background(app, ctx, now);
+            app.prep_index_wake(ctx, now);
+        });
+        delays.lock().unwrap().iter().copied().min()
+    };
+    // the app runs (its denoise pump has run) when the library is opened again
+    let mut now = 100.0;
+    pass(&mut app, now, &visible);
+    app.session.open_library(&lib, false).unwrap();
+    app.ui.view = crate::state::ViewMode::Detail;
+    // three photos stepped through in the loupe, a frame each, then no more input
+    for id in &ids[..3] {
+        now += 0.05;
+        app.session.selection = lightcraft_engine::Selection::single(*id);
+        pass(&mut app, now, &visible);
+    }
+    assert!(app.session.prep_waits_for_denoise_index(), "the view waits for the index");
+    assert!(pass(&mut app, now, &hidden).is_none(), "the hidden view asks for no index wake");
+    assert!(!app.session.prep_waits_for_denoise_index());
+    let mut next = pass(&mut app, now, &visible);
+    // only the frames asked for (bounded: a wake that never ends fails here)
+    let mut wakes = 0;
+    while let Some(wait) = next {
+        assert!(wait <= Duration::from_secs(1), "a wake within the pump's pace: {wait:?}");
+        assert!(wakes < 5, "the window keeps waking: {wait:?}");
+        wakes += 1;
+        now += wait.as_secs_f64();
+        next = pass(&mut app, now, &visible);
+    }
+    assert!(wakes > 0, "the window woke with no input");
+    assert!(!app.session.prep_waits_for_denoise_index(), "the view was looked at once the index was made");
+    assert!(app.session.preview_build.is_none(), "a prepared view isn't built again");
+    assert_eq!(app.session.prep.prepared, [kept], "and stays the one remembered");
+    app.session.close_library().unwrap();
+    drop(app);
+    let _ = std::fs::remove_dir_all(&lib);
 }
