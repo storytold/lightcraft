@@ -1582,6 +1582,10 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 remove = Some(name.clone());
             }
         });
+        if lightcraft_immich::sends_key_unencrypted(url) {
+            let r = ui.label(unencrypted_note(ui, t));
+            register(ui, format!("label:immichSettingsUnencrypted-{name}"), r.rect);
+        }
     }
 
     // the add form: an optional name, the address and the key the user created in Immich (never
@@ -1611,6 +1615,12 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             .width(300.0)
             .show(ui);
     });
+    // (a colon whose port isn't typed yet makes the address unusable for a moment: the note stays)
+    if lightcraft_immich::sends_key_unencrypted(add_url.trim().trim_end_matches(':')) {
+        let r = ui.label(unencrypted_note(ui, t));
+        crate::widgets::announce_live(&r);
+        register(ui, "label:immichSettingsUnencrypted", r.rect);
+    }
     row(ui, t, "API key", |ui| {
         // Pasted keys must not be exposed on screen shares, recordings or to assistive technology.
         TextField::singleline("field:immichSettingsKey", &mut add_key).label(crate::i18n::tr("API key")).masked(true).width(300.0).show(ui);
@@ -1695,6 +1705,12 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let r = live_label(ui, "immich-settings-message", text, if ok { t.text_dim } else { t.caution });
         register(ui, "label:immichSettingsMessage", r.rect);
     }
+}
+
+/// What is said about a server whose address sends the API key as plain text (issue #7216).
+fn unencrypted_note(ui: &egui::Ui, t: &Tokens) -> egui::RichText {
+    let text = crate::i18n::tr("This http:// address sends the API key unencrypted: others on the network can read it.");
+    egui::RichText::new(text).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.caution)
 }
 
 /// Drop the Test results kept for a server that was just added again: the entry with its name, and any
@@ -1904,6 +1920,50 @@ mod tests {
         h.settle(std::time::Duration::from_secs(2));
         let (next_message_id, _, _) = live_node(&h, |v| v == "Removed.");
         assert_eq!(next_message_id, message_id, "the action message changes in place");
+    }
+
+    /// Settings says it of each such server that is set up, and of an address while it is typed.
+    #[test]
+    fn an_http_server_is_said_to_get_its_key_unencrypted() {
+        let mut app = app_with_importable_results(); // (its server is http://photos.lan)
+        for (name, url) in [("Safe", "https://photos.example"), ("Here", "http://localhost:2283")] {
+            app.session.execute("immich.servers", &json!({"add": {"name": name, "url": url, "apiKey": "k"}})).unwrap();
+        }
+        app.ui.dialog = Some(Dialog::Settings { tab: "integrations".into() });
+        let mut h = crate::headless::Headless::new(app, [1000.0, 1000.0], 1.0);
+        let wait = std::time::Duration::from_secs(10);
+        let notes = |h: &mut crate::headless::Headless| {
+            h.settle(wait);
+            h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("label:immichSettingsUnencrypted")).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(notes(&mut h), ["-Home"]);
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "field:immichSettingsUrl"}), wait)["ok"], true);
+        for typed in ["http://10.0.0.5", ":", "2283"] {
+            assert_eq!(h.request("ui.text", json!({"text": typed}), wait)["ok"], true);
+            assert_eq!(notes(&mut h), ["-Home", ""], "the server's note and the typed address's, after {typed:?}");
+        }
+        // only the typed address's note is announced; the servers' notes are not live regions
+        h.view.ctx.enable_accesskit();
+        h.settle(wait);
+        let said = "This http:// address sends the API key unencrypted: others on the network can read it.";
+        let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+        let live_of = |widget: &str| {
+            let rect = h.app.widgets.iter().find(|(id, _)| id == widget).unwrap_or_else(|| panic!("{widget} is shown")).1;
+            let at = rect.center();
+            let found: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.value() == Some(said)
+                        && n.bounds().is_some_and(|b| b.x0 <= at.x as f64 && at.x as f64 <= b.x1 && b.y0 <= at.y as f64 && at.y as f64 <= b.y1)
+                })
+                .map(|(_, n)| n.live())
+                .collect();
+            assert_eq!(found.len(), 1, "one accessibility node for {widget}: {found:?}");
+            found[0]
+        };
+        assert_eq!(live_of("label:immichSettingsUnencrypted-Home"), None, "the configured server's note is not a live region");
+        assert_eq!(live_of("label:immichSettingsUnencrypted"), Some(egui::accesskit::Live::Polite), "the typed address's note is announced politely");
     }
 
     #[test]

@@ -121,13 +121,14 @@ copies of the files beside the library, byte for byte:
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
   Grain, section eyes or Point Color require a format 33 snapshot first. History control IDs and export boundaries
-  (format 38) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
+  (format 39) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
   kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
-  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. If an older
-  snapshot or a replayed log record already contains enabled infrared settings or any of those mask effects, or the
-  snapshot states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
+  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
+  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
+  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
