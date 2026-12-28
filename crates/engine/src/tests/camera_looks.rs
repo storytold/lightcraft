@@ -146,6 +146,22 @@ fn a_photo_with_a_look_is_not_converted_to_dng() {
     }
 }
 
+/// A virtual copy relinked to a raw of its own stays on that raw, so its look doesn't hold the original back. (There is
+/// no file to convert here: the conversion gets as far as reading it.)
+#[test]
+fn a_look_on_a_relinked_copy_does_not_stop_the_original_from_converting() {
+    let mut s = Session::new();
+    let mut copy = photo(2, "b.RAF", "RAF");
+    copy.copy_of = Some(PhotoId(1));
+    for p in [photo(1, "a.RAF", "RAF"), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [2]})).unwrap();
+    s.execute("develop.profile", &json!({"id": VELVIA})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({"ids": [1]})).map_or_else(|e| e.to_string(), |r| r.to_string());
+    assert!(!r.contains("doesn't render on a DNG"), "{r}");
+}
+
 /// The camera colour a decoder records for an X-T4 raw (our own matrix, close to the camera's; a table that turns hues),
 /// and a picture of rising greys and colours, some outside Rec.2020, as the decode for a look has it.
 fn x_t4_raw() -> (Rgb32f, SourceInfo) {
