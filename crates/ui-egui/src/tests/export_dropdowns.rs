@@ -3,6 +3,9 @@
 
 use std::time::Duration;
 
+use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+use lightcraft_catalog::{MediaKind, Op, PhotoId};
+use lightcraft_engine::Selection;
 use serde_json::json;
 
 use crate::headless::Headless;
@@ -33,6 +36,15 @@ fn opts(h: &Headless) -> &ExportOptions {
         Some(Dialog::Export { opts, .. }) => opts,
         _ => panic!("the Export dialog is open"),
     }
+}
+
+fn mark_active_raw(h: &mut Headless) -> PhotoId {
+    let session = &mut h.app.session;
+    let id = session.selection.active.expect("a demo photo is active");
+    let photo = session.catalog.photo(id).unwrap();
+    let op = Op::Relink { id, file_name: photo.file_name.clone(), source: photo.source.clone(), format: None, kind: Some(MediaKind::Raw) };
+    session.catalog.apply(op).unwrap();
+    id
 }
 
 fn has_widget(h: &Headless, prefix: &str) -> bool {
@@ -106,12 +118,77 @@ fn export_film_camera_as_exif_is_offered_only_where_it_applies() {
 #[test]
 fn rendered_dng_shows_as_dng() {
     let mut h = export_dialog();
+    mark_active_raw(&mut h);
     choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).format, F::Dng);
     click(&mut h, "button:exportDngKind-1");
     h.step();
     assert_eq!(opts(&h).format, F::RenderedDng);
     choose(&mut h, "dropdown", "exportFormat", "dng");
     assert_eq!(opts(&h).format, F::RenderedDng, "DNG again keeps Rendered photo");
+}
+
+#[test]
+fn raw_dng_is_disabled_for_a_mixed_selection() {
+    let mut h = export_dialog();
+    let raw = mark_active_raw(&mut h);
+    let jpeg = h.app.session.catalog.photos().find(|photo| photo.id != raw).unwrap().id;
+    h.app.session.selection = Selection { ids: vec![raw, jpeg], active: Some(raw) };
+    h.view.ctx.enable_accesskit();
+    choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).format, F::RenderedDng);
+
+    let node = |name| crate::control::widget_hit(&h.app, name).unwrap().id.accesskit_id();
+    let (raw_radio, rendered_radio) = (node("button:exportDngKind-0"), node("button:exportDngKind-1"));
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, raw_node) = tree.nodes.iter().find(|(id, _)| *id == raw_radio).expect("the Raw data radio");
+    assert_eq!(raw_node.role(), Role::RadioButton);
+    assert_eq!(raw_node.label(), Some("Raw data"));
+    assert!(raw_node.is_disabled());
+    assert!(raw_node.description().is_some_and(|reason| reason.contains("Rendered photo")));
+
+    click(&mut h, "button:exportDngKind-0");
+    assert_eq!(opts(&h).format, F::RenderedDng);
+    click(&mut h, "button:exportDngKind-1");
+    h.step();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, rendered_radio);
+    assert_eq!(h.request("ui.key", json!({"key": "ArrowLeft"}), T)["ok"], true);
+    h.step();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, rendered_radio, "arrows skip Raw data");
+}
+
+#[test]
+fn raw_dng_uses_the_active_photo_fallback_and_respects_held_photos() {
+    let mut h = export_dialog();
+    let raw = mark_active_raw(&mut h);
+    let jpeg = h.app.session.catalog.photos().find(|photo| photo.id != raw).unwrap().id;
+    h.app.session.selection.ids.clear();
+    choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).format, F::Dng, "the active RAW is the export target");
+
+    let library = h.app.session.library_generation();
+    let Some(Dialog::Export { photos, .. }) = &mut h.app.ui.dialog else { panic!("the Export dialog is open") };
+    *photos = Some((library, vec![jpeg]));
+    h.step();
+    assert_eq!(opts(&h).format, F::RenderedDng, "the held JPEG takes precedence over the active RAW");
+}
+
+#[test]
+fn raw_dng_preset_uses_rendered_dng_for_a_jpeg() {
+    let mut h = export_dialog();
+    h.view.ctx.enable_accesskit();
+    click(&mut h, "combo:exportPreset");
+    h.step();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (target_node, _) = tree.nodes.iter().find(|(_, node)| node.label() == Some("DNG")).expect("the DNG preset");
+    h.events.push(egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *target_node,
+        data: None,
+    }));
+    h.step();
+    assert_eq!(opts(&h).format, F::RenderedDng);
 }
 
 /// Resize to, now built on the shared boxed dropdown, still gives a new unit a sensible value.
