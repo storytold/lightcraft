@@ -443,6 +443,10 @@
 - A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
   own.
 
+### Soft proofing uses exactly the profile you picked
+- When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
+  it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
