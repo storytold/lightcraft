@@ -389,6 +389,10 @@
 - `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
   Circle with them (issue #7206).
 
+### Importing mask effects when the disk is full
+- Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
+  been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
+
 ### Soft proofing with a printer profile whose file is gone
 - When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
   proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
