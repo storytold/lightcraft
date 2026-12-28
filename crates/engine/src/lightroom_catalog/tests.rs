@@ -3613,6 +3613,25 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
     let mut again = catalog.clone();
     skip_inconsistent_records(&mut again);
     assert_eq!(again.skipped, catalog.skipped, "the second pass finds nothing");
+
+    // a copy of a copy is contradictory for its own sake, also when the one it copies was skipped
+    // because its file record or its path is gone, and their master is kept
+    for (file, reason) in [(9, SkipReason::MissingFile), (2, SkipReason::IncompletePath)] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![N, I(1), T(String::new())]);
+        tables[3] = (
+            "Adobe_images",
+            "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight, rating, pick",
+            vec![
+                vec![N, T("master".into()), I(1), N, T("ARW".into()), I(20), I(10), I(5), I(1)],
+                vec![N, T("copy".into()), I(file), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)],
+                vec![N, T("copy of copy".into()), I(1), I(2), T("ARW".into()), I(20), I(10), I(3), I(0)],
+            ],
+        );
+        let catalog = read_tables(&tables, &format!("copy-of-skipped-copy-{file}"));
+        assert_eq!(catalog.photos.iter().map(|p| p.source_id).collect::<Vec<_>>(), [1]);
+        assert_eq!(catalog.skipped, [SkippedImage { image: 2, reason }, SkippedImage { image: 3, reason: SkipReason::MasterIsCopy }]);
+    }
 }
 
 /// A keyword whose parents loop used to fail the whole read; it is now cut where the loop comes

@@ -408,9 +408,10 @@ pub struct CatalogImport {
     /// (not text) so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
-    /// The records of the images in `skipped`, for the recovery archive only. One whose file, folder or
-    /// root record is gone, or whose path is empty, has an empty `path`; one with an id an earlier image
-    /// has has only its own row, since what the catalog keeps under that id is the earlier image's.
+    /// The records of the images in `skipped`, kept for the recovery archive and to tell a copy of a
+    /// skipped virtual copy from one whose master is gone. One whose file, folder or root record is
+    /// gone, or whose path is empty, has an empty `path`; one with an id an earlier image has has only
+    /// its own row, since what the catalog keeps under that id is the earlier image's.
     #[serde(skip)]
     pub skipped_photos: Vec<CatalogPhoto>,
     /// Whether the catalog's keywords and their assignments were read. Then a photo without any has none in Lightroom;
@@ -945,7 +946,8 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     };
     // images whose file, folder or root record is gone, or whose path is empty (Lightroom leaves
     // these behind and ignores them); they and their virtual copies are skipped and reported
-    // instead of failing the import
+    // instead of failing the import. Only the masters are listed here: a copy of a skipped virtual
+    // copy is contradictory whatever happened to that one, which `skip_inconsistent_records` says
     let mut orphans = HashSet::new();
     // a second image with an id already read is skipped before anything is keyed by its id, so it
     // can't take the first one's records or its virtual copies with it (#1588)
@@ -983,6 +985,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         photo.history = history.remove(&id).unwrap_or_default();
         photo.snapshots = snapshots.remove(&id).unwrap_or_default();
         photo.caption = captions.remove(&id).unwrap_or_default();
+        let is_master = number(&photo.image, "masterImage") == 0;
         // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
         // path would merge this image into another photo
         let record = id_of(&photo.image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
@@ -994,7 +997,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             Ok(found) => found,
             Err(reason) => {
                 out.skip(photo, reason);
-                orphans.insert(id);
+                orphans.extend(is_master.then_some(id));
                 continue;
             }
         };
@@ -1004,7 +1007,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         let name = text(file, "idx_filename");
         if root_path.is_empty() || name.is_empty() {
             out.skip(photo, SkipReason::IncompletePath);
-            orphans.insert(id);
+            orphans.extend(is_master.then_some(id));
             continue;
         }
         (photo.path, photo.original) = original_path(root_path, folder_path, name, document);
