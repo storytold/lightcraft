@@ -357,6 +357,7 @@ fn recipe_expanded_body_measurement_keeps_draft_focus_and_registry_private() {
     let mut r = Review::new();
     r.open();
     r.edit("sliderValue:light.exposure", &typed_decimal("0.75"));
+    assert_eq!(r.draft().recipe.get("light.exposure"), Some(&0.75));
     r.edit("field:importRecipeName", "Untouched");
     let before = r.draft().clone();
     let document = r.document();

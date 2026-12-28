@@ -354,6 +354,9 @@ mod cull_dialog_tests {
         // a similarity between the slider's hundredths is kept to the thousandth
         type_value(&mut h, "field:cullSimilar", &typed_decimal("0.995"));
         assert_eq!(burst(&h).1, 0.995);
+        // each entry moves the value, so a refused one cannot pass for the one before it
+        type_value(&mut h, "field:cullSimilar", &typed_decimal("0.93"));
+        assert_eq!(burst(&h).1, 0.93);
         type_value(&mut h, "field:cullSimilar", &typed_decimal("0.9951"));
         assert_eq!(burst(&h).1, 0.995);
         type_value(&mut h, "field:cullSimilar", &typed_decimal("1.0"));
