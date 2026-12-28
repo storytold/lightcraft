@@ -49,7 +49,7 @@ const LIST_FOLDER_AT: usize = 8;
 const WHAT: &str = "move files to the Trash";
 
 /// Refuses competing file commands until the moves are committed or put back.
-struct TrashLease {
+pub(crate) struct TrashLease {
     /// Keep a successor from opening the library until the last move or put-back finishes.
     library_lock: Option<Arc<LibraryLock>>,
     active_library: Weak<()>,
@@ -61,7 +61,7 @@ struct TrashLease {
 }
 
 impl TrashLease {
-    fn take(s: &Session, c: &str) -> Result<Self> {
+    pub(crate) fn take(s: &Session, c: &str) -> Result<Self> {
         s.trash_busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| bad(c, "files are already being moved to the Trash: wait for that to finish"))?;
@@ -250,8 +250,8 @@ impl TrashRetryReports {
 }
 
 /// Identity of the entry itself, including a timestamp to guard against reuse of its file ID.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct EraseIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EraseIdentity {
     #[cfg(any(unix, windows))]
     device: u64,
     #[cfg(any(unix, windows))]
@@ -276,7 +276,7 @@ impl EraseIdentity {
     }
 
     #[cfg(unix)]
-    fn of(_path: &Path, meta: &std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn of(_path: &Path, meta: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
 
         let inode = meta.ino();
@@ -308,13 +308,24 @@ impl EraseIdentity {
         (Self::of(path, &file.metadata().ok()?) == Some(self)).then_some(file)
     }
 
+    /// A rename can update ctime, but all other fields must still match.
+    #[cfg(unix)]
+    pub(crate) fn matches_after_rename(self, current: Self) -> bool {
+        Self { changed: current.changed, ..self } == current
+    }
+
     #[cfg(windows)]
-    fn of(path: &Path, _meta: &std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn of(path: &Path, _meta: &std::fs::Metadata) -> Option<Self> {
         use std::os::windows::fs::OpenOptionsExt;
 
         // FILE_FLAG_OPEN_REPARSE_POINT opens the entry without following its target.
         let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
-        let info = winapi_util::file::information(&handle).ok()?;
+        Self::of_handle(&handle)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn of_handle(handle: &std::fs::File) -> Option<Self> {
+        let info = winapi_util::file::information(handle).ok()?;
         let inode = info.file_index();
         let meta = handle.metadata().ok()?;
         let created = meta.created().ok()?;
@@ -323,7 +334,7 @@ impl EraseIdentity {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn of(_path: &Path, _meta: &std::fs::Metadata) -> Option<Self> {
+    pub(crate) fn of(_path: &Path, _meta: &std::fs::Metadata) -> Option<Self> {
         None
     }
 }

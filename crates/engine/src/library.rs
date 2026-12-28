@@ -1182,6 +1182,7 @@ impl Session {
         folder: Option<OpenedFolder>,
         #[cfg(not(target_arch = "wasm32"))] gate: std::sync::MutexGuard<'_, ()>,
     ) -> Result<()> {
+        self.refuse_during_disk_deletion()?;
         let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
@@ -1787,6 +1788,7 @@ impl Session {
     /// Smart Previews folder for more than a moment then fails the close only after everything is saved
     /// and the rest of the cleanup (background preparation, preview sizes) is done.
     pub fn close_library(&mut self) -> Result<()> {
+        self.refuse_during_disk_deletion()?;
         #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         #[cfg(not(target_arch = "wasm32"))]

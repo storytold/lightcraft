@@ -244,6 +244,51 @@ fn erased_files_are_told_even_when_the_catalog_cannot_be_saved() {
     assert!(s.unsaved().is_some(), "queued");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn deleting_originals_reports_partial_unlinks_and_retries_a_failed_journal_save() {
+    use lightcraft_catalog::{PhotoId, Source};
+
+    let dir = super::TestDir::new("delete-original-unsaved");
+    let paths = [dir.join("delete.png"), dir.join("keep.png")];
+    for (i, path) in paths.iter().enumerate() {
+        super::import_move::write_png(path, i as u8);
+    }
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    let originals: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            let id = PhotoId(r["imported"][0].as_u64().unwrap());
+            let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("imported a non-file photo") };
+            crate::DiskOriginal::capture(id, path.clone())
+        })
+        .collect();
+    let (gone, kept) = (originals[0].id, originals[1].id);
+    s.execute("library.select", &json!({"ids": [gone, kept], "active": gone})).unwrap();
+    std::fs::remove_file(&paths[1]).unwrap();
+    std::fs::create_dir(&paths[1]).unwrap();
+    store.set_failing(true);
+
+    let crate::DeletionReport { deleted: removed, failed: failures, not_saved } = s.delete_originals(&originals).unwrap();
+    assert_eq!(removed, 1);
+    assert!(failures.iter().any(|message| message.contains(originals[1].path.as_str()) && message.contains("not a regular file")));
+    assert!(not_saved.is_some_and(|message| message.contains("disk full")));
+    assert!(!paths[0].exists());
+    assert!(paths[1].is_dir());
+    assert!(s.catalog.photo(gone).is_none());
+    assert!(s.catalog.photo(kept).is_some());
+    assert_eq!(s.selection, crate::Selection::single(kept));
+    assert!(open(&store.crash_copy(), true).catalog.photo(gone).is_some());
+
+    store.set_failing(false);
+    s.persist().unwrap();
+    let reopened = open(&store.crash_copy(), true);
+    assert!(reopened.catalog.photo(gone).is_none());
+    assert!(reopened.catalog.photo(kept).is_some());
+}
+
 /// Takes every file but one named `stays`, as on a disk that has no Trash.
 struct PartTrashBin;
 

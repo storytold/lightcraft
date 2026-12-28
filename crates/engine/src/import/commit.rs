@@ -442,7 +442,9 @@ impl ImportCleanup {
         if self.copies.is_empty() && self.placed.is_empty() {
             return None;
         }
-        let current = std::sync::Arc::downgrade(&s.cleanup_identity);
+        // During permanent deletion, keep redundant outputs and report them through
+        // the same recovery path as a cleanup whose library has closed.
+        let current = if s.disk_deletion_active() { std::sync::Weak::new() } else { std::sync::Arc::downgrade(&s.cleanup_identity) };
         let (send, changes) = std::sync::mpsc::channel();
         s.cleanup_changes.push(send);
         // Local, deleted and virtual photos can all reference the output.

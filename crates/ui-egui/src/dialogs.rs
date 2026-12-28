@@ -1,6 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
 use lightcraft_develop::{ControlSpec, Section, SettingsGroup, Track};
+use lightcraft_engine::DeletionReport;
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -967,6 +968,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
+        Dialog::ConfirmDeleteFromDisk { .. } => "Permanently Delete Originals",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::TrashFiles(ask) => crate::panels::trash_files::title(ask),
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
@@ -1086,6 +1088,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
         Dialog::ConfirmDelete { .. }
+        | Dialog::ConfirmDeleteFromDisk { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::DeleteProfileGroup { .. }
@@ -1253,6 +1256,10 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             crate::panels::profiles::tell_group_deletion(app, ctx, r);
             closed = true;
         }
+        Err(e) if matches!(dlg, Dialog::ConfirmDeleteFromDisk { .. }) => {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
             app.toast(ctx, crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
@@ -1269,6 +1276,44 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
     }
 
     closed
+}
+
+/// Describe a partial or complete file failure independently from the catalog save.
+pub(crate) fn disk_deletion_failures(report: &DeletionReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        crate::i18n::tr_format!(
+            "Deleted {deleted} original file(s). {count} failed and remain in the library:\n{paths}",
+            deleted = report.deleted,
+            count = report.failed.len(),
+            paths = report.failed.join("\n")
+        )
+    })
+}
+
+/// Report the same deletion outcome for the dialog button and the control protocol.
+pub(crate) fn toast_disk_deletion(app: &mut LightcraftApp, ctx: &egui::Context, result: &Result<DeletionReport, String>) {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            app.toast_error(ctx, error.clone());
+            return;
+        }
+    };
+    let message = disk_deletion_failures(report)
+        .unwrap_or_else(|| crate::i18n::tr_format!("Permanently deleted {n} original file(s) from disk", n = report.deleted));
+    let shown = if let Some(error) = &report.not_saved {
+        // The save warning is already included. Only the file outcome survives recovery.
+        app.ui.unsaved_seen = true;
+        format!("{message}\n{error}")
+    } else {
+        message.clone()
+    };
+    app.ui.toast_once_saved = Some((shown.clone(), message));
+    if report.not_saved.is_some() || !report.failed.is_empty() {
+        app.toast_error(ctx, shown);
+    } else {
+        app.toast(ctx, shown);
+    }
 }
 
 /// Show feedback for a successful confirmation and return whether the dialog closes.
@@ -2709,6 +2754,37 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::TrashFiles(ask) => crate::panels::trash_files::body(app, ui, ask),
+        Dialog::ConfirmDeleteFromDisk { originals, skipped_no_original, .. } => {
+            let count = originals.len();
+            let what = if count == 1 {
+                crate::i18n::tr("this original photo").to_string()
+            } else {
+                crate::i18n::tr_format!("these {count} original photos", count = count)
+            };
+            ui.label(crate::i18n::tr_format!("Permanently delete {what} from disk?", what = what));
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("The original files will be permanently deleted and cannot be restored.")).color(t.text_label),
+            );
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Only the selected original files are deleted; XMP sidecars and neighboring files are kept."))
+                    .color(t.text_dim),
+            );
+            if *skipped_no_original > 0 {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!(
+                        "{count} selected item(s) have no original file on disk and will be skipped.",
+                        count = *skipped_no_original
+                    ))
+                    .color(t.text_dim),
+                );
+            }
+            if let Some(original) = originals.first() {
+                ui.label(egui::RichText::new(&original.path).color(t.text_dim).small());
+                if count > 1 {
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("… and {more} more", more = count - 1)).color(t.text_dim));
+                }
+            }
+        }
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };

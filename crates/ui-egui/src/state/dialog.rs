@@ -516,6 +516,17 @@ pub enum Dialog {
         /// numbered per library, so in another one they name other photos.
         library: u64,
     },
+    /// Irreversible deletion of the selected original files, never the catalog alone.
+    /// Original entries are captured at request time and revalidated after confirmation.
+    ConfirmDeleteFromDisk {
+        #[serde(skip)]
+        originals: std::sync::Arc<[lightcraft_engine::DiskOriginal]>,
+        library: u64,
+        request_id: String,
+        /// Selected demo scenes without original files; they are not affected.
+        #[serde(default)]
+        skipped_no_original: usize,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {

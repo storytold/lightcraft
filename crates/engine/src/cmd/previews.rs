@@ -2172,6 +2172,9 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.smartPreviews";
     let dir = s.media.smart_dir.clone().ok_or_else(|| bad(C, "smart previews need a library on disk"))?;
     let discard = p.get("discard").and_then(Value::as_bool).unwrap_or(false);
+    if discard {
+        s.refuse_during_disk_deletion()?;
+    }
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     // (as Build Previews: the photos named, or the selected ones when more than one is, else
     // everything in view; read first, so a request with bad ids stops nothing: CodeRabbit on #3577)
@@ -2592,6 +2595,35 @@ mod tests {
     use super::{jobs_for, run_photo};
     use crate::Session;
     use crate::media::SourceRef;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn delete_original_refuses_before_unlink_if_preview_discard_holds_the_guard() {
+        use lightcraft_catalog::{Op, Photo, Source};
+
+        let dir = crate::tests::TestDir::new("delete-during-discard");
+        let path = dir.join("original.jpg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"original").unwrap();
+        let mut s = Session::new();
+        let id = s.catalog.alloc_photo_id();
+        let photo = Photo::new(id, Source::File { path: path.clone() }, "original.jpg", "JPG", 8, 8, "");
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let retention = super::Arc::new(std::sync::Mutex::new(super::DiscardRetention::new(&dir, Default::default(), &[], &s.catalog)));
+        s.preview_build = Some(super::Arc::new(super::PreviewBuild { discard_retention: Some(retention.clone()), ..Default::default() }));
+        let guard = retention.lock().unwrap();
+
+        let originals = [crate::DiskOriginal::capture(id, path.clone())];
+        assert!(s.delete_originals(&originals).unwrap_err().to_string().contains("Discard Smart Previews"));
+        assert!(s.catalog.photo(id).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+
+        drop(guard);
+        let report = s.delete_originals(&originals).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(report.failed.is_empty() && report.not_saved.is_none());
+        assert!(s.catalog.photo(id).is_none());
+        assert!(!std::path::Path::new(&path).exists());
+    }
 
     // Given a preview-only raw, its proxy goes stale with the look version: the embedded JPEG's colour
     // space can change with it (#2654); a rendered photo's proxy does not

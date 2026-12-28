@@ -1,5 +1,7 @@
 //! Photo Grid (justified rows) and Square Grid. Thumbnails are prefetched around the viewport.
 
+#[cfg(all(test, unix))]
+mod delete_from_disk_menu_tests;
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
 #[cfg(test)]
@@ -2160,6 +2162,20 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    context_menu_remove(app, ui);
+    // Keep erasing the original distinct from catalog deletion and moving it to Trash.
+    divider(ui);
+    if Row::new(crate::i18n::tr("Delete from Disk"))
+        .enabled(crate::menus::ui_enabled(app, "photo.deleteFromDisk"))
+        .named("button:contextDeleteFromDisk")
+        .show(ui)
+        && let Err(e) = crate::menubar::run_item(app, "photo.deleteFromDisk", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
+fn context_menu_remove(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if crate::panels::trash_files::local_delete(app) {
         if Row::new(crate::i18n::tr(crate::panels::trash_files::MENU_LABEL))
             .enabled(crate::panels::trash_files::local_delete_enabled(app))
