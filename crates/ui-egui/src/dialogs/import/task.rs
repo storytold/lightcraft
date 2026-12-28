@@ -632,17 +632,26 @@ impl ImportTask {
             return;
         }
         let tag = self.undo_tail.get_or_insert_with(|| auto_import_undo_tag(NEXT_UNDO_GROUP.fetch_add(1, Ordering::Relaxed)));
-        if let Some(old) = s.undo.iter_mut().rev().nth(added.saturating_add(before.1))
+        // Even after reserving room, the delivery can evict the old tail
+        // when nearly all of history is intervening edits. Count only the
+        // surviving import prefix, never a rating that took its place.
+        let above = added.saturating_add(before.1);
+        let available = if let Some(old) = s.undo.iter_mut().rev().nth(above)
             && old.label.ends_with(tag.as_str())
         {
             strip_auto_import_undo_tag(&mut old.label);
-        }
+            s.undo.len().saturating_sub(above)
+        } else {
+            0
+        };
         if let Some(last) = s.undo.last_mut() {
             last.label.push_str(tag);
         }
-        // Keep the user's ratings outside the import range, even when a
-        // later capacity fold replaces all the earlier photo steps.
-        let gap = s.place_import_edits(self.undo_counts.len().saturating_sub(1), before.1, added);
+        // With no marked prefix, the last cumulative count becomes the
+        // baseline for this delivery. All intervening edits stay outside.
+        self.trim_undo(available);
+        let steps = self.undo_counts.len().saturating_sub(1);
+        let gap = if steps == 0 { 0 } else { s.place_import_edits(steps, before.1, added) };
         // The photo commit comes first. Optional album commits change membership, not the counts.
         let prior = self.undo_counts.back().copied().unwrap_or_default();
         self.undo_counts.resize(self.undo_counts.len().max(1) + gap, prior);
@@ -1491,6 +1500,53 @@ mod undo_tests {
             assert_eq!(s.catalog.len(), edits - 3, "only the evicted photos remain");
             assert!(s.catalog.photo(id).is_some());
             for _ in 0..=edits {
+                s.redo_step().unwrap();
+            }
+            assert_eq!(s.catalog.to_snapshot(), end);
+        }
+    }
+
+    #[test]
+    fn a_delivery_that_evicts_the_marked_batch_never_takes_a_rating_with_it() {
+        // One commit can displace the import. Three can also displace the
+        // oldest rating. A shorter gap keeps the original import in the group.
+        for (edits, album, surviving_photos, kept) in [(999usize, false, 1, 999), (998, true, 1, 997), (996, true, 2, 996)] {
+            let mut s = Session::new();
+            let id = add_batch_photo(&mut s);
+            s.undo.clear();
+            s.selection = lightcraft_engine::Selection::single(id);
+            let mut task = ImportTask::default();
+            batch(&mut s, &mut task);
+            let ratings: Vec<_> = (0..edits).map(|i| (i % 5 + 1) as u8).collect();
+            for rating in &ratings {
+                s.execute("photo.rate", &json!({"ids": [id.0], "rating": rating})).unwrap();
+            }
+            let refused = task.begin_batch(&mut s);
+            task.record_batch(&mut s, refused, false);
+            assert_eq!(s.undo.len(), edits + 1, "a refused delivery leaves the previous marker in place");
+            let before = task.begin_batch(&mut s);
+            let new = add_batch_photo(&mut s);
+            if album {
+                let a = s.execute("album.create", &json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
+                s.execute("album.addPhotos", &json!({"id": a, "ids": [new.0]})).unwrap();
+            }
+            task.imported += 1;
+            task.record_batch(&mut s, before, true);
+            task.close_undo(&mut s);
+            let end = s.catalog.to_snapshot();
+            let expected = if album { undo_label(&ImportTask { imported: surviving_photos, ..Default::default() }) } else { "Batch".to_string() };
+            assert_eq!(s.undo.len(), kept + 1);
+            assert_eq!(s.undo_step().unwrap(), expected);
+            assert_eq!(s.catalog.len(), 3 - surviving_photos);
+            assert!(s.catalog.photo(new).is_none());
+            assert_eq!(s.catalog.albums().count(), 0);
+            for &rating in ratings.iter().rev().take(kept) {
+                assert_eq!(s.catalog.photo(id).unwrap().rating, rating);
+                s.undo_step().unwrap();
+            }
+            assert_eq!(s.catalog.photo(id).unwrap().rating, if kept == edits { 0 } else { 1 });
+            assert!(s.undo.is_empty());
+            for _ in 0..=kept {
                 s.redo_step().unwrap();
             }
             assert_eq!(s.catalog.to_snapshot(), end);
