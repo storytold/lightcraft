@@ -775,24 +775,61 @@ fn a_first_window_the_system_sized_is_left_as_it_is() {
     }
 }
 
-/// The wait for the system's answer runs from the show, not from eframe's first pass: a first paint of 0.3 s, then a
-/// pass that still sees the built size decides nothing, and the next pass decides by the size it sees then, the
-/// system's (here 1366 × 712 below the panels of a 1366 × 768 screen) or, still the built size, the fit (review of
-/// #6963).
+/// The wait for the system's answer runs from the show, not from eframe's first pass: a first paint of 0.3 s, or one
+/// longer than the time a window that can't be placed by is waited for, then a pass that still sees the built size
+/// decides nothing, and the next pass decides by the size it sees then, the system's (here 1366 × 712 below the panels
+/// of a 1366 × 768 screen) or, still the built size, the fit (review of #6963).
 #[test]
 fn a_first_window_is_decided_a_while_after_it_shows() {
     use egui::ViewportCommand as C;
     let screen = [1366.0, 768.0];
     let built = Seen { size: Some(screen), screen: Some(screen), ..Default::default() };
-    for (then, told) in [([1366.0, 712.0], vec![]), (screen, vec![C::InnerSize(egui::vec2(1350.0, 688.0))])] {
-        let mut s = StartPlace::new(false).remembered(None);
-        assert!(s.step(&built, 0.0, 1.0).is_empty() && !s.done());
-        assert!(s.step(&built, 0.3, 1.0).is_empty() && !s.done(), "decided at the show");
-        assert!(s.step(&built, 0.38, 1.0).is_empty() && !s.done(), "decided before the wait");
-        let seen = Seen { size: Some(then), ..built };
-        assert_eq!(s.step(&seen, 0.4, 1.0), told, "{then:?}");
-        assert!(s.done());
+    for paint in [0.3, PLACE_WITHIN_SECONDS + 0.1] {
+        for (then, told) in [([1366.0, 712.0], vec![]), (screen, vec![C::InnerSize(egui::vec2(1350.0, 688.0))])] {
+            let mut s = StartPlace::new(false).remembered(None);
+            assert!(s.step(&built, 0.0, 1.0).is_empty() && !s.done());
+            assert!(s.step(&built, paint, 1.0).is_empty() && !s.done(), "decided at the show, painted at {paint}");
+            assert!(s.step(&built, paint + 0.08, 1.0).is_empty() && !s.done(), "decided before the wait, painted at {paint}");
+            let seen = Seen { size: Some(then), ..built };
+            assert_eq!(s.step(&seen, paint + 0.11, 1.0), told, "{then:?}, painted at {paint}");
+            assert!(s.done());
+        }
     }
+}
+
+/// A slow first paint (the first usable pass after the show at 5.1 s) uses up none of the waits that follow it: a
+/// window remembered maximized is still maximized, and one remembered larger than its screen still fitted. A window
+/// that is usable once and then not (minimized) is waited for from that pass, not from the first, and given up on in
+/// time (review of #6963).
+#[test]
+fn a_slow_first_paint_still_places_the_window() {
+    use egui::ViewportCommand as C;
+    let late = PLACE_WITHIN_SECONDS + 0.1;
+    let mut s = StartPlace::new(true);
+    assert!(s.step(&Seen::default(), 0.0, 1.0).is_empty(), "not shown yet");
+    assert!(s.step(&window([1300.0, 800.0]), late, 1.0).is_empty() && !s.done(), "a frame first");
+    assert_eq!(s.step(&window([1300.0, 800.0]), late + 0.2, 1.0), vec![C::Maximized(true)]);
+    let full = Seen { zoomed: true, ..window([2560.0, 1392.0]) };
+    assert!(s.step(&full, late + 1.0, 1.0).is_empty() && s.done());
+    // remembered larger than its screen, first seen late: fitted
+    let big = Seen { size: Some([3000.0, 2000.0]), screen: Some([1920.0, 1080.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(Some([3000.0, 2000.0]));
+    assert!(s.step(&Seen::default(), 0.0, 1.0).is_empty());
+    assert_eq!(s.step(&big, late, 1.0), vec![C::InnerSize(egui::vec2(1728.0, 972.0))]);
+    // a first window seen once after the show, then minimized: waited for from that pass, and not for ever
+    let screen = [1366.0, 768.0];
+    let built = Seen { size: Some(screen), screen: Some(screen), ..Default::default() };
+    let minimized = Seen { minimized: true, ..built };
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&built, 0.0, 1.0).is_empty());
+    assert!(s.step(&built, 4.0, 1.0).is_empty() && !s.done(), "decided at the show");
+    assert!(s.step(&minimized, 4.0 + PLACE_WITHIN_SECONDS - 0.1, 1.0).is_empty() && !s.done(), "given up on early");
+    assert!(s.step(&minimized, 4.0 + PLACE_WITHIN_SECONDS + 0.1, 1.0).is_empty() && s.done(), "waited for ever");
+    assert_eq!(s.waits(), None);
+    // one never usable after the show is given up on from its first pass, also when that pass was usable
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&built, 0.0, 1.0).is_empty());
+    assert!(s.step(&minimized, PLACE_WITHIN_SECONDS + 0.1, 1.0).is_empty() && s.done());
 }
 
 /// A first launch opens a window whose frame, with the desktop's bars, fits its screen, on every common screen and

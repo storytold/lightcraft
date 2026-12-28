@@ -364,8 +364,10 @@ fn fitted(fit: [f32; 2], zoom: f32) -> Vec<egui::ViewportCommand> {
 const FIRST_WINDOW_KEPT: [f32; 2] = [16.0, 80.0];
 /// A window remembered larger than its screen is fitted to this much of it.
 const FIT_TO_SCREEN: f32 = 0.9;
-/// How long after its first frame the window is placed at most: one that stays unseen, full
-/// screen or minimized that long is left as it is.
+/// How long a window that can't be placed by (unseen, hidden, its screen unknown, full screen or minimized) is waited
+/// for: from the first pass while it has never been usable since it showed, from its first usable pass after the show
+/// once it has. A usable pass is never out of time: the waits that follow it (the settle time, the maximize check) are
+/// short and run from it, so a slow first paint doesn't use them up.
 const PLACE_WITHIN_SECONDS: f64 = 5.0;
 
 /// The window as it first shows. On Windows a window built maximized could open
@@ -430,14 +432,13 @@ impl StartPlace {
         if self.done {
             return Vec::new();
         }
+        self.first_step.get_or_insert(now);
         // (not shown yet, its screen unknown, full screen or minimized: wait, but not for ever)
-        if self.out_of_time(now) {
+        let usable = !seen.full_screen && !seen.minimized;
+        let (true, Some(size), Some(screen)) = (usable, seen.size, seen.screen) else {
+            self.out_of_time(now);
             return Vec::new();
-        }
-        if seen.full_screen || seen.minimized {
-            return Vec::new();
-        }
-        let (Some(size), Some(screen)) = (seen.size, seen.screen) else { return Vec::new() };
+        };
         if self.first_launch && !self.maximize {
             return self.first_window(seen.zoomed, size, screen, now, zoom);
         }
@@ -530,13 +531,13 @@ impl StartPlace {
         }
     }
 
-    /// Whether placing has gone on for longer than it may (it is then done); its clock starts at the first pass.
-    fn out_of_time(&mut self, now: f64) -> bool {
+    /// At a pass that can't be placed by: the placement is done once the window has been waited for longer than it may;
+    /// the clock starts at the first usable pass after the show, or at the first pass while there has been none.
+    fn out_of_time(&mut self, now: f64) {
         let first = *self.first_step.get_or_insert(now);
-        if now - first > PLACE_WITHIN_SECONDS {
+        if now - self.shown.unwrap_or(first) > PLACE_WITHIN_SECONDS {
             self.done = true;
         }
-        self.done
     }
 
     /// When to look again while it waits (the app may have nothing else to draw).
