@@ -661,6 +661,47 @@ fn folder_identity_ignores_spelling() {
     assert!(folder_within("C:\\x", "c:\\"));
 }
 
+/// A sidecar can name tens of thousands of faces on one photo: each name is still kept once, as
+/// first seen and in order, without a search of those kept so far per face (#2566, CWE-407).
+#[test]
+fn many_named_faces_are_gathered_once_each_in_order() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 40_000;
+    let face =
+        |name: String| Region { rect: Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 }, kind: RegionKind::Face, name: Some(name), description: None };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).map(|i| face(format!("Person {i}"))).collect();
+    p.meta.regions.push(face(" PERSON 7 ".into()));
+    p.meta.regions.push(face("Zoë".into()));
+    p.meta.regions.push(face("ZOË".into()));
+    let started = std::time::Instant::now();
+    let people = p.people();
+    let took = started.elapsed();
+    assert_eq!(people.len(), N + 1);
+    assert_eq!((people[0], people[7], people[N]), ("Person 0", "Person 7", "Zoë"));
+    assert!(took < std::time::Duration::from_secs(10), "{N} names took {took:?}");
+}
+
+/// The People view counts a photo once per person, also when it names very many faces, without a
+/// search of the photo's names so far per face (#2566, CWE-407).
+#[test]
+fn many_named_faces_count_once_per_photo_in_the_people_view() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 100_000;
+    let rect = Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 };
+    let face = |i: usize| Region { rect, kind: RegionKind::Face, name: Some(format!("Person {i}")), description: None };
+    let mut c = Catalog::new();
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).chain([7]).map(face).collect();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let started = std::time::Instant::now();
+    let people = c.people();
+    let took = started.elapsed();
+    assert_eq!(people.len(), N);
+    assert!(people.iter().all(|p| p.count == 1), "a name given twice on one photo counts once");
+    assert!(took < std::time::Duration::from_secs(5), "{N} names took {took:?}");
+}
+
 /// People come from named *face* regions: counted once per photo, case-insensitive, most photos
 /// first; pets and unnamed faces are not people; the `person` filter and `person:` token match.
 #[test]
