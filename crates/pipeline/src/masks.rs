@@ -333,6 +333,36 @@ fn hash_segs(seg: &Option<SegMask>, detail: &[SegMask], h: &mut impl std::hash::
     }
 }
 
+/// Hashes everything of a brush stroke.
+fn hash_stroke(s: &BrushStroke, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
+    hash_points(points, h);
+    for v in [size, feather, flow, density] {
+        hash_f64(*v, h);
+    }
+    (erase, auto_mask).hash(h);
+    pressure.len().hash(h);
+    for p in pressure {
+        p.to_bits().hash(h);
+    }
+}
+
+/// Keys of what a brush has painted as its strokes are applied: element `i` is the key of the
+/// first `i` strokes (`strokes.len() + 1` in all). Valid for one source and [`AlphaKeys::geo`], and
+/// for strokes without Auto Mask (those read the image).
+pub fn brush_keys(strokes: &[BrushStroke], on_photo: bool) -> Vec<u64> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
+    let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
+    on_photo.hash(&mut h);
+    let mut keys = vec![h.finish()];
+    keys.extend(strokes.iter().map(|s| {
+        hash_stroke(s, &mut h);
+        h.finish()
+    }));
+    keys
+}
+
 /// Hashes everything of a shape (every field of every variant: a new one fails to compile here
 /// until it is decided whether the alpha reads it).
 fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
@@ -342,16 +372,7 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
         MaskShape::Brush { strokes } => {
             strokes.len().hash(h);
             for s in strokes {
-                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
-                hash_points(points, h);
-                for v in [size, feather, flow, density] {
-                    hash_f64(*v, h);
-                }
-                (erase, auto_mask).hash(h);
-                pressure.len().hash(h);
-                for p in pressure {
-                    p.to_bits().hash(h);
-                }
+                hash_stroke(s, h);
             }
         }
         MaskShape::Linear { start, end } => hash_points(&[*start, *end], h),
@@ -410,7 +431,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -887,7 +908,8 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
-    c.map(|v| v / (1.0 + v))
+    // (a channel can lie far below 0 in a source decoded for a look, which only the CPU renders: no pole at −1)
+    c.map(|v| v / (1.0 + v.max(0.0)))
 }
 
 /// How far apart two selection-space OkLab colours are for a colour range: a, b at full weight, L
@@ -1062,9 +1084,10 @@ pub fn brush_dabs(s: &BrushStroke, frame: &Frame, w: usize, h: usize) -> BrushDa
 /// [`brush_dabs`] stopping at `max` dabs instead of [`MAX_STROKE_DABS`].
 ///
 /// For a caller that discards a stroke past a threshold of its own: it builds to that threshold
-/// rather than to the stroke budget and throws the difference away. The GPU path rejects a brush
-/// mask past 4096 dabs in total and the Auto Mask spot window past 200,000, both far below the
-/// two million a single stroke may otherwise construct first (#1520).
+/// rather than to the stroke budget and throws the difference away. The GPU path leaves a brush past
+/// its own limit to the CPU (with Auto Mask, past 4096 dabs in total) and the Auto Mask spot window
+/// rejects past 200,000, far below the two million a single stroke may otherwise construct first
+/// (#1520).
 ///
 /// Ask for one more than the threshold to tell "at it" from "past it": a result shorter than
 /// `max` is the whole stroke.
@@ -1302,6 +1325,12 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
         }
     });
     q
+}
+
+/// The guided filter's linear coefficients, for evaluating the fit on a guide at another resolution.
+pub(crate) fn guided_cross_coeffs(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> (Plane, Plane) {
+    let g = guided_coeffs(guide, p, sigma, eps, false);
+    (g.a, g.b)
 }
 
 /// [`guided_cross`] in its subsampled form (He and Sun, "Fast Guided Filter", 2015, as

@@ -846,6 +846,18 @@ pub fn blocks_file_drops(app: &LightcraftApp) -> bool {
     true
 }
 
+/// Whether a queued open must wait. The launch chooser itself can receive files to hold.
+pub fn blocks_queued_import(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    blocks_file_drops(app)
+        || crate::library_open::blocks_input(app)
+        || super::notices::blocks_input(app)
+        || !app.pending_picks.is_empty()
+        || app.ui.dialog.is_some()
+        || app.lightroom.is_some()
+        || (!holds_drops(app) && any_open(ctx, OpenFilter::Modal))
+}
+
 /// Photos dropped on the window while no library is open (the launch list, or the window of a
 /// library that failed to open): kept with the command line's files and imported once a library
 /// opens, instead of going into the session the next library replaces. Gives the photos back when
@@ -870,10 +882,7 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
     };
     match app.run("app.openLibrary", params) {
         Ok(serde_json::Value::Null) => {} // folder dialog cancelled
-        Ok(_) => {
-            let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-            app.waiting_import.files.extend(files);
-        }
+        Ok(_) => library_opened(app),
         Err(e) => {
             // A failed switch leaves the library behind the launch list open.
             let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
@@ -902,6 +911,14 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
             }
         }
     }
+}
+
+/// A library is open: the problem is over, and the files that waited for one (the command line's, drops) are this
+/// library's, however it was opened. A switch says so at once, not on the next frame: another one asked for before that
+/// would take them along ([`crate::panels::settings::can_switch_library`]).
+pub(crate) fn library_opened(app: &mut LightcraftApp) {
+    let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
+    app.waiting_import.files.extend(files);
 }
 
 /// Import the files that waited for a library, in the background like files dropped on the window
@@ -933,10 +950,7 @@ pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
         && app.session.library.is_some()
         && p.chooser.as_ref().and_then(|c| c.over) != Some(app.session.library_generation())
     {
-        // files from the command line go into the library opened another way (New Library…,
-        // File ▸ Open Library…), as through the window's own buttons
-        let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-        app.waiting_import.files.extend(files);
+        library_opened(app);
     }
     let batch_in_flight = app.synthetic_in_flight;
     alt_at_launch(app, ctx);

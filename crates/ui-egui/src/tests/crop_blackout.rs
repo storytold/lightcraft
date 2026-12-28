@@ -154,3 +154,25 @@ fn the_loupe_draws_a_gpu_resident_draft_from_its_native_texture() {
         assert!(white > 0.5, "lr={lr}: the native texture is not drawn while dragging (white share {white})");
     }
 }
+
+/// A headless screenshot of a GPU-resident render whose pixels cannot be read back is reported as
+/// failed, not saved without the photo (#6665).
+#[test]
+fn a_screenshot_that_cannot_read_the_gpu_render_back_fails() {
+    let mut h = crop_tool(false);
+    // the path a windowed app takes for `ui.screenshot {"headless": true}`
+    h.app.headless_host = false;
+    let ctx = h.view.ctx.clone();
+    let (reply, answer) = std::sync::mpsc::channel();
+    h.app.admit_shot(&ctx, None, true, reply).unwrap();
+    for shot in &mut h.app.pending_screenshots {
+        (shot.admitted_passes, shot.not_before_ms, shot.force_ms) = (0, 0.0, 0.0);
+    }
+    // no window texture stands behind this id, so reading it back yields nothing
+    let tex = h.app.renderer.textures.get_mut(&Slot::Main).expect("the loupe has a render");
+    (tex.native, tex.pixels) = (Some(NATIVE), None);
+    h.app.issue_screenshots(&ctx);
+    let r = answer.try_recv().expect("the screenshot is answered");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("incomplete capture")), "{r}");
+}

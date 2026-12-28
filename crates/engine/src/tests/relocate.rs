@@ -524,7 +524,7 @@ fn a_browsed_record_in_recently_deleted_at_the_new_place_is_not_doubled() {
     let now = moved_away(&dir);
     s.execute("library.browse", &json!({"path": now})).unwrap();
     let local = s.catalog.photos().find(|p| p.local).map(|p| p.id).unwrap();
-    s.catalog.apply(Op::SetDeleted { id: local, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id: local, deleted: true, deleted_at: None }).unwrap();
 
     // restoring it later would make a second photo of the file
     let e = refused(&mut s, json!({"folder": dir.path("trip"), "path": now}));
@@ -633,7 +633,6 @@ fn forget_sizes_and_contents(s: &mut Session) {
             content_hash: None,
             preview_only: None,
             preview_checked: String::new(),
-            file_orientation: None,
         })
         .collect();
     s.commit("Forget", Op::Batch { ops }).unwrap();

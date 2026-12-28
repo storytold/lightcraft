@@ -600,10 +600,31 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(appearance_json(app))
 }
 
+/// View ▸ Appearance ▸ Loupe Background: `{color?}` sets the colour behind the photo, `{}` reads it; an unknown
+/// colour is refused and changes nothing.
+fn loupe_background_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::state::LoupeBackground;
+    if let Some(color) = p.get("color") {
+        let ids = LoupeBackground::ALL.map(LoupeBackground::id).join("|");
+        let Some(id) = color.as_str() else {
+            return Err(format!("view.loupeBackground: `color` must be a string ({ids})"));
+        };
+        let Some(bg) = LoupeBackground::ALL.into_iter().find(|b| b.id() == id) else {
+            return Err(format!("view.loupeBackground: unknown colour `{id}` ({ids})"));
+        };
+        app.ui.settings.loupe_background = bg;
+    }
+    Ok(json!({"color": app.ui.settings.loupe_background.id()}))
+}
+
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
+    }
+    // the engine's command blocks while the camera is read: never on the UI thread
+    if id == "library.fetchCamera" {
+        return Some(Err("library.fetchCamera would block the app: use file.addFromDevice {camera}, which reads in the background".into()));
     }
     if matches!(id, "library.inspectLightroom" | "library.importLightroom") {
         // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
@@ -616,6 +637,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.autoFix" {
         return Some(crate::auto_settings::command(app, p, true));
     }
+    if id == "spot.findFilmDefects" {
+        // the scan is read at its full size and searched in the background
+        return crate::film_defects::command(app, p);
+    }
     if matches!(id, "develop.negative" | "develop.negativeRoll")
         && let Some(r) = crate::negative_task::command(app, id, p)
     {
@@ -625,6 +650,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
+    }
+    if id == "photo.readMetadataFromFile" {
+        // the packets are read and the originals probed in the background (a raw is read whole)
+        return crate::metadata_read::command(app, p);
     }
     if id == "library.findSimilar" {
         // the photos are read in the background (the first search reads the whole library)
@@ -818,6 +847,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.appearance" => appearance_command(app, p),
         "view.theme" => theme_command(app, p),
+        "view.loupeBackground" => loupe_background_command(app, p),
         "library.selectOnlyActive" => {
             let Some(active) = app.session.active() else { return Some(Err("no active photo".into())) };
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
@@ -1351,19 +1381,18 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "view.zoomFit" => {
-            app.ui.zoom = Zoom::Fit;
+            app.set_manual_zoom(Zoom::Fit);
             Ok(Value::Null)
         }
         "view.zoom100" => {
-            app.ui.zoom = Zoom::Percent(100.0);
+            app.set_manual_zoom(Zoom::Percent(100.0));
             Ok(Value::Null)
         }
         "view.zoomToggle" => {
             // the same ratio a click on the photo zooms to; zooming in centres on the camera's focus
             // point when the photo has one (View ▸ Loupe Overlay ▸ Zoom to Focus Point)
             let zoom_in = app.ui.zoom == Zoom::Fit;
-            app.ui.zoom = if zoom_in { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
-            app.ui.zoom_anim = true;
+            app.toggle_zoom();
             if zoom_in
                 && app.ui.settings.zoom_to_focus
                 && let Some(pan) = app.session.active().and_then(|id| crate::panels::detail::focus_pan(app, id))
@@ -1382,15 +1411,21 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "view.clickZoom" => {
-            // {ratio?: 1|2|3|4|8} → {ratio}
-            if let Some(r) = p.get("ratio").and_then(Value::as_f64) {
-                let pct = (r * 100.0).round() as u32;
-                if !crate::state::CLICK_ZOOMS.contains(&pct) {
-                    return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4 or 8)")));
+            use crate::state::ClickZoom;
+            if let Some(ratio) = p.get("ratio").filter(|v| !v.is_null()) {
+                if ratio.as_str() == Some("lastUsed") {
+                    app.ui.click_zoom_last_used = true;
+                } else if let Some(pct) = crate::state::CLICK_ZOOMS.into_iter().find(|&pct| ratio.as_f64() == Some(f64::from(pct) / 100.0)) {
+                    app.ui.click_zoom = pct;
+                    app.ui.click_zoom_last_used = false;
+                } else {
+                    return Some(Err(format!("view.clickZoom: ratio {ratio} (1, 2, 3, 4, 8 or lastUsed)")));
                 }
-                app.ui.click_zoom = pct;
             }
-            Ok(json!({"ratio": app.ui.click_zoom / 100}))
+            Ok(match app.ui.click_zoom_mode() {
+                ClickZoom::Fixed(pct) => json!({"ratio": pct / 100}),
+                ClickZoom::LastUsed => json!({"ratio": "lastUsed"}),
+            })
         }
         "view.zoomIn" | "view.zoomOut" => {
             let steps = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, crate::state::MAX_ZOOM];
@@ -1403,7 +1438,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             } else {
                 steps.iter().rev().find(|s| **s < cur).copied().unwrap_or(0.0)
             };
-            app.ui.zoom = if next == 0.0 { Zoom::Fit } else { Zoom::Percent(next) };
+            app.set_manual_zoom(if next == 0.0 { Zoom::Fit } else { Zoom::Percent(next) });
             Ok(Value::Null)
         }
         "view.thumbSizeUp" | "view.thumbSizeDown" => {
@@ -1447,14 +1482,24 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 },
                 None => app.ui.pan,
             };
-            app.ui.zoom = zoom;
+            if p.get("zoom").is_some() {
+                app.set_manual_zoom(zoom);
+            }
             app.ui.pan = pan;
             app.ui.zoom_anim = false;
             Ok(json!({"zoom": zoom, "pan": pan}))
         }
         "view.clipping" => {
-            app.ui.show_clipping = !app.ui.show_clipping;
-            Ok(Value::Null)
+            // {which?: shadows|highlights}: the warnings of that end alone; else all off when any are shown, or both on
+            let shown = app.ui.show_clipping;
+            app.ui.show_clipping = match p.get("which") {
+                None | Some(Value::Null) => crate::state::ClippingWarnings::Both(!shown.any()),
+                Some(which) => match serde_json::from_value(which.clone()) {
+                    Ok(end) => shown.toggled(end),
+                    Err(_) => return Some(Err(format!("view.clipping: `which` must be shadows or highlights, not {which}"))),
+                },
+            };
+            Ok(json!({"showClipping": app.ui.show_clipping}))
         }
         "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.composition_grid);
@@ -2143,6 +2188,7 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             app.ui.dialog = Some(Dialog::LabelNames { names, save_as: String::new() });
             Ok(Value::Null)
         }
+        "dialog.trashFiles" => crate::panels::trash_files::open(app, p),
         "dialog.rename" => {
             let template = p.get("template").and_then(Value::as_str).unwrap_or("{name}").to_string();
             app.ui.dialog = Some(Dialog::Rename { template, start: p.get("start").and_then(Value::as_u64).unwrap_or(1) as u32 });
@@ -2412,6 +2458,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 None => Ok(Value::Null),
             }
         }
+        // the Immich browser (native only — the client crate does not exist in the web build)
+        #[cfg(not(target_arch = "wasm32"))]
+        "file.importImmich" => crate::immich::open(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "file.importImmich" => Err("Import from Photo Server is not available in the browser build".into()),
         _ => return None,
     };
     Some(r)
@@ -2450,6 +2501,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     let r: Result<Value, String> = match id {
         "app.quit" => {
             app.ui.quit = true;
+            ctx.request_repaint();
             Ok(Value::Null)
         }
         "dialog.saveMetadataPreset" => {
@@ -2467,10 +2519,19 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "photo.tagFromTracklog" => photo_tag_from_tracklog_command(app, ctx, id, p),
         "photo.locate" => photo_locate_command(app, p),
         "file.addFromDevice" => {
+            // a camera that doesn't mount as a disk: fetch its new photos, then review them
+            let album = p.get("album").and_then(Value::as_u64);
+            if let Some(camera) = p.get("camera").and_then(Value::as_str) {
+                let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+                return Some(crate::camera_import::start(app, camera, name, album));
+            }
             // a camera / card: review its DCIM folder, copying into the library by default
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => x.to_string(),
                 None => match lightcraft_engine::devices::devices_now().into_iter().next() {
+                    Some(lightcraft_engine::devices::Device { camera: Some(id), name, .. }) => {
+                        return Some(crate::camera_import::start(app, &id, &name, album));
+                    }
                     Some(d) => d.path,
                     None => return Some(Err("no camera or memory card found".into())),
                 },
@@ -2594,23 +2655,30 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     if app.tasks.is_running(TASK) {
         return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
     }
+    // a control request waiting for this command is answered when the check is done, with what the export then
+    // gave (its files, the Export dialog it opened, or a background export's acceptance, before its files) or the error
+    let reply = app.tasks.reply_later.take();
     crate::tasks::spawn(
         app,
         TASK,
         Some("export"),
         move || check_export_folder(&dir),
         move |app, ctx, checked| {
-            if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
-                app.toast_error(
-                    ctx,
-                    crate::i18n::tr(
-                        "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
-                    ),
-                );
-                return;
+            let r = if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                Err(crate::i18n::tr(
+                    "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                )
+                .to_string())
+            } else {
+                checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos))))
+            };
+            // the window says it as before, whoever asked
+            if let Err(err) = &r {
+                app.toast_error(ctx, err.clone());
             }
-            if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
-                app.toast_error(ctx, err);
+            // (a caller that stopped waiting is not told)
+            if let Some(reply) = reply {
+                let _ = reply.send(r.map_or_else(crate::control::failure, crate::control::success));
             }
         },
     )?;
@@ -2642,14 +2710,16 @@ fn finish_export_previous(
     export_and_warn(app, ctx, &params)
 }
 
-/// `app.export` ([`crate::control::export_active`]). An export that ran to the end here (not in the background,
-/// whose finish says it) and whose `{album}` subfolder came out empty says so on screen, not only in its result.
+/// Show warnings from a synchronous export. A background export reports them when it finishes.
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
-    if r.get("background").is_none()
-        && let Some(w) = r.get("warning").and_then(Value::as_str)
-    {
-        app.toast_for(ctx, crate::i18n::tr(w).to_string(), 15.0);
+    let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
+    let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
+    let notes: Vec<String> = summary.into_iter().chain(warning).collect();
+    if !notes.is_empty() {
+        app.toast_for(ctx, notes.join(" · "), 15.0);
     }
     Ok(r)
 }
@@ -2738,50 +2808,55 @@ fn view_soft_proof_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> Res
     // {on?, space?, profile?: ICC path | null, intent?: perceptual|relative, paperInk?,
     // destWarning?, displayWarning?}; no params toggles
     let has = |k: &str| p.get(k).is_some();
+    // (kept apart until nothing can fail any more: a refused call changes nothing)
+    let (mut proof, mut device) = (app.ui.proof, app.ui.proof_profile.clone());
+    let (mut intent, mut paper_ink) = (app.ui.proof_intent, app.ui.proof_paper_ink);
     if let Some(s) = p.get("space").and_then(Value::as_str) {
         match lightcraft_engine::pipeline::OutputSpace::parse(s) {
             Some(sp) => {
-                app.ui.proof.space = sp;
+                proof.space = sp;
                 // a standard space replaces a device profile (unless one is given too)
-                app.ui.proof_profile = None;
+                device = None;
             }
             None => return Err(format!("view.softProof: unknown space {s:?} (srgb|displayP3|adobeRgb|proPhoto|rec2020)")),
         }
     }
     if let Some(i) = p.get("intent") {
         match i.as_str().and_then(lightcraft_engine::proof::ProofIntent::parse) {
-            Some(i) => app.ui.proof_intent = i,
+            Some(i) => intent = i,
             None => return Err("view.softProof: intent must be perceptual or relative".into()),
         }
     }
     if let Some(b) = p.get("paperInk").and_then(Value::as_bool) {
-        app.ui.proof_paper_ink = b;
+        paper_ink = b;
     }
     let path = match p.get("profile") {
         Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Null) => {
-            app.ui.proof_profile = None;
-            None
-        }
+        Some(Value::Null) => None,
         Some(_) => return Err("view.softProof: profile must be an ICC file path or null".into()),
-        None => app.ui.proof_profile.as_ref().map(|(f, _)| f.clone()),
+        None => device.as_ref().map(|(f, _)| f.clone()),
     };
     match path {
-        Some(path) => match lightcraft_engine::proof::load(&path, app.ui.proof_intent, app.ui.proof_paper_ink) {
-            Ok(pp) => {
-                app.ui.proof.profile = pp.id;
-                app.ui.proof_profile = Some((path, pp.name));
-            }
-            Err(e) => return Err(format!("view.softProof: {e}")),
-        },
-        None => app.ui.proof.profile = 0,
+        // read again only for another profile or other options: its file can be gone by the time proofing is switched off
+        Some(path) if has("profile") || (intent, paper_ink) != (app.ui.proof_intent, app.ui.proof_paper_ink) => {
+            let pp = lightcraft_engine::proof::load(&path, intent, paper_ink).map_err(|e| format!("view.softProof: {e}"))?;
+            proof.profile = pp.id;
+            device = Some((path, pp.name));
+        }
+        Some(_) => {}
+        None => {
+            proof.profile = 0;
+            device = None;
+        }
     }
     if let Some(b) = p.get("destWarning").and_then(Value::as_bool) {
-        app.ui.proof.dest_warning = b;
+        proof.dest_warning = b;
     }
     if let Some(b) = p.get("displayWarning").and_then(Value::as_bool) {
-        app.ui.proof.display_warning = b;
+        proof.display_warning = b;
     }
+    (app.ui.proof, app.ui.proof_profile) = (proof, device);
+    (app.ui.proof_intent, app.ui.proof_paper_ink) = (intent, paper_ink);
     app.ui.soft_proof = match p.get("on").and_then(Value::as_bool) {
         Some(b) => b,
         None if ["space", "destWarning", "displayWarning", "profile", "intent", "paperInk"].iter().any(|k| has(k)) => app.ui.soft_proof,
@@ -2803,7 +2878,8 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
         .get("id")
         .and_then(Value::as_u64)
         .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)).filter(|a| a.is_smart()).cloned());
-    app.ui.dialog = Some(match album {
+    let library = app.session.library_generation();
+    let dialog = match album {
         Some(a) => Dialog::smart_rules_from(
             Some(a.id.0),
             a.name.clone(),
@@ -2817,7 +2893,7 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
                 })
                 .unwrap_or_default(),
             None,
-            Some((app.session.library_generation(), a)),
+            Some((library, a)),
         ),
         None => Dialog::smart_rules(
             None,
@@ -2825,7 +2901,8 @@ fn dialog_smart_album_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> 
             lightcraft_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             parent_param(p),
         ),
-    });
+    };
+    app.ui.dialog = Some(dialog.asked_in(library));
     Ok(Value::Null)
 }
 
@@ -3214,6 +3291,8 @@ struct ImportNews {
     profile_rows: Vec<Value>,
     /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
     profile_at: Option<usize>,
+    /// Why what was imported could not be written to disk (it stays in memory, and the next save writes it).
+    not_saved: Option<String>,
 }
 
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
@@ -3433,6 +3512,8 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
+            // (with only divider presets among the files there is nothing imported to say it of: the app's own notice does)
+            news.not_saved = v["notSaved"].as_str().map(str::to_string);
         }
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
         // said once, unless a later file of this half changed one; a profile file imported again on its own is
@@ -3477,7 +3558,7 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     let mut msg = news.parts.join(" · ");
     if news.problems.is_empty() {
         if !msg.is_empty() {
-            app.toast(ctx, msg);
+            toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), false);
         }
         return;
     }
@@ -3488,7 +3569,26 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     } else {
         msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
     }
-    app.toast_error(ctx, msg);
+    toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), true);
+}
+
+/// Show `msg` and, when what it tells of could not be written to disk, why. It is told here: the app's own notice of
+/// a failed save would replace this toast. Once the save works, a toast still up keeps `msg`.
+fn toast_with_unsaved(app: &mut LightcraftApp, ctx: &egui::Context, msg: String, not_saved: Option<&str>, error: bool) {
+    let shown = match not_saved {
+        Some(e) => {
+            let shown = msg.clone() + &crate::i18n::tr_format!(" · not written to disk yet: {error}", error = e);
+            app.ui.unsaved_seen = true;
+            app.ui.toast_once_saved = Some((shown.clone(), msg));
+            shown
+        }
+        None => msg,
+    };
+    if error || not_saved.is_some() {
+        app.toast_error(ctx, shown);
+    } else {
+        app.toast(ctx, shown);
+    }
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import

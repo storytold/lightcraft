@@ -15,10 +15,15 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
+// Auto Import's invisible suffix on its undo labels between batches, so its finish can tell its own commits from other
+// callers' commits made in the same window (kept by the engine, whose outputs never show it).
+pub(crate) use lightcraft_engine::{auto_import_undo_tag, strip_auto_import_undo_tag, undo_label_text};
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
 pub mod bug_report;
+pub mod camera_import;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
@@ -36,12 +41,15 @@ mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod immich;
 pub mod lens_db;
 pub mod library_open;
 pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
 pub mod menus;
+mod metadata_read;
 pub mod missing_count;
 mod missing_sweep;
 pub mod motion;
@@ -62,6 +70,7 @@ pub mod tasks;
 pub mod theme;
 mod thumb;
 mod title_bar;
+pub mod trash_run;
 pub mod widgets;
 pub mod window_place;
 
@@ -101,14 +110,15 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod film_defects;
 mod negative_task;
 mod services;
 
 #[cfg(test)]
 use app::{import_tick_allowed, sam_download_ended, shot_ready};
-pub(crate) use caches::key_of;
 use caches::{AlbumCounts, AlbumRecount};
 pub use caches::{FilterValues, LibraryCounts, RulesView};
+pub(crate) use caches::{READS_NO_DEVELOP, key_of, still_right};
 use clock::AppClock;
 pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
@@ -149,13 +159,15 @@ pub enum QuitPrompt {
     Unsaved(String),
     /// Tasks that quitting would cut short are running: an import, an export… (issue #345).
     Tasks(String),
+    /// A cancelled Trash run has taken too long to report its result.
+    TrashStalled(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) => text,
+            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::TrashStalled(text) => text,
         }
     }
 }
@@ -166,6 +178,9 @@ pub struct LightcraftApp {
     pub caches: Caches,
     pub session: Session,
     pub ui: UiState,
+    /// Last percentage chosen by a manual zoom in the Detail loupe, shared across photos this session.
+    last_detail_zoom: Option<f32>,
+    detail_zoom_gesture: Option<app::DetailZoomGesture>,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,
@@ -206,6 +221,17 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// Imports the quit under way gave up, for a Cancel later in it.
+    pub(crate) quit_given_up: panels::notices::GivenUp,
+    /// This quit sequence already had its running-tasks warning accepted: an unsaved-data retry
+    /// must not ask about the same tasks again.
+    pub quit_tasks_confirmed: bool,
+    /// When a quit request started waiting for the cancelled Trash run.
+    pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
+    pub(crate) quit_force_trash: bool,
+    /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
+    pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
     /// but must reach the widgets' memory (saving a text edit under way before a library closes).
     egui_ctx: Option<egui::Context>,
@@ -280,7 +306,8 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
-    /// Later host events separated from a folder shortcut until the sidebar draws.
+    /// Later host events separated from a folder shortcut until the sidebar draws, or a Tab press from the
+    /// Left/Right presses it shares a batch with, until the focus it moves is known.
     after_folder_shortcut: Vec<egui::Event>,
     /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
     folder_shortcut_prefix_len: Option<usize>,
@@ -307,6 +334,10 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// A command has run since the last UI pass replaced the views' demand for originals.
+    full_demand_stale: bool,
+    /// The last headless capture had no pixels for a photo it drew from the GPU.
+    shot_lacks_pixels: bool,
     /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
     fullscreen_cursor: app::FullscreenCursor,
     /// Escape seen before the framework routes the input away from egui.
@@ -448,14 +479,35 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// A camera being read for File → Import from Device (`camera_import`).
+    pub camera: Option<camera_import::CameraTask>,
+    /// Native open requests still queued or being classified by the host.
+    pub host_import: panels::notices::HostImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
     pub review_listed: Option<lightcraft_engine::import::ListedFolders>,
     /// A Synchronize Folder scan in progress (feeds its dialog).
     pub sync: Option<sync::SyncTask>,
-    /// `session.folder_changes` came from the Synchronize Folder dialog (and goes with it).
-    pub sync_owns_changes: bool,
+    /// What the Synchronize Folder dialog shows, and its library ([`lightcraft_engine::Session::library_generation`]):
+    /// it goes with the dialog. (An agent's scan is `session.folder_changes`.)
+    pub sync_changes: Option<(u64, lightcraft_engine::sync::FolderChanges)>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
+    /// In-flight Immich thumbnail requests across the app. Successive dialogs share it, so closing
+    /// and reopening cannot multiply the budget while the old workers are still exiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_thumb_busy: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_task: Option<immich::ImmichTask>,
+    /// Control-channel `immich.import` requests waiting for their run to end, by the run's job id
+    /// ([`immich::answer_waiting`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_replies: Vec<(u64, std::sync::mpsc::Sender<control::ControlResponse>)>,
+    /// Move Files to Trash at work in the background.
+    pub trash_run: Option<trash_run::TrashRun>,
+    /// The Erase questions Move Files to Trash has yet to ask, waiting for the dialog slot to be
+    /// free.
+    pub(crate) trash_erase_later: std::collections::VecDeque<trash_run::EraseAsk>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
@@ -545,7 +597,7 @@ pub struct LightcraftApp {
 }
 
 /// How long a screenshot waits for in-flight renders before it is captured anyway (and the
-/// headless fallback's settle budget).
+/// headless fallback's settle budget
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
 const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;
@@ -773,14 +825,14 @@ pub struct Caches {
     /// The Keyword List's rows, by its keywords in order, the filter and the open levels.
     keyword_rows: Option<(std::sync::Arc<panels::keyword_list::Flat>, u64, std::sync::Arc<Vec<panels::keyword_list::Shown>>)>,
     folder_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>)>,
-    /// The People view's cards, by library revision and what the view shows ([`Caches::people_scope`]).
+    /// The People view's cards and dependencies, by catalog revision and what the view shows ([`Caches::people_scope`]).
     people: Option<(u64, String, std::sync::Arc<Vec<lightcraft_catalog::Person>>)>,
-    /// Whether the People view's photos change with the clock, by library revision and scope ([`Caches::people_scope`]).
-    people_clocked: Option<(u64, String, bool)>,
-    suggestions: Option<(u64, std::sync::Arc<Vec<String>>)>,
+    people_scope_reads: Option<(u64, String, bool, lightcraft_catalog::Aspects)>,
+    /// (catalog revision, what was asked, the suggestions).
+    suggestions: Option<(u64, u64, std::sync::Arc<Vec<String>>)>,
     /// What the Add keyword box offers for the text typed in it, by library revision, the
     /// selection's keywords and that text.
-    completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
+    completions: Option<(u64, u64, std::sync::Arc<panels::keywording::Offers>)>,
     counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
     /// When every library photo's file was last handed to the background checks for the Missing
@@ -812,7 +864,8 @@ pub struct Caches {
     /// photo or a few, don't).
     pub album_count_scans: usize,
     /// What the open smart-album rule dialog shows besides the rules ([`Caches::rules_view`]).
-    rules_view: Option<(u64, std::sync::Arc<RulesView>)>,
+    rules_view: Option<(u64, u64, std::sync::Arc<RulesView>)>,
+    pub rules_view_scans: usize,
     /// How many photos the open smart-album rule dialog's rules match ([`Caches::rules_view`]), counted on a worker.
     pub rules_count: caches::LiveCount,
     /// The same for Create Smart Album's ([`Caches::smart_album_count`]).
@@ -851,8 +904,8 @@ pub struct Caches {
     pub faces_pace: &'static str,
     pub faces_in_front: bool,
     pub last_move: f64,
-    /// Name suggestions for the photo in the loupe: (photo, catalog revision, faces indexed, suggestions by region).
-    pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
+    /// Name suggestions for the photo in the loupe: (photo, catalog revision, index generation, faces epoch, suggestions).
+    pub face_hints: Option<(u64, u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
     /// The unnamed faces of what the view shows, with what there was to know when they were asked for.

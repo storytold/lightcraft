@@ -7,18 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use lightcraft_catalog::Photo;
 
+use super::Compatibility;
 use crate::availability::{Availability as FileAvailability, Waker};
 
-type ProxyIdentity = (u64, std::time::SystemTime, Option<bool>);
+type ProxyIdentity = (u64, std::time::SystemTime, Compatibility);
 
 #[derive(Clone, Debug, Default)]
 struct Validated(Arc<Mutex<HashMap<PathBuf, ProxyIdentity>>>);
 
 impl Validated {
-    fn check(&self, path: &Path, expected: Option<bool>) -> bool {
+    fn check(&self, path: &Path, compatibility: Compatibility) -> bool {
         let identity = || {
             let metadata = path.metadata().ok()?;
-            Some((metadata.len(), metadata.modified().ok()?, expected))
+            Some((metadata.len(), metadata.modified().ok()?, compatibility))
         };
         let before = identity();
         let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -26,7 +27,7 @@ impl Validated {
             return true;
         }
         // Never hold the cache lock while decoding. Only reuse successful validations.
-        if super::load_compatible(path, expected).is_err() {
+        if super::load_compatible(path, compatibility).is_err() {
             return false;
         }
         if let Some(key) = before
@@ -42,7 +43,7 @@ impl Validated {
     }
 }
 
-/// Cached validation is separate for ordinary, preview-derived and sensor-derived proxies.
+/// Cached validation is separate for each proxy compatibility policy.
 #[derive(Clone, Debug)]
 pub struct Availability {
     #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -50,21 +51,23 @@ pub struct Availability {
     any: FileAvailability,
     preview: FileAvailability,
     sensor: FileAvailability,
+    legacy_sensor: FileAvailability,
 }
 
 impl Default for Availability {
     fn default() -> Self {
         let validated = Validated::default();
-        let cache = |expected| {
+        let cache = |compatibility| {
             let files = validated.clone();
             let mut cache = FileAvailability::default();
-            cache.set_probe(Arc::new(move |path| files.check(Path::new(path), expected)));
+            cache.set_probe(Arc::new(move |path| files.check(Path::new(path), compatibility)));
             cache
         };
         Self {
-            any: cache(None),
-            preview: cache(Some(false)),
-            sensor: cache(Some(true)),
+            any: cache(Compatibility::Rendered),
+            preview: cache(Compatibility::PreviewRaw),
+            sensor: cache(Compatibility::SensorRaw),
+            legacy_sensor: cache(Compatibility::LegacySensorRaw),
             #[cfg(any(test, not(target_arch = "wasm32")))]
             validated,
         }
@@ -74,13 +77,13 @@ impl Default for Availability {
 impl Availability {
     /// UI callers only queue requests and read cached answers; workers perform validation.
     pub fn run_in_background(&mut self, wake: Waker) {
-        for cache in [&mut self.any, &mut self.preview, &mut self.sensor] {
+        for cache in [&mut self.any, &mut self.preview, &mut self.sensor, &mut self.legacy_sensor] {
             cache.run_in_background(wake.clone());
         }
     }
 
     pub fn is_background(&self) -> bool {
-        self.any.is_background() && self.preview.is_background() && self.sensor.is_background()
+        self.any.is_background() && self.preview.is_background() && self.sensor.is_background() && self.legacy_sensor.is_background()
     }
 
     /// Writes and explicit discards invalidate every interpretation, including in-flight probes.
@@ -89,21 +92,21 @@ impl Availability {
         for path in paths {
             self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
             let path = path.to_string_lossy();
-            for cache in [&self.any, &self.preview, &self.sensor] {
+            for cache in [&self.any, &self.preview, &self.sensor, &self.legacy_sensor] {
                 cache.invalidate(&path);
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn validated(&self, path: &Path, expected: Option<bool>) -> bool {
-        self.validated.check(path, expected)
+    pub(crate) fn validated(&self, path: &Path, compatibility: Compatibility) -> bool {
+        self.validated.check(path, compatibility)
     }
 
     /// A build just validated this file. Keep an existing positive answer live.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn confirm(&self, path: &Path, expected: Option<bool>) {
-        let cache = self.cache_for(expected);
+    pub(crate) fn confirm(&self, path: &Path, compatibility: Compatibility) {
+        let cache = self.cache_for(compatibility);
         let path = path.to_string_lossy();
         if cache.is_gone(&path) {
             cache.invalidate(&path);
@@ -111,24 +114,25 @@ impl Availability {
     }
 
     pub fn exists(&self, dir: &Path, photo: &Photo) -> bool {
-        let preview = super::PreviewPath::new(dir, photo);
-        let cache = self.cache_for(preview.expected_raw());
-        preview.load_candidates().iter().any(|path| cache.exists(&path.to_string_lossy()) == Some(true))
+        super::PreviewPath::new(dir, photo)
+            .load_candidates()
+            .any(|(path, compatibility)| self.cache_for(compatibility).exists(&path.to_string_lossy()) == Some(true))
     }
 
-    fn cache_for(&self, expected: Option<bool>) -> &FileAvailability {
-        match expected {
-            None => &self.any,
-            Some(false) => &self.preview,
-            Some(true) => &self.sensor,
+    fn cache_for(&self, compatibility: Compatibility) -> &FileAvailability {
+        match compatibility {
+            Compatibility::Rendered => &self.any,
+            Compatibility::PreviewRaw => &self.preview,
+            Compatibility::SensorRaw => &self.sensor,
+            Compatibility::LegacySensorRaw => &self.legacy_sensor,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn checked_missing(&self, dir: &Path, photo: &Photo) -> bool {
-        let preview = super::PreviewPath::new(dir, photo);
-        let cache = self.cache_for(preview.expected_raw());
-        preview.load_candidates().iter().all(|path| cache.is_gone(&path.to_string_lossy()))
+        super::PreviewPath::new(dir, photo)
+            .load_candidates()
+            .all(|(path, compatibility)| self.cache_for(compatibility).is_gone(&path.to_string_lossy()))
     }
 }
 

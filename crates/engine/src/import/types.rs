@@ -50,6 +50,10 @@ pub struct ImportOptions {
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
+    /// Copy: the files are temporary downloads the caller removes after the commit. No catalog record may point at
+    /// one, so a deleted photo whose own file is gone is restored onto a copy in the destination, and each copy is
+    /// matched against the library again when it is committed.
+    pub temporary_sources: bool,
     /// Applied to every imported photo (one History entry).
     pub preset: Option<lightcraft_develop::Preset>,
     /// Added to every imported photo.
@@ -73,6 +77,9 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Add: describe supported raws from their headers ([`crate::media::MediaCache::header_probe`]).
+    /// A file probed this way has no content hash until a later import reads it on demand.
+    pub headers_only: bool,
     /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
     /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
     /// folder of its own), and verified as the main copy is. A file the import adds where it is
@@ -171,7 +178,7 @@ impl Organize {
 }
 
 /// A file found by [`scan`], for the import review.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportCandidate {
     pub path: String,
@@ -240,7 +247,7 @@ pub struct FileFacts {
     /// The capture time a file import gives it: the file's, else its XMP sidecar's, else the
     /// file's modification time.
     pub captured: Option<String>,
-    /// The file's own orientation, when known ([`crate::media::ProbeInfo::orientation`]): it turns what its
+    /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
     /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
     pub orientation: Option<lightcraft_geom::Orientation>,
     /// The part of `orientation` the photo is shown by ([`crate::media::ProbeInfo::stated_orientation`]): regions read
@@ -289,6 +296,9 @@ pub struct ImportReport {
     /// photo's original at the source ([`ImportReport::kept`]).
     #[serde(rename = "backupFailed", skip_serializing_if = "Vec::is_empty")]
     pub backup_failed: Vec<Kept>,
+    /// [`ImportOptions::convert_dng`]: raws copied as they are, not as a DNG, and why.
+    #[serde(rename = "notConverted", skip_serializing_if = "Vec::is_empty")]
+    pub not_converted: Vec<Kept>,
     /// Files found after expanding folders.
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).
@@ -311,6 +321,10 @@ pub struct ImportReport {
     /// catalogue is still reported.
     #[serde(skip)]
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+    /// The ids in [`Self::imported`] that are records browsed in Local and brought into the library, not new ones: a
+    /// catalogue import counts the edits they already had as kept.
+    #[serde(skip)]
+    pub promoted: std::collections::BTreeSet<u64>,
 }
 
 /// A photo imported with Convert Negative on and no measurement.
