@@ -186,8 +186,9 @@ fn the_camera_local_tone_follows_the_way_the_camera_was_held() {
     };
     let mut s = DevelopSettings::default();
     s.profile.camera_local_tone = true;
-    let toned = |orientation, w, h| {
-        let placement = SourcePlacement { rect: [0.1, 0.3, 0.6, 0.5], orientation };
+    let crop = [0.1, 0.3, 0.6, 0.5];
+    let toned = |rect, orientation, w, h| {
+        let placement = SourcePlacement { rect, orientation };
         let local_tone = Some(Arc::new(crate::local_tone::LocalTone { map: map.clone(), placement }));
         let info = SourceInfo { local_tone, ..proraw_info() };
         let mut img = Rgb32f::filled(w, h, [0.1; 3]);
@@ -196,13 +197,19 @@ fn the_camera_local_tone_follows_the_way_the_camera_was_held() {
         img
     };
     let (w, h) = (60, 40);
-    let unturned = toned(Orientation::Normal, w, h);
+    let unturned = toned(crop, Orientation::Normal, w, h);
     let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].map(|(x, y)| unturned.data[y * w + x][0]);
     assert!(corners.windows(2).all(|c| c[1] > c[0] * 1.05), "{corners:?}");
+    // the whole active area, at the scale at which the crop is 60 by 40 pixels of it
+    let whole = toned([0.0, 0.0, 1.0, 1.0], Orientation::Normal, 100, 80);
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        let (a, b) = (unturned.data[y * w + x][0], whole.data[(y + 24) * 100 + x + 10][0]);
+        assert!((a - b).abs() < 1e-3, "the crop at {x}, {y}: {a} and {b}");
+    }
     for orientation in (1..=8).map(Orientation::from_exif) {
         let swapped = orientation.swaps_axes();
         let (tw, th) = if swapped { (h, w) } else { (w, h) };
-        let turned = toned(orientation, tw, th);
+        let turned = toned(crop, orientation, tw, th);
         for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
             let (u, v) = orientation.map((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64, 1.0, 1.0);
             let at = (v * th as f64) as usize * tw + (u * tw as f64) as usize;
