@@ -378,6 +378,14 @@ fn append_mask_mixers(aux: &mut Vec<f32>, mixers: &[(usize, MaskMixer)]) -> Opti
     Some(())
 }
 
+/// Append the local color tables in shader order, returning Point Color availability and the mixer offset.
+fn append_mask_colors(aux: &mut Vec<f32>, masks: usize, points: &[&[PointK]], mixers: &[(usize, MaskMixer)]) -> Option<(bool, usize)> {
+    let has_points = mask_point_table(aux, masks, points)?;
+    let mixer_offset = aux.len();
+    append_mask_mixers(aux, mixers)?;
+    Some((has_points, mixer_offset))
+}
+
 fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
     if let Some(map) = haze {
         let (w, h) = map.size();
@@ -457,13 +465,9 @@ pub fn finish_block(
     }
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
-    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+    let Some((has_mpc, mask_mix_off)) = append_mask_colors(&mut aux, masks.len(), mask_points, &fp.mask_mixers) else {
         return (Vec::new(), aux);
     };
-    let mask_mix_off = aux.len();
-    if append_mask_mixers(&mut aux, &fp.mask_mixers).is_none() {
-        return (Vec::new(), aux);
-    }
     let light_off = aux.len();
     let light = fp.light.as_ref().map_or(&[][..], |l| &l.ops[..]);
     let light = &light[..light.len().min(2)];
