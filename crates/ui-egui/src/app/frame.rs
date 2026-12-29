@@ -461,6 +461,7 @@ impl LightcraftApp {
         panels::library_problem::logic(self, ctx);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
+            crate::space_hand::reserve_wheel(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();

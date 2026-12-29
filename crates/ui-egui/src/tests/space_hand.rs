@@ -2089,3 +2089,93 @@ fn a_new_swipe_keeps_its_modifiers_without_the_previous_wheel_delta() {
         assert_eq!(h.app.ui.pan.1, pan.1);
     }
 }
+
+#[test]
+fn an_idle_trackpad_start_preserves_the_wheel_zoom_in_detail_and_compare() {
+    use egui::{
+        Event::PointerMoved,
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{Move, Start},
+    };
+    for compare in [false, true] {
+        let run = |start: bool| {
+            let mut h = detail(None);
+            let mut point = h.app.canvas_rect.unwrap().center();
+            if compare {
+                h.app.run("view.compare", json!({})).unwrap();
+                h.step();
+                h.step();
+                point = h.app.widgets.iter().find(|(id, _)| id.starts_with("cull:") && !id.ends_with(":label")).unwrap().1.center();
+            }
+            h.app.run("view.navigate", json!({"zoom": {"percent": 200.0}, "pan": [0.5, 0.5]})).unwrap();
+            h.step();
+            h.events.push(PointerMoved(point + egui::vec2(40., 25.)));
+            h.step();
+            h.events.push(scroll(1., Move, Wheel));
+            if start {
+                h.events.push(scroll(0., Start, Trackpad));
+            }
+            h.step();
+            let first = (h.app.ui.zoom, h.app.ui.pan);
+            for _ in 0..15 {
+                h.step();
+            }
+            (first, h.app.ui.zoom, h.app.ui.pan)
+        };
+        let wheel = run(false);
+        assert!(matches!(wheel.1, Zoom::Percent(z) if z > 200.), "compare={compare} {wheel:?}");
+        assert_eq!(run(true), wheel, "compare={compare}");
+    }
+}
+
+#[test]
+fn leaving_the_photo_after_a_hand_notch_preserves_its_anchor_and_spends_the_tap() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for panel in ["panel.remove", "panel.crop"] {
+        let run = |leave, separate| {
+            let mut h = detail(Some(panel));
+            zoom_in(&mut h);
+            let at = h.app.canvas_rect.unwrap().center() + egui::vec2(60., 30.);
+            let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+            let size = h.app.ui.remove_size;
+            h.events.push(PointerMoved(at));
+            h.step();
+            space(&mut h, "down");
+            h.events.push(scroll(1., Move, Wheel));
+            if leave {
+                h.events.push(PointerMoved(sidebar));
+            }
+            if separate {
+                h.step();
+            }
+            h.events.push(space_key(false));
+            for _ in 0..20 {
+                h.step();
+            }
+            assert_eq!(h.app.ui.remove_size, size);
+            assert!(h.app.space_hand.is_none());
+            (h.app.ui.zoom, h.app.ui.pan)
+        };
+        for separate in [false, true] {
+            let wheel = run(false, separate);
+            assert!(matches!(wheel.0, Zoom::Percent(z) if z > 200.));
+            assert_eq!(run(true, separate), wheel, "{panel} separate={separate}");
+        }
+    }
+}
+
+#[test]
+fn a_complete_swipe_in_the_notch_frame_still_pans_the_photo() {
+    use egui::{
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{End, Move, Start},
+    };
+    let mut h = over_brush();
+    let (size, zoom, min) = (h.app.ui.remove_size, h.app.ui.zoom, h.app.image_rect.unwrap().min);
+    h.events.extend([scroll(1., Move, Wheel), scroll(0., Start, Trackpad), trackpad_move(24., 0.), scroll(0., End, Trackpad)]);
+    h.step();
+    assert_eq!(h.app.ui.zoom, zoom);
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+    let pan = h.app.image_rect.unwrap().min - min;
+    assert!((pan - egui::vec2(24., 0.)).length() < 1., "{pan:?}");
+}

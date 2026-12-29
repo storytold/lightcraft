@@ -104,12 +104,18 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     // at the new position when the canvas did not already own hover.
     let was_hovered = pointer.is_some();
     let on_photo = |p: &Pos2| over_photo(&target, *p) && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id));
-    // Ordinary turns use the frame's final hover. Only a turn after Space-up
-    // anchors the adjustment at the pointer position of the turn itself.
+    // Hand turns and turns after Space-up use their own event position.
+    let initial_pointer = pointer;
+    let mut hand_turn = false;
     let hover = raw.events.iter().rev().find_map(pointer_motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
     let mut change = pending.unwrap_or(ReleasedNotches { pass, photo: app.session.active(), panel: app.ui.right, ..Default::default() });
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
+    // A turn we remove below belongs to the tool, even if egui still
+    // carries a smoothed tail from an earlier hand zoom.
+    if raw.events.iter().any(crate::space_hand::fresh_scroll) {
+        crate::space_hand::clear_wheel(ctx);
+    }
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
@@ -127,6 +133,15 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             return false;
         }
         let continuing = Contact::advance(&mut contact, e, now);
+        if space_held
+            && !continuing
+            && let Some(at) = pointer.filter(on_photo)
+            && matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Move, .. })
+            && brush_delta(e, line).is_some_and(|(size, _)| size != 0.0)
+        {
+            hand_turn = true;
+            crate::space_hand::capture_wheel(app, ctx, at);
+        }
         if brush
             && !space_held
             && !continuing
@@ -152,6 +167,17 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         }
         true
     });
+    // egui sums a batch into a single delta. A competing sidebar turn
+    // must not cancel or amplify the turn we reserved for the photo.
+    if hand_turn {
+        let mut point = initial_pointer;
+        raw.events.retain(|e| {
+            if let Some(pos) = pointer_motion(e) {
+                point = pos;
+            }
+            !crate::space_hand::fresh_scroll(e) || point.filter(on_photo).is_some()
+        });
+    }
     if change.size != 0.0 || change.feather != 0.0 {
         ctx.data_mut(|d| d.insert_temp(released_notches(), change));
     }
@@ -165,6 +191,7 @@ fn space_press(e: &egui::Event) -> bool {
 /// it adds the first hand notch, even if Space and that notch arrive together.
 pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     split_notches(app, ctx, raw);
+    super::geometry::defer_idle_start(app, ctx, &mut raw.events);
     let cancel = egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::Vec2::ZERO,

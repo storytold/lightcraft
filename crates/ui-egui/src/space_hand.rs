@@ -45,6 +45,52 @@ pub(crate) fn space_up(e: &egui::Event) -> bool {
     matches!(e, egui::Event::Key { key: Key::Space, pressed: false, .. })
 }
 
+// Keep a hand turn on the photo even if the pointer has reached a sidebar
+// by the time egui routes the scroll. Its smoothed tail uses the same anchor.
+#[derive(Clone, Copy, Default)]
+struct HandWheel {
+    photo: Option<lightcraft_catalog::PhotoId>,
+    at: egui::Pos2,
+    pass: u64,
+    delta: egui::Vec2,
+}
+
+pub(crate) fn capture_wheel(app: &LightcraftApp, ctx: &egui::Context, at: egui::Pos2) {
+    let wheel = HandWheel { photo: app.session.active(), at, pass: ctx.cumulative_pass_nr(), delta: egui::Vec2::ZERO };
+    ctx.data_mut(|d| d.insert_temp(hand_id(), wheel));
+}
+
+pub(crate) fn clear_wheel(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<HandWheel>(hand_id()));
+}
+
+fn captured(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<HandWheel>(hand_id())).is_some_and(|w| w.pass == ctx.cumulative_pass_nr())
+}
+
+/// After shortcuts have decided whether Space took the hand, reserve the
+/// scroll before any panel under the new pointer position can consume it.
+pub(crate) fn reserve_wheel(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some(mut wheel) = ctx.data_mut(|d| d.remove_temp::<HandWheel>(hand_id())) else { return };
+    if !tool_owns_pointer(app) || app.ui.dialog.is_some() || app.session.active() != wheel.photo {
+        return;
+    }
+    if wheel.pass == ctx.cumulative_pass_nr() {
+        let Some(hand) = app.space_hand.as_mut() else { return };
+        hand.used = true;
+    } else if ctx.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))) {
+        return;
+    }
+    wheel.delta = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+    if wheel.delta != egui::Vec2::ZERO {
+        ctx.data_mut(|d| d.insert_temp(hand_id(), wheel));
+    }
+}
+
+pub(crate) fn wheel(ctx: &egui::Context) -> Option<(egui::Pos2, egui::Vec2)> {
+    ctx.data(|d| d.get_temp::<HandWheel>(hand_id())).map(|wheel| (wheel.at, wheel.delta))
+}
+
 pub(crate) fn note_scroll(app: &mut LightcraftApp, ctx: &egui::Context, target: &egui::Response) {
     if let Some(hand) = app.space_hand.as_mut()
         && !hand.used
@@ -82,7 +128,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // deciding whether this was a tap. A turn after key-up goes to the tool.
     let scrolling = !held
         && crate::panels::detail::hand_navigation(ctx, true)
-        && ctx.read_response(hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r));
+        && (captured(ctx) || ctx.read_response(hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r)));
     hand.used |= scrolling;
     if tool && (held || pointer || scrolling) {
         app.space_hand = Some(hand);

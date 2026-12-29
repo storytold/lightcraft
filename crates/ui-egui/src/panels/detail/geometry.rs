@@ -224,6 +224,64 @@ fn scroll_id() -> egui::Id {
     egui::Id::unique("photo-scroll")
 }
 
+// A stationary finger landing alongside a wheel turn has not panned yet.
+// Start egui's new contact (and end wheel smoothing) only at its first move.
+pub(super) fn defer_idle_start(app: &LightcraftApp, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+    use egui::{Event::MouseWheel, MouseWheelSource::Trackpad, TouchPhase};
+    if !events.iter().any(|e| matches!(e, MouseWheel { source: Trackpad, .. })) {
+        return;
+    }
+    let id = egui::Id::unique("pending-photo-swipe");
+    let mut pending = ctx.data_mut(|d| d.remove_temp::<Option<egui::Event>>(id)).flatten();
+    let at = events.iter().rev().find_map(super::brush::pointer_motion).unwrap_or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+    if !matches!(app.ui.view, crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Reference)
+        || !at.zip(app.canvas_rect).is_some_and(|(p, canvas)| canvas.contains(p))
+        || at.is_some_and(|p| ctx.read_response(egui::Id::unique("navigator")).is_some_and(|nav| nav.rect.contains(p)))
+        || app.ui.dialog.is_some()
+    {
+        return;
+    }
+    let smoothing = ctx.input(|i| i.is_scrolling())
+        && ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).is_some_and(|s| matches!(s.mode, WheelMode::WheelZoom { hand: false }));
+    if !smoothing {
+        pending = None;
+    }
+    if !smoothing && wheel_notches(events) == 0.0 {
+        return;
+    }
+    let mut i = 0;
+    while i < events.len() {
+        if let MouseWheel { source: Trackpad, phase, delta, .. } = &events[i] {
+            match phase {
+                TouchPhase::Start if *delta == egui::Vec2::ZERO => {
+                    pending = Some(events.remove(i));
+                    continue;
+                }
+                TouchPhase::Move if pending.is_some() && *delta == egui::Vec2::ZERO => {
+                    events.remove(i);
+                    continue;
+                }
+                TouchPhase::Move => {
+                    if let Some(start) = pending.take() {
+                        events.insert(i, start);
+                        i += 1;
+                    }
+                }
+                TouchPhase::End | TouchPhase::Cancel if pending.is_some() => {
+                    pending = None;
+                    events.remove(i);
+                    continue;
+                }
+                _ => pending = None,
+            }
+        }
+        i += 1;
+    }
+    if pending.is_some() {
+        ctx.data_mut(|d| d.insert_temp(id, pending));
+    }
+}
+
 // A real trackpad Start latches egui's modifiers for the whole contact, but
 // does not clear a wheel's pending delta. End the old photo scroll first,
 // before egui can turn part of it into a Command-swipe zoom.
@@ -364,7 +422,7 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
     let target = if app.ui.view == crate::state::ViewMode::Detail { egui::Id::unique("loupe") } else { resp.id };
     let old = ui.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == target);
     // The hand response can still be hovered when the pointer has left the canvas.
-    if !crate::panels::wheel_hover_pos(ui.ctx(), resp).is_some_and(|p| resp.rect.contains(p)) {
+    if crate::space_hand::wheel(ui.ctx()).is_none() && !crate::panels::wheel_hover_pos(ui.ctx(), resp).is_some_and(|p| resp.rect.contains(p)) {
         if let Some(scroll) = old
             && ui.input(|i| i.raw.events.iter().any(|e| matches!(e, MouseWheel { .. })))
         {
@@ -409,8 +467,11 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         let mode = if !hand && fresh.clone().any(|e| matches!(e, MouseWheel { source: egui::MouseWheelSource::Trackpad, unit: Unit::Point, .. })) {
             // With a Start, egui owns the whole contact, including modifier
             // changes. A Move without a Start may still share a wheel glide.
-            if !matches!(i.raw.events[start], MouseWheel { phase: TouchPhase::Start, .. })
-                && (matches!(previous, WheelZoom { .. } | Brush(_) | Swipe) || i.raw.events[..start].iter().any(|e| matches!(e, MouseWheel { .. })))
+            // End clears egui's delta even if the whole swipe arrived in one pass.
+            if !i.is_scrolling()
+                || (!matches!(i.raw.events[start], MouseWheel { phase: TouchPhase::Start, .. })
+                    && (matches!(previous, WheelZoom { .. } | Brush(_) | Swipe)
+                        || i.raw.events[..start].iter().any(|e| matches!(e, MouseWheel { .. }))))
             {
                 Swipe
             } else {
@@ -515,11 +576,13 @@ pub(crate) fn navigate_gesture(
     if mode == WheelMode::Outside && ui.input(|i| i.multi_touch().is_none() && !i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_)))) {
         return false;
     }
-    let scroll = ui.input(|i| i.smooth_scroll_delta);
+    let wheel = crate::space_hand::wheel(ui.ctx());
+    let scroll = wheel.map_or_else(|| ui.input(|i| i.smooth_scroll_delta), |(_, delta)| delta);
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
     match mode {
         WheelMode::Swipe if ui.input(|i| i.multi_touch().is_none()) => delta = swiped(ui).unwrap_or_default(),
+        WheelMode::HandPan if wheel.is_some() && ui.input(|i| i.multi_touch().is_none()) => delta = scroll,
         _ if scroll == egui::Vec2::ZERO => {}
         WheelMode::Pan | WheelMode::HandPan | WheelMode::Swipe => {}
         WheelMode::WheelZoom { .. } if scroll.y == 0.0 => {}
@@ -533,7 +596,7 @@ pub(crate) fn navigate_gesture(
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;
     }
-    let Some(anchor) = anchor.filter(|p| pane.contains(*p)) else { return false };
+    let Some(anchor) = wheel.map(|(at, _)| at).or(anchor).filter(|p| pane.contains(*p)) else { return false };
     let ppp = ui.ctx().pixels_per_point();
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
