@@ -13,7 +13,12 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 /// The demo library in Detail with the Edit panel on a selected photo.
 fn edit_panel() -> Headless {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    edit_panel_of(lightcraft_engine::Session::with_demo())
+}
+
+/// The same with the photos of `session`.
+fn edit_panel_of(session: lightcraft_engine::Session) -> Headless {
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     h.view.ctx.enable_accesskit();
     let id = h.app.session.visible_cloned()[0].0;
@@ -191,6 +196,75 @@ fn points_belong_to_their_photo() {
     assert_eq!(r["ok"], true, "{r}");
     done(&mut h, "library.select", json!({"ids": [photos[0].0]}));
     assert_eq!(points(&mut h).len(), 1);
+}
+
+/// Imported settings can name an automatic perspective correction without its result: the render works it out, and a point
+/// stays on its place in the photo there too. Until it is known, a point has no place.
+#[test]
+fn a_point_stays_on_its_place_under_a_correction_only_the_render_knows() {
+    // a tilted scene, with a red mark up on the left
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tilted.png");
+    let scene = lightcraft_raster::Rgba8::from_fn(900, 600, |x, y| {
+        let below = y as f32 - 300.0 - (x as f32 - 450.0) * 6f32.to_radians().tan();
+        match (x.abs_diff(110) < 16 && y.abs_diff(120) < 16, below) {
+            (true, _) => [230, 20, 20, 255],
+            (_, below) if below < 0.0 => [150, 170, 220, 255],
+            (_, below) if (below / 40.0) as i32 % 2 == 1 => [60, 80, 110, 255],
+            _ => [20, 30, 50, 255],
+        }
+    });
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&scene), &Default::default()).unwrap();
+    std::fs::write(&file, png).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let mut h = edit_panel_of(session);
+    let id = h.app.session.active().unwrap();
+    let mark = [110.0 / 900.0, 120.0 / 600.0];
+    done(&mut h, "view.pixelPins", json!({"add": mark}));
+    let red = |points: &[Value]| {
+        let rgb: Vec<i64> = serde_json::from_value(points[0]["rgb"].clone()).unwrap_or_else(|_| panic!("a colour: {points:?}"));
+        rgb[0] > 150 && rgb[2] < 100
+    };
+    let before = points(&mut h);
+    assert!(red(&before) && near(at(&before[0]), mark), "{before:?}");
+
+    let correct = |h: &mut Headless, solved| {
+        let mut settings = (*h.app.session.develop_of(id).unwrap()).clone();
+        settings.geometry.upright = lightcraft_develop::Upright::Level;
+        settings.geometry.upright_transform = solved;
+        let op = lightcraft_catalog::Op::SetDevelop { id, settings: settings.into(), label: "Imported settings".into(), edited: None };
+        h.app.session.catalog.apply(op).unwrap();
+    };
+    correct(&mut h, None);
+    let early = h.app.run("view.pixelPins", json!({"add": [0.5, 0.5]})).unwrap_err();
+    assert!(early.contains("try again"), "{early}");
+    let corrected = points(&mut h);
+    assert!(red(&corrected) && !near(at(&corrected[0]), mark), "{corrected:?}");
+    // the same place as with that correction kept in the edit
+    let (_, solved) = h.app.renderer.scope_frame.as_ref().unwrap().upright.expect("worked out by the render");
+    correct(&mut h, Some(solved));
+    let kept = points(&mut h);
+    assert!(red(&kept) && near(at(&kept[0]), at(&corrected[0])), "{kept:?}");
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+}
+
+/// While only the original shows there is no edited photo to put a point on.
+#[test]
+fn no_point_is_offered_on_the_original() {
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelValues", json!({"show": true}));
+    for (view, offered) in [("off", true), ("original", false)] {
+        let r = h.request("ui.set", json!({"beforeAfter": view}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "dropdown:pixelFormat"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let item = crate::control::widget_hit(&h.app, "pixelValues:pinPoint").expect("the menu is open");
+        assert_eq!(item.enabled, offered, "{view}");
+        key(&mut h, "escape");
+    }
 }
 
 /// What the command is given wrong changes nothing, and a removed point's number is given to the next one.

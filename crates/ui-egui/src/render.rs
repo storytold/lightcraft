@@ -93,6 +93,9 @@ pub struct ScopeFrame {
     pub space: lightcraft_engine::pipeline::OutputSpace,
     /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
+    /// The perspective correction it was rendered with, when that is an automatic one the edit names but doesn't hold
+    /// ([`crate::panels::scopes::solved_upright`]).
+    pub upright: Option<(lightcraft_develop::Upright, lightcraft_geom::Homography)>,
 }
 
 /// The active plot and Lab histogram can be visible together. Share one
@@ -2520,14 +2523,15 @@ impl Renderer {
     /// Keep the result of a slot that measures the photo instead of showing it
     /// ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`], [`Slot::Scopes`]); whether it changed
     /// anything.
-    fn keep_measurement(&mut self, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
+    fn keep_measurement(&mut self, session: &mut Session, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
         // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
         // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
         let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
-        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
+        let upright = crate::panels::scopes::solved_upright(session, photo);
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image), upright });
         true
     }
 
@@ -3038,7 +3042,7 @@ impl Renderer {
                 continue;
             }
             if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram | Slot::Scopes) {
-                changed |= self.keep_measurement(slot, r.photo, r.key, rendered);
+                changed |= self.keep_measurement(session, slot, r.photo, r.key, rendered);
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
@@ -3639,7 +3643,7 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
     let mut r = Renderer::default();
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), upright: None });
     let measure = |key, plot, lab| ScopeOutcome::measure(photo, key, ScopeRequest { plot, lab }, Srgb, None, &image);
     let shown = |r: &Renderer| r.lab_measurement().map(|m| m.key);
 
@@ -3679,7 +3683,7 @@ fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
 
     r.forget_all();
     // A different library can reuse the same photo id and frame key.
-    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone() });
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone(), upright: None });
     r.measure_scopes = vec![Waveform];
     assert!(!r.advance_scope_measurement(&ctx));
     let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
@@ -3695,7 +3699,7 @@ fn drawn_scopes_take_turns_and_a_failure_blocks_only_its_own() {
     use crate::state::Scope::{Vectorscope, Waveform};
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), upright: None });
     let ctx = egui::Context::default();
     // Waits for the worker under way; what it starts next is left running.
     let arrive = |r: &mut Renderer| {

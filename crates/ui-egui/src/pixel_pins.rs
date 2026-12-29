@@ -79,10 +79,18 @@ impl PinMap {
     /// The side of the square the shown photo is laid out in here: any size does, as places are fractions of it.
     const SIDE: f32 = 1000.0;
 
+    /// `None` while an automatic perspective correction that the edit names but doesn't hold is being worked out by the
+    /// render the points are read from: nobody knows before where a place on the photo shows.
     pub(crate) fn new(app: &LightcraftApp, photo: PhotoId) -> Option<Self> {
         let photo = app.session.catalog.photo(photo)?;
         let (w, h) = (photo.width.max(1) as usize, photo.height.max(1) as usize);
-        let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &photo.develop, true, photo.embedded_lens.as_deref());
+        let mut develop = std::borrow::Cow::Borrowed(&*photo.develop);
+        if lightcraft_pipeline::upright::needs_resolution(&develop) {
+            let frame = app.renderer.scope_frame.as_ref().filter(|frame| frame.photo == photo.id)?;
+            let (_, solved) = frame.upright.filter(|(mode, _)| *mode == develop.geometry.upright)?;
+            develop.to_mut().geometry.upright_transform = Some(solved);
+        }
+        let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &develop, true, photo.embedded_lens.as_deref());
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(Self::SIDE));
         Some(Self { map: CanvasMap::new(&frame, rect).for_mask(true), turn: photo.develop.orientation })
     }
@@ -125,6 +133,15 @@ pub(crate) fn reading(app: &LightcraftApp, photo: PhotoId, at: [f32; 2]) -> Read
         return Reading::Unavailable;
     }
     crate::panels::scopes::color_at(app, photo, at).map_or(Reading::Measuring, |(rgb, space)| Reading::Color(rgb, space))
+}
+
+/// What `pin` reads, `map` being the photo's [`PinMap`]; `None` when it is cropped away.
+pub(crate) fn read(app: &LightcraftApp, photo: PhotoId, map: Option<&PinMap>, pin: &Pin) -> Option<Reading> {
+    match map {
+        Some(map) => map.shown(pin).map(|at| reading(app, photo, at)),
+        None if app.renderer.newest_scope_render_failed(photo) => Some(Reading::Unavailable),
+        None => Some(Reading::Measuring),
+    }
 }
 
 /// The colour space the points of `photo` are read in, when there are any with a colour.
@@ -226,8 +243,14 @@ pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     let library = app.session.library_generation();
     let kept = |app: &LightcraftApp, at: &Value| {
         let at = place(at)?;
-        PinMap::new(app, photo).and_then(|map| map.kept(at)).ok_or_else(|| format!("{COMMAND}: there is no photo at that place"))
+        let map = PinMap::new(app, photo)
+            .ok_or_else(|| format!("{COMMAND}: the photo's perspective correction is still being worked out; try again in a moment"))?;
+        map.kept(at).ok_or_else(|| format!("{COMMAND}: there is no photo at that place"))
     };
+    if matches!(change, Some(Change::Add(_) | Change::Move(_))) && PinMap::new(app, photo).is_none() {
+        // (the render that works it out)
+        crate::panels::scopes::request(app, photo);
+    }
     let mut added = None;
     let said = match change {
         None => None,

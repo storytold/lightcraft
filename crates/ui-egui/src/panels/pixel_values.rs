@@ -76,7 +76,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
             craft::ui::display::Divider::horizontal().show(ui);
-            let pin = MenuItem::new(crate::i18n::tr("Pin a Point").to_owned()).enabled(pinned < crate::pixel_pins::MAX).show(ui);
+            // (Show Original has no edited photo to put one on)
+            let room = pinned < crate::pixel_pins::MAX && app.ui.before_after != crate::state::BeforeAfter::Original;
+            let pin = MenuItem::new(crate::i18n::tr("Pin a Point").to_owned()).enabled(room).show(ui);
             let clear = MenuItem::new(crate::i18n::tr("Remove All Points").to_owned()).enabled(pinned > 0).show(ui);
             if crate::panels::detail::host::live(ui) {
                 crate::widgets::register_response("pixelValues:pinPoint", pin.response.rect, &pin.response);
@@ -175,8 +177,8 @@ fn pinned_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, face: eg
     let map = crate::pixel_pins::PinMap::new(app, id);
     let mut removed = None;
     for (i, pin) in pins.iter().enumerate() {
-        let at = map.as_ref().map(|map| map.shown(pin));
-        if pinned_row(app, ui, id, pin.number, at.flatten()) {
+        let reading = crate::pixel_pins::read(app, id, map.as_ref(), pin);
+        if pinned_row(app, ui, id, pin.number, reading) {
             removed = Some(i);
         }
     }
@@ -195,8 +197,8 @@ fn remove_id(number: u8) -> egui::Id {
     egui::Id::unique(("lc-pixel-pin-remove", number))
 }
 
-/// The row of the point `number`, at `at` on the shown photo (`None`: cropped away). Whether its button was pressed.
-fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, at: Option<[f32; 2]>) -> bool {
+/// The row of the point `number`, which reads `reading` (`None`: cropped away). Whether its button was pressed.
+fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, reading: Option<Reading>) -> bool {
     let t = Tokens::get(ui.ctx());
     let live = crate::panels::detail::host::live(ui);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
@@ -206,7 +208,7 @@ fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, a
     let font = Tokens::role(ui, TypeRole::Body);
     p.text(pos2(r.left() + 8.0, line), Align2::LEFT_CENTER, number.to_string(), font.clone(), t.text_label);
     let x = r.left() + 20.0;
-    let read = match at.map(|at| crate::pixel_pins::reading(app, id, at)) {
+    let read = match reading {
         Some(Reading::Color(rgb, of)) => Ok((rgb, of)),
         Some(Reading::Measuring) => Err(crate::i18n::tr("Measuring…")),
         Some(Reading::Unavailable) => Err(crate::i18n::tr("No values for this photo")),
