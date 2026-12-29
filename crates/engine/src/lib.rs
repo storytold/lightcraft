@@ -1958,7 +1958,7 @@ impl Session {
         // Only imported camera profiles affect decoding. Creative profiles apply afterwards.
         let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
         let profile_changed = p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
-        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+        let raw_changed = p.develops_raw() && (profile_changed || p.develop.hot_pixel_strength() != settings.hot_pixel_strength());
         // A batch can leave a failed measurement without a preview to check against the next decode.
         if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
             forget_measurements.push(p.id);
@@ -2018,7 +2018,7 @@ impl Session {
                         #[cfg(not(target_arch = "wasm32"))]
                         turned.extend((p.develop.orientation != settings.orientation).then_some((*id, p.develop.orientation)));
                         let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
-                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                        if model_changed || p.develop.hot_pixel_strength() != settings.hot_pixel_strength() {
                             // (once for a photo a batch changes twice: a model change among them counts for all)
                             match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
                                 Some((_, model)) => *model |= model_changed,

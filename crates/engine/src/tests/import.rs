@@ -5639,11 +5639,12 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     assert!(crate::cmd::previews::refresh_stale_smart_previews(s).is_none(), "once per version");
 }
 
-/// Opening refresh used `origin_ref`, which hard-codes `outliers: false`. A raw with Remove Hot
+/// Opening refresh used `origin_ref`, which decodes with Remove Hot Pixels off. A raw with Remove Hot
 /// Pixels on would then get a proxy without the correction, stamped current. The refresh now
 /// carries the photo's setting.
 #[test]
 fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
+    use lightcraft_develop::HotPixelStrength::Aggressive;
     use std::sync::{Arc, Mutex};
     let storage = super::TestDir::new("smarthot");
     let raw_path = storage.join("a.dng");
@@ -5654,19 +5655,19 @@ fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
     let id = s.active().unwrap();
     let mut raw = (**s.catalog.photo(id).unwrap()).clone();
     let mut develop = (*raw.develop).clone();
-    develop.detail.nr_outliers = true;
+    develop.detail.hot_pixels = Aggressive;
     raw.develop = std::sync::Arc::new(develop);
     s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
     s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
-    assert!(s.catalog.photo(id).unwrap().develop.removes_hot_pixels());
+    assert_eq!(s.catalog.photo(id).unwrap().develop.hot_pixel_strength(), Aggressive);
     s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
     let dir = s.media.smart_dir.clone().unwrap();
     let file = crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap());
-    let log = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let log = Arc::new(Mutex::new(Vec::new()));
     let inner = s.media.file_loader.clone().unwrap();
     let recorded = log.clone();
     s.media.file_loader = Some(Arc::new(move |path, max_edge, with| {
-        recorded.lock().unwrap().push(with.outliers);
+        recorded.lock().unwrap().push(with.hot_pixels);
         inner(path, max_edge, with)
     }));
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
@@ -5678,7 +5679,7 @@ fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
     crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
     let seen = log.lock().unwrap().clone();
     assert!(!seen.is_empty(), "the original was read");
-    assert!(seen.iter().all(|&o| o), "refresh decoded with Remove Hot Pixels on: {seen:?}");
+    assert!(seen.iter().all(|&strength| strength == Aggressive), "refresh decoded with Aggressive: {seen:?}");
     assert!(!crate::smart::source_stale(&file));
 }
 

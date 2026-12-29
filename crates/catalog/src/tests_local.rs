@@ -211,9 +211,9 @@ fn remove_hot_pixels_on_or_off_leaves_a_legacy_raw_untouched() {
     p.kind = MediaKind::Raw;
     p.local = true;
     let now = p.import_defaults();
-    assert!(now.detail.nr_outliers, "a raw imported now has the box on");
+    assert_eq!(now.detail.hot_pixels, lightcraft_develop::HotPixelStrength::Normal);
     let mut before = now.clone();
-    before.detail.nr_outliers = false;
+    before.detail.hot_pixels = lightcraft_develop::HotPixelStrength::Off;
     for (settings, what) in [(before, "from before the box"), (now, "from since")] {
         p.develop = Arc::new(settings.clone());
         assert!(p.untouched_local(), "{what}");

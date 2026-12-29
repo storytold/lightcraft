@@ -149,9 +149,10 @@ fn load_bytes_now(
         // file has none (read before a camera profile replaces `raw.color`)
         let raw_exposure_bias = Some(-raw.color.baseline_exposure).filter(|b| *b != 0.0);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
-        if with.outliers {
+        if !with.hot_pixels.is_off() {
             let t = web_time::Instant::now();
-            let n = raw.suppress_hot_pixels_with(super::hot_pixel_limit());
+            let limit = with.hot_pixel_limit.unwrap_or_else(super::hot_pixel_limit);
+            let n = super::suppress_hot_pixels(&mut raw, with.hot_pixels, limit);
             if lightcraft_pipeline::profiling() {
                 eprintln!("[profile] raw outliers: {n} photosites replaced in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }

@@ -579,11 +579,11 @@ impl MediaCache {
     /// The decoded source of photo `p` in memory at `level` that stands in for it as it is now (see
     /// [`Self::source_ref`]).
     pub(super) fn standing_source(&mut self, p: &Photo, level: SourceLevel) -> Option<DecodedSource> {
-        let outliers = p.develop.removes_hot_pixels();
+        let strength = p.develop.hot_pixel_strength();
         let lens = chosen_lens(p);
         let wanted = self.camera_profile_of(p);
         self.get_source(p.id, level)
-            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+            .filter(|a| a.fits_hot_pixels(strength) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
     }
 
     /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
@@ -698,7 +698,7 @@ impl MediaCache {
         wanted: Option<(String, Arc<DcpProfile>)>,
         for_look: bool,
     ) -> SourceRef {
-        let outliers = p.develop.removes_hot_pixels();
+        let strength = p.develop.hot_pixel_strength();
         let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
@@ -706,7 +706,7 @@ impl MediaCache {
         // both profiles being none is not a match)
         if cached
             && let Some(a) = self.get_source(p.id, level).filter(|a| {
-                a.fits_outliers(outliers)
+                a.fits_hot_pixels(strength)
                     && a.fits_lens(lens.as_deref())
                     && self.cached_source_stands_in(a, p, wanted.as_ref())
                     && Self::is_decoded_for(a, for_look)
@@ -721,7 +721,7 @@ impl MediaCache {
             && self.denoise.spec(p.id).is_none()
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
                 self.get_source(p.id, level).filter(|b| {
-                    b.fits_outliers(outliers)
+                    b.fits_hot_pixels(strength)
                         && b.fits_lens(lens.as_deref())
                         && self.cached_source_stands_in(b, p, wanted.as_ref())
                         && Self::is_decoded_for(b, for_look)
@@ -750,19 +750,19 @@ impl MediaCache {
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, hot_pixels, infrared: ir, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
-                *o = outliers;
+                *hot_pixels = strength;
                 *ir = infrared;
                 *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, hot_pixels, infrared: ir, lens: l, .. } = &mut r {
             *camera_profile = wanted;
-            *o = outliers;
+            *hot_pixels = strength;
             *ir = infrared;
             *l = lens;
         }
@@ -828,13 +828,14 @@ impl MediaCache {
         self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
     }
 
-    /// Whether `a` uses the settings' infrared mode and camera profile, and the photo's chosen lens.
+    /// Whether `a` uses the settings' raw decode options and the photo's chosen lens.
     /// An import look can have different settings from the photo's current edit.
     pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, settings: &DevelopSettings) -> bool {
         let wanted = self.camera_profile_named(&settings.profile.id);
         a.infrared == super::uses_infrared(p, settings)
             && a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str())
             && a.fits_lens(chosen_lens(p).as_deref())
+            && a.fits_hot_pixels(settings.hot_pixel_strength())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
@@ -849,8 +850,8 @@ impl MediaCache {
     /// Pixels and infrared settings and its profile chosen by hand.
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers, infrared, lens, .. } = &mut r {
-            *outliers = p.develop.removes_hot_pixels();
+        if let SourceRef::File { hot_pixels, infrared, lens, .. } = &mut r {
+            *hot_pixels = p.develop.hot_pixel_strength();
             *infrared = super::uses_infrared(p, &p.develop);
             *lens = chosen_lens(p);
         }
@@ -874,7 +875,7 @@ impl MediaCache {
                         fallback: None,
                         denoise: None,
                         camera_profile: None,
-                        outliers: false,
+                        hot_pixels: lightcraft_develop::HotPixelStrength::Off,
                         infrared: false,
                         lens: None,
                         reduced: None,
@@ -888,7 +889,7 @@ impl MediaCache {
                 fallback: None,
                 denoise: None,
                 camera_profile: None,
-                outliers: false,
+                hot_pixels: lightcraft_develop::HotPixelStrength::Off,
                 infrared: false,
                 lens: None,
                 reduced: None,

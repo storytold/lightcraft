@@ -115,15 +115,14 @@ impl Photo {
         }
     }
 
-    /// Every user-editable field is still empty / default (records without a baseline). Remove Hot
-    /// Pixels doesn't count: raws catalogued since the box exists start with it on, older ones with it
-    /// off (#4255).
+    /// Every user-editable field is still empty / default (records without a baseline). Either
+    /// legacy hot-pixel default counts as untouched (#4255).
     fn looks_unedited(&self) -> bool {
         let m = &self.meta;
         // (built only once the cheaper checks pass: the defaults look the camera up by name)
         let develop_as_imported = || {
             let mut defaults = self.import_defaults();
-            defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
+            defaults.detail.hot_pixels = self.develop.detail.hot_pixels.legacy_baseline();
             *self.develop == defaults
         };
         self.rating == 0

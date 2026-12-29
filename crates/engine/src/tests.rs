@@ -2170,22 +2170,23 @@ fn auto_sync_carries_only_the_changed_settings() {
 }
 
 #[test]
-fn auto_sync_carries_remove_hot_pixels_off() {
+fn auto_sync_carries_hot_pixel_strength_including_off() {
     use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::HotPixelStrength::{Aggressive, Normal, Off};
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
     for id in &ids {
         let mut d = (*s.develop_of(*id).unwrap()).clone();
-        d.detail.nr_outliers = true;
+        d.detail.hot_pixels = Normal;
         s.set_develop(*id, d, "Setup").unwrap();
     }
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
-    // off is omitted from the stored JSON: switching it off is still a change Auto Sync carries
-    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
-    d.detail.nr_outliers = false;
-    s.set_develop(ids[0], d, "Remove Hot Pixels").unwrap();
-    assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
+    for (value, strength) in [("aggressive", Aggressive), ("off", Off), ("normal", Normal)] {
+        let params = json!({"settings": {"detail": {"nr_outliers": value}}, "label": "Remove Hot Pixels"});
+        s.execute("develop.merge", &params).unwrap();
+        assert!(ids.iter().all(|id| s.develop_of(*id).unwrap().detail.hot_pixels == strength));
+    }
 }
 
 /// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
@@ -2259,7 +2260,7 @@ fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
     let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
-    d.detail.nr_outliers = true;
+    d.detail.hot_pixels = lightcraft_develop::HotPixelStrength::Normal;
     s.set_develop(ids[0], d, "Setup").unwrap();
     let keys = |s: &mut crate::Session| ids.iter().map(|id| s.thumb_job(*id, 256).unwrap().cache.unwrap().1).collect::<Vec<_>>();
     let before = keys(&mut s);

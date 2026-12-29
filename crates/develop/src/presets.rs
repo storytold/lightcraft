@@ -1077,19 +1077,23 @@ mod tests {
         on.enhance.denoise_on = Some(true);
         on.optics.ai_defringe = 40.0;
         let mut off = on.clone();
-        off.detail.nr_outliers = false;
+        off.detail.hot_pixels = crate::HotPixelStrength::Off;
         off.enhance.denoise_on = Some(false);
         off.optics.ai_defringe = 0.0;
         off.optics.ai_defringe_on = Some(false);
-        let marks = |s: &DevelopSettings| (s.detail.nr_outliers, s.enhance.denoise_on, s.optics.ai_defringe, s.optics.ai_defringe_on);
+        let marks = |s: &DevelopSettings| (s.detail.hot_pixels, s.enhance.denoise_on, s.optics.ai_defringe, s.optics.ai_defringe_on);
         let detail = |s: &DevelopSettings| extract_groups(s, &[SettingsGroup::Detail, SettingsGroup::Optics]);
         // a paste that carries them sets them, either way
         assert_eq!(marks(&apply_partial(&on, &detail(&off), 1.0)), marks(&off));
         assert_eq!(marks(&apply_partial(&off, &detail(&on), 1.0)), marks(&on));
+        let mut aggressive = on.clone();
+        aggressive.detail.hot_pixels = crate::HotPixelStrength::Aggressive;
+        assert_eq!(marks(&apply_partial(&off, &detail(&aggressive), 1.0)), marks(&aggressive));
+        assert_eq!(marks(&apply_partial(&aggressive, &detail(&off), 1.0)), marks(&off));
         // one that doesn't name them, or names only a neighbour, leaves the photo's own
         let unnamed =
             [json!({}), json!({"light": {"exposure": 0.5}}), json!({"detail": {"sharpen_amount": 20.0}}), json!({"enhance": {"denoise": 30.0}})];
-        for photo in [&on, &off] {
+        for photo in [&on, &off, &aggressive] {
             for partial in &unnamed {
                 assert_eq!(marks(&photo.merged(partial).unwrap()), marks(photo), "merging {partial}");
                 assert_eq!(marks(&apply_partial(photo, partial, 1.0)), marks(photo), "pasting {partial}");

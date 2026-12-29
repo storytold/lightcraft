@@ -32,6 +32,9 @@ pub struct WireJob {
     pub source_identity: Option<String>,
     #[serde(default)]
     pub infrared: bool,
+    /// The main session's replacement limit. The worker has its own process settings.
+    #[serde(default)]
+    pub hot_pixel_limit: Option<f64>,
     pub level: SourceLevel,
     pub origin: Source,
     /// Decode the source at most this long.
@@ -171,6 +174,7 @@ impl WireJob {
                 SourceRef::Fit { from, .. } => from.infrared,
                 SourceRef::Smart { .. } | SourceRef::Demo { .. } => false,
             },
+            hot_pixel_limit: (!job.settings.hot_pixel_strength().is_off()).then(lightcraft_engine::files::hot_pixel_limit),
             level: job.level,
             origin: job.origin.clone(),
             max_edge,
@@ -264,11 +268,12 @@ impl WireJob {
                 // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
                 let chosen = format!("{:?}", self.chosen_lens());
                 format!(
-                    "{}:{:?}:{}:{}:{}:{chosen}:{path}",
+                    "{}:{:?}:{}:{:?}:{:?}:{}:{chosen}:{path}",
                     self.cache_generation,
                     self.source_identity,
                     self.max_edge,
-                    self.settings.removes_hot_pixels(),
+                    self.settings.hot_pixel_strength(),
+                    self.hot_pixel_limit,
                     self.infrared
                 )
             }
@@ -351,15 +356,21 @@ impl WorkerCore {
             None => {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
-                        let outliers = job.settings.removes_hot_pixels();
+                        let hot_pixels = job.settings.hot_pixel_strength();
                         let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref(), ..Default::default() };
+                        let with = lightcraft_engine::media::RawDecode {
+                            hot_pixels,
+                            hot_pixel_limit: job.hot_pixel_limit,
+                            infrared,
+                            lens: lens.as_ref(),
+                            ..Default::default()
+                        };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         if infrared && !info.raw {
                             return Err("infrared requires the original RAW sensor data".into());
                         }
-                        DecodedSource { outliers, infrared, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        DecodedSource { hot_pixels, infrared, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -741,6 +752,7 @@ mod tests {
             cache_generation: 0,
             source_identity: None,
             infrared: false,
+            hot_pixel_limit: None,
             level: SourceLevel::Thumb,
             origin,
             max_edge: 512,
@@ -779,6 +791,15 @@ mod tests {
         let mut refreshed = job.clone();
         refreshed.cache_generation = 1;
         assert_eq!(core.needs_original(&refreshed).as_deref(), Some(hash.as_str()), "explicit refresh must not reuse the old decoded source");
+        let mut normal = job.clone();
+        Arc::make_mut(&mut normal.settings).detail.hot_pixels = lightcraft_engine::develop::HotPixelStrength::Normal;
+        core.render(&normal, Some(&bytes)).unwrap();
+        let mut aggressive = normal.clone();
+        Arc::make_mut(&mut aggressive.settings).detail.hot_pixels = lightcraft_engine::develop::HotPixelStrength::Aggressive;
+        assert_eq!(core.needs_original(&aggressive).as_deref(), Some(hash.as_str()), "Aggressive needs its own decode");
+        let mut new_limit = normal.clone();
+        new_limit.hot_pixel_limit = Some(0.01);
+        assert_eq!(core.needs_original(&new_limit).as_deref(), Some(hash.as_str()), "a different replacement limit needs its own decode");
         let mut infrared = job.clone();
         infrared.infrared = true;
         infrared.raw = true;

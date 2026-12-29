@@ -1780,8 +1780,8 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     use crate::media::SourceRef;
     match source {
         // (a smart preview keeps the file's own colour: an imported camera profile is applied when the original is read)
-        SourceRef::File { path, max_edge, loader, denoise, outliers, infrared, lens, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, outliers, infrared, lens, reduced: None })
+        SourceRef::File { path, max_edge, loader, denoise, hot_pixels, infrared, lens, .. } => {
+            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, camera_profile: None, hot_pixels, infrared, lens, reduced: None })
         }
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         source @ SourceRef::Demo { .. } => Some(source),
@@ -2625,7 +2625,7 @@ mod tests {
             fallback: None,
             denoise: None,
             camera_profile: None,
-            outliers: false,
+            hot_pixels: lightcraft_develop::HotPixelStrength::Off,
             infrared: false,
             lens: None,
             reduced: None,
@@ -3038,14 +3038,21 @@ mod smart_provenance_tests {
 
     #[test]
     fn smart_build_and_refresh_keep_hot_pixel_settings_and_learn_the_original_white() {
-        for outliers in [false, true] {
-            let dir = temp(if outliers { "fresh-hot-on" } else { "fresh-hot-off" }).unwrap();
+        use lightcraft_develop::HotPixelStrength::{Aggressive, Normal, Off};
+
+        let brightness = |strength| match strength {
+            Off => 0.2,
+            Normal => 0.4,
+            Aggressive => 0.6,
+        };
+        for hot_pixels in [Off, Normal, Aggressive] {
+            let dir = temp(&format!("fresh-hot-{hot_pixels:?}")).unwrap();
             let mut photo = kelvin_raw(&dir).unwrap();
             if let Some(hash) = &mut photo.content_hash {
                 hash.push_str(":copy");
             }
             let mut settings = lightcraft_develop::DevelopSettings::for_raw(5200.0, 0.0);
-            settings.detail.nr_outliers = outliers;
+            settings.detail.hot_pixels = hot_pixels;
             photo.develop = Arc::new(settings);
             let path = crate::smart::sharded_file_path(&dir, &photo);
             let mut copy = photo.clone();
@@ -3059,7 +3066,7 @@ mod smart_provenance_tests {
             session.media.smart_dir = Some(dir.clone());
             // A valid, matching raw decode in memory is still not a fresh original.
             let cached = crate::media::DecodedSource {
-                outliers,
+                hot_pixels,
                 ..crate::media::DecodedSource::new(
                     Arc::new(lightcraft_raster::Rgb32f::new(32, 24)),
                     Some(lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }),
@@ -3070,8 +3077,8 @@ mod smart_provenance_tests {
             let log = seen.clone();
             session.media.file_loader = Some(Arc::new(move |_, _, with| {
                 assert!(with.dcp.is_none(), "smart pixels keep the original camera colour");
-                log.lock().unwrap().push(with.outliers);
-                let value = if with.outliers { 0.4 } else { 0.2 };
+                log.lock().unwrap().push(with.hot_pixels);
+                let value = brightness(with.hot_pixels);
                 Ok((
                     lightcraft_raster::Rgb32f::from_fn(32, 24, |_, _| [value; 3]),
                     lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 5100.0, as_shot_tint: 3.0, ..Default::default() },
@@ -3081,7 +3088,7 @@ mod smart_provenance_tests {
             let white = |s: &crate::Session, id| s.catalog.photo(PhotoId(id)).unwrap().as_shot_wb;
             let result = session.execute("library.smartPreviews", &command).unwrap();
             assert_eq!(result["built"], 2, "{result}");
-            assert_eq!(*seen.lock().unwrap(), [outliers], "both targets share one original decode");
+            assert_eq!(*seen.lock().unwrap(), [hot_pixels], "both targets share one original decode");
             assert_eq!(white(&session, 1), Some((5100.0, 3.0)));
             assert_eq!(white(&session, 2), white(&session, 1), "the reusable proxy shares the verified original reading");
 
@@ -3094,13 +3101,13 @@ mod smart_provenance_tests {
             assert_eq!(white(&session, 2), old_white);
             let check_pixels = || {
                 let proxy = crate::smart::load(&path).unwrap();
-                let expected = if outliers { 0.4 } else { 0.2 };
+                let expected = brightness(hot_pixels);
                 assert!(
                     proxy.image.data.iter().flatten().all(|v| (v - expected).abs() < 0.02),
                     "the loaded proxy carries the requested decode, not cached black pixels"
                 );
-                assert!(proxy.from_proxy && !proxy.outliers, "a proxy has no raw mosaic decode flag");
-                assert!(proxy.fits_outliers(false) && proxy.fits_outliers(true), "offline proxies retain the upstream no-mosaic contract");
+                assert!(proxy.from_proxy && proxy.hot_pixels.is_off(), "the proxy has no raw mosaic");
+                assert!([Off, Normal, Aggressive].into_iter().all(|strength| proxy.fits_hot_pixels(strength)));
             };
             check_pixels();
             // Force a stale look without changing its pixels, then exercise the actual refresh worker.
@@ -3115,15 +3122,15 @@ mod smart_provenance_tests {
             std::fs::write(&path, stale).unwrap();
             assert!(crate::smart::is_stale_for(&path, true, true));
             super::refresh_stale_smart_previews(&mut session).unwrap().join().unwrap();
-            if outliers {
+            if !hot_pixels.is_off() {
                 // A newer catalog reading must win over an in-flight refresh.
                 session.catalog.apply(Op::SetAsShotWb { id: PhotoId(1), wb: Some((5300.0, 1.0)) }).unwrap();
             }
             session.start_waiting();
-            assert_eq!(white(&session, 1), Some(if outliers { (5300.0, 1.0) } else { (5100.0, 3.0) }));
+            assert_eq!(white(&session, 1), Some(if hot_pixels.is_off() { (5100.0, 3.0) } else { (5300.0, 1.0) }));
             assert_eq!(white(&session, 2), Some((5100.0, 3.0)), "refresh shares its verified reading with the copy");
 
-            assert_eq!(*seen.lock().unwrap(), [outliers, outliers], "refresh also decodes a fresh original with the photo's option");
+            assert_eq!(*seen.lock().unwrap(), [hot_pixels, hot_pixels], "refresh also decodes a fresh original with the photo's option");
             assert!(!crate::smart::is_stale_for(&path, true, true));
             check_pixels();
             std::fs::remove_dir_all(dir).unwrap();

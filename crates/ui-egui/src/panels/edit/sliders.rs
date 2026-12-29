@@ -436,7 +436,7 @@ pub(super) fn section(
         let mut base = photo.import_defaults();
         // as `Photo::is_edited`: a photo without an import look doesn't record which Remove Hot Pixels default it got
         if photo.import_look.is_none() {
-            base.detail.nr_outliers = photo.develop.detail.nr_outliers;
+            base.detail.hot_pixels = photo.develop.detail.hot_pixels.legacy_baseline();
         }
         // the photo's stored settings, not `d`: the panel's copy shows the white balance in effect, which the stored
         // import settings don't

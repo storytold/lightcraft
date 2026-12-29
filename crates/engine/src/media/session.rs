@@ -158,9 +158,9 @@ impl crate::Session {
     fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel, temporary: bool) -> (SourceRef, u64) {
         let mut q = p.clone();
         q.develop = settings.clone();
-        // (another model, or Remove Hot Pixels switched the other way, has a denoised picture of its own: #5650)
+        // Another model or hot-pixel strength has a denoised picture of its own (#5650).
         let other_model = settings.enhance.denoise_model != p.develop.enhance.denoise_model;
-        if settings.denoise_amount() > 0.0 && (other_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels()) {
+        if settings.denoise_amount() > 0.0 && (other_model || settings.hot_pixel_strength() != p.develop.hot_pixel_strength()) {
             self.denoise_refresh_active(false);
             let make_missing = self.denoise_auto() && (other_model || !temporary);
             let wanted = self.denoise_for_settings(&q, settings, make_missing).ok().flatten();
@@ -888,7 +888,10 @@ impl crate::Session {
         if !src.fits_profiles(crate::camera_profiles::profiles_key()) {
             return None;
         }
-        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+        if !src.fits_hot_pixels(p.develop.hot_pixel_strength())
+            || src.infrared != uses_infrared(p, &p.develop)
+            || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key)
+        {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
@@ -972,7 +975,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?;
         Some(WbSourceKey {
             identity: super::quick::source_identity(p, &p.develop),
-            hot_pixels: p.develop.removes_hot_pixels(),
+            hot_pixels: p.develop.hot_pixel_strength(),
             hot_limit: crate::files::hot_pixel_key(&p.develop),
             lens: super::cache::chosen_lens(p),
             camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
@@ -1246,7 +1249,7 @@ impl crate::Session {
                         let requested_profile = self.media.camera_profile_of(&q).map(|c| c.0);
                         profiled = current_profile != requested_profile && requested_profile.is_some();
                         learns = current_profile == requested_profile && uses_infrared(p, &p.develop) == uses_infrared(&q, d);
-                        stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
+                        stores = learns && p.develop.hot_pixel_strength() == q.develop.hot_pixel_strength();
                         Arc::new(q)
                     }
                     _ => p.clone(),

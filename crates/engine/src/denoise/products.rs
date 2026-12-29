@@ -5,6 +5,7 @@ use super::{
     Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, HashSet, Hasher128, Layout, Mutex, OnceLock,
     Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, product,
 };
+use lightcraft_develop::HotPixelStrength;
 
 /// Most bytes of a raw file read for a denoise product.
 const MAX_RAW_BYTES: u64 = 8 << 30;
@@ -36,19 +37,21 @@ pub(crate) fn eligible(p: &Photo) -> bool {
     p.develops_raw() && matches!(p.source, Source::File { .. }) && !p.deleted
 }
 
-/// The Hot Pixel Limit a product of a photo developed with `settings` is made with: `Some` when Remove Hot Pixels is on,
-/// so the denoised picture starts from the same mosaic as the plain one (#5650).
-pub(crate) fn hot_pixel_share(settings: &DevelopSettings) -> Option<f64> {
-    settings.removes_hot_pixels().then(crate::files::hot_pixel_limit)
+/// Snapshot the mosaic correction so a product is made with the same strength and limit as its key.
+pub(super) fn hot_pixel_correction(settings: &DevelopSettings) -> Option<(HotPixelStrength, f64)> {
+    let strength = settings.hot_pixel_strength();
+    (!strength.is_off()).then(|| (strength, crate::files::hot_pixel_limit()))
 }
 
-/// A product's name: what it was made from and with (`hot_pixels` from [`hot_pixel_share`]; a product made without
-/// Remove Hot Pixels keeps the name it had before the step was part of it).
-pub(crate) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<f64>) -> String {
+/// A product's name, keeping existing keys for mosaics made with Off and Normal.
+pub(super) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<(HotPixelStrength, f64)>) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
-    if let Some(share) = hot_pixels {
+    if let Some((strength, share)) = hot_pixels {
         h.str("hot pixels").u64(share.to_bits());
+        if strength == HotPixelStrength::Aggressive {
+            h.str("aggressive");
+        }
     }
     h.finish().to_string()
 }
@@ -118,8 +121,8 @@ pub(crate) struct JobSpec {
     pub parallel: usize,
     /// Where the model runs (the setting).
     pub run_on: RunOn,
-    /// Replace the raw's single outlier photosites first, with this Hot Pixel Limit ([`hot_pixel_share`]).
-    pub hot_pixels: Option<f64>,
+    /// The raw mosaic correction applied before denoising ([`hot_pixel_correction`]).
+    pub hot_pixels: Option<(HotPixelStrength, f64)>,
 }
 
 /// Why a product was not made.
@@ -215,8 +218,8 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         };
         drop(bytes);
         // the photosites the plain development replaces (`files::load`) are replaced here too, or the model keeps them
-        if let Some(share) = spec.hot_pixels {
-            raw.suppress_hot_pixels_with(share);
+        if let Some((strength, limit)) = spec.hot_pixels {
+            crate::files::suppress_hot_pixels(&mut raw, strength, limit);
         }
         if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
             return Err(MakeError::Unsupported(

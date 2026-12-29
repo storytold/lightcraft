@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, HotPixelStrength};
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::SourceInfo;
 use lightcraft_preview::Hash128;
@@ -228,7 +228,7 @@ impl Session {
 #[derive(Clone, PartialEq)]
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
-    pub(crate) hot_pixels: bool,
+    pub(crate) hot_pixels: HotPixelStrength,
     /// What the Hot Pixel Limit adds to the keys of the photo's renders ([`crate::files::hot_pixel_key`]): a load that
     /// began under another limit is not this decode.
     pub(crate) hot_limit: u64,

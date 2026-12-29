@@ -11,8 +11,9 @@
 //! 1. **Noise model.** On a sparse sample of the image, each photosite is compared with the median of
 //!    its same-colour neighbours. The spread of that difference, per brightness, gives the noise
 //!    σ(level) as `σ² = a · level + b` (shot noise plus read noise), fitted to the image itself.
-//! 2. **Candidates.** A photosite more than [`K_HOT`] σ above *every* same-colour neighbour (the
-//!    nearest eight, two photosites away on a Bayer grid, the nearest greens for green).
+//! 2. **Candidates.** A photosite above *every* same-colour neighbour by more than 5 σ (Normal) or
+//!    4 σ (Aggressive). The detector uses the nearest eight, two photosites away on a Bayer grid
+//!    and the nearest greens for green.
 //! 3. **Real light is kept.** A star, a spark or a specular point lights more than one photosite: its
 //!    direct neighbours are raised too. A candidate with at least [`MIN_LIT`] neighbours more than
 //!    [`K_SPOT`] σ above their own surroundings is left alone. Hot photosites also come in adjacent
@@ -29,6 +30,8 @@ use rayon::prelude::*;
 /// A candidate stands more than this many σ above the brightest of its same-colour neighbours (pure noise
 /// hardly reaches 4.5 σ above the brightest of eight; measured on two ILCE-7M4 files at ISO 3200 and 25600).
 const K_HOT: f32 = 5.0;
+/// The lower candidate threshold for faint defects at Aggressive strength.
+const K_HOT_AGGRESSIVE: f32 = 4.0;
 /// A direct neighbour this many σ above its own surroundings means the light is real.
 const K_SPOT: f32 = 4.0;
 /// ...and it takes this many lit neighbours (a hot pair has one).
@@ -165,6 +168,15 @@ impl RawImage {
 
     /// [`Self::suppress_hot_pixels`], giving up when more than `max_share` of the photosites (0..1) would be replaced.
     pub fn suppress_hot_pixels_with(&mut self, max_share: f64) -> usize {
+        self.suppress_hot_pixels_at(K_HOT, max_share)
+    }
+
+    /// Find fainter isolated defects, with the same point-light protection and replacement limit.
+    pub fn suppress_hot_pixels_aggressively(&mut self, max_share: f64) -> usize {
+        self.suppress_hot_pixels_at(K_HOT_AGGRESSIVE, max_share)
+    }
+
+    fn suppress_hot_pixels_at(&mut self, threshold: f32, max_share: f64) -> usize {
         let Some(cfa) = self.cfa.clone() else { return 0 };
         let (w, h, a) = (self.width, self.height, self.active_area);
         let black = self.black.mean();
@@ -189,7 +201,7 @@ impl RawImage {
         let fixes = {
             let v = View { d: d.as_slice(), w, pw: cfa.width, ph: cfa.height, phases: &phases };
             let Some(noise) = noise_model(&v, (x0, x1, y0, y1), black, range) else { return 0 };
-            let candidates = candidates(&v, (x0, x1, y0, y1), black, noise);
+            let candidates = candidates(&v, (x0, x1, y0, y1), black, noise, threshold);
             let mut buf = Vec::with_capacity(8);
             let n_cand = candidates.len();
             let kept: Vec<_> = candidates.into_iter().filter(|&(x, y, _)| !lit_around(&v, x, y, black, noise, &mut buf)).collect();
@@ -337,7 +349,7 @@ fn noise_model(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), bla
 }
 
 /// Photosites far above every same-colour neighbour, with the value to replace them by.
-fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), black: f32, noise: Noise) -> Vec<(usize, usize, u16)> {
+fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), black: f32, noise: Noise, threshold: f32) -> Vec<(usize, usize, u16)> {
     let near = v.near();
     (y0..y1)
         .into_par_iter()
@@ -360,11 +372,11 @@ fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), blac
                 // σ rises with level and the median is at least the dimmest neighbour, so σ there bounds the
                 // threshold from below: most photosites fail it without sorting their neighbours
                 let min = buf.iter().copied().fold(f32::MAX, f32::min);
-                if s - max <= K_HOT * noise.sigma(min - black) {
+                if s - max <= threshold * noise.sigma(min - black) {
                     continue;
                 }
                 let m = median(buf);
-                if s - max > K_HOT * noise.sigma(m - black) {
+                if s - max > threshold * noise.sigma(m - black) {
                     out.push((x, y, m.round().clamp(0.0, u16::MAX as f32) as u16));
                 }
             }
@@ -492,6 +504,41 @@ mod tests {
         let before = r.data.clone();
         assert_eq!(r.suppress_hot_pixels(), 0);
         assert_eq!(r.data, before);
+        let star = r.clone();
+        r.suppress_hot_pixels_aggressively(HOT_PIXEL_MAX_SHARE);
+        for y in 89..=91 {
+            for x in 119..=121 {
+                assert_eq!(get(&r, x, y), get(&star, x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn aggressive_removes_a_fainter_isolated_hot_photosite() {
+        use super::{MARGIN, View, median, noise_model, phases};
+
+        let mut normal = mosaic(256, 256);
+        let (x, y) = (100, 100);
+        let faint_hot = {
+            let RawData::U16(data) = &normal.data else { panic!("expected the integer mosaic fixture") };
+            let cfa = normal.cfa.as_ref().unwrap();
+            let phases = phases(cfa);
+            let view = View { d: data, w: normal.width, pw: cfa.width, ph: cfa.height, phases: &phases };
+            let black = normal.black.mean();
+            let noise = noise_model(&view, (MARGIN, 256 - MARGIN, MARGIN, 256 - MARGIN), black, normal.white[0] - black).unwrap();
+            let mut neighbours = Vec::new();
+            let brightest = view.neighbours(x, y, &mut neighbours);
+            (brightest + 4.5 * noise.sigma(median(&mut neighbours) - black)).round() as u16
+        };
+        set(&mut normal, x, y, faint_hot);
+        let mut aggressive = normal.clone();
+        let mut limited = normal.clone();
+        normal.suppress_hot_pixels();
+        aggressive.suppress_hot_pixels_aggressively(HOT_PIXEL_MAX_SHARE);
+        limited.suppress_hot_pixels_aggressively(0.0);
+        assert_eq!(get(&normal, x, y), faint_hot);
+        assert!(get(&aggressive, x, y) < get(&normal, x, y));
+        assert_eq!(get(&limited, x, y), faint_hot);
     }
 
     #[test]
@@ -601,7 +648,7 @@ mod tests {
         assert!(noise.sigma(9000.0) > 2.0 * noise.sigma(400.0), "the fit sees shot noise: {noise:?}");
         let full = full_test(&v, area, black, noise);
         assert!(full.len() >= 10, "the edge has candidates to find: {}", full.len());
-        assert_eq!(super::candidates(&v, area, black, noise), full);
+        assert_eq!(super::candidates(&v, area, black, noise, super::K_HOT), full);
     }
 
     /// The candidate test written out plainly, on every photosite of `area`: what [`super::candidates`] must find.
@@ -699,7 +746,13 @@ mod tests {
                 let area = (area0.0 + ox, area0.1 - 1, area0.2 + oy, area0.3 - 2);
                 let full = full_test(&v, area, black, noise);
                 assert!(full.len() >= 20, "{}x{}: candidates to find: {}", cfa.width, cfa.height, full.len());
-                assert_eq!(super::candidates(&v, area, black, noise), full, "{}x{} pattern, area from ({ox}, {oy})", cfa.width, cfa.height);
+                assert_eq!(
+                    super::candidates(&v, area, black, noise, super::K_HOT),
+                    full,
+                    "{}x{} pattern, area from ({ox}, {oy})",
+                    cfa.width,
+                    cfa.height
+                );
             }
         }
     }

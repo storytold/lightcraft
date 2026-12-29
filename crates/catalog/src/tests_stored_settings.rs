@@ -78,6 +78,12 @@ fn develop_settings_are_stored_as_their_difference_from_the_defaults() {
     assert_eq!(stored_json(&record_of(Arc::new(base())))["develop"], json!({}));
 }
 
+#[test]
+fn aggressive_hot_pixel_removal_survives_catalog_history_and_versions() {
+    let record = record_of(edited(|s| s.detail.hot_pixels = lightcraft_develop::HotPixelStrength::Aggressive));
+    assert_eq!(reopened(&record), record);
+}
+
 /// Given a history step that holds the settings from before the first edit, when it is stored,
 /// then it is still marked as that (alone and in the history), and an ordinary step is not.
 #[test]
