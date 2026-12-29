@@ -300,6 +300,34 @@ fn import_missing_date_folder_matches_the_preview_and_keeps_the_file_date() {
     assert!(r.h.app.session.catalog.photos().any(|p| p.file_name == "source-0.png" && p.captured.is_some()));
 }
 
+/// The keywords typed for the import can name its folder; the import asks for them first.
+#[test]
+fn keywords_typed_for_the_import_name_its_folder() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let dest = r.dir.join("Archive");
+    let choice = dest.to_string_lossy().to_string();
+    r.h.app.services.pick_folder = Some(Box::new(move || Some(choice.clone())));
+    r.h.settle(T);
+    click(&mut r.h, "button:importMove");
+    click(&mut r.h, "button:importDest");
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-custom");
+    edit(&mut r.h, "field:importFolderTemplate", "[{keywords}] {event}");
+    edit(&mut r.h, "field:importEvent", "Evening");
+    assert!(super::example_destination(&r.h.app, draft(&r.h)).is_none(), "no example without the keywords");
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.app.import.is_none() && r.h.app.ui.dialog.is_some(), "the import asks for keywords first");
+
+    edit(&mut r.h, "field:importKeywords", "Fair, 4/5");
+    let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(std::fs::read(&example).unwrap(), r.originals[0], "{example}");
+    let folder = PathBuf::from(&example).parent().unwrap().to_path_buf();
+    assert_eq!(folder.parent().unwrap(), dest, "a slash in a keyword adds no folder level");
+    assert!(folder.file_name().unwrap().to_string_lossy().starts_with("[Fair, 4"), "{folder:?}");
+}
+
 #[test]
 fn import_event_field_follows_active_templates_and_the_example_matches_the_copy() {
     let mut r = Review::new([1600.0, 1500.0]);

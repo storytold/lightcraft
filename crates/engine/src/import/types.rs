@@ -156,7 +156,7 @@ impl Organize {
 
     /// Resolve a review example and a real transfer identically. Capture metadata is
     /// distinct from the file date that may already have filled in `p.captured`.
-    pub fn import_folders(&self, p: &Photo, event: &str, has_capture: bool, missing: MissingDate) -> Vec<String> {
+    pub fn import_folders<'a>(&self, p: &Photo, entered: impl Into<super::Entered<'a>>, has_capture: bool, missing: MissingDate) -> Vec<String> {
         if !has_capture && *self != Organize::Flat {
             match missing {
                 MissingDate::File => {}
@@ -172,7 +172,7 @@ impl Organize {
             Organize::ByMonth => vec![year.into(), day.get(..7).unwrap_or("undated").into()],
             Organize::YearMonth => vec![day.get(..7).unwrap_or("undated").into()],
             Organize::Flat => Vec::new(),
-            Organize::Template(t) => super::naming::folders(t, p, event),
+            Organize::Template(t) => super::naming::folders(t, p, entered.into()),
         }
     }
 }

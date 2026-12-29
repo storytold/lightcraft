@@ -72,7 +72,10 @@ pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, cop
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use job::{with_verified_source, with_verified_source_or};
-pub use naming::{IMPORT_TOKENS, file_name, folder_substitutes_event, import_tag, substitutes_event, uses_event};
+pub use naming::{
+    Entered, IMPORT_TOKENS, entered_keywords, file_name, folder_substitutes_event, folder_substitutes_keywords, import_tag, substitutes_event,
+    uses_event, uses_keywords,
+};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{

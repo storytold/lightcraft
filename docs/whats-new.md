@@ -7,6 +7,12 @@
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
 - The window opens larger. In one too narrow for two columns the options are below the photos.
 
+### Keywords in import folder and file names
+- The import review's folder and rename templates take `{keywords}`: the keywords typed for that import, so
+  `{date:%Y}/[{keywords}] {event}` files photos in `2026/[Worship] Christmas Eve`. Several are joined with a comma. The
+  photos are tagged with them as before.
+- The import asks for keywords first when a template uses the tag. Auto Import can't use it.
+
 ### Two-finger swipes pan with a brush open
 - On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
   the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot

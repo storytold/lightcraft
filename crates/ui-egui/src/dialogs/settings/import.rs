@@ -116,6 +116,8 @@ fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         let valid = if lightcraft_engine::import::folder_substitutes_event(&template, "") {
             Err(crate::i18n::tr("The {event} tag needs a manual import.").to_owned())
+        } else if lightcraft_engine::import::folder_substitutes_keywords(&template) {
+            Err(crate::i18n::tr("The {keywords} tag needs a manual import.").to_owned())
         } else {
             folder_param(&template)
         };
