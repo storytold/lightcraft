@@ -163,7 +163,7 @@ const FOCUS_TRIES: u8 = 4;
 /// `face` is the strip's menu, where the keyboard goes when the last row it was on is gone.
 fn pinned_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, face: egui::Id) {
     let live = crate::panels::detail::host::live(ui);
-    if live && let Some(said) = app.ui.pixel_pins.said(id).map(str::to_owned) {
+    if live && let Some(said) = app.ui.pixel_pins.said(app.session.library_generation(), id).map(str::to_owned) {
         let says = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
         says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
         crate::widgets::announce_live(&says);

@@ -54,8 +54,8 @@ impl PixelPins {
     }
 
     /// What the last change to the points of `photo` was.
-    pub(crate) fn said(&self, photo: PhotoId) -> Option<&str> {
-        self.said.as_ref().filter(|(of, _)| *of == photo).map(|(_, text)| text.as_str())
+    pub(crate) fn said(&self, library: u64, photo: PhotoId) -> Option<&str> {
+        self.said.as_ref().filter(|(of, _)| *of == photo && self.library == library).map(|(_, text)| text.as_str())
     }
 }
 
@@ -129,8 +129,12 @@ pub(crate) fn reading(app: &LightcraftApp, photo: PhotoId, at: [f32; 2]) -> Read
 
 /// The colour space the points of `photo` are read in, when there are any with a colour.
 pub(crate) fn space(app: &LightcraftApp, photo: PhotoId) -> Option<OutputSpace> {
-    let map = PinMap::new(app, photo).filter(|_| !of(app, photo).is_empty())?;
-    of(app, photo).iter().filter_map(|pin| map.shown(pin)).find_map(|at| match reading(app, photo, at) {
+    let pins = of(app, photo);
+    if pins.is_empty() {
+        return None;
+    }
+    let map = PinMap::new(app, photo)?;
+    pins.iter().filter_map(|pin| map.shown(pin)).find_map(|at| match reading(app, photo, at) {
         Reading::Color(_, space) => Some(space),
         Reading::Measuring | Reading::Unavailable => None,
     })
