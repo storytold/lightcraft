@@ -1965,6 +1965,70 @@ fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
     assert_eq!(saved("two.xmp"), (Some(4), Some("Teton dawn".into())));
 }
 
+/// Locate Folder and Synchronize Folder relink on the app's drawing thread too: the part that reads the disk compares the
+/// sidecars. The photo's file turns up in its own folder under another name, beside the sidecar that was read, or in
+/// another folder beside another one.
+#[test]
+fn locating_and_synchronizing_a_folder_compare_sidecars_before_they_relink() {
+    use crate::sidecar::ENTRIES_COMPARED;
+
+    let packet = |text: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(text.into()), ..Default::default() }, None);
+    for (locate, linked) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("locate {locate}, linked {linked}");
+        let dir = super::TestDir::new("folder-compares-sidecars");
+        // (a synchronize finds the file in the folder that sorts first)
+        let (shoot, there) = (dir.join("shoot"), dir.join("another"));
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        std::fs::create_dir_all(&shoot).unwrap();
+        let old = shoot.join("photo.jpg");
+        super::xmp::write_jpeg_xmp(&old, &packet("In the file"));
+        std::fs::write(shoot.join("photo.xmp"), packet("Read")).unwrap();
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [old]})).unwrap()["imported"].clone();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        if linked {
+            link_folder(&shoot, &there);
+        } else {
+            std::fs::create_dir_all(&there).unwrap();
+            std::fs::write(there.join("photo.xmp"), packet("Teton dawn")).unwrap();
+        }
+
+        let (new, asked) = if locate {
+            if !linked {
+                std::fs::copy(&old, there.join("photo.jpg")).unwrap();
+            }
+            let located = crate::relocate::Relocation::new(&s, &text(&shoot), &text(&there), false).unwrap().look(&Default::default()).unwrap();
+            let asked = ENTRIES_COMPARED.get();
+            located.commit(&mut s, false).unwrap();
+            (there.join("photo.jpg"), asked)
+        } else {
+            std::fs::rename(&old, there.join("photo.jpeg")).unwrap();
+            let changes = crate::sync::scan(&mut s, &text(&dir), false).unwrap();
+            let choice = crate::sync::SyncChoice { import_new: false, ..Default::default() };
+            let (work, mut commit) = crate::sync::SyncJob::start(&mut s, changes, choice).unwrap();
+            let mut steps = Vec::new();
+            work.run(&Default::default(), |step| {
+                steps.push(step);
+                true
+            });
+            let asked = ENTRIES_COMPARED.get();
+            for step in steps {
+                commit.apply(&mut s, step);
+            }
+            assert_eq!(commit.finish(&mut s).relinked, 1, "{case}");
+            (there.join("photo.jpeg"), asked)
+        };
+        assert_eq!(ENTRIES_COMPARED.get(), asked, "{case}: relinking asks the disk nothing about the old folder");
+        assert_eq!(s.catalog.photos().next().unwrap().library_file(), Some(&*text(&new)), "{case}");
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(there.join("photo.xmp")).unwrap()).unwrap().metadata;
+        let title = (!linked).then_some("Teton dawn");
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), title), "{case}");
+    }
+}
+
 /// A copy leaves the sidecar that was read at the source: one already at the destination keeps what the library has no
 /// value for. A move brings the sidecar along, so there a cleared title is cleared in the file, unless the save goes to
 /// another sidecar that was at the destination.

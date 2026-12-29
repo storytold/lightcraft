@@ -208,6 +208,8 @@ pub struct RelocatedPhoto {
     /// Its file as the library has it; a photo that has left it by [`Located::commit`] is skipped.
     pub from: String,
     pub to: String,
+    /// The sidecar beside `from` that it had read; in a [`Located`], only one that is the same file beside `to`.
+    sidecar: Option<crate::sidecar::SidecarEnding>,
 }
 
 /// What [`Relocation::look`] found: the photos that would follow the folder, and how many of
@@ -289,7 +291,7 @@ impl Relocation {
     /// `progress` counts the places looked at; with its `cancel` set the looking stops early
     /// and is refused: what was seen until then says nothing.
     pub fn look(self, progress: &ScanProgress) -> std::result::Result<Located, String> {
-        let Relocation { from, to, photos, files, library } = self;
+        let Relocation { from, to, mut photos, files, library } = self;
         if !Path::new(&to).is_dir() {
             return Err(format!("{to} is not a folder"));
         }
@@ -299,6 +301,13 @@ impl Relocation {
         // looked at where a file there can be another photo's)
         let files: Vec<Sought> = files.into_iter().filter(|f| f.counted || f.claimed || !theirs.is_empty()).collect();
         let Tally { found, unverified, different, claimed, claimed_example } = look_at(&files, &theirs, progress);
+        // (asked here because the old folder can be on a drive that takes long to answer: [`Located::commit`] doesn't. With
+        // none of the photos' files there, the new place is not the old folder under another name)
+        let mut folders = crate::sidecar::SameFolders::default();
+        for r in &mut photos {
+            let ask = !theirs.is_empty() && !progress.cancel.load(Relaxed);
+            r.sidecar = r.sidecar.take().filter(|read| ask && folders.same_sidecar(read, &r.from, &r.to));
+        }
         if progress.cancel.load(Relaxed) {
             // (places not looked at may be other photos' files: what was seen says nothing)
             return Err("locating the folder was stopped: nothing was changed".to_string());
@@ -371,7 +380,8 @@ fn destinations(catalog: &Catalog, from: &str, to: &str) -> Destinations {
                 f.hashes.push(h.to_string());
             }
         }
-        photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest });
+        let sidecar = crate::sidecar::sidecar_read(p).and_then(|(_, ending)| ending);
+        photos.push(RelocatedPhoto { id: p.id, from: path.clone(), to: dest, sidecar });
     }
     // a place one of the photos is at now is that photo's file, as far as the library knows
     let now: HashSet<&str> = photos.iter().map(|r| r.from.as_str()).collect();
@@ -534,7 +544,6 @@ impl Located {
         let before = s.visible_cloned();
         let mut ops: Vec<Op> = Vec::new();
         let mut unread = Vec::new();
-        let mut folders = crate::sidecar::SameFolders::default();
         let mut moving: HashSet<PhotoId> = HashSet::new();
         let mut places: HashSet<String> = HashSet::new();
         for r in photos {
@@ -544,7 +553,7 @@ impl Located {
             }
             moving.insert(r.id);
             places.insert(r.to.clone());
-            unread.extend(crate::sidecar::sidecar_unread_at(p, &r.to, &mut folders));
+            unread.extend(crate::sidecar::sidecar_unread_after_search(p, &r.to, r.sidecar.as_ref()));
             ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
         let relinked = ops.len();

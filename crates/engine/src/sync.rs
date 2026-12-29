@@ -974,7 +974,8 @@ pub struct SyncJob;
 pub struct SyncWork {
     /// The import of the new files, and the files.
     import: Option<(crate::import::ImportJob, Vec<String>)>,
-    moved: Vec<FolderMoved>,
+    /// (moved photo, the sidecar beside its file that it had read)
+    moved: Vec<(FolderMoved, Option<crate::sidecar::SidecarEnding>)>,
     missing: Vec<FolderPhoto>,
     /// (photo as it was asked about, its file, sidecar naming, white balance target)
     sidecars: Vec<(Arc<Photo>, String, SidecarLookup, crate::crs::Target)>,
@@ -1071,8 +1072,9 @@ pub struct SyncCommit {
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
     Import(Box<crate::import::Prepared>),
-    /// Moved photos whose file is still at its new place.
-    Relink(Vec<FolderMoved>),
+    /// Moved photos whose file is still at its new place, each with the sidecar it had read if that is beside the file
+    /// there too (one file at both places).
+    Relink(Vec<(FolderMoved, Option<crate::sidecar::SidecarEnding>)>),
     /// Missing photos whose file is still gone.
     Remove(Vec<FolderPhoto>),
     /// The files of sidecars to come whose content changed, sent before them.
@@ -1123,9 +1125,13 @@ impl SyncJob {
         } else {
             Vec::new()
         };
+        let with_sidecar = |m: FolderMoved| {
+            let sidecar = s.catalog.photo(PhotoId(m.id)).and_then(|p| crate::sidecar::sidecar_read(p)?.1);
+            (m, sidecar)
+        };
         let work = SyncWork {
             import,
-            moved: if choice.relink_moved { moved } else { Vec::new() },
+            moved: if choice.relink_moved { moved.into_iter().map(with_sidecar).collect() } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
             probe: frames.probe(s.media.frame_probe.clone().or_else(|| s.media.file_probe.clone())),
@@ -1182,7 +1188,11 @@ impl SyncWork {
             return;
         }
         // still where the scan found it, and still gone from where the photo says
-        let relink = looked_at(moved, cancel, step, |m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists());
+        let mut relink = looked_at(moved, cancel, step, |(m, _)| Path::new(&m.to).is_file() && !Path::new(&m.from).exists());
+        let mut folders = crate::sidecar::SameFolders::default();
+        for (m, sidecar) in &mut relink {
+            *sidecar = sidecar.take().filter(|read| folders.same_sidecar(read, &m.from, &m.to));
+        }
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
         }
@@ -1337,11 +1347,15 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
+                let moved: Vec<_> = moved.iter().filter(|(m, _)| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
                 let n = moved.len();
-                let mut ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
-                let mut folders = crate::sidecar::SameFolders::default();
-                ops.extend(moved.iter().filter_map(|m| crate::sidecar::sidecar_unread_at(s.catalog.photo(PhotoId(m.id))?, &m.to, &mut folders)));
+                let mut ops: Vec<Op> = moved.iter().map(|(m, _)| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
+                // (on the app's drawing thread: the work compared the sidecars)
+                ops.extend(
+                    moved
+                        .iter()
+                        .filter_map(|(m, read)| crate::sidecar::sidecar_unread_after_search(s.catalog.photo(PhotoId(m.id))?, &m.to, read.as_ref())),
+                );
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
                         Ok(()) => report.relinked += n,
