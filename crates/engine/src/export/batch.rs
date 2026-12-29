@@ -61,6 +61,7 @@ pub fn run_batch_with_history(
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     let files = run_batch_with(items, &mut placer, progress, lanes);
+    placer.known.save(&placer.written);
     let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
     PublishedBatch { files, history, written: placer.written }
 }
@@ -166,7 +167,7 @@ fn run_scheduled(
                 if !progress(i, &name) {
                     break;
                 }
-                let e = queue.result(i);
+                let e = still_left(queue.result(i), placer.disk(), queue.stages.as_ref());
                 placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
             }
             Ok::<_, String>(())
@@ -192,8 +193,8 @@ fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, 
     crate::guard::catch(&what, || {
         // (before the original is read: one that changes meanwhile makes the next Update render it again)
         let made_from = item.made_from();
-        if let Some(left) = item.found.take().and_then(|found| found.left(made_from)) {
-            return Ok(left);
+        if let Some(left) = item.left_alone(made_from) {
+            return Ok(item.into_left(left));
         }
         if let Some(stages) = stages {
             stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop))
@@ -203,6 +204,14 @@ fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, 
         }
         .map(|files| Made::Files(files, made_from))
     })?
+}
+
+/// Photo `made` when its turn comes: one that wasn't made for the files in its place is, if they have gone since.
+fn still_left(made: Result<Made, String>, disk: Disk<'_>, stages: Option<&Stages>) -> Result<Made, String> {
+    match made {
+        Ok(Made::Left(left)) if !left.holds(disk) => run_gated(left.item, stages),
+        made => made,
+    }
 }
 
 struct Stages {
@@ -363,12 +372,33 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use super::{Destination, Disk, ExportOptions, Placer, Stages, WorkGate, run_scheduled};
+    use super::{Destination, Disk, ExportOptions, Made, Placer, Stages, WorkGate, run_gated, run_scheduled, still_left};
     use crate::export::prepare_batch;
     use lightcraft_catalog::{Op, Photo, PhotoId, Source};
     use serde_json::json;
     use std::sync::mpsc::channel;
     use std::time::Duration;
+
+    /// Update left a photo unmade for its up-to-date file, which is deleted before the photo's turn comes: it is made.
+    #[test]
+    fn a_file_deleted_while_its_photo_waits_is_made_again() {
+        let dir = crate::tests::TestDir::new("export-update-deleted");
+        let mut s = crate::Session::with_demo();
+        let ids = [s.visible()[0]];
+        let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update"}));
+        let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+        let items = prepare_batch(&mut s, &ids, &options).unwrap();
+        let mut write = crate::export::write_file;
+        let batch = super::run_batch_with_history(items, &options, &to, &mut write, Disk::native(), false, &mut |_, _| true);
+        s.record_written_exports(batch.written);
+
+        let mut items = prepare_batch(&mut s, &ids, &options).unwrap();
+        Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items);
+        let made = still_left(run_gated(items.remove(0), None), Disk::native(), None);
+        assert!(matches!(made, Ok(Made::Left(_))));
+        std::fs::remove_file(batch.files.unwrap()[0]["path"].as_str().unwrap()).unwrap();
+        assert!(matches!(still_left(made, Disk::native(), None), Ok(Made::Files(..))));
+    }
 
     /// Stages as when the GPU renders: no device is needed to test the order of the stages.
     fn with_gpu(encoders: usize) -> Stages {

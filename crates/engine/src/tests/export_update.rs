@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::TestDir;
 use crate::Session;
 use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, counts, prepare_batch, run_batch_with_history, write_file};
+use crate::media::SourceLevel;
 
 /// Export `ids` to `dir`. The results, and how many files the library was told of: none for a photo that wasn't rendered.
 fn export(s: &mut Session, ids: &[PhotoId], dir: &Path, options: Value) -> (Vec<Value>, usize) {
@@ -30,6 +31,22 @@ fn reasons(files: &[Value]) -> Vec<Option<&str>> {
 
 fn expose(s: &mut Session, id: PhotoId, by: f64) {
     s.execute("develop.set", &json!({"ids": [id.0], "control": "light.exposure", "value": by})).unwrap();
+}
+
+/// A picture file, of another colour for another `blue`.
+fn picture(blue: u8, format: &str) -> Vec<u8> {
+    let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, blue, 255]);
+    crate::export::encode_image(&image, &ExportOptions::from_json(&json!({"format": format}))).unwrap()
+}
+
+/// A session with the photo `shot.jpg` of `dir`, and that file.
+fn one_photo(dir: &Path) -> (Session, Vec<PhotoId>, std::path::PathBuf) {
+    let source = dir.join("shot.jpg");
+    std::fs::write(&source, picture(90, "jpeg")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
+    let ids = s.catalog.photos().map(|p| p.id).collect();
+    (s, ids, source)
 }
 
 fn demo(n: usize) -> (Session, Vec<PhotoId>) {
@@ -134,12 +151,8 @@ fn update_never_puts_a_photo_in_another_ones_file() {
 #[test]
 fn update_takes_an_original_and_its_sidecar_as_one() {
     let dir = TestDir::new("export-update-original");
-    let (source, out) = (dir.join("shot.jpg"), dir.join("out"));
-    let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, 90, 255]);
-    std::fs::write(&source, crate::export::encode_image(&image, &ExportOptions::default()).unwrap()).unwrap();
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
-    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    let out = dir.join("out");
+    let (mut s, ids, _) = one_photo(&dir);
     let original = json!({"format": "original"});
     export(&mut s, &ids, &out, original.clone());
     assert_eq!(reasons(&export(&mut s, &ids, &out, original.clone()).0), [Some("upToDate")]);
@@ -162,16 +175,123 @@ fn update_takes_an_original_and_its_sidecar_as_one() {
     assert!(files[0]["path"].is_string() && sidecar.exists(), "{files:?}");
 }
 
+/// A photo left alone keeps the name of its sidecar too, so another photo that would get the same one is numbered.
+#[test]
+fn update_numbers_a_photo_that_shares_its_sidecar_s_name() {
+    let dir = TestDir::new("export-update-stems");
+    let out = dir.join("out");
+    let files = [("shot.jpg", "jpeg"), ("shot.png", "png")].map(|(name, format)| {
+        std::fs::write(dir.join(name), picture(90, format)).unwrap();
+        dir.join(name).to_string_lossy().into_owned()
+    });
+    let mut s = Session::new().with_fs();
+    let import = |s: &mut Session, file: &String| {
+        s.execute("library.import", &json!({"paths": [file]})).unwrap();
+        s.catalog.photos().map(|p| p.id).max().unwrap()
+    };
+    let original = json!({"format": "original"});
+    let first = import(&mut s, &files[0]);
+    export(&mut s, &[first], &out, original.clone());
+    let both = [first, import(&mut s, &files[1])];
+    let (made, _) = export(&mut s, &both, &out, original.clone());
+    assert_eq!(reasons(&made), [Some("upToDate"), None], "{made:?}");
+    assert!(made[1]["path"].is_string() && !out.join("shot.png").exists(), "{made:?}");
+    assert_eq!(reasons(&export(&mut s, &both, &out, original).0), [Some("upToDate"); 2]);
+}
+
+/// The image is there and its sidecar failed: the next Update finishes them, it doesn't take the image for a changed one.
+#[test]
+fn update_finishes_an_export_whose_sidecar_failed() {
+    let dir = TestDir::new("export-update-unfinished");
+    let (mut s, ids, source) = one_photo(&dir);
+    let out = dir.join("out");
+    let original = json!({"format": "original"});
+    export(&mut s, &ids, &out, original.clone());
+
+    std::fs::write(&source, picture(200, "jpeg")).unwrap();
+    expose(&mut s, ids[0], 1.5);
+    let options = ExportOptions::from_json(&json!({"format": "original", "conflict": "update"}));
+    let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+    let items = prepare_batch(&mut s, &ids, &options).unwrap();
+    let mut full = |path: &str, bytes: &[u8]| if path.ends_with("xmp") { Err("the disk is full".into()) } else { write_file(path, bytes) };
+    let disk = Disk { publish_new: None, ..Disk::native() };
+    let batch = run_batch_with_history(items, &options, &to, &mut full, disk, false, &mut |_, _| true);
+    assert_eq!(counts(&batch.files.unwrap())["failed"], 1);
+    s.record_written_exports(batch.written);
+
+    let before = std::fs::read(out.join("shot.xmp")).unwrap();
+    let (files, _) = export(&mut s, &ids, &out, original.clone());
+    assert!(files[0]["path"].is_string(), "{files:?}");
+    assert_ne!(std::fs::read(out.join("shot.xmp")).unwrap(), before);
+    assert_eq!(reasons(&export(&mut s, &ids, &out, original).0), [Some("upToDate")]);
+}
+
+/// The photo's pixels may be in memory from before its file was replaced: the export is of the file as it is.
+#[test]
+fn an_export_does_not_use_pixels_of_an_older_file() {
+    let dir = TestDir::new("export-update-stale");
+    let (mut s, ids, source) = one_photo(&dir);
+    let out = dir.join("out");
+    let photo = s.catalog.photo(ids[0]).unwrap().clone();
+    for level in [SourceLevel::Preview, SourceLevel::Full] {
+        let shown = s.media.source_ref_uncached(&photo, level).load_source().unwrap();
+        s.media.insert_source(ids[0], level, shown);
+    }
+    let (first, _) = export(&mut s, &ids, &out, json!({}));
+    let path = first[0]["path"].as_str().unwrap().to_owned();
+    let before = std::fs::read(&path).unwrap();
+
+    std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
+    let (files, _) = export(&mut s, &ids, &out, json!({}));
+    assert!(files[0]["path"].is_string(), "{files:?}");
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+}
+
+/// The logo is read at its path without the spaces around it, so that is the file whose changes count.
+#[test]
+fn a_changed_logo_makes_an_export_out_of_date() {
+    let dir = TestDir::new("export-update-logo");
+    let (mut s, ids) = demo(1);
+    let logo = dir.join("logo.png");
+    std::fs::write(&logo, picture(90, "png")).unwrap();
+    let options = json!({"watermark": {"image": format!(" {} ", logo.display())}});
+    let out = dir.join("out");
+    export(&mut s, &ids, &out, options.clone());
+    assert_eq!(reasons(&export(&mut s, &ids, &out, options.clone()).0), [Some("upToDate")]);
+    std::fs::write(&logo, [picture(200, "png"), vec![0]].concat()).unwrap();
+    let (files, _) = export(&mut s, &ids, &out, options);
+    assert!(files[0]["path"].is_string(), "{files:?}");
+}
+
+/// An export that ends after another library was opened is recorded in its own.
+#[test]
+fn an_export_is_recorded_in_the_library_it_was_started_in() {
+    let dir = TestDir::new("export-update-switch");
+    let (library, other, out) = (dir.join("library"), dir.join("other"), dir.join("out"));
+    std::fs::write(dir.join("shot.jpg"), picture(90, "jpeg")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&library, false).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("shot.jpg").to_string_lossy()]})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48}));
+    let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+    let items = prepare_batch(&mut s, &ids, &options).unwrap();
+    s.open_library(&other, false).unwrap();
+    let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
+    s.record_written_exports(batch.written);
+    assert!(!other.join("exports.jsonl").exists());
+
+    s.open_library(&library, false).unwrap();
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+}
+
 /// The record is the library's: it is there after a restart, and an original replaced on disk makes its export out of date.
 #[test]
 fn update_knows_the_library_s_exports_after_it_is_opened_again() {
     let dir = TestDir::new("export-update-library");
     let (source, library, out) = (dir.join("shot.jpg"), dir.join("library"), dir.join("out"));
-    let picture = |blue: u8| {
-        let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, blue, 255]);
-        crate::export::encode_image(&image, &ExportOptions::default()).unwrap()
-    };
-    std::fs::write(&source, picture(90)).unwrap();
+    std::fs::write(&source, picture(90, "jpeg")).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&library, false).unwrap();
     s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
@@ -183,7 +303,7 @@ fn update_knows_the_library_s_exports_after_it_is_opened_again() {
     s.open_library(&library, false).unwrap();
     let (files, rendered) = export(&mut s, &ids, &out, json!({}));
     assert_eq!((reasons(&files), rendered), (vec![Some("upToDate")], 0));
-    std::fs::write(&source, [picture(200), vec![0]].concat()).unwrap();
+    std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
     let (files, _) = export(&mut s, &ids, &out, json!({}));
     assert!(files[0]["path"].is_string(), "{files:?}");
 }

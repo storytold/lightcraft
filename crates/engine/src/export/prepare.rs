@@ -5,6 +5,7 @@ use super::params::apple_photos_unsupported;
 use super::place::Found;
 use super::record::{KnownExports, MadeFrom};
 use super::{ExportOptions, Metadata, OutputDepth};
+use crate::sync::FileStamp;
 
 /// One exported file.
 pub struct Exported {
@@ -69,11 +70,14 @@ pub struct PreparedExport {
     library: u64,
     /// What the files depend on, but for the files read when they are made ([`Self::made_from`]).
     recipe: lightcraft_preview::Hasher128,
-    /// With [`super::Conflict::Update`], the library's exports so far (shared by a batch).
-    pub(super) known: Option<KnownExports>,
+    /// The library's exports so far (shared by a batch).
+    pub(super) known: KnownExports,
     /// What Update found in the photo's place.
     pub(super) found: Option<Found>,
 }
+
+/// The extension of an original's sidecar.
+const XMP: &str = "xmp";
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
     "This export used a Smart Preview and may have lost transparency. Reconnect the original and export again to preserve transparency.";
@@ -82,6 +86,8 @@ struct RenderWork {
     job: crate::media::RenderJob,
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
     hdr_job: Option<crate::media::RenderJob>,
+    /// How to decode the original, when `job` has its pixels from memory: they may be of an older file.
+    original: Option<Box<crate::media::SourceRef>>,
     warn_on_proxy: bool,
     /// The export asks for alpha and the file can carry it (as charged to its weight): if the source
     /// has transparency, the render stays on the CPU (`develop_image` skips the GPU for it).
@@ -96,6 +102,21 @@ struct RenderWork {
 }
 
 impl RenderWork {
+    /// Decode the original, which is `now` on disk, when the pixels in memory were not read from it as it is. One that
+    /// can't be reached is exported from them.
+    fn follow_original(&mut self, now: Option<&FileStamp>) {
+        let old = |job: &crate::media::RenderJob| job.source.in_memory().is_some_and(|s| s.read_from.as_ref() != now);
+        if now.is_none() || !(old(&self.job) || self.hdr_job.as_ref().is_some_and(old)) {
+            return;
+        }
+        if let Some(original) = self.original.take() {
+            if let Some(hdr) = &mut self.hdr_job {
+                hdr.source = (*original).clone();
+            }
+            self.job.source = *original;
+        }
+    }
+
     /// Return the encoder with its rendered pixels so a batch can release its GPU slot.
     /// `before_develop` runs after the source is loaded and right before the develop step
     /// ([`crate::media::RenderJob::run_staged`]).
@@ -104,7 +125,7 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, hdr_job, original: _, warn_on_proxy, keeps_alpha: _, alpha_refusal, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
@@ -397,10 +418,15 @@ fn prepare_guarded(
         } else {
             None
         };
+        let original = match session.catalog.photo(id) {
+            Some(p) if job.source.in_memory().is_some() => Some(Box::new(session.media.source_ref_uncached(p, job.level))),
+            _ => None,
+        };
         (
             Work::Render(Box::new(RenderWork {
                 job,
                 hdr_job,
+                original,
                 warn_on_proxy: alpha && alpha_file,
                 keeps_alpha: alpha && alpha_file,
                 alpha_refusal,
@@ -440,7 +466,7 @@ fn prepare_guarded(
     };
     let history = session.prepare_history_export(id);
     let recipe = recipe(session, id, o, &work);
-    let known = (o.conflict == super::Conflict::Update).then(|| session.known_exports());
+    let known = session.known_exports();
     let library = session.library_generation();
     Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, library, recipe, known, found: None })
 }
@@ -469,9 +495,9 @@ fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportO
             let r = &w.job.request;
             k.u64(r.max_w as u64).u64(r.max_h as u64).str(&format!("{:?} {:?} {}", r.space, r.depth, r.alpha));
             // (an offline original is rendered from its Smart Preview)
-            let proxy = match &w.job.source {
-                crate::media::SourceRef::Loaded(s) => s.from_proxy,
-                source => matches!(source, crate::media::SourceRef::Smart { .. }),
+            let proxy = match w.job.source.in_memory() {
+                Some(s) => s.from_proxy,
+                None => matches!(w.job.source, crate::media::SourceRef::Smart { .. }),
             };
             k.u64(proxy.into()).str(&format!("{:?}", w.meta));
             if let Some(p) = session.catalog.photo(id) {
@@ -577,18 +603,32 @@ impl PreparedExport {
         self.library
     }
 
-    /// What the files depend on, with the size and date of the files read to make them.
-    pub(super) fn made_from(&self) -> MadeFrom {
+    /// The extensions of the sidecars the photo's file comes with.
+    pub(super) fn sidecars(&self) -> &'static [&'static str] {
+        if matches!(self.work, Work::File { dng: None, .. }) { &[XMP] } else { &[] }
+    }
+
+    /// What the files depend on, with the size and date of the files read to make them. Pixels in memory that are of an
+    /// older original are not used: the export decodes it as it is now, so that this says what the files are made from.
+    pub(super) fn made_from(&mut self) -> MadeFrom {
         let mut k = self.recipe.clone();
-        let read = match &self.work {
-            Work::Render(w) => {
-                let original = if let lightcraft_catalog::Source::File { path } = &w.job.origin { Some(path) } else { None };
-                [original, w.opts.watermark.as_ref().map(|w| &w.image).filter(|image| !image.is_empty())]
-            }
-            Work::File { path, .. } => [Some(path), None],
+        let mut read = |path: &str| {
+            let now = FileStamp::read(path);
+            k.str(path).str(&format!("{now:?}"));
+            now
         };
-        for path in read.into_iter().flatten() {
-            k.str(path).str(&format!("{:?}", crate::sync::FileStamp::read(path)));
+        match &mut self.work {
+            Work::Render(w) => {
+                let original = if let lightcraft_catalog::Source::File { path } = &w.job.origin { read(path) } else { None };
+                w.follow_original(original.as_ref());
+                // (the path as the render reads it)
+                if let Some(logo) = w.opts.watermark.as_ref().map(|w| w.image.trim()).filter(|image| !image.is_empty()) {
+                    read(logo);
+                }
+            }
+            Work::File { path, .. } => {
+                read(path);
+            }
         }
         MadeFrom { library: self.library, hash: k.finish() }
     }
@@ -708,7 +748,7 @@ impl PreparedExport {
                         bytes,
                         width: size.0,
                         height: size.1,
-                        sidecars: vec![("xmp", packet.into_bytes())],
+                        sidecars: vec![(XMP, packet.into_bytes())],
                         gpu_fallback: None,
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,

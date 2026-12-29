@@ -76,6 +76,17 @@ impl Written {
         Some(Self { path: key(path), photo, made_from: hex(made_from.hash), files, library: made_from.library })
     }
 
+    /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
+    /// left them. It is of nothing the photo could be made from, so it is out of date.
+    pub(super) fn unfinished(photo: PhotoId, library: u64, written: &[(&str, &[u8])], before: Option<&Self>) -> Option<Self> {
+        let mut now = Self::new(photo, MadeFrom { library, hash: Hash128(0) }, written)?;
+        now.made_from.clear();
+        let others = before.into_iter().flat_map(|before| &before.files).filter(|(name, _)| now.files.iter().all(|(new, _)| new != name));
+        let others: Vec<_> = others.cloned().collect();
+        now.files.extend(others);
+        Some(now)
+    }
+
     pub(super) fn is_of(&self, photo: PhotoId) -> bool {
         self.photo == photo
     }
@@ -111,10 +122,10 @@ impl Written {
     }
 }
 
-/// The exports known when a batch starts.
+/// The library's exports when a batch is prepared, and where to record what it writes.
 #[derive(Clone, Debug, Default)]
 pub struct KnownExports {
-    /// The library's record, until it is read.
+    /// The library's record. `None` for a library that isn't on disk: [`Self::known`] is all of it.
     file: Option<PathBuf>,
     known: Arc<HashMap<String, Written>>,
 }
@@ -122,8 +133,8 @@ pub struct KnownExports {
 impl KnownExports {
     /// Read the library's record, on the export's own thread: a long one takes a moment.
     pub(super) fn read(mut self) -> Self {
-        if let Some(file) = self.file.take() {
-            let all = read_and_shorten(&file).unwrap_or_else(|e| {
+        if let Some(file) = &self.file {
+            let all = read_and_shorten(file).unwrap_or_else(|e| {
                 log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
                 Vec::new()
             });
@@ -134,6 +145,16 @@ impl KnownExports {
 
     pub(super) fn get(&self, path: &str) -> Option<&Written> {
         self.known.get(&key(path))
+    }
+
+    /// Record `exports` in their library, on the export's own thread too. That is the library the batch was prepared in,
+    /// whichever is open by now. Not being able to is no failure of the export: a later Update then leaves these files
+    /// alone, and says so.
+    pub(super) fn save(&self, exports: &[Written]) {
+        let Some(file) = self.file.as_ref().filter(|_| !exports.is_empty()) else { return };
+        if let Err(e) = append(file, exports) {
+            log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
+        }
     }
 }
 
@@ -227,26 +248,19 @@ impl crate::Session {
     /// Exports that waited for another one look for their files among those it wrote, too.
     pub fn refresh_known_exports(&mut self, items: &mut [super::PreparedExport]) {
         let library = self.library_generation();
-        for item in items.iter_mut().filter(|item| item.known.is_some() && item.library() == library) {
-            item.known = Some(self.known_exports());
+        for item in items.iter_mut().filter(|item| item.library() == library) {
+            item.known = self.known_exports();
         }
     }
 
-    /// Remember the files an export wrote ([`super::PublishedBatch::written`]). Not being able to is no failure of the
-    /// export: a later Update then leaves these files alone, and says so.
+    /// Remember the files an export wrote ([`super::PublishedBatch::written`]) in a library that isn't on disk. In one
+    /// that is, the export has recorded them itself.
     pub fn record_written_exports(&mut self, mut exports: Vec<Written>) {
         // (an export can end after its library was closed)
         let library = self.library_generation();
         exports.retain(|written| written.library == library);
-        if exports.is_empty() {
-            return;
-        }
-        let Some(file) = self.export_record_file() else {
+        if !exports.is_empty() && self.export_record_file().is_none() {
             Arc::make_mut(self.export_record()).extend(exports.into_iter().map(|written| (written.path.clone(), written)));
-            return;
-        };
-        if let Err(e) = append(&file, &exports) {
-            log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
         }
     }
 }
