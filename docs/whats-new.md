@@ -80,7 +80,7 @@
 ### Import with Move no longer freezes the window
 - An import with **Move** started in the window compares each original with its copy, and with its backup copy, in the background before it
   removes the original. The window stays responsive while large raws on a slow card or a network drive are checked.
-- While they are checked the import's row says **Removing the moved originals…**. ✕ there stops before the next
+- After the last batch, while removals remain, the import's row says **Removing the moved originals…**. ✕ there stops before the next
   original: the originals not reached stay where they were, and the photos use their copies.
 - An original is still removed only after its copy, and its backup when there is one, read back the same, and only while
   its photo is in the open library with that copy. Undo of the import, removing or relinking the photo, moving its file
@@ -88,8 +88,9 @@
   linked folder, another mount or a name in another case; so does closing the library or opening another (an original
   whose removal is already under way at that moment still goes). The original, its copy and its backup are looked at
   again right before the original goes: if any of them was seen to be replaced, changed or removed since it was
-  compared, the original stays. A copy, sidecar copy or backup that is only a symbolic link to another file (the
-  original itself, say) doesn't count as a copy either: the original stays.
+  compared, the original stays. A placed copy or backup that is only a symbolic link to another file (the
+  original itself, say) doesn't count as a copy either, so the photo original stays. Without a backup, a sidecar copy
+  that is only a symbolic link leaves the source sidecar in place even when the photo original goes.
 - Editing and organising go on meanwhile. A second import from the window and Synchronize Folder wait until the
   originals are done, as they do for any import. Only a change that names the original being removed at that very moment (a file name in
   any folder, in any case: renaming, moving, relinking, restoring, converting or moving to the Trash a photo with that

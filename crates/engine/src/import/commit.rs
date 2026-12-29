@@ -2102,8 +2102,12 @@ fn remove_compared(
     let others = || heard.reported.iter().filter(|r| !own(r));
     // the same file: by name, by identity, or (keep when in doubt: another mount of a share has other
     // identities) by its file name, unless it is readable and differs from the original in size or time
+    let same_file = |r: &Reported| {
+        // Without stable file IDs, matching size and modification time is enough to keep the original.
+        r.id.as_ref().is_some_and(|id| c.original.iter().any(|original| original.surely_same(id) || original == id))
+    };
     let same_name = |r: &Reported| r.key == c.key && !matches!((r.id.as_ref().map(|id| id.size_and_time()), c.look), (Some(a), Some(b)) if a != b);
-    if others().any(|r| c.names.contains(&r.path) || r.id.as_ref().is_some_and(|id| c.original.contains(id)) || same_name(r)) {
+    if others().any(|r| c.names.contains(&r.path) || same_file(r) || same_name(r)) {
         return stays("another photo in the library uses it now");
     }
     if others().any(|r| r.id.is_none() && !r.missing) {

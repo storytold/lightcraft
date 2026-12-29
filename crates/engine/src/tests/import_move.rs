@@ -1837,6 +1837,32 @@ fn a_relink_through_a_link_of_another_name_keeps_the_original() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A reported link still identifies the original by its file number after its size changes. A hard-linked placed copy
+/// changes with the original and still passes the byte comparison, so only the recorded reference keeps the link live.
+#[cfg(unix)]
+#[test]
+fn a_relink_through_a_link_keeps_the_original_after_its_size_changes() {
+    let (base, mut s, mut cleanup) = committed_move("alias-size-changed", false);
+    let original = base.join("card/b.png");
+    let copy = base.join("out/b.png");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::hard_link(&original, &copy).unwrap();
+    let link = base.join("fav.png");
+    std::os::unix::fs::symlink(&original, &link).unwrap();
+    let other = another_photo(&mut s, &base);
+    s.execute("photo.relink", &json!({"id": other, "path": link.to_string_lossy()})).unwrap();
+    let (go, worker) = worker_at_unlink(&mut cleanup, "a.png");
+    // The worker recorded the link while checking a.png, before comparing b.png with its copy.
+    let file = std::fs::File::options().write(true).open(&original).unwrap();
+    file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+    drop(go);
+    let (moved, kept) = outcome(worker.join().unwrap());
+    assert!(link.is_file(), "the file the other photo uses is still there");
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept[0].contains("another photo in the library uses it now"), "{kept:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Another mount of the same share can name an original under another identity. A photo given a file with the
 /// original's name, size and modification time but another identity (here a separate copy stands in for the second
 /// mount) keeps the original; one whose modification time differs is another file, and that original goes.
