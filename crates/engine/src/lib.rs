@@ -3355,27 +3355,30 @@ impl Session {
                     && let (Some(from), Some(to)) = (self.oriented_dims(id, new.orientation), self.oriented_dims(x, synced.orientation))
                 {
                     let fit = new.crop.refit(from, to);
+                    // A lock that is the active crop's shape rounded to hundredths of its pixels (`current`) also
+                    // stands for that exact shape: a larger photo magnifies the rounding. An Original lock the
+                    // refit made this photo's own is another shape.
+                    let active = new.crop.geometry.rect_px(from.0, from.1);
+                    let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() <= tolerance * b;
+                    let rounded_from_active = fit.aspect == new.crop.aspect
+                        && fit
+                            .aspect
+                            .is_some_and(|(aw, ah)| near(aw as f64 / ah as f64, active.aspect(), 0.01 / active.width() + 0.01 / active.height()));
                     if rect_changed {
-                        // A lock the edit didn't change stays the target's own (#6238): the rect takes its shape.
+                        // A lock the edit didn't change stays the target's own (#6238): the rect takes its shape,
+                        // which the refitted crop has already when that lock is the active crop's.
                         let own_lock = synced.crop.aspect.filter(|_| !aspect_changed);
                         let ratio = own_lock.map(|(aw, ah)| aw as f64 / ah as f64).filter(|r| r.is_finite() && *r > 0.0);
                         synced.crop.geometry.rect = match ratio {
-                            Some(ratio) => new.crop.geometry.refit_aspect(from, to, ratio).rect,
-                            None => fit.geometry.rect,
+                            Some(ratio) if !(rounded_from_active && own_lock == fit.aspect) => new.crop.geometry.refit_aspect(from, to, ratio).rect,
+                            _ => fit.geometry.rect,
                         };
                     } else if let Some((aw, ah)) = fit.aspect {
                         // Only the lock travelled. A crop that already has its shape (locking a crop
                         // Auto Sync carried, as it is) stays where it is; any other is centred in the
-                        // target's own rotated frame. A lock that is the active crop's shape rounded to
-                        // hundredths of its pixels (`current`) also stands for that exact shape: a
-                        // larger photo magnifies the rounding. An Original lock the refit made this
-                        // photo's own is another shape.
+                        // target's own rotated frame.
                         let ratio = aw as f64 / ah as f64;
                         let own = synced.crop.geometry.rect_px(to.0, to.1);
-                        let active = new.crop.geometry.rect_px(from.0, from.1);
-                        let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() <= tolerance * b;
-                        let rounded_from_active =
-                            fit.aspect == new.crop.aspect && near(ratio, active.aspect(), 0.01 / active.width() + 0.01 / active.height());
                         let fitted = own.fit_aspect(ratio);
                         let shaped = !own.is_empty()
                             && own.aspect().is_finite()

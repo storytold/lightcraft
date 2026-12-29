@@ -1826,7 +1826,8 @@ fn auto_sync_lock_keeps_a_carried_crop_that_already_has_its_shape() {
 }
 
 /// A lock taken from a small photo's crop (`toggle` rounds it to hundredths of that photo's
-/// pixels) also leaves a larger photo's carried crop where it is.
+/// pixels) also leaves a larger photo's carried crop where it is, and moving the crop then carries it
+/// as it is: on the larger photo the rounded shape would stick out at the top and be moved down.
 #[test]
 fn auto_sync_lock_keeps_a_carried_crop_on_a_photo_of_another_resolution() {
     let mut s = demo();
@@ -1838,13 +1839,15 @@ fn auto_sync_lock_keeps_a_carried_crop_on_a_photo_of_another_resolution() {
     s.execute("library.select", &json!({"ids": [small.0, big.0], "active": small.0})).unwrap();
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
     // 450 × 30.006 pixels here; the lock keeps 450 × 30.01
-    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.85, 0.275015]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.0, 0.85, 0.075015]})).unwrap();
     let carried = s.develop_of(big).unwrap().crop.geometry;
     s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
     let crop = s.develop_of(big).unwrap().crop;
     assert!(crop.aspect.is_some());
     assert_eq!(crop.aspect, active_dev(&s).crop.aspect);
     assert_eq!(crop.geometry, carried);
+    s.execute("crop.set", &json!({"rect": [0.05, 0.0, 0.8, 0.075015]})).unwrap();
+    assert_eq!(s.develop_of(big).unwrap().crop, active_dev(&s).crop);
 }
 
 /// An Original lock is each photo's own shape: a target's crop of the active photo's shape doesn't
