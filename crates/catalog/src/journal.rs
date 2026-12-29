@@ -535,6 +535,8 @@ pub struct Journal {
     pending: Option<Pending>,
     /// Once that is written: the log's replacement, which holds only what came after it.
     reset: Option<LogReset>,
+    /// Why the last background upgrade failed, or the log's replacement after it; `None` once a snapshot goes through.
+    upgrade_error: Option<String>,
     /// After a failed background snapshot: don't retry before the log has this many records.
     retry_at_records: u64,
     /// A failed append may have left part of its records after `log_bytes`, and cutting them off
@@ -1262,6 +1264,7 @@ impl Journal {
             stats: PersistStats::default(),
             pending: None,
             reset: None,
+            upgrade_error: None,
             retry_at_records: 0,
             tail_dirty: false,
             // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
@@ -2028,6 +2031,21 @@ impl Journal {
         self.pending.as_ref().is_some_and(|p| p.upgrades) || self.reset.as_ref().is_some_and(|r| r.upgrades)
     }
 
+    /// Whether saving `ops` would wait for the background upgrade in flight: its snapshot decides which format they are
+    /// written in. Never waits.
+    pub fn awaits_upgrade(&self, ops: &[Op]) -> bool {
+        self.pending.is_some()
+            && self.behind.is_some_and(|version| {
+                self.needs_snapshot_for(ops) || (version < HISTORY_EXPORTS_FORMAT_VERSION && ops.iter().any(has_history_provenance))
+            })
+    }
+
+    /// Why the last background upgrade failed, or the log's replacement after it, whoever finished it (`None`: neither
+    /// did, or a snapshot went through since).
+    pub fn upgrade_error(&self) -> Option<&str> {
+        self.upgrade_error.as_deref()
+    }
+
     /// The background worker is done (its result not yet applied by [`Journal::poll`]).
     pub fn snapshot_written(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.worker.is_finished())
@@ -2049,6 +2067,9 @@ impl Journal {
                 self.stats.failed_snapshots += 1;
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 log::error!("catalog: background snapshot failed: {e}");
+                if p.upgrades {
+                    self.upgrade_error = Some(e.to_string());
+                }
                 return Err(e);
             }
         };
@@ -2082,7 +2103,11 @@ impl Journal {
                 // the log stays whole (stale records are skipped on load); compact again later
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 log::error!("catalog: can't trim the log after a snapshot: {e}");
-                return Err(io(e));
+                let e = io(e);
+                if r.upgrades {
+                    self.upgrade_error = Some(e.to_string());
+                }
+                return Err(e);
             }
             Some(Ok(())) => {}
         }
@@ -2098,6 +2123,7 @@ impl Journal {
     }
 
     fn record_snapshot(&mut self, t: SnapshotTiming) {
+        self.upgrade_error = None;
         self.snapshot_due = false;
         self.snapshot_bytes = t.bytes;
         self.stats.snapshots += 1;

@@ -291,6 +291,9 @@ pub struct Library {
     /// cached in `thumbs/`.
     pub on_disk: bool,
     journal: Journal,
+    /// An import in the window waits for the background upgrade ([`Session::upgrade_for_import`]): while one is under way,
+    /// no command may wait for it too, or the window would.
+    upgrade_polled: bool,
     /// presets.json, view.json, prefs.json.
     files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
@@ -636,6 +639,24 @@ fn snapshot_for_upgrade(
         edited: edited.clone(),
     })?;
     journal.snapshot_with_unlogged(&committed, unlogged)
+}
+
+/// Why a change waits, or a command is refused, during an upgrade an import in the window waits for.
+const UPGRADING: &str = "the library is being updated to the current format";
+
+/// Whether an upgrade that an import in the window waits for is still under way (one that is done is finished here). Never
+/// waits. Always `false` without a window: a command waits for the upgrade there.
+fn polled_upgrade_under_way(lib: &mut Library) -> bool {
+    if !lib.upgrade_polled {
+        return false;
+    }
+    poll_compaction(lib);
+    lib.journal.upgrade_running()
+}
+
+/// A command that would wait for that upgrade is refused.
+fn refused_while_upgrading() -> EngineError {
+    EngineError::Other(format!("{UPGRADING}; try again in a moment"))
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -1435,6 +1456,7 @@ impl Session {
             dir,
             on_disk,
             journal,
+            upgrade_polled: false,
             files,
             report,
             last_error: None,
@@ -1581,6 +1603,11 @@ impl Session {
     fn save_queued_ops(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
+            if polled_upgrade_under_way(lib) && lib.journal.awaits_upgrade(&self.pending_log) {
+                // the ops stay queued until it is done: the next frames try again
+                lib.unsaved_error = Some(UPGRADING.into());
+                return Err(EngineError::NotSaved(UPGRADING.into()));
+            }
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
             lib.journal.omit_deferred_history_provenance(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
@@ -2535,8 +2562,10 @@ impl Session {
     }
 
     fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
-        if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
-            return Ok(());
+        let Some(lib) = self.library.as_mut().filter(|lib| needed(&lib.journal)) else { return Ok(()) };
+        // (asked again: it may have been finished just now)
+        if polled_upgrade_under_way(lib) && needed(&lib.journal) {
+            return Err(refused_while_upgrading());
         }
         self.persist()?;
         if let Some(lib) = self.library.as_mut()
@@ -2552,25 +2581,28 @@ impl Session {
     /// Upgrade a library in an older format for a copy or move with `opts`, on the snapshot's own thread:
     /// [`crate::import::ImportJob::new`] would otherwise do it, and keep its caller waiting for the drive. Ask until it
     /// says `true`: nothing (more) to upgrade. `started` is the caller's to keep meanwhile, `false` at first. An error is
-    /// why the library can't be upgraded now; asked anew, it is tried again.
+    /// why the library can't be upgraded now, or its log not reset after that; asked anew, it is tried again.
     pub fn upgrade_for_import(&mut self, opts: &crate::import::ImportOptions, started: &mut bool) -> Result<bool> {
-        // (the upgrade is done once the log is reset too: until then the drive keeps whoever closes the library waiting)
-        if *started && self.upgrade_under_way() {
-            return Ok(false);
+        let needed = crate::import::needs_upgrade(self, opts);
+        let Some(lib) = self.library.as_mut() else { return Ok(true) };
+        // (one that was under way already is waited for like its own)
+        *started |= needed && lib.journal.upgrade_running();
+        if *started {
+            lib.upgrade_polled = true;
+            // (it is done once the log is reset too: until then the drive keeps whoever closes the library waiting)
+            if polled_upgrade_under_way(lib) {
+                return Ok(false);
+            }
+            *started = false;
+            // (the frame's own save may have been the one to find out: the journal keeps the reason)
+            if let Some(why) = lib.journal.upgrade_error() {
+                return Err(EngineError::Other(why.into()));
+            }
         }
         if !crate::import::needs_upgrade(self, opts) {
             return Ok(true);
         }
         let Some(lib) = self.library.as_mut() else { return Ok(true) };
-        if lib.journal.snapshot_running() {
-            poll_compaction(lib);
-            return Ok(false);
-        }
-        if std::mem::take(started) {
-            // (the frame's own save may have been the one to find out: the reason is where both leave it)
-            let why = lib.last_error.clone();
-            return Err(EngineError::Other(why.unwrap_or_else(|| "the library could not be upgraded".into())));
-        }
         // the snapshot is of what the log has, and never of a preview: a change that isn't saved yet goes first
         if !self.pending_log.is_empty() || self.interaction.is_some() {
             return lib.unsaved_error.clone().map_or(Ok(false), |why| Err(EngineError::NotSaved(why)));
@@ -2579,6 +2611,7 @@ impl Session {
         note_upgrade_kept(lib);
         begun?;
         *started = true;
+        lib.upgrade_polled = true;
         Ok(!lib.journal.snapshot_running())
     }
 
@@ -2592,6 +2625,9 @@ impl Session {
 
     /// Compact the log into a snapshot now.
     pub fn compact_library(&mut self) -> Result<()> {
+        if self.library.as_mut().is_some_and(polled_upgrade_under_way) {
+            return Err(refused_while_upgrading());
+        }
         self.persist()?;
         if self.interaction.is_some() {
             return Err(EngineError::Other("can't compact during an interaction".into()));

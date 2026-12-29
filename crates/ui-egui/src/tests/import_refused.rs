@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lightcraft_catalog::{Catalog, MemStore, Store, WriteCheck};
+use lightcraft_catalog::{Catalog, MemStore, Op, Photo, Source, Store, WriteCheck};
+use lightcraft_engine::EngineError;
 use lightcraft_engine::library::LibraryStores;
 use serde_json::json;
 
@@ -248,6 +249,8 @@ struct HeldUpgrade {
     /// The log's replacement after it waits for `log_released`.
     log_waits: Arc<AtomicBool>,
     log_released: Arc<AtomicBool>,
+    /// That replacement fails then.
+    log_fails: Arc<AtomicBool>,
 }
 
 impl HeldUpgrade {
@@ -258,7 +261,8 @@ impl HeldUpgrade {
         let old = format!(r#"{{"format":"lightcraft-catalog","version":26,"seq":0,"catalog":{}}}"#, Catalog::new().to_snapshot()).into_bytes();
         files.set("catalog.snap", old.clone());
         let (waits, released, log_waits, log_released) = (flag(false), flag(false), flag(false), flag(false));
-        (HeldUpgrade { files, background: false, fails: flag(fails), waits, released, log_waits, log_released }, old)
+        let log_fails = flag(false);
+        (HeldUpgrade { files, background: false, fails: flag(fails), waits, released, log_waits, log_released, log_fails }, old)
     }
 
     /// Say so in `waits`, and wait for `released`.
@@ -290,6 +294,8 @@ impl Store for HeldUpgrade {
             Self::hold(&self.waits, &self.released)?;
         } else if name == "catalog.log" && !self.background && !self.log_released.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("replaced on the window's thread"));
+        } else if name == "catalog.log" && self.log_fails.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("log not writable"));
         }
         self.files.write_atomic(name, data)
     }
@@ -397,6 +403,86 @@ fn a_cancelled_import_keeps_its_upgrade_in_the_list_and_the_library_open() {
         assert_eq!(r["ok"], true, "log {log}: {r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// While an import upgrades the library, a command that needs the same upgrade doesn't wait for it on the window's thread:
+/// one that asks first is refused, and an edit the older format can't hold whole is saved once the upgrade is done. The
+/// frames go on, and the import can be cancelled (review of #6905).
+#[test]
+fn a_command_that_needs_the_upgrade_under_way_does_not_wait_for_it() {
+    let dir = card("copy-upgrade-edited", 2);
+    let (store, _) = HeldUpgrade::new(false);
+    let mut h = review(&dir, Box::new(store.clone()), true);
+    let id = h.app.session.catalog.alloc_photo_id();
+    let source = Source::File { path: dir.join("old.png").to_string_lossy().into_owned() };
+    h.app.session.commit("Add", Op::AddPhoto { photo: Box::new(Photo::new(id, source, "old.png", "PNG", 4, 3, "")) }).unwrap();
+    h.app.session.persist().unwrap();
+    h.app.session.selection = lightcraft_engine::Selection::single(id);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.copy = true;
+        opts.destination = dir.join("copies").to_string_lossy().into_owned();
+        opts.dng = true;
+    }
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |_| store.waits.load(Ordering::SeqCst)), "the upgrade is under way");
+    let code = json!({"command": "photo.setMeta", "params": {"ids": [id.0], "countryCode": "FR"}});
+    let compact = json!({"command": "library.compact", "params": {}});
+    for command in [&code, &compact] {
+        let r = h.request("engine.execute", command.clone(), T);
+        assert!(r["error"].to_string().contains("try again in a moment"), "{r}");
+    }
+    let edited = h.app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0}));
+    assert!(matches!(edited, Err(EngineError::NotSaved(_))), "{edited:?}");
+    assert!(h.app.session.unsaved().is_some(), "the edit waits to be saved");
+    assert!(h.app.session.upgrade_under_way(), "nothing waited for the drive");
+    let import_row = |h: &Headless| h.app.session.activity.list().into_iter().find(|t| t.kind == "import");
+    let row = import_row(&h).expect("the import is in the activity list");
+    h.app.session.activity.cancel(row.id).unwrap();
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(import_row(&h).is_some_and(|row| !row.cancellable), "the cancel is taken");
+    assert!(h.app.session.upgrade_under_way() && !store.log_waits.load(Ordering::SeqCst), "still nothing waited");
+    // (once the snapshot is written the library is in the current format, though its log is still to be reset)
+    store.released.store(true, Ordering::SeqCst);
+    assert!(h.step_until(T, |_| store.log_waits.load(Ordering::SeqCst)), "the log is being reset");
+    let r = h.request("engine.execute", code, T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.unsaved(), None, "the edit is saved too");
+    let r = h.request("engine.execute", compact, T);
+    assert!(r["error"].to_string().contains("try again in a moment"), "{r}");
+    store.log_released.store(true, Ordering::SeqCst);
+    assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
+    assert_eq!((dir.join("copies").exists(), h.app.session.catalog.len()), (false, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An upgrade whose snapshot is written, but whose log can't be reset after it, stops the copy with that reason: the drive
+/// may have stopped taking writes. The next try goes through (review of #6905).
+#[test]
+fn a_copy_is_refused_when_the_log_cannot_be_reset_after_the_upgrade() {
+    let dir = card("copy-upgrade-reset", 2);
+    let copies = dir.join("copies");
+    let (store, old) = HeldUpgrade::new(false);
+    for flag in [&store.released, &store.log_released, &store.log_fails] {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let mut h = review(&dir, Box::new(store.clone()), true);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.copy = true;
+        opts.destination = copies.to_string_lossy().into_owned();
+        opts.dng = true;
+    }
+    let toast = import(&mut h);
+    assert!(toast.contains("log not writable"), "{toast}");
+    assert_ne!(store.files.get("catalog.snap"), Some(old), "the snapshot was written");
+    assert!(h.step_until(SETTLE, |h| h.app.ui.dialog.is_some()), "the review is back");
+    assert_eq!((copies.exists(), h.app.session.catalog.len()), (false, 0));
+    store.log_fails.store(false, Ordering::SeqCst);
+    let toast = import(&mut h);
+    assert_eq!((copies.exists(), h.app.session.catalog.len()), (true, 2), "{toast}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.
