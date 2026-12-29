@@ -1583,7 +1583,20 @@ fn a_panorama_shown_at_full_size_is_not_made_smaller_unasked() {
     refused(stitch(60.0, 60.5, 56.0));
     assert_eq!(stitch(60.0, 60.5, 59.5), (None, Ok(())), "full size all the same");
     refused(stitch(40.3, 41.0, 39.8));
+    assert_eq!(stitch(60.0, 59.2, 59.0), (None, Ok(())), "a little under its full size already when shown");
+    refused(stitch(60.0, 59.2, 58.2));
     assert_eq!(stitch(60.0, 42.0, 39.0), (Some("memory"), Ok(())), "agreed to a smaller one");
+}
+
+/// The slack under a size agreed to doesn't take a panorama under the 1 MP that `fitMemory` alone keeps.
+#[test]
+fn a_panorama_agreed_to_near_the_least_size_is_not_made_under_it() {
+    let photos = vec![crate::merge::PhotoSize::new(800, 600, 480_000).unwrap(); 3];
+    let f = forecast_of(&panorama(), &photos, 1, 1.2, 68.5e6).unwrap().unwrap();
+    assert!(f.fit_memory && f.megapixels >= 1.0 && f.megapixels < 1.02, "{f:?}");
+    assert_eq!(agreed_stitch(&photos, f, 1.2, 68.2e6), Ok(()));
+    let e = agreed_stitch(&photos, f, 1.2, 65e6).unwrap_err();
+    assert!(e.contains("it can't be made at any size now"), "{e}");
 }
 
 /// One photo larger than the others sets the canvas's scale by its focal length, so decoding only that one smaller
@@ -1753,6 +1766,26 @@ fn a_forecast_of_photos_of_several_sizes_is_the_size_their_merge_has() {
     let (forecast, made) = (preview["forecast"]["nativeMegapixels"].as_f64().unwrap(), merged["nativeMegapixels"].as_f64().unwrap());
     assert!((forecast / made - 1.0).abs() < 0.1, "forecast {forecast} MP, made {made} MP");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Photos of several sizes, only the largest decoded smaller for memory: the result's own size is the one its canvas
+/// has with that photo at full size, as the forecast's is, not one enlarged by all the pixels it lost.
+#[test]
+fn a_merge_of_photos_of_several_sizes_has_the_native_size_its_canvas_has() {
+    use crate::merge::pano_info;
+    use lightcraft_merge::{Frame, PanoOptions, Projection};
+    let views = lightcraft_merge::synth::pano_views(800, 600, 700.0, &[-20.0, 0.0, 20.0]).unwrap();
+    let pano = PanoOptions { projection: Projection::Spherical, ..Default::default() };
+    let r = lightcraft_merge::stitch(views.into_iter().map(|v| Frame::from_linear_rec2020(v, None)).collect(), &pano, &|_, _| true).unwrap();
+    assert_eq!(r.used.len(), 3);
+    let frame = 800.0 * 600.0;
+    let native = |photos: [f64; 3]| {
+        let info = pano_info(&r, &[], 1, &pano, &pano, &photos.map(|k| (k * frame, frame)), known(1e12));
+        info["nativeMegapixels"].as_f64().unwrap()
+    };
+    let near = |a: f64, b: f64| (a / b - 1.0).abs() < 0.02;
+    assert!(near(native([1.0, 4.0, 1.0]), r.native_megapixels), "one larger photo doesn't scale the canvas");
+    assert!(near(native([4.0; 3]), 4.0 * r.native_megapixels), "all of them do");
 }
 
 /// A preview's `forecast` tells, before the merge, what the merge then makes: with memory for

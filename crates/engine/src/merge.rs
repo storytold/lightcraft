@@ -152,14 +152,27 @@ pub struct Agreed {
 impl Agreed {
     /// The smallest panorama of `kind` (megapixels) still taken for one of `expected`, the size agreed to or
     /// the part of it that its canvas has. One agreed to as made smaller for memory may come out
-    /// [`AGREED_SLACK`] smaller still. For any other nobody was asked, so it keeps its full size
-    /// ([`FULL_SIZE`]) and the floor of a merge that was never agreed to ([`panorama_floor`]).
+    /// [`AGREED_SLACK`] smaller still, but not under [`MIN_SMALLER_MEGAPIXELS`] unless it was already. For any
+    /// other nobody was asked, so it keeps its full size ([`FULL_SIZE`]) and the floor of a merge that was never
+    /// agreed to ([`panorama_floor`]).
     pub(crate) fn least(&self, kind: &MergeKind, expected: f64) -> f64 {
         if self.reduced {
-            return expected * (1.0 - AGREED_SLACK);
+            let slack = expected * (1.0 - AGREED_SLACK);
+            return if expected < MIN_SMALLER_MEGAPIXELS { slack } else { slack.max(MIN_SMALLER_MEGAPIXELS) };
         }
         let floor = panorama_floor(plan::asked(kind).min(MIN_PANORAMA_MEGAPIXELS), expected * 1e6);
         (expected * FULL_SIZE).max(floor)
+    }
+
+    /// The size agreed to (megapixels) that [`Agreed::least`] is measured from. One shown as full size may already
+    /// be a little under it ([`FULL_SIZE`]): its own full size then, so that isn't taken off twice.
+    pub(crate) fn size(&self) -> f64 {
+        self.full().unwrap_or(self.megapixels)
+    }
+
+    /// The panorama's size at its photos' own resolution, when it was shown at that.
+    fn full(&self) -> Option<f64> {
+        self.native.filter(|native| !self.reduced && self.megapixels >= native * FULL_SIZE)
     }
 }
 
@@ -618,7 +631,7 @@ fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &
 /// says which figure set the merge's `memory` ([`Limit`]) when `limit` is `memory`: `available`
 /// (the memory free when the merge started, which closing other apps can raise) or `total` (this
 /// computer's measured total); `null` otherwise, also when only the 8 GiB estimate held it.
-fn pano_info(
+pub(crate) fn pano_info(
     r: &lightcraft_merge::PanoResult,
     sources: &[(PhotoId, String)],
     bracket: usize,
@@ -628,13 +641,10 @@ fn pano_info(
     memory: Memory,
 ) -> Value {
     let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
-    let shrunk = shrunk(&r.used, areas);
     // the resolution of the photos themselves, and (smaller frames) memory held it to the frames'
-    let (native, fit_mp) = if shrunk > 1.0 {
-        (r.native_megapixels * shrunk, fit.max_megapixels.min(r.native_megapixels))
-    } else {
-        (r.native_megapixels, fit.max_megapixels)
-    };
+    let own = r.native_megapixels_at(&areas.iter().map(|(photo, frame)| (photo / frame).sqrt()).collect::<Vec<_>>());
+    let (native, fit_mp) =
+        if own > r.native_megapixels { (own, fit.max_megapixels.min(r.native_megapixels)) } else { (r.native_megapixels, fit.max_megapixels) };
     let limit = size_limit(asked.max_megapixels, fit_mp, native, megapixels);
     let memory_bound = memory_bound(limit, memory);
     let mut info = pano_source_info(&r.used, &r.pairs, sources, bracket);
@@ -905,7 +915,9 @@ pub(crate) fn check_agreed(
     laid: &Laid,
     memory: Memory,
 ) -> std::result::Result<(), String> {
-    let expected = plan::asked(kind).min(agreed.megapixels).min((laid.size)(agreed.photo_edge));
+    // shown at full size, its photos' own resolution counts, though the forecast had them decoded a little smaller
+    let shown_edge = agreed.photo_edge.filter(|_| agreed.full().is_none());
+    let expected = plan::asked(kind).min(agreed.size()).min((laid.size)(shown_edge));
     if (laid.size)(edge).min(fit) >= agreed.least(kind, expected) {
         return Ok(());
     }

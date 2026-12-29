@@ -117,6 +117,10 @@ pub struct Canvas<'a> {
     pub megapixels: f64,
     /// The frames registered on it.
     pub used: &'a [usize],
+    /// Its size at the frames' own resolution, however long its edge, and the largest [`MAX_EDGE`] lets one of its
+    /// shape be (megapixels).
+    native: f64,
+    largest: f64,
     cameras: &'a [Option<Camera>],
     lens_focals: &'a [Option<f64>],
 }
@@ -124,7 +128,7 @@ pub struct Canvas<'a> {
 impl Canvas<'_> {
     /// [`Canvas::megapixels`] with each frame `scales[i]` times as large (1 for one `scales` doesn't have).
     pub fn megapixels_at(&self, scales: &[f64]) -> f64 {
-        megapixels_at(self.megapixels, self.cameras, self.lens_focals, scales)
+        megapixels_at(self.native, self.cameras, self.lens_focals, scales).min(self.largest)
     }
 }
 
@@ -343,8 +347,10 @@ pub fn stitch_with_registered(
     let surface = (bx1 - bx0) * (by1 - by0);
     let lens_focals: Vec<Option<f64>> = frames.iter().map(exif_focal).collect();
     let native = if fmed > 0.0 { native_focal(&cams, &lens_focals, &[]) / fmed } else { 1.0 };
-    let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
-    let laid = Canvas { megapixels: surface * own * own / 1e6, used: &used, cameras: &cams, lens_focals: &lens_focals };
+    let edge = MAX_EDGE / (bx1 - bx0).max(by1 - by0);
+    let own = edge.min(native);
+    let size = |scale: f64| surface * scale * scale / 1e6;
+    let laid = Canvas { megapixels: size(own), used: &used, native: size(native), largest: size(edge), cameras: &cams, lens_focals: &lens_focals };
     canvas(&laid).map_err(MergeError::Refused)?;
     let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;

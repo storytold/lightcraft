@@ -397,7 +397,7 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
     let fits = |edge| memory_fit(need(kind, sizes, edge).1.unwrap_or(0.0), memory.bytes);
     let forecast = agreed.photo_edge;
-    let least = agreed.least(kind, agreed.megapixels);
+    let least = agreed.least(kind, asked(kind).min(agreed.size()));
     let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
     if let Some(edge) = [forecast, planned].into_iter().find(|&edge| makes(edge, least)) {
         return edge;

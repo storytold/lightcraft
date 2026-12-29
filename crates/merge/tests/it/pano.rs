@@ -358,6 +358,30 @@ fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
     assert_eq!(err, lightcraft_merge::MergeError::Refused("too big".into()));
 }
 
+/// The longest edge a panorama may have holds the canvas of larger frames as well, and that of smaller ones only
+/// once their own is over it.
+#[test]
+fn a_canvas_at_other_scales_keeps_the_longest_edge() {
+    let e = env();
+    let frames = [-8.0, 0.0, 8.0].map(|yaw| {
+        let mut frame = shoot(&e, &rot(yaw, 0.0, 0.0), 800.0, 800, 600, 1.0);
+        // a lens so long that the canvas it scales is over the edge
+        frame.metadata.focal_length_35mm = Some(200.0 * 36.0);
+        frame
+    });
+    let seen = std::sync::Mutex::new(Vec::new());
+    let sizes = |laid: &lightcraft_merge::pano::Canvas| {
+        *seen.lock().unwrap() = [1.0, 0.9, 2.0, 0.01].map(|k| laid.megapixels_at(&[k; 3])).into_iter().chain([laid.megapixels]).collect();
+        Err("seen".into())
+    };
+    stitch_with_registered(frames.into(), &PanoOptions::default(), &no_progress, &sizes).unwrap_err();
+    let seen = seen.into_inner().unwrap();
+    let &[own, smaller, larger, small, capped] = seen.as_slice() else { panic!("{seen:?}") };
+    let near = |mp: f64| (mp / capped - 1.0).abs() < 1e-6;
+    assert!(near(own) && near(smaller) && near(larger), "still held to the edge: {seen:?}");
+    assert!(small < capped / 2.0, "under it: {seen:?}");
+}
+
 /// Issue #2320: a few wide frames can settle the fitted focal length below the lens's, and a canvas
 /// sized from it holds fewer pixels than the photos. EXIF's focal length sets the native scale.
 #[test]
