@@ -150,25 +150,6 @@ fn xguided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workg
     }
 }
 
-// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0.
-@compute @workgroup_size(256)
-fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
-    let i = lin_index(g, nw);
-    if (i >= pu(0u)) {
-        return;
-    }
-    var c = rgb_a(i);
-    if (pu(1u) != 0u) {
-        c = vec3<f32>(
-            pf(2u) * c.x + pf(3u) * c.y + pf(4u) * c.z,
-            pf(5u) * c.x + pf(6u) * c.y + pf(7u) * c.z,
-            pf(8u) * c.x + pf(9u) * c.y + pf(10u) * c.z,
-        );
-    }
-    // P[11]: signed samples are kept until after joint colour noise reduction.
-    put_rgb(i, select(max(c, vec3<f32>(0.0)), c, pu(11u) != 0u));
-}
-
 @compute @workgroup_size(256)
 fn clamp_rgb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -211,6 +192,50 @@ fn chroma_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
     let c0 = rgb_a(i);
     let y = max(lum2020(c0), 1e-6);
     put_rgb(i, vec3<f32>(c0.x / y, c0.y / y, c0.z / y));
+}
+
+// The luminance of the pixel, at least 0 (`local::chroma_plane`).
+@compute @workgroup_size(256)
+fn lum_pos_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = max(lum2020(rgb_a(i)), 0.0);
+}
+
+// `local::chroma_weigh` (process V37's local Moiré / Noise): rgb / Ŷ, none where Ŷ is 0.
+// a: image, b: the blurred luminance Ŷ. The weight is `chroma_weight_k`.
+@compute @workgroup_size(256)
+fn chroma_weigh_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let around = b[i];
+    put_rgb(i, select(vec3<f32>(0.0), rgb_a(i) / around, around > 0.0));
+}
+
+// `local::chroma_weight`: Y / Ŷ, none where Ŷ is 0. a: image, b: Ŷ.
+@compute @workgroup_size(256)
+fn chroma_weight_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let around = b[i];
+    dst[i] = select(0.0, max(lum2020(rgb_a(i)), 0.0) / around, around > 0.0);
+}
+
+// `local::chroma_unweigh`: the weighted chromaticity (a: blurred `chroma_weigh_k`, b: blurred `chroma_weight_k`).
+@compute @workgroup_size(256)
+fn chroma_unweigh_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    let wt = b[i];
+    put_rgb(i, select(vec3<f32>(0.0), rgb_a(i) / wt, wt > 0.0));
 }
 
 // Colour NR: blend chromaticity towards its blur and re-apply luminance (a: image, b: chroma,

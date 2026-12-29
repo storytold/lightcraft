@@ -63,7 +63,7 @@ pub(crate) fn now_secs() -> i64 {
 
 /// Where to get an ArcGIS API key, for messages.
 pub const ESRI_KEY_HELP: &str =
-    "the Esri layers need your own ArcGIS Location Platform API key (Settings ▸ Map; a free one is at https://location.arcgis.com)";
+    "the Esri layers need your own ArcGIS Location Platform API key (Settings → Map; a free one is at https://location.arcgis.com)";
 
 /// Longest API key accepted (Esri's keys are a few hundred characters).
 const MAX_KEY: usize = 2048;

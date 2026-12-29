@@ -5,6 +5,26 @@ use serde_json::json;
 
 use crate::Session;
 
+#[test]
+fn a_synonym_edit_updates_the_open_search_and_smart_album_without_retagging() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids":[id.0],"keywords":["Buildings|Q19"]})).unwrap();
+    s.execute("library.filter", &json!({"text":"Zebra"})).unwrap();
+    assert!(s.visible().is_empty());
+    let album = s.execute("album.createSmart", &json!({"name":"Zebra"})).unwrap();
+    let album = lightcraft_catalog::AlbumId(album["id"].as_u64().unwrap());
+    s.execute("keyword.edit", &json!({"keyword":"buildings","synonyms":["Zebra Crossing"],"exportSynonyms":false})).unwrap();
+    assert_eq!(s.visible(), &[id]);
+    assert_eq!(s.catalog.album_count(album), 1);
+    s.execute("keyword.edit", &json!({"keyword":"Buildings","synonyms":["Avenue"]})).unwrap();
+    assert!(s.visible().is_empty());
+    assert_eq!(s.catalog.album_count(album), 0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.visible(), &[id]);
+    assert_eq!(s.catalog.photo(id).unwrap().meta.keywords, ["Buildings|Q19"]);
+}
+
 /// The keyword filter follows a renamed keyword whatever the case it was typed in, also where a
 /// letter's case changes its length (ẞ / ß): it used to be cut by bytes, which could land inside
 /// a letter and panic.

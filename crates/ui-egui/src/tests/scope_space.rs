@@ -180,6 +180,47 @@ fn the_space_rows_work_by_keyboard_and_report_which_is_checked() {
     assert_eq!(focused(&h), Some(button), "the focus is back on the settings button");
 }
 
+#[test]
+fn vectorscope_orientation_by_keyboard_moves_the_targets_and_saves_the_choice() {
+    let mut h = edit_panel();
+    h.view.ctx.enable_accesskit();
+    let cmd = "view.vectorscope";
+    run(&mut h, cmd, json!({"show": true}));
+    h.settle(SETTLE);
+    let center = widget(&h, "vectorscope").unwrap().center();
+    let red = |h: &Headless| widget(h, "vectorscopeTarget:red").unwrap().center();
+    let initial = red(&h);
+    let skin = widget(&h, "vectorscopeSkin").unwrap();
+    let r = h.request("ui.clickWidget", json!({"id": "button:vectorscopeSettings"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(reports_checked(&h, "Red on the Right"), Some(false));
+    let row = hit_id(&h, "vectorscopeOrientation");
+    for _ in 0..40 {
+        if focused(&h) == Some(row) {
+            break;
+        }
+        key(&mut h, "ArrowDown");
+    }
+    assert_eq!(focused(&h), Some(row));
+    key(&mut h, "Enter");
+    h.settle(SETTLE);
+    assert_eq!(reports_checked(&h, "Red on the Right"), Some(true));
+    key(&mut h, "Escape");
+    assert!(red(&h).x > center.x && (red(&h).y - center.y).abs() < 0.1);
+    assert_ne!(widget(&h, "vectorscopeSkin").unwrap(), skin);
+    let saved = serde_json::to_value(&h.app.ui).unwrap();
+    let restored = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+    assert_eq!(restored.vectorscope.orientation, crate::state::VectorscopeOrientation::RedRight);
+    let invalid = run(&mut h, cmd, json!({"orientation": "unknown", "show": false}));
+    assert_eq!(invalid["ok"], false, "{invalid}");
+    assert_eq!(h.app.ui.vectorscope, restored.vectorscope);
+    let reply = run(&mut h, cmd, json!({"orientation": "standard"}));
+    assert_eq!(reply["result"]["show"], true, "{reply}");
+    h.settle(SETTLE);
+    assert!(red(&h).distance(initial) < 0.1);
+}
+
 /// When the render in a newly chosen space fails, the scope says it can't be had instead of measuring for ever, and
 /// still doesn't draw the old space's plot.
 #[test]

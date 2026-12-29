@@ -617,7 +617,8 @@ impl Session {
                 return Err(format!("too many templates named \"{base}\""));
             }
             let suffix = format!(" ({n})");
-            let keep: String = base.chars().take(NAME_MAX.saturating_sub(suffix.chars().count())).collect();
+            // the suffix has to land inside the file stem, or every candidate has the base's stem
+            let keep: String = base.chars().take(NAME_MAX.min(STEM_MAX).saturating_sub(suffix.chars().count())).collect();
             name = format!("{}{suffix}", keep.trim_end());
         }
         let stem = file_stem(&name).ok_or_else(|| format!("\"{name}\" has no letters or digits to make a file name from"))?;

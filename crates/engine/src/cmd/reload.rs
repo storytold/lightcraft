@@ -8,7 +8,8 @@
 //! each [`plan`] takes a ticket and [`apply`] drops a family's result for a file when a reload planned
 //! later has already been applied to that family and file: an older read never replaces a newer one.
 //! A superseded read still fills missing metadata on selected targets whose recorded content hash matches
-//! the bytes it read.
+//! the bytes it read. When only reads that keep the catalog's names (the preview-only recheck) came later, a
+//! superseded Reload also gives the photos with those bytes the camera and lens names the file states.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +30,14 @@ pub struct Item {
     pub metadata_targets: Vec<PhotoId>,
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
+    /// Photos whose promotion from preview-only to sensor decoding waits (their old Smart Preview could not be
+    /// replaced), with why. They take the file's other facts and stay preview-only.
+    pub(crate) held: std::collections::HashMap<PhotoId, String>,
+    /// The read keeps every camera and lens name the catalog has (the preview-only recheck): a metadata target's are
+    /// only filled where empty, and the other photos keep theirs. Otherwise a metadata target takes the names the file
+    /// states, and another photo's name follows the file where it was the shared one. [`Item::read_ops`] also sets it
+    /// for a read that took no names, so that it does not count as one ([`Tickets`]).
+    pub(crate) keep_names: bool,
     family: PhotoId,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
@@ -50,49 +59,57 @@ impl Item {
         self.source_targets.first().copied()
     }
 
-    fn source_is_current(&self, tickets: &Tickets) -> bool {
+    pub(super) fn source_is_current(&self, tickets: &Tickets) -> bool {
         tickets.applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
     }
 
     /// Newer source facts win for the whole family. A verified older read may still fill gaps in
-    /// the independently selected metadata if it read the bytes recorded for that photo.
+    /// the independently selected metadata if it read the bytes recorded for that photo, and take the camera and lens
+    /// names if no later read took them. Returns whether the read is the family's latest.
     pub(crate) fn read_ops(&mut self, s: &Session, id: PhotoId, info: &ProbeInfo, ops: &mut Vec<Op>, changed: &mut Vec<PhotoId>) -> bool {
-        self.metadata_targets
-            .retain(|id| self.source_targets.contains(id) && s.reload_tickets.metadata_applied.get(id).is_none_or(|latest| *latest <= self.ticket));
+        self.metadata_targets.retain(|id| self.source_targets.contains(id));
+        let newer_metadata = |id: &PhotoId| s.reload_tickets.metadata_applied.get(id).is_some_and(|latest| *latest > self.ticket);
         if self.source_is_current(&s.reload_tickets) {
-            crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, changed, self.source_targets.iter().copied(), |id| {
-                self.metadata_targets.contains(&id)
+            self.metadata_targets.retain(|id| !newer_metadata(id));
+            let targets = self.source_targets.iter().map(|id| crate::cmd::convert::ReloadTarget {
+                id: *id,
+                held: self.held.contains_key(id),
+                keep_unhashed: true,
             });
+            let member = |id| match (self.metadata_targets.contains(&id), self.keep_names) {
+                (true, false) => crate::cmd::convert::Member::Chosen,
+                (true, true) => crate::cmd::convert::Member::Fills,
+                (false, true) => crate::cmd::convert::Member::Keeps,
+                (false, false) => crate::cmd::convert::Member::Follows,
+            };
+            let named = crate::cmd::convert::reload_ops_for_targets(&s.catalog, id, info, ops, changed, targets, member);
+            self.keep_names |= !named;
             return true;
         }
 
-        let mut lookup = Vec::new();
-        self.metadata_targets.retain(|id| {
-            let Some(photo) = s.catalog.photo(*id) else { return false };
-            if info.content_hash.is_none() || photo.content_hash != info.content_hash {
-                return false;
-            }
-            let metadata = crate::cmd::convert::fill_missing_meta(*id, photo, info);
-            if crate::cmd::convert::lookup_meta_changed(photo, &metadata) {
-                lookup.push(*id);
-            }
-            if !metadata.is_empty() {
-                changed.push(*id);
-                ops.extend(metadata);
-            }
-            true
-        });
-        ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, lookup));
+        let newer_names = s.reload_tickets.names_applied.get(&(self.family, self.path.clone())).is_some_and(|latest| *latest > self.ticket);
+        let take_names = !self.keep_names && !newer_names;
+        // a later read that kept the names (a recheck) leaves every selected photo to take them
+        if !take_names {
+            self.metadata_targets.retain(|id| !newer_metadata(id));
+        }
+        let chosen = |id| self.metadata_targets.contains(&id);
+        let named = crate::cmd::convert::superseded_read_ops(&s.catalog, info, ops, changed, &self.source_targets, chosen, take_names);
+        self.keep_names = !named;
+        self.metadata_targets
+            .retain(|id| info.content_hash.is_some() && s.catalog.photo(*id).is_some_and(|photo| photo.content_hash == info.content_hash));
         false
     }
 }
 
 /// Which Reload or recheck each same-file family last took its file information from, so an older read
-/// cannot replace a newer one. A relink must not carry freshness to another file (session memory).
+/// cannot replace a newer one, and which last took its camera and lens names (a recheck takes none). A relink must not
+/// carry freshness to another file (session memory).
 #[derive(Debug, Default)]
 pub struct Tickets {
     last: u64,
     applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    names_applied: std::collections::BTreeMap<(PhotoId, String), u64>,
     metadata_applied: std::collections::BTreeMap<PhotoId, u64>,
     invalidated: std::collections::BTreeMap<PhotoId, u64>,
 }
@@ -142,7 +159,12 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
         if retained.as_ref().is_some_and(|ids| !item.source_targets.iter().any(|id| ids.contains(id))) {
             continue;
         }
-        let latest = tickets.applied.entry((item.family, item.path)).or_default();
+        let key = (item.family, item.path);
+        if !item.keep_names {
+            let latest = tickets.names_applied.entry(key.clone()).or_default();
+            *latest = (*latest).max(item.ticket);
+        }
+        let latest = tickets.applied.entry(key).or_default();
         *latest = (*latest).max(item.ticket);
         for id in item.metadata_targets {
             if retained.as_ref().is_none_or(|ids| ids.contains(&id)) {
@@ -178,7 +200,17 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
             item.metadata_targets.push(id);
         } else {
             groups.insert(key, items.len());
-            items.push(Item { id, path: path.clone(), metadata_targets: vec![id], source_targets: vec![id], family, library, ticket });
+            items.push(Item {
+                id,
+                path: path.clone(),
+                metadata_targets: vec![id],
+                source_targets: vec![id],
+                held: Default::default(),
+                keep_names: false,
+                family,
+                library,
+                ticket,
+            });
         }
     }
     items
@@ -239,6 +271,78 @@ pub fn probe(
     r
 }
 
+/// The worker step after [`probe`] for photos Reload may promote from preview-only to sensor decoding:
+/// an old Smart Preview without decoder facts could hold the embedded preview's pixels, so a verified
+/// sensor proxy replaces it first. A photo whose proxy cannot be replaced is held back ([`Item::held`]): the
+/// probe still counts, and [`apply`] gives the photo the file's other facts but leaves it preview-only, with the
+/// reason as a warning. Cancellation stops new replacements, and a photo left without its replacement is held
+/// back the same way. Prepared on the session's thread (it only captures file references), run on the worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn upgrade_job(
+    s: &mut Session,
+    items: &[Item],
+) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
+    let upgrades = file_upgrades(s, items, false);
+    move |items, results, cancel| {
+        for (i, id, upgrade) in upgrades {
+            if let (Some(item), Some(Ok(info))) = (items.get_mut(i), results.get(i))
+                && let Err(reason) = upgrade(info, cancel)
+            {
+                item.held.insert(id, reason);
+            }
+        }
+    }
+}
+
+/// Without Smart Previews on disk there is nothing to replace.
+#[cfg(target_arch = "wasm32")]
+pub fn upgrade_job(
+    _: &mut Session,
+    _: &[Item],
+) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
+    |_, _, _| {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_upgrades(
+    s: &mut Session,
+    items: &[Item],
+    with_orf: bool,
+) -> Vec<(usize, PhotoId, impl FnOnce(&ProbeInfo, &AtomicBool) -> std::result::Result<(), String> + Send + use<>)> {
+    let mut items = items.to_vec();
+    include_same_file_copies(s, items.iter_mut());
+    let mut upgrades = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        for id in item.source_targets {
+            if let Some(job) = super::previews::promotion_upgrade(s, id, with_orf, None) {
+                upgrades.push((i, id, job));
+            }
+        }
+    }
+    upgrades
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn recheck_upgrades(
+    s: &mut Session,
+    items: &[Item],
+) -> impl FnOnce(&mut [(Item, std::result::Result<ProbeInfo, String>)]) -> Vec<(PhotoId, String)> + Send + use<> {
+    let upgrades = file_upgrades(s, items, true);
+    move |results| {
+        let cancel = AtomicBool::new(false);
+        let mut deferred = Vec::new();
+        for (i, id, upgrade) in upgrades {
+            if let Some((item, Ok(info))) = results.get_mut(i).map(|(item, result)| (item, &*result))
+                && let Err(reason) = upgrade(info, &cancel)
+            {
+                deferred.push((id, reason.clone()));
+                item.held.insert(id, reason);
+            }
+        }
+        deferred
+    }
+}
+
 /// What Reload read, changed, or couldn't read.
 #[derive(Debug, Default)]
 pub struct Reloaded {
@@ -246,6 +350,9 @@ pub struct Reloaded {
     /// Current targets whose probes succeeded, including photos whose facts were unchanged.
     pub checked: Vec<PhotoId>,
     pub failed: Vec<ReadFailure>,
+    /// Why a photo that took its file's facts stayed preview-only (its old Smart Preview could not be replaced
+    /// yet), one text per reason. The photo is not a failure: Reload or a recheck promotes it once that works.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -256,11 +363,14 @@ pub struct ReadFailure {
 }
 
 impl Reloaded {
-    /// `{reloaded: [ids], failed?: [{id, path, error}]}`.
+    /// `{reloaded: [ids], failed?: [{id, path, error}], warnings?: [why]}`.
     pub fn to_json(&self) -> Value {
         let mut value = json!({"reloaded": self.reloaded});
         if !self.failed.is_empty() {
             value["failed"] = json!(self.failed);
+        }
+        if !self.warnings.is_empty() {
+            value["warnings"] = json!(self.warnings);
         }
         value
     }
@@ -298,6 +408,16 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         };
         if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
             out.checked.extend(item.source_targets.iter().copied());
+            // Only photos still preview-only wait: another step may have promoted one meanwhile.
+            let waiting = |id: &PhotoId| item.source_targets.contains(id) && s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some());
+            let mut why: Vec<String> = item.held.iter().filter(|(id, _)| waiting(id)).map(|(_, why)| why.clone()).collect();
+            why.sort();
+            why.dedup();
+            for why in why {
+                if !out.warnings.contains(&why) {
+                    out.warnings.push(why);
+                }
+            }
         } else {
             out.checked.extend(item.metadata_targets.iter().copied());
         }

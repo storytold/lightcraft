@@ -148,6 +148,23 @@ fn turned(turn: Orientation, p: Point) -> Point {
     Point::new(x, y)
 }
 
+/// Turn a fixed Lens Blur area with the oriented photo, preserving its position under warps.
+pub fn turn_focus_area(area: &mut lightcraft_develop::FocusArea, turn: Orientation, from: &Frame, to: &Frame) {
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    area.center = carried(turn, &f, &t, area.center);
+    if !turn.to_parts().1.is_multiple_of(2) {
+        std::mem::swap(&mut area.rx, &mut area.ry);
+    }
+}
+
+/// Turn a Lens Blur brush stroke with the oriented photo, preserving its points under warps.
+pub fn turn_lens_blur_stroke(stroke: &mut lightcraft_develop::BrushStroke, turn: Orientation, from: &Frame, to: &Frame) {
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    for point in &mut stroke.points {
+        *point = carried(turn, &f, &t, *point);
+    }
+}
+
 /// A normalized offset (a vector, not a place) under `turn`: the image of its tip less the
 /// image of the origin, so a flip or quarter turn changes its direction but not where it starts.
 fn turned_offset(turn: Orientation, v: Point) -> Point {
@@ -417,7 +434,7 @@ mod tests {
             hint: vec![Point::new(1e300, -1e300)],
             exclude: Vec::new(),
             seg: Some(SegMask { side: 1024, data: "not base64".into(), rect: Some([f64::NAN, 0.0, 2.0, -1.0]), grid: None }),
-            detail: vec![SegMask { side: 0, data: String::new(), rect: None, grid: None }],
+            detail: vec![SegMask { side: 0, data: "".into(), rect: None, grid: None }],
             edge: 0.0,
         }));
         m.on_photo = false;

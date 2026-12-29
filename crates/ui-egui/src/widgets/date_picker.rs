@@ -288,7 +288,7 @@ fn option(ui: &mut Ui, id: String, text: RichText, label: String, selected: bool
             selected: t.accent.gamma_multiply(0.6 * opacity),
             edge: t.accent.gamma_multiply(opacity),
             text: t.text_label,
-            focus: t.accent,
+            focus: t.focus,
         },
         selected,
         galley,
