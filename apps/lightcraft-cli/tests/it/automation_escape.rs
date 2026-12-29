@@ -300,6 +300,10 @@ fn reaches_path_check(id: &str, params: &Value, base: &Path, target: &str, read:
     }
     match lightcraft_engine::file_access::commands::policy(id) {
         Some(lightcraft_engine::file_access::commands::Policy::Paths(spec)) => spec.iter().any(|(name, access)| {
+            // `library.import` ignores `destination` when `mode` is omitted or `"add"`.
+            if id == "library.import" && *name == "destination" && params.get("mode").is_none_or(|m| m.is_null() || m.as_str() == Some("add")) {
+                return false;
+            }
             // (a folder that files are made in may be named by a link that leads into the write root)
             let alias = lightcraft_engine::file_access::commands::CONTAINERS.contains(&(id, *name))
                 && write
