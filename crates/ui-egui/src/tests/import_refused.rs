@@ -485,6 +485,45 @@ fn a_copy_is_refused_when_the_log_cannot_be_reset_after_the_upgrade() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same when something else started that upgrade, and its snapshot is written by the time the copy is asked for: the
+/// library is in the new format then, but the copy waits until the log is reset too (review of #6905).
+#[test]
+fn a_copy_waits_for_the_reset_of_an_upgrade_that_it_did_not_start() {
+    for fails in [true, false] {
+        let dir = card(&format!("copy-upgrade-joined-{fails}"), 2);
+        let copies = dir.join("copies");
+        let (store, old) = HeldUpgrade::new(false);
+        store.released.store(true, Ordering::SeqCst);
+        let mut h = review(&dir, Box::new(store.clone()), true);
+        if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+            opts.copy = true;
+            opts.destination = copies.to_string_lossy().into_owned();
+            opts.dng = true;
+        }
+        h.app.session.compact_soon();
+        assert!(h.step_until(T, |_| store.log_waits.load(Ordering::SeqCst)), "the log is being reset");
+        assert_ne!(store.files.get("catalog.snap"), Some(old), "the snapshot is written");
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        // (long enough for the drive's answer, after which the copy would go ahead)
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_millis(500) {
+            h.step();
+        }
+        assert!(h.app.import.is_some() && !copies.exists(), "the copy waits");
+        store.log_fails.store(fails, Ordering::SeqCst);
+        store.log_released.store(true, Ordering::SeqCst);
+        assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
+        let toast = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert_eq!((copies.exists(), h.app.session.catalog.len()), if fails { (false, 0) } else { (true, 2) }, "{toast}");
+        if fails {
+            assert!(toast.contains("log not writable"), "{toast}");
+            assert!(h.step_until(SETTLE, |h| h.app.ui.dialog.is_some()), "the review is back");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.
 #[test]
 fn an_import_that_cannot_be_saved_yet_keeps_its_photos_in_one_album() {

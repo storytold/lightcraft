@@ -1147,6 +1147,13 @@ struct MatchedSource<'a> {
     changed: bool,
 }
 
+/// Whether a copy or move with `opts` puts something in the library that an older format can't hold: a country code, or
+/// what a DNG was converted from.
+pub(crate) fn needs_newer_format(s: &Session, opts: &ImportOptions) -> bool {
+    let mode = opts.mode.for_library(s);
+    (matches!(mode, ImportMode::Copy | ImportMode::Move) && presets_give_country_code(s, opts)) || (mode == ImportMode::Copy && opts.convert_dng)
+}
+
 /// Whether [`ImportJob::new`] would first have to upgrade the library's format for a copy or move with `opts`.
 pub(crate) fn needs_upgrade(s: &Session, opts: &ImportOptions) -> bool {
     let Some(journal) = s.library.as_ref().map(|l| l.journal()) else { return false };

@@ -2583,10 +2583,9 @@ impl Session {
     /// says `true`: nothing (more) to upgrade. `started` is the caller's to keep meanwhile, `false` at first. An error is
     /// why the library can't be upgraded now, or its log not reset after that; asked anew, it is tried again.
     pub fn upgrade_for_import(&mut self, opts: &crate::import::ImportOptions, started: &mut bool) -> Result<bool> {
-        let needed = crate::import::needs_upgrade(self, opts);
-        let Some(lib) = self.library.as_mut() else { return Ok(true) };
         // (one that was under way already is waited for like its own)
-        *started |= needed && lib.journal.upgrade_running();
+        *started |= self.upgrade_under_way_for(opts);
+        let Some(lib) = self.library.as_mut() else { return Ok(true) };
         if *started {
             lib.upgrade_polled = true;
             // (it is done once the log is reset too: until then the drive keeps whoever closes the library waiting)
@@ -2613,6 +2612,12 @@ impl Session {
         *started = true;
         lib.upgrade_polled = true;
         Ok(!lib.journal.snapshot_running())
+    }
+
+    /// Whether an upgrade is under way that a copy or move with `opts` has to wait for, whatever started it: also while only
+    /// the log is still to be reset, when the library is in the new format already.
+    pub fn upgrade_under_way_for(&self, opts: &crate::import::ImportOptions) -> bool {
+        self.library.as_ref().is_some_and(|lib| lib.journal.upgrade_running()) && crate::import::needs_newer_format(self, opts)
     }
 
     /// Whether the library is being upgraded from an older format on the snapshot's own thread: until that is done, a

@@ -129,6 +129,8 @@ impl CopyCheck {
     /// The outcome, once there is one (never waits for the drive).
     fn poll(&mut self, session: &mut lightcraft_engine::Session) -> Option<Result<(), String>> {
         if let Some(writes) = &self.writes {
+            // (an upgrade that ends before the drive answers still tells whether it went through)
+            self.upgrading |= session.upgrade_under_way_for(&self.opts);
             if let Err(e) = writes.poll()? {
                 return Some(Err(e.to_string()));
             }
