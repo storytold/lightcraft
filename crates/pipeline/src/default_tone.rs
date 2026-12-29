@@ -38,10 +38,9 @@ pub fn camera_ev_later(make: &str, model: &str) -> f32 {
     offset(&CAMERA_EV_LATER, make, model)
 }
 
-/// The part of the default curve's offset that `s` gives a camera's own raw and not a DNG made from it: a photo on a
-/// profile without a tone curve would lose it when converted.
-pub fn lost_in_dng(s: &DevelopSettings, make: &str, model: &str) -> f32 {
-    if s.process.process() >= Process::V49 { camera_ev_later(make, model) } else { 0.0 }
+/// Does `s` add [`camera_ev_later`] to a raw on the default curve?
+pub fn uses_later_ev(s: &DevelopSettings) -> bool {
+    s.process.process() >= Process::V49
 }
 
 /// The offset of a camera in `table`, 0 for a camera not in it.
@@ -56,9 +55,8 @@ pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> 
 
 /// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
 pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
-    let process = s.process.process();
-    let ev = info.default_tone.filter(|_| process >= Process::V18 && info.raw)?;
-    Some(if process >= Process::V49 { ev + info.default_tone_later } else { ev })
+    let ev = info.default_tone.filter(|_| s.process.process() >= Process::V18 && info.raw)?;
+    Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.

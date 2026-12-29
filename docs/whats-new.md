@@ -242,7 +242,8 @@
   as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
   This is rendering process 49: photos already in your library keep their look until you choose Photo ▸ Update to
   Current Process. It needs the original file: while that is offline, anything newly rendered from the photo's Smart
-  Preview has the brightness it had before. DNG files are unchanged, so Convert to DNG skips a photo that shows this brightness and says why. See
+  Preview has the brightness it had before. DNG files don't get it, so Convert
+  to DNG and Copy as DNG keep the raw of such a photo and say why, and a DNG export warns. See
   [The default base curve](default-tone.md).
 
 ### Vibrance on raw photos acts much as in Lightroom (process 41)

@@ -562,6 +562,9 @@ A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `trans
 `files` when the original format can carry transparency. Reconnect the original and export again to retain
 its transparency.
 
+A DNG export reports `exposureWarning` on its entry in `files` when the photo's settings give the camera's own raw an
+exposure offset that a DNG doesn't get (see [the default base curve](default-tone.md#limits)).
+
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
 Notifications are strictly increasing, at most ten per second plus the final total. No token

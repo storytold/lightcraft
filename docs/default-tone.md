@@ -128,8 +128,14 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   itself (`BaselineExposure`), and a converter may already have put the camera's offset there; no converted file was
   checked. So an α7CR DNG renders as on V41, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
   a profile without a tone curve it misses the offset its ARW gets from V49. LightCraft's own DNGs are no safe exception:
-  for a raw without colour matrices they state the brightness of the starting look there. Convert to DNG therefore skips
-  a photo when it or a virtual copy on the same file renders with the offset, and gives the reason.
+  for a raw without colour matrices they state the brightness of the starting look there. So the
+  commands that write a raw as a DNG don't drop the offset silently (merges do):
+  - Convert to DNG skips a photo, with the reason, when a look of it or of a virtual copy on the same file has the offset:
+    the edit, Before, a saved version or a History step. Redo of a conversion checks again.
+  - Copy as DNG keeps the raw, with the reason, when the imported photo or its Before has it.
+  - DNG export writes the file and warns (`exposureWarning`).
+  A photo converted without such a look and given one later, also by importing a camera profile that was missing, renders
+  as other DNGs do.
 - Smart previews omit imported camera profiles. A DNG that uses the default curve because of embedded edits
   retains that choice offline. An older preview keeps its previous look until rebuilt from the original.
 
