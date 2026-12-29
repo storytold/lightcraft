@@ -19,7 +19,7 @@ pub struct FrameRange {
     pub lo: f32,
     pub hi: f32,
     /// The width of the whole photo's range where that was measured apart ([`Self::measured_on`]), for the Highlights that Shadows
-    /// follows.
+    /// and Whites follow.
     pub photo_span: Option<f32>,
     /// The frame's light, where Shadows reads it ([`shadows_relative`]).
     pub light: Option<FrameLight>,
@@ -143,7 +143,8 @@ impl FrameRange {
         HighlightCurve::of(self.hi - self.lo)
     }
 
-    /// The curve Highlights has on the whole photo ([`Self::measured_on`]), for the Shadows after it.
+    /// The curve Highlights has on the whole photo ([`Self::measured_on`]), for the Shadows after it and the tones
+    /// that Whites reads.
     pub(crate) fn photo_highlight_curve(&self) -> HighlightCurve {
         HighlightCurve::of(self.photo_span.unwrap_or(self.hi - self.lo))
     }

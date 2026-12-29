@@ -549,7 +549,7 @@ pub struct FinishParams {
     pub hl: f32,
     pub sh: f32,
     /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
-    /// process V42 global Shadows does too.
+    /// process V42 global Shadows does too, and from V43 Whites reads the photo's tones here.
     pub hs_range: Option<crate::hs_range::FrameRange>,
     /// Process V43 with Whites above 0 on a raw: how bright the photo's tones reach, which its strength follows
     /// ([`crate::levels::FrameTones::reach`]).
