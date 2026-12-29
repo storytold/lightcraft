@@ -758,6 +758,57 @@ fn transfers_between_files_carry_the_upright_mode_not_the_matrix() {
     }
 }
 
+/// Issue #7397: a virtual copy relinked to another file is a photo of that file, so its correction and the original's
+/// stay apart, whichever way the settings go. Relinked to the same picture elsewhere, it still takes the correction.
+#[test]
+fn a_virtual_copy_relinked_to_another_file_keeps_its_own_upright() {
+    let auto_sync = "develop.merge";
+    for (i, command) in ["develop.paste", "develop.sync", "develop.pastePrevious", auto_sync].into_iter().enumerate() {
+        for (same_picture, from_copy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let src = temp_dir(&format!("upright-relinked-{i}-{same_picture}-{from_copy}"));
+            let mut s = Session::new().with_fs();
+            let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+            let other = src.join("other.jpg");
+            if same_picture {
+                std::fs::copy(src.join("arch.jpg"), &other).unwrap();
+            } else {
+                write_jpeg_seeded(&other, 60, 40, 1, 99);
+            }
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+            s.execute("photo.relink", &json!({"id": copy.0, "path": other.to_string_lossy()})).unwrap();
+            assert_ne!(s.catalog.photo(copy).unwrap().source, s.catalog.photo(id).unwrap().source);
+            let (from, to) = if from_copy { (copy, id) } else { (id, copy) };
+            let set = |h: Homography| json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}});
+            let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+            s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+            s.execute("develop.merge", &set(own)).unwrap();
+            s.execute("library.select", &json!({"ids": [from.0]})).unwrap();
+            if command == auto_sync {
+                s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+                s.execute(command, &set(moved)).unwrap();
+            } else {
+                s.execute("develop.merge", &set(moved)).unwrap();
+                s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+                if command == "develop.sync" {
+                    s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                } else {
+                    s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+                }
+                s.execute(command, &json!({"groups": ["geometry"]})).unwrap();
+            }
+            let got = dev(&s, to).geometry;
+            let want = if same_picture { moved } else { own };
+            assert!(
+                got.upright == Upright::Auto && same(got.upright_transform, want),
+                "{command}, same picture {same_picture}, from the copy {from_copy}: {got:?}"
+            );
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+}
+
 /// A crop paste carries the source's rotation: the target's own Upright correction turns with it.
 #[test]
 fn a_crop_paste_that_turns_the_photo_turns_its_upright() {

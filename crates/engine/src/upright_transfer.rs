@@ -8,7 +8,7 @@
 //! - between different files the rest of the Geometry group moves (the Upright mode, the Transform
 //!   sliders, Guided guides, Constrain Crop), not the correction: the target keeps its own while
 //!   its mode stays the same, else solves its own (a correction found for one scene is wrong for
-//!   another);
+//!   another). A virtual copy that was relinked to another file is a photo of that file;
 //! - presets never carry a correction (they are for other photos);
 //! - a change that turns a photo turns the correction it keeps, and a change of mode drops it to
 //!   be solved again;
@@ -26,11 +26,15 @@ use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::{Homography, Orientation};
 use serde_json::Value;
 
+use crate::cmd::missing::stored_hash;
+
 /// The photo settings were taken from, as far as its Upright correction is concerned.
 #[derive(Clone, Debug)]
 pub struct UprightSource {
     source: Source,
     master: PhotoId,
+    /// Its file's stored content hash, when it has one.
+    content: Option<String>,
     /// Its Rotate Left / Right when the settings were taken.
     user: Orientation,
     /// The library it was in (photo ids start again in each library).
@@ -49,13 +53,21 @@ impl UprightSource {
 /// Photo `p` with settings `s`, in the library whose identity is `library`, as the source of a
 /// transfer.
 pub fn source_of(p: &Photo, s: &DevelopSettings, library: &std::sync::Arc<()>) -> UprightSource {
-    UprightSource { source: p.source.clone(), master: p.copy_of.unwrap_or(p.id), user: s.orientation, library: std::sync::Arc::downgrade(library) }
+    UprightSource {
+        source: p.source.clone(),
+        master: p.copy_of.unwrap_or(p.id),
+        content: stored_hash(p).map(str::to_owned),
+        user: s.orientation,
+        library: std::sync::Arc::downgrade(library),
+    }
 }
 
-/// Whether photo `p` (in the library `from` was taken in) shows the same file as `from`: the photo
-/// itself, its original or another of its virtual copies, or another entry of the file.
+/// Whether photo `p` (in the library `from` was taken in) shows the same file as `from`: it has the
+/// same path, or it is the photo itself, its original or another of its virtual copies with the same
+/// content (the file was moved or renamed for one of them). Being a virtual copy isn't enough: one
+/// can be relinked to another file on its own (issue #7397).
 fn same_file(from: &UprightSource, p: &Photo) -> bool {
-    from.master == p.copy_of.unwrap_or(p.id) || from.source == p.source
+    from.source == p.source || (from.master == p.copy_of.unwrap_or(p.id) && from.content.is_some() && from.content.as_deref() == stored_hash(p))
 }
 
 /// The turn that takes a photo shown with `from` to `to` (both after the file's own orientation).
