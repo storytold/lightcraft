@@ -550,6 +550,11 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### A photo with very many named faces no longer hangs the app
+- A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
+  people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
+  milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
+
 ### Center the vignette on a point you choose
 - The vignette was always centered on the crop. In **Edit ▸ Effects**, the eyedropper under the Vignette sliders now
   centers it on the point you click, such as an off-center face. The point stays on the photo when you change the crop
