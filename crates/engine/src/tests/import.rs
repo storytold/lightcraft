@@ -1921,25 +1921,22 @@ fn a_photo_pointed_at_its_file_through_a_linked_folder_has_read_its_sidecar() {
     assert_eq!((saved.rating, saved.title), (Some(4), None), "cleared by the user");
 }
 
-/// Find Missing Photos relinks on the app's drawing thread, and a photo's old folder can be on a drive that doesn't answer:
-/// whether the sidecar that was read is beside the file it found is the search's to ask. One photo was renamed in its
-/// folder and is found through a link to it, beside that sidecar; the other is found beside another one.
-#[test]
-fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
+/// Two missing photos whose titles were cleared after their sidecars (`Read`) were read, and the plan of a search on a
+/// worker that found both in `link`, a link to `real`. `one` was renamed in `real` and is found beside the sidecar it had
+/// read; `two` is found beside another one (`Teton dawn`).
+fn two_photos_found_through_a_link(name: &str) -> (super::TestDir, Session, crate::cmd::missing::FindPlan) {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
-    use crate::sidecar::ENTRIES_COMPARED;
 
-    let dir = super::TestDir::new("find-compares-sidecars");
+    let dir = super::TestDir::new(name);
     let (real, link, away) = (dir.join("real"), dir.join("link"), dir.join("away"));
     for d in [&real, &away] {
         std::fs::create_dir_all(d).unwrap();
     }
     link_folder(&real, &link);
-    let packet = |text: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(text.into()), ..Default::default() }, None);
     let photos = [real.join("one.jpg"), away.join("two.jpg")];
     for (photo, title) in photos.iter().zip(["One", "Two"]) {
-        super::xmp::write_jpeg_xmp(photo, &packet(title));
-        std::fs::write(photo.with_extension("xmp"), packet("Read")).unwrap();
+        super::xmp::write_jpeg_xmp(photo, &titled(title));
+        std::fs::write(photo.with_extension("xmp"), titled("Read")).unwrap();
     }
     let mut s = Session::new().with_fs();
     let ids = s.execute("library.import", &json!({"paths": photos})).unwrap()["imported"].clone();
@@ -1947,22 +1944,65 @@ fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
     s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
     std::fs::rename(&photos[0], real.join("one.jpeg")).unwrap();
     std::fs::rename(&photos[1], real.join("two.jpg")).unwrap();
-    std::fs::write(real.join("two.xmp"), packet("Teton dawn")).unwrap();
+    std::fs::write(real.join("two.xmp"), titled("Teton dawn")).unwrap();
 
     let (snapshot, folder) = (find_candidates(&s), link.to_string_lossy().into_owned());
     let plan = std::thread::spawn(move || plan_find_missing(&snapshot, &folder)).join().unwrap().unwrap();
+    (dir, s, plan)
+}
+
+fn titled(title: &str) -> String {
+    lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None)
+}
+
+/// Rate every photo with automatic XMP writing on; the rating and title that the sidecars of
+/// [`two_photos_found_through_a_link`] then hold.
+fn rated_sidecars(s: &mut Session, dir: &Path) -> [(Option<i8>, Option<String>); 2] {
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    ["one.xmp", "two.xmp"].map(|name| {
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join("real").join(name)).unwrap()).unwrap().metadata;
+        (saved.rating, saved.title)
+    })
+}
+
+/// Find Missing Photos relinks on the app's drawing thread, and a photo's old folder can be on a drive that doesn't answer:
+/// whether the sidecar that was read is beside the file it found is the search's to ask.
+#[test]
+fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
+    use crate::sidecar::ENTRIES_COMPARED;
+
+    let (dir, mut s, plan) = two_photos_found_through_a_link("find-compares-sidecars");
     let asked = ENTRIES_COMPARED.get();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert_eq!(result["found"].as_array().unwrap().len(), 2, "{result}");
     assert_eq!(ENTRIES_COMPARED.get(), asked, "relinking asks the disk nothing about the old folders");
-    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
-    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
-    let saved = |name: &str| {
-        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(real.join(name)).unwrap()).unwrap().metadata;
-        (saved.rating, saved.title)
-    };
-    assert_eq!(saved("one.xmp"), (Some(4), None), "cleared by the user");
-    assert_eq!(saved("two.xmp"), (Some(4), Some("Teton dawn".into())));
+    let [one, two] = rated_sidecars(&mut s, &dir);
+    assert_eq!(one, (Some(4), None), "cleared by the user");
+    assert_eq!(two, (Some(4), Some("Teton dawn".into())));
+}
+
+/// Only what the search itself saw counts: neither a plan that says a sidecar was read, nor a sidecar that was replaced
+/// after the search, makes the next save remove a title LightCraft never read (review of #6787).
+#[test]
+fn a_submitted_plan_cannot_make_an_unread_sidecar_count_as_read() {
+    let kept = (Some(4), Some("Teton dawn".to_string()));
+    for stamped in [true, false] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-forged-sidecar-{stamped}"));
+        let mut plan = plan.to_json();
+        for hit in plan["found"].as_array_mut().unwrap() {
+            hit["sameSidecar"] = json!(".xmp");
+        }
+        if !stamped {
+            // (a list made by hand: not even the search's own find is known to be beside the sidecar that was read)
+            plan.as_object_mut().unwrap().retain(|key, _| !key.starts_with("snapshot"));
+        }
+        std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        let result = s.execute("library.findMissing", &plan).unwrap();
+        assert_eq!(result["found"].as_array().unwrap().len(), 2, "{result}");
+        assert_eq!(rated_sidecars(&mut s, &dir), [kept.clone(), kept.clone()], "stamped {stamped}");
+    }
 }
 
 /// Locate Folder and Synchronize Folder relink on the app's drawing thread too: the part that reads the disk compares the
