@@ -112,16 +112,12 @@ pub struct DiskCache {
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the library's own folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
-    /// What the last [`DiskCache::look`] at a chosen folder found. Its lock is held only to read or
-    /// store it, never across file system work: the window reads it every frame
-    /// ([`DiskCache::take_notice`]).
+    /// What the last [`DiskCache::look`] at a chosen folder found, and which folder it proved ours.
+    /// Its lock is held only to read or store it, never across file system work: the window reads
+    /// it every frame ([`DiskCache::take_notice`]).
     seen: Mutex<Seen>,
     /// Numbers the looks, so that a slow look's answer never replaces a later one's.
     looks: AtomicU64,
-    /// The chosen folder is not proven this library's by the last look (it starts so, and a look
-    /// that finds it away or not marked as ours shuts it again): nothing in it is read either.
-    /// Read without the lock and without the file system.
-    shut: AtomicBool,
     /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
     #[cfg(any(test, feature = "test-support"))]
     hold: OnceLock<Hold>,
@@ -174,7 +170,7 @@ impl Claim {
 /// What tells folder `dir` from another one put at its path: its identity ([`folder_id`]) and
 /// creation time (`None` where the file system keeps none). `None` when it is not there or can't
 /// be read.
-fn identity(dir: &Path) -> Option<(FolderId, Option<std::time::SystemTime>)> {
+fn identity(dir: &Path) -> Option<Identity> {
     let id = folder_id(dir)??;
     Some((id, std::fs::metadata(dir).and_then(|m| m.created()).ok()))
 }
@@ -191,9 +187,17 @@ pub enum Look {
     Refused(String),
 }
 
+/// What tells a folder from another one put at its path ([`identity`]).
+type Identity = (FolderId, Option<std::time::SystemTime>);
+
 /// What the last [`DiskCache::look`] at a chosen folder found.
 #[derive(Default)]
 struct Seen {
+    /// The folder the last look proved this library's, by its [`identity`]: a chosen folder's files
+    /// are read only while the folder at its path is still this one, checked beside each read
+    /// ([`DiskCache::still_proven`]). `None` until a look proved one, and after a look that found
+    /// it away, not ours, or another folder by the end of the look: nothing in it is read then.
+    proven: Option<Identity>,
     /// The number of the look that stored this ([`DiskCache::looks`]).
     look: u64,
     /// What the last look found when it was not [`Look::Usable`]: said once, not at every look.
@@ -301,7 +305,6 @@ impl DiskCache {
             gate: OnceLock::new(),
             seen: Mutex::new(Seen::default()),
             looks: AtomicU64::new(0),
-            shut: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             hold: OnceLock::new(),
         }
@@ -316,7 +319,7 @@ impl DiskCache {
     /// point instead. Nor is it tidied ([`DiskCache::needs_tidying`]).
     pub fn chosen(dir: &Path, budget: u64, word: &str) -> DiskCache {
         let owner = Owner { word: word.to_string(), claim: Claimed::default() };
-        DiskCache { owner: Some(owner), shut: AtomicBool::new(true), ..DiskCache::new(dir, budget) }
+        DiskCache { owner: Some(owner), ..DiskCache::new(dir, budget) }
     }
 
     /// This [`Self::chosen`] cache with `claimed`, the claim of its folder that a change of folder
@@ -349,7 +352,25 @@ impl DiskCache {
     /// Whether its files may be read now: always for the library's own folder; a [`Self::chosen`]
     /// one only once a look proved it the library's, until a look finds otherwise. Nothing is looked at.
     pub fn readable(&self) -> bool {
-        !self.shut.load(Ordering::Acquire)
+        self.owner.is_none() || self.seen().proven.is_some()
+    }
+
+    /// The folder a read may come from: `Some(None)` for the library's own folder (any folder at
+    /// its path), `Some(Some(id))` for a [`Self::chosen`] one the last look proved ours, `None` when
+    /// nothing may be read. Nothing is looked at.
+    fn readable_as(&self) -> Option<Option<Identity>> {
+        match self.owner {
+            None => Some(None),
+            Some(_) => self.seen().proven.clone().map(Some),
+        }
+    }
+
+    /// Whether the folder at the cache's path is still `proven` ([`Self::readable_as`]): asked right
+    /// after a file in it was opened, so what was read came from the folder the look proved ours, not
+    /// from another one put at its path since (a drive swapped at its mount point). One look at the
+    /// folder's identity ([`identity`]); none for the library's own folder.
+    fn still_proven(&self, proven: &Option<Identity>) -> bool {
+        proven.as_ref().is_none_or(|id| identity(&self.dir).as_ref() == Some(id))
     }
 
     /// A cache in `dir` of `place`, for listing it.
@@ -425,20 +446,24 @@ impl DiskCache {
     /// is looked at); a [`Self::chosen`] one is ours only while its owner file holds the library's
     /// word ([`is_ours`]: one small read). A claim not made yet ([`Claim`]) is made or dropped first.
     ///
-    /// The folder is looked at with no lock held, then the answer is published for reads
-    /// ([`Self::refused`], and the shut reads) unless a later look published already: a look stuck
+    /// The folder is looked at with no lock held, then the answer is published for reads (the folder
+    /// proven ours, by its identity, or none) unless a later look published already: a look stuck
     /// on a sleeping share holds up nobody but its caller.
     pub fn look(&self) -> Look {
         let Some(owner) = &self.owner else { return Look::Usable };
         self.held("look");
         let number = self.looks.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        // (the folder proven is the one there before and after its owner file was read: one put at
+        // the path in between is not taken for it)
+        let before = identity(&self.dir);
         let found = self.make_claim(owner).unwrap_or_else(|| is_ours(&self.dir, &owner.word));
+        let proven = before.filter(|id| found == Look::Usable && identity(&self.dir).as_ref() == Some(id));
         let mut seen = self.seen();
         if number < seen.look {
             return found;
         }
         seen.look = number;
-        self.shut.store(found != Look::Usable, Ordering::Release);
+        seen.proven = proven;
         match &found {
             Look::Usable => seen.said = None,
             not if seen.said.as_ref() != Some(not) => {
@@ -516,9 +541,7 @@ impl DiskCache {
     /// it then no longer has.
     fn read(&self, key: Hash128) -> Option<(PathBuf, Entry)> {
         // (a chosen folder not proven ours by the last look is not read)
-        if self.shut.load(Ordering::Acquire) {
-            return None;
-        }
+        let proven = self.readable_as()?;
         let p = self.path(key);
         // a shard that is a symlink (or junction) leads outside the cache: nothing is read
         // through it, under either name
@@ -526,7 +549,7 @@ impl DiskCache {
             return None;
         }
         if let Ok(entry) = read_regular(&p) {
-            return Some((p, entry));
+            return self.still_proven(&proven).then_some((p, entry));
         }
         if self.place() == Place::Chosen {
             return None;
@@ -587,9 +610,7 @@ impl DiskCache {
     /// big enough without loading it.
     pub fn dims(&self, key: Hash128) -> Option<(usize, usize)> {
         use std::io::Read;
-        if self.shut.load(Ordering::Acquire) {
-            return None;
-        }
+        let proven = self.readable_as()?;
         let p = self.path(key);
         if !p.parent().is_some_and(is_real_dir) {
             return None;
@@ -599,6 +620,9 @@ impl DiskCache {
             Place::Chosen => Err(std::io::ErrorKind::NotFound.into()),
         };
         let mut f = open_entry(&p).or_else(|_| old()).ok()?;
+        if !self.still_proven(&proven) {
+            return None;
+        }
         // an entry `get` would refuse (not a regular file, or past the byte cap) is not reported as kept
         let meta = f.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {

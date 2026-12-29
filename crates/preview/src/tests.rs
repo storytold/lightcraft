@@ -2231,3 +2231,32 @@ fn a_folder_replaced_between_two_files_is_not_touched() {
     assert!(src.is_file(), "the source is not removed once the gate says no");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A chosen folder replaced at its path after a look proved it ours and before the next read (a
+/// drive swapped at its mount point, issue #903): the read misses, never giving a picture from the
+/// folder now there; once the proven folder is back, it is read again.
+#[test]
+fn a_chosen_folder_replaced_after_its_look_is_not_read() {
+    let root = temp_dir("replaced-read");
+    let (dir, aside) = (root.join("thumbs"), root.join("aside"));
+    let key = hash_bytes(&[4, 2]);
+    std::fs::create_dir_all(&dir).unwrap();
+    disk::mark(&dir, WORD).unwrap();
+    let d = DiskCache::chosen(&dir, 1 << 30, WORD);
+    assert_eq!(d.look(), disk::Look::Usable);
+    assert!(d.put(key, &gradient(8, 8, 1)));
+    assert!(d.get(key).is_some() && d.dims(key).is_some(), "proven ours: read");
+    // another library's folder put at the path, holding a thumbnail under the same key, with no look in between
+    std::fs::rename(&dir, &aside).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    disk::mark(&dir, "fedcba9876543210fedcba9876543210").unwrap();
+    assert!(DiskCache::new(&dir, 1 << 30).put(key, &gradient(16, 16, 2)));
+    assert!(d.get(key).is_none(), "a read from the folder put at the path");
+    assert!(d.dims(key).is_none(), "a size read from the folder put at the path");
+    // the proven folder back at the path: read again, with no look in between
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::rename(&aside, &dir).unwrap();
+    assert_eq!(d.dims(key), Some((8, 8)), "the proven folder is back");
+    assert!(d.get(key).is_some(), "the proven folder is back");
+    let _ = std::fs::remove_dir_all(&root);
+}
