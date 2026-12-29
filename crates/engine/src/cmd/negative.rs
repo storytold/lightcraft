@@ -119,28 +119,23 @@ fn crop_meets_scan(px: &lightcraft_geom::Rect, ow: f64, oh: f64, angle: f64) -> 
 }
 
 /// Whether the measurement of a `w x h` framing of the turned scan reads a sample inside the scan.
-/// It reads what `pipeline::negative::measure` and `film::measure` keep: every `step`th pixel of
-/// every `step`th row (for at most `max_samples`), then the grid inside `border` of each edge,
-/// again every `step`th. A kept pixel `(x, y)` is read at its center `(x + 0.5, y + 0.5)` of the
-/// framing, which `frame` maps to the oriented scan (rotation about its center, the inverse of
+/// It reads the blocks `pipeline::negative::MeasureGrid` gives (the framing inside `border` of each
+/// edge, in blocks of whole pixels, for at most `max_samples`). A block is taken at its center in
+/// the framing, which `frame` maps to the oriented scan (rotation about its center, the inverse of
 /// `crop_quad_norm`); the sampler reads the edge pixel for a center outside `[0, ow) x [0, oh)`.
 /// Stops at the first sample inside the scan, and allocates nothing.
 fn samples_reach_scan(frame: &lightcraft_pipeline::geometry::Frame, w: usize, h: usize, border: f64) -> bool {
-    let max_samples = lightcraft_pipeline::negative::film::MeasureOptions::default().max_samples.max(1) as f64;
-    let step1 = (((w as f64 * h as f64) / max_samples).sqrt().ceil() as usize).max(1);
-    let (sw, sh) = (w.div_ceil(step1), h.div_ceil(step1));
-    let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
-    let (bx, by) = ((sw as f32 * border) as usize, (sh as f32 * border) as usize);
-    let (x0, x1, y0, y1) = (bx, sw.saturating_sub(bx), by, sh.saturating_sub(by));
-    if x1 <= x0 || y1 <= y0 {
+    let max_samples = lightcraft_pipeline::negative::film::MeasureOptions::default().max_samples;
+    let Some(grid) = lightcraft_pipeline::negative::MeasureGrid::new(w, h, border, max_samples) else {
         return false;
-    }
-    let area = (x1 - x0).saturating_mul(y1 - y0);
-    let step2 = ((area as f64 / max_samples).sqrt().ceil() as usize).max(1);
+    };
+    let (sw, sh) = grid.size();
+    let center = |r: std::ops::Range<usize>| (r.start + r.end) as f64 / 2.0;
     let to_scan = frame.out_to_oriented(w, h);
-    (y0..y1).step_by(step2).any(|y| {
-        (x0..x1).step_by(step2).any(|x| {
-            let p = to_scan.apply(lightcraft_geom::Point::new((x * step1) as f64 + 0.5, (y * step1) as f64 + 0.5));
+    (0..sh).any(|y| {
+        let cy = center(grid.rows(y));
+        (0..sw).any(|x| {
+            let p = to_scan.apply(lightcraft_geom::Point::new(center(grid.cols(x)), cy));
             p.x >= 0.0 && p.x < frame.ow && p.y >= 0.0 && p.y < frame.oh
         })
     })
@@ -184,7 +179,7 @@ fn frame_scan(src: &lightcraft_raster::Rgb32f, d: &DevelopSettings, border: f64,
         let (ow, oh) = if d.orientation.swaps_axes() { (src.height as f64, src.width as f64) } else { (src.width as f64, src.height as f64) };
         let px = d.crop.geometry.rect_px(ow, oh);
         let finite = [px.x0, px.y0, px.x1, px.y1].iter().all(|v| v.is_finite());
-        // (the whole crop is checked here: the measurement's border is whole pixels of a sample grid, which
+        // (the whole crop is checked here: the measurement's border is whole pixels of the framing, which
         // `samples_reach_scan` walks, and every sample center lies inside the crop)
         if finite && !px.is_empty() && !crop_meets_scan(&px, ow, oh, angle) {
             return Err(bad(c, "the crop is too small to measure: it has no pixels at the size of the scan"));

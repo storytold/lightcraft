@@ -812,8 +812,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    let mut hashes = super::scan::library_hashes(
+        &s.catalog,
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -1225,8 +1228,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, preset_kept);
                     p.edited = Some(now.clone());
-                    let step =
-                        lightcraft_catalog::HistoryStep { label: format!("Preset: {}", preset.name), settings: p.develop.clone(), start: false };
+                    let step = lightcraft_catalog::HistoryStep {
+                        label: format!("Preset: {}", preset.name),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    };
                     p.history.push(step);
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
@@ -1242,7 +1249,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, false);
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: p.develop.clone(), start: false });
+                    p.history.push(lightcraft_catalog::HistoryStep {
+                        label: "Import adjustments".into(),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    });
                 }
                 auto.warn_missed(id, "settings");
                 report.imported.push(id.0);
