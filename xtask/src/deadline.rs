@@ -4,7 +4,8 @@
 //! a deadlock) used to hang `ci` and `cargo xtask test` with it, and with them the machine-wide CI
 //! slot ([`crate::ci_lock`]) that every other run on the machine waits for. Here the process that
 //! starts the tests bounds them: each test binary gets [`TEST_BINARY_TIMEOUT_ENV`] minutes
-//! ([`DEFAULT_TEST_BINARY_TIMEOUT_MIN`] by default; `0` or `off` for no limit).
+//! (by default [`DEFAULT_TEST_BINARY_TIMEOUT_MIN`], or [`DEFAULT_SHARD_TIMEOUT_MIN`] under a `ci --shard`
+//! that splits the tests; `0` or `off` for no limit).
 //!
 //! - A test binary xtask starts itself ([`run_test_binary`]: `cargo xtask test`, `ci --quick`,
 //!   each binary of a `ci --shard`) is timed from its start. The `--list` run a shard starts each
@@ -64,11 +65,14 @@ use kill::kill_run;
 
 /// The limit, in minutes, on each test binary's run.
 pub const TEST_BINARY_TIMEOUT_ENV: &str = "LIGHTCRAFT_TEST_BINARY_TIMEOUT";
-/// The default of [`TEST_BINARY_TIMEOUT_ENV`]: the slowest binary, the ui-egui library tests, takes
-/// about 5 minutes on a 32-thread machine under `ci`'s caps. On GitHub's runners one gate shard's
-/// quarter of it took up to 19 minutes (16 main runs, 2026-12-28), and the four quarters together 38 to
-/// 56, so an unsharded run on a machine that slow needs a longer limit.
-pub const DEFAULT_TEST_BINARY_TIMEOUT_MIN: u64 = 30;
+/// The default of [`TEST_BINARY_TIMEOUT_ENV`] for a test binary run whole: the slowest, the ui-egui
+/// library tests, takes about 5 minutes on a 32-thread machine under `ci`'s caps, but its four gate
+/// shards on GitHub's runners took 38 to 56 minutes together (16 main runs, 2026-12-28).
+pub const DEFAULT_TEST_BINARY_TIMEOUT_MIN: u64 = 90;
+/// The default of [`TEST_BINARY_TIMEOUT_ENV`] under a `ci --shard` of more than one shard, which
+/// splits the slow binaries: one gate shard's quarter of the ui-egui library tests took up to 19
+/// minutes in the same runs.
+pub const DEFAULT_SHARD_TIMEOUT_MIN: u64 = 30;
 /// The longest limit a variable may set (a week); `0` or `off` means none.
 const MAX_MINUTES: f64 = 7.0 * 24.0 * 60.0;
 /// How often the waits check the child and the clock.
@@ -121,9 +125,10 @@ pub fn minutes_from_env(var: &str, default_min: u64) -> Result<Option<Duration>,
     parse_minutes(var, value.as_deref(), default_min)
 }
 
-/// The per-binary test limit from [`TEST_BINARY_TIMEOUT_ENV`].
-pub fn test_binary_timeout() -> Result<Option<Duration>, String> {
-    minutes_from_env(TEST_BINARY_TIMEOUT_ENV, DEFAULT_TEST_BINARY_TIMEOUT_MIN)
+/// The per-binary test limit from [`TEST_BINARY_TIMEOUT_ENV`]; the default depends on whether the run
+/// is one of several shards (`sharded`), which split the slow binaries.
+pub fn test_binary_timeout(sharded: bool) -> Result<Option<Duration>, String> {
+    minutes_from_env(TEST_BINARY_TIMEOUT_ENV, if sharded { DEFAULT_SHARD_TIMEOUT_MIN } else { DEFAULT_TEST_BINARY_TIMEOUT_MIN })
 }
 
 /// What to say when the tests run under `cargo nextest run` and [`TEST_BINARY_TIMEOUT_ENV`] is

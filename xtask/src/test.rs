@@ -16,7 +16,7 @@
 //! `ci --quick` runs the changed packages' tests through the same functions ([`selected`]), and
 //! `ci --shard` and `shard-map` build and start test binaries through [`build`] and
 //! [`binary_command`] too. Each test binary [`run_binary`] runs gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT`
-//! minutes (30 by default; [`deadline`]): one that runs longer is killed, with the processes it
+//! minutes (90 by default; [`deadline`]): one that runs longer is killed, with the processes it
 //! started, and reported with the tests still running.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -422,7 +422,7 @@ pub fn doc_args<'a>(args: &Args<'a>, packages: &BTreeMap<String, Package>) -> Op
 pub fn run(raw: &[&str]) -> Result<(), String> {
     let args = parse(raw)?;
     // a bad limit is an error before the run waits for its slot
-    let limit = deadline::test_binary_timeout()?;
+    let limit = deadline::test_binary_timeout(false)?;
     let root = super::root();
     // probed before the caps are on, so the probe doesn't take their RAM snapshot (use_ci_caps)
     let nextest = if crate::ci::nextest() { Some(nextest_args(&args)?) } else { None };

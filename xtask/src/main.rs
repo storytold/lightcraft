@@ -69,9 +69,10 @@ commands:
                   One ci runs at a time per machine; others wait (LIGHTCRAFT_CI_SLOTS=N for N at once,
                   LIGHTCRAFT_CI_LOCK=off to skip the lock) for up to LIGHTCRAFT_CI_LOCK_WAIT minutes
                   (default 240; 0: no limit). Each test binary (a --shard's too) may run
-                  LIGHTCRAFT_TEST_BINARY_TIMEOUT minutes (default 30; 0: no limit); one that runs longer
-                  is killed with the processes it started (macOS and the BSDs: only the process xtask
-                  started, cargo in a full ci) and reported with the tests still running
+                  LIGHTCRAFT_TEST_BINARY_TIMEOUT minutes (default 90, or 30 under --shard K/N with N over 1;
+                  0: no limit); one that runs longer is killed with the processes it started (macOS and
+                  the BSDs: only the process xtask started, cargo in a full ci) and reported with the
+                  tests still running
   ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
                   HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
   ci --shard K/N [-p PKG]...

@@ -276,7 +276,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         );
     }
     // each test binary's time limit (deadline.rs); a bad value fails before the run waits for its slot
-    let limit = deadline::test_binary_timeout()?;
+    let limit = deadline::test_binary_timeout(shard.is_some_and(|s| s.n > 1))?;
     let root = root();
     let (_slot, command) = acquire_ci_slot(&root, args)?;
     // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run

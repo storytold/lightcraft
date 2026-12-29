@@ -427,16 +427,17 @@ worktree say, waits for the first and names it, since several at once take longe
 turn. `LIGHTCRAFT_CI_SLOTS=2` allows two; `LIGHTCRAFT_CI_LOCK=off` skips the lock. The wait
 gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes (default 240; `0` waits as long as it takes) and
 names the run holding the slot. The build isn't timed (a first build can rightly take long), but the
-test binaries are: each may run for `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 30, timed from
-its start when xtask runs it, as each binary of a `ci --shard` or `ci --quick`, or from cargo's
-`Running` line for it; `0` for no limit). A crate's doctests are timed from
-cargo's `Doc-tests` line, so compiling them counts. All of `lightcraft-ui-egui`'s library tests in one run can
-need more on a slow machine (about 40 to 55 minutes at the speed of GitHub's runners, which split them over four
-shards). A shard first lists each binary's tests, which gets the same limit but at most 5 minutes. The GPU probe's test binaries get 5 minutes each, or
+test binaries are: each may run for `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 90, or 30 under a
+`ci --shard K/N` that splits the tests; timed from its start when xtask runs it, as each binary of a
+`ci --shard` or `ci --quick`, or from cargo's `Running` line for it; `0` for no limit). A crate's doctests are timed from
+cargo's `Doc-tests` line, so compiling them counts. The longer default is for all of
+`lightcraft-ui-egui`'s library tests in one run (about 40 to 55 minutes at the speed of GitHub's
+runners, which split them over four shards). A shard first lists each binary's tests, which gets the
+same limit but at most 5 minutes. The GPU probe's test binaries get 5 minutes each, or
 `LIGHTCRAFT_TEST_BINARY_TIMEOUT` when that is shorter (5 minutes even at `0`: the probe is optional). One that runs longer, a test hung on a GPU device say, is killed with the
 processes it started (on Linux found by an environment variable they inherit, so those that outlived
 their parent too, unless they cleared their environment; on macOS and the BSDs only the process xtask
-started is killed, which under the full `ci` is cargo, so a hung test binary may keep running), and the run reports it as `timed out after 30 min` with the tests still running
+started is killed, which under the full `ci` is cargo, so a hung test binary may keep running), and the run reports it as `timed out after 90 min` with the tests still running
 and those that never reported a result. Under `LIGHTCRAFT_NEXTEST=1`, xtask runs nextest with the `xtask` profile of
 `.config/nextest.toml`, which kills a test after 30 minutes instead, whatever
 `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (`0` included; `NEXTEST_PROFILE=default` runs without it). A

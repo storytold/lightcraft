@@ -82,8 +82,8 @@ uses too); `--keep-going` runs every binary and names each that failed instead o
 first.
 
 What these runs wait on after the build is bounded (`xtask/src/deadline.rs`, #3060). Stable libtest
-has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 30; `0`
-for none): timed from its start when xtask runs it (`test::run_binary`, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
+has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 90, or
+30 under a `ci --shard K/N` that splits the tests; `0` for none): timed from its start when xtask runs it (`test::run_binary`, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
 it gets the same limit but at most 5 minutes; `shard-map`'s runs have none), and from cargo's `Running` /
 `Doc-tests` line for it, and again from its own first `running N tests` line, when `cargo test` runs it (the
 full `ci`'s test and HEIF steps; the build before isn't bounded; cargo runs with
