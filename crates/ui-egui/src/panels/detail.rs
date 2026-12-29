@@ -194,8 +194,9 @@ pub enum Gesture {
     },
 }
 
-/// Only the whole-photo preview uses HDR. Explicit zoom past 100% needs pixel-grid sampling
-/// even when a small original still fits the canvas.
+/// Whether the whole photo is on screen at no more than 100%: its HDR rendition is then one
+/// whole-frame render at the drawn size, with no window over it. Zoomed in further, a
+/// canvas-sized whole frame and the window on screen are both HDR.
 fn fits_hdr_preview(zoom: Zoom, photo: Rect, canvas: Rect) -> bool {
     match zoom {
         Zoom::Fit => true,
@@ -289,7 +290,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let transformed = crop_lr && (crop_angle.abs() > f64::EPSILON || crop_pan != egui::Vec2::ZERO);
     // Window tiles use untransformed photo coordinates. While the crop moves the image,
     // request a whole-frame render at the zoomed size instead of a canvas-sized stand-in.
-    let hdr_after = !transformed && fits_hdr_preview(app.ui.zoom, target_rect, main_area) && crate::hdr_view::loupe_requests_hdr(app, &d, overlay);
+    let hdr_view = !transformed && crate::hdr_view::loupe_requests_hdr(app, &d, overlay);
+    let hdr_fit = hdr_view && fits_hdr_preview(app.ui.zoom, target_rect, main_area);
     let windows_supported = !transformed && overlay_supports_window(overlay);
     let sizes = crate::region::ViewSizes {
         drawn_long,
@@ -297,7 +299,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         native_long,
         texture_side,
         draft,
-        windows: windows_supported && !hdr_after,
+        windows: windows_supported && !hdr_fit,
     };
     let (plan, retry_edge) = loupe_plan(app, window_scope, sizes);
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
@@ -307,7 +309,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     // a pinch changes the zoom every frame: keep the sizes of before it until it is quiet
     let plan = app.size_hold.apply(id, now, navigating, plan);
-    let hdr_after = hdr_after && plan.window_edge.is_none();
+    let hdr_fit = hdr_fit && plan.window_edge.is_none();
     // the drawn size in pixels, clamped first: a NaN or negative float must not become a size
     let drawn_px = |points: f32| (points * ppp).round().clamp(0.0, 65_536.0) as usize;
     let fit_px = app.size_hold.display_fit(now, navigating, [drawn_px(target_rect.width()), drawn_px(target_rect.height())]);
@@ -327,7 +329,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Hover and zoom stand-ins only need the preview source.
     let se = app.ui.settings.stand_in_edge(want, texture_side);
     let (sw, sh) = render_size(se, aspect);
-    let mut ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay, hdr_after, main_decode: None };
+    let mut ask = LoupeAsk { id, with_crop: !crop_tool, interacting, fit_px, overlay, hdr_view, hdr_fit, main_decode: None };
     let settling = request_main_or_settle(app, ui, &mut ask, [rw, rh], plan.window_edge.is_none(), now);
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
@@ -342,7 +344,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // zoomed past what the whole-frame render holds: also render the part on screen, at no more
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
-    let windows = windows_supported && !hdr_after;
+    let windows = windows_supported && !hdr_fit;
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let holding = navigating || app.size_hold.holding(now);
     let window_edge = if holding { plan.window_edge } else { retry_edge };
@@ -358,6 +360,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         texture_side,
         interacting,
         holding,
+        hdr: hdr_view,
     };
     // (stepping fast: no window is asked for until the photo stays, as for the frame above)
     let window_views = if window_ctx.frame_edge.is_some() && !settling {
@@ -380,7 +383,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // where each texture was painted, for the right-click menu's hit test (issue #4102)
     let mut painted_at = Vec::new();
     let mut draw = |app: &mut LightcraftApp, slot: Slot, r: Rect, clip: Rect| {
-        let (what, rect, outline) = draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn }, hdr_after);
+        let (what, rect, outline) = draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn }, hdr_view);
         painted_at.extend(outline);
         (what, rect)
     };
@@ -443,6 +446,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
     let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split), &mut painted_at);
+    note_after_window(app, drawn);
     let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
     let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
     let grid_rect = grid.then(|| {
@@ -1366,7 +1370,10 @@ struct LoupeAsk {
     interacting: bool,
     fit_px: [usize; 2],
     overlay: lightcraft_pipeline::Overlay,
-    hdr_after: bool,
+    /// The After view shows its HDR rendition, at any zoom.
+    hdr_view: bool,
+    /// It does so with one whole-frame render at the drawn size ([`fits_hdr_preview`]), with no window over it.
+    hdr_fit: bool,
     main_decode: Option<lightcraft_engine::media::SourceRef>,
 }
 
@@ -1500,6 +1507,18 @@ struct WindowsDrawn {
     /// the Before is shown alone; what the timing and the source shown are about. Holding `\`
     /// side by side or top/bottom keeps both panes, and the After pane is still the one shown.
     shown: bool,
+    /// Whether the After window was drawn in HDR (`None`: it was not drawn).
+    after_hdr: Option<bool>,
+}
+
+/// Report the rendition of the After window, which covers the whole-frame render: `ui.inspect`
+/// says what is on top. A software screenshot leaves the report about the visible window alone.
+fn note_after_window(app: &mut LightcraftApp, drawn: WindowsDrawn) {
+    if let Some(hdr) = drawn.after_hdr
+        && !app.drawing_offscreen
+    {
+        app.loupe_hdr_drawn = hdr;
+    }
 }
 
 /// Draw the window renders over the whole-frame ones, each where it belongs in the frame
@@ -1513,7 +1532,7 @@ fn draw_windows(
     (show_before, split): (bool, bool),
     painted_at: &mut Vec<Outline>,
 ) -> WindowsDrawn {
-    let mut out = WindowsDrawn { any: false, shown: false };
+    let mut out = WindowsDrawn { any: false, shown: false, after_hdr: None };
     // (holding `\` in a wipe shows the Before everywhere: it is the Before view alone then; side by
     // side or top/bottom, both panes stay, and each window stays in its own)
     let before_alone = show_before && !split;
@@ -1522,8 +1541,11 @@ fn draw_windows(
         let clip = crate::region::window_clip(mode, v.before, v.visible, canvas, img_rect);
         let clipped = p.with_clip_rect(clip);
         let at = draw_window(&clipped, app, ctx, v, view);
-        painted_at.extend(at.map(|r| (turned_corners(r, None), clipped.clip_rect())));
+        painted_at.extend(at.map(|(r, _)| (turned_corners(r, None), clipped.clip_rect())));
         let drawn = at.is_some();
+        if !v.before {
+            out.after_hdr = at.map(|(_, hdr)| hdr);
+        }
         out.any |= drawn;
         out.shown |= drawn && (!v.before || before_alone);
     }
@@ -1623,9 +1645,8 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &mut LoupeAsk, [rw, r
     if let Some(job) = app.session.loupe_job(id, rw.max(8), rh.max(8), a.with_crop) {
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
-        let job = view_edits(app, job).with_hdr_display(a.hdr_after);
-        if a.hdr_after && job.level == lightcraft_engine::SourceLevel::Full && matches!(job.source, lightcraft_engine::media::SourceRef::File { .. })
-        {
+        let job = view_edits(app, job).with_hdr_display(a.hdr_view);
+        if a.hdr_fit && job.level == lightcraft_engine::SourceLevel::Full && matches!(job.source, lightcraft_engine::media::SourceRef::File { .. }) {
             a.main_decode = Some(job.source.clone());
         }
         // a draft still running from before Alt changed is not shown over the render asked for now
@@ -1683,7 +1704,7 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
 /// The SDR Before render, fitted to the same rectangle as After.
 fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, main: [usize; 2], stand_in: [usize; 2]) {
     // A fitted HDR comparison uses whole frames for both sides, with no sharp tile over Before.
-    let [w, h] = if a.hdr_after { main } else { stand_in };
+    let [w, h] = if a.hdr_fit { main } else { stand_in };
     if let Some(job) = app.session.render_job(a.id, w.max(8), h.max(8), true, a.with_crop) {
         if app.renderer.is_pending(Slot::Main) && a.main_decode.as_ref().is_some_and(|source| source.same_file_decode(&job.source)) {
             return; // Build Before again when Main has returned the decoded original to the session.
@@ -1729,7 +1750,7 @@ fn draw_slot(
     id: PhotoId,
     ppp: f32,
     v: &SlotDraw,
-    hdr_after: bool,
+    hdr_view: bool,
 ) -> (&'static str, Rect, Option<Outline>) {
     let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r, None) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
@@ -1739,13 +1760,7 @@ fn draw_slot(
     match turn {
         // the image turns with the crop angle; the frame around it stays put
         Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
-        None if hdr_after
-            && v.slot == Slot::Main
-            && !app.drawing_offscreen
-            && app.hdr_presenter.as_ref().zip(tex.hdr.as_ref()).is_some_and(|(presenter, pixels)| presenter.paint(&painter, image_rect, pixels)) =>
-        {
-            app.loupe_hdr_drawn = true;
-        }
+        None if hdr_view && v.slot == Slot::Main && app.paint_hdr(&painter, image_rect, v.slot, tex) => app.loupe_hdr_drawn = true,
         None => {
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }

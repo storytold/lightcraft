@@ -3473,6 +3473,24 @@ fn hdr_display_jobs_add_the_hdr_rendition_for_hdr_edits_only() {
     assert_eq!((deep.width, deep.height), (r.image.width, r.image.height));
     let top = v.iter().copied().fold(0.0f32, f32::max);
     assert!(top > 1.0, "highlights above SDR white: {top}");
+    // a zoomed view's window carries the HDR rendition of the same window: here, around the brightest pixel
+    let brightest = v.iter().position(|x| *x == top).unwrap() / 3;
+    let window = lightcraft_pipeline::PixelWindow {
+        x: (brightest % deep.width).saturating_sub(16).min(deep.width - 32),
+        y: (brightest / deep.width).saturating_sub(16).min(deep.height - 32),
+        w: 32,
+        h: 32,
+    };
+    let sdr_tile = s.region_job(id, 160, 160, window, true).unwrap();
+    let hdr_tile = sdr_tile.clone().with_hdr_display(true);
+    assert!(hdr_tile.hdr_display && hdr_tile.key != sdr_tile.key);
+    assert!(!sdr_tile.clone().with_proof(Some(Default::default())).with_hdr_display(true).hdr_display, "a proofed window stays SDR");
+    let r = hdr_tile.run().rendered.unwrap();
+    assert_eq!(r.image.data, sdr_tile.run().rendered.unwrap().image.data, "the 8-bit image is still the SDR rendition");
+    let deep = r.deep.expect("the window's HDR rendition");
+    assert_eq!((deep.width, deep.height), (window.w, window.h));
+    let lightcraft_pipeline::DeepSamples::F32(tile) = &deep.samples else { panic!("float samples") };
+    assert!(tile.iter().any(|x| *x > 1.0), "the window keeps highlights above SDR white");
     // overlays draw on the 8-bit image: no HDR rendition then; off: unchanged
     let viz = s.loupe_job(id, 160, 160, true).unwrap().with_overlay(lightcraft_pipeline::Overlay::HdrRange).with_hdr_display(true);
     assert!(!viz.hdr_display);

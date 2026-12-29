@@ -13,8 +13,10 @@ impl RenderJob {
     /// For an HDR display: an HDR edit's job also renders its HDR rendition into
     /// [`Rendered::deep`](lightcraft_pipeline::Rendered::deep). Gets its own result key and never
     /// comes from the rendered-thumbnail cache (which has no HDR). Left alone for SDR edits,
-    /// overlays, proofs, windows and high-bit-depth requests. A [draft](Self::draft) carries the
-    /// HDR rendition when the GPU can render it. CPU drafts show the SDR rendition.
+    /// overlays, proofs and high-bit-depth requests. A window job
+    /// ([`crate::Session::region_job`]) gets the HDR rendition of the same window. A
+    /// [draft](Self::draft) carries the HDR rendition when the GPU can render it. CPU drafts show
+    /// the SDR rendition.
     pub fn with_hdr_display(mut self, on: bool) -> Self {
         let enabled = on && self.supports_hdr_display();
         if self.hdr_display != enabled {
@@ -28,15 +30,13 @@ impl RenderJob {
     }
 
     pub(super) fn supports_hdr_display(&self) -> bool {
-        self.request.window.is_none()
-            && self.request.depth == OutputDepth::U8
-            && view_paints_hdr(&self.settings, self.request.overlay, self.request.proof)
+        self.request.depth == OutputDepth::U8 && view_paints_hdr(&self.settings, self.request.overlay, self.request.proof)
     }
 }
 
 /// Whether a loupe view of `settings` with this `overlay` and soft `proof` shows the HDR
 /// rendition on an HDR display ([`RenderJob::with_hdr_display`]): an HDR edit with no overlay or
-/// proof. Other views show the 8-bit image, so the loupe can draw its 8-bit windows over them.
+/// proof. Other views show the 8-bit image.
 pub fn view_paints_hdr(settings: &DevelopSettings, overlay: lightcraft_pipeline::Overlay, proof: Option<lightcraft_pipeline::Proof>) -> bool {
     settings.hdr.enabled && overlay == lightcraft_pipeline::Overlay::None && proof.is_none()
 }

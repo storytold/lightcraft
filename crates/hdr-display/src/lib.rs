@@ -5,10 +5,10 @@
 //! the extended linear sRGB color space (scRGB, where 1.0 is SDR white and larger values are
 //! brighter). wgpu sets that up per platform (Vulkan, Metal EDR, DX12), so this crate has no
 //! platform code and no `unsafe`. [`HdrDisplay`] implements ui-egui's
-//! [`HdrPresenter`]: it uploads the render's HDR values as a half-float texture (only when the
-//! render changes) and draws them with an egui-wgpu paint callback over the image's rectangle,
-//! easing highlights above the display's headroom in instead of
-//! letting the panel clip them. The UI around it stays at SDR white.
+//! [`HdrPresenter`]: it uploads each render's HDR values as a half-float texture (the whole frame
+//! and the zoomed window over it, each only when its render changes) and draws them with an
+//! egui-wgpu paint callback over the image's rectangle, easing highlights above the display's
+//! headroom in instead of letting the panel clip them. The UI around it stays at SDR white.
 //!
 //! See `docs/hdr-display.md`.
 //!
@@ -93,13 +93,61 @@ fn params_bytes(headroom: f32, rect: egui::Rect, pixels_per_point: f32) -> Vec<u
     [h, 0.0, 0.0, 0.0, r[0], r[1], r[2], r[3]].iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// The pipeline and the current HDR texture, kept in egui-wgpu's callback resources.
+/// What a frame draws, by key: kept while each frame uses it, dropped by the first that does not.
+struct FrameCache<T> {
+    entries: Vec<CacheEntry<T>>,
+    /// Entries were asked for since the last [`Self::end_frame`].
+    in_use: bool,
+}
+
+struct CacheEntry<T> {
+    key: u64,
+    used: bool,
+    value: T,
+}
+
+impl<T> FrameCache<T> {
+    fn new() -> Self {
+        Self { entries: Vec::new(), in_use: false }
+    }
+
+    /// The entry of `key` for this frame, made by `make` when it is not held.
+    fn get_or_make(&mut self, key: u64, make: impl FnOnce() -> T) -> Option<&mut T> {
+        self.in_use = true;
+        let held = self.entries.iter().position(|e| e.key == key);
+        let at = held.unwrap_or(self.entries.len());
+        if held.is_none() {
+            self.entries.push(CacheEntry { key, used: true, value: make() });
+        }
+        let entry = self.entries.get_mut(at)?;
+        entry.used = true;
+        Some(&mut entry.value)
+    }
+
+    /// Drop what this frame did not ask for. Every callback of a frame calls it once they have all
+    /// asked: only the first call counts.
+    fn end_frame(&mut self) {
+        if std::mem::take(&mut self.in_use) {
+            self.entries.retain_mut(|e| std::mem::take(&mut e.used));
+        }
+    }
+}
+
+/// An uploaded photo, and its last binding with the uniform and the sampler choice it was made for.
+struct Uploaded {
+    view: wgpu::TextureView,
+    prepared: Option<(Vec<u8>, bool, wgpu::BindGroup)>,
+}
+
+/// The pipeline and the HDR textures on screen, kept in egui-wgpu's callback resources.
 struct Resources {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    current: Option<(u64, wgpu::TextureView)>,
-    prepared: Option<(Vec<u8>, wgpu::BindGroup)>,
+    /// Blends magnified pixels.
+    linear: wgpu::Sampler,
+    /// Shows magnified pixels as blocks; shrinking still blends.
+    pixel_grid: wgpu::Sampler,
+    textures: FrameCache<Uploaded>,
 }
 
 impl Resources {
@@ -143,20 +191,20 @@ impl Resources {
             multiview_mask: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hdr_display"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        Self { pipeline, layout, sampler, current: None, prepared: None }
+        let sampler = |mag_filter: wgpu::FilterMode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("hdr_display"),
+                mag_filter,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        };
+        let (linear, pixel_grid) = (sampler(wgpu::FilterMode::Linear), sampler(wgpu::FilterMode::Nearest));
+        Self { pipeline, layout, linear, pixel_grid, textures: FrameCache::new() }
     }
 
-    /// Upload the validated photo unless it is already on the GPU.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, px: &HdrPixels, size: wgpu::Extent3d) {
-        if self.current.as_ref().is_some_and(|(k, _)| *k == px.key) {
-            return;
-        }
+    /// Upload the validated photo.
+    fn upload(device: &wgpu::Device, queue: &wgpu::Queue, px: &HdrPixels, size: wgpu::Extent3d) -> Uploaded {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr_display"),
             size,
@@ -173,19 +221,21 @@ impl Resources {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 8), rows_per_image: Some(size.height) },
             size,
         );
-        let view = texture.create_view(&Default::default());
-        self.current = Some((px.key, view));
-        self.prepared = None;
+        Uploaded { view: texture.create_view(&Default::default()), prepared: None }
     }
 
-    fn binding(&mut self, device: &wgpu::Device, bytes: Vec<u8>) -> Option<wgpu::BindGroup> {
+    /// What draws `photo`, uploaded unless it is already on the GPU.
+    fn binding(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, photo: &Callback, pixels_per_point: f32) -> Option<wgpu::BindGroup> {
         use wgpu::util::DeviceExt as _;
-        if let Some((old, bind)) = &self.prepared
+        let bytes = params_bytes(photo.headroom, photo.rect, pixels_per_point);
+        let uploaded = self.textures.get_or_make(photo.pixels.key, || Self::upload(device, queue, &photo.pixels, photo.size))?;
+        if let Some((old, pixel_grid, bind)) = &uploaded.prepared
             && bytes == *old
+            && photo.pixel_grid == *pixel_grid
         {
             return Some(bind.clone());
         }
-        let (_, view) = self.current.as_ref()?;
+        let sampler = if photo.pixel_grid { &self.pixel_grid } else { &self.linear };
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("hdr_display"),
             contents: &bytes,
@@ -195,12 +245,12 @@ impl Resources {
             label: Some("hdr_display"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&uploaded.view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
             ],
         });
-        self.prepared = Some((bytes, bind.clone()));
+        uploaded.prepared = Some((bytes, photo.pixel_grid, bind.clone()));
         Some(bind)
     }
 }
@@ -212,6 +262,8 @@ struct Callback {
     headroom: f32,
     /// The image's whole rectangle (points; it may reach past the window).
     rect: egui::Rect,
+    /// Show magnified pixels as blocks.
+    pixel_grid: bool,
 }
 
 impl CallbackTrait for Callback {
@@ -224,8 +276,20 @@ impl CallbackTrait for Callback {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let r = resources.entry::<Resources>().or_insert_with(|| Resources::new(device, wgpu::TextureFormat::Rgba16Float));
-        r.upload(device, queue, &self.pixels, self.size);
-        *self.binding.lock() = r.binding(device, params_bytes(self.headroom, self.rect, screen.pixels_per_point));
+        *self.binding.lock() = r.binding(device, queue, self, screen.pixels_per_point);
+        Vec::new()
+    }
+
+    fn finish_prepare(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(r) = resources.get_mut::<Resources>() {
+            r.textures.end_frame();
+        }
         Vec::new()
     }
 
@@ -260,6 +324,22 @@ impl HdrDisplay {
         }
         Some(HdrDisplay { max_side: rs.device.limits().max_texture_dimension_2d, output: rs.display_output.clone() })
     }
+
+    /// Queue the photo in `rect`, its magnified pixels as blocks with `pixel_grid`. False if it can't be drawn in HDR.
+    fn queue(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>, pixel_grid: bool) -> bool {
+        let (Ok(width), Ok(height)) = (u32::try_from(pixels.width), u32::try_from(pixels.height)) else { return false };
+        let supported = 1..=self.max_side;
+        if !supported.contains(&width) || !supported.contains(&height) {
+            return false;
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let Some(headroom) = self.headroom().filter(|h| *h > 1.0) else { return false };
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            Callback { binding: Default::default(), size, pixels: pixels.clone(), headroom, rect, pixel_grid },
+        ));
+        true
+    }
 }
 
 impl HdrPresenter for HdrDisplay {
@@ -274,18 +354,11 @@ impl HdrPresenter for HdrDisplay {
     }
 
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
-        let (Ok(width), Ok(height)) = (u32::try_from(pixels.width), u32::try_from(pixels.height)) else { return false };
-        let supported = 1..=self.max_side;
-        if !supported.contains(&width) || !supported.contains(&height) {
-            return false;
-        }
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-        let Some(headroom) = self.headroom().filter(|h| *h > 1.0) else { return false };
-        painter.add(egui_wgpu::Callback::new_paint_callback(
-            rect,
-            Callback { binding: Default::default(), size, pixels: pixels.clone(), headroom, rect },
-        ));
-        true
+        self.queue(painter, rect, pixels, false)
+    }
+
+    fn paint_pixel_grid(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
+        self.queue(painter, rect, pixels, true)
     }
 }
 
@@ -314,6 +387,31 @@ mod tests {
             let pipeline = glsl::PipelineOptions { shader_stage, entry_point: name.into(), multiview: None };
             glsl::Writer::new(&mut String::new(), &module, &info, &options, &pipeline, Default::default()).unwrap().write().unwrap();
         }
+    }
+
+    /// Zoomed in, the whole frame and the window over it are drawn in the same frame: neither may
+    /// push the other out, and a replaced window must not stay on the GPU.
+    #[test]
+    fn a_texture_stays_uploaded_while_each_frame_draws_it() {
+        let mut cache = FrameCache::new();
+        let mut uploads = 0;
+        let mut frame = |keys: &[u64]| {
+            for &key in keys {
+                let held = cache.get_or_make(key, || {
+                    uploads += 1;
+                    key
+                });
+                assert_eq!(held.copied(), Some(key));
+            }
+            for _ in keys {
+                cache.end_frame(); // (each callback of the frame ends it)
+            }
+            (uploads, cache.entries.len())
+        };
+        assert_eq!(frame(&[1, 2]), (2, 2));
+        assert_eq!(frame(&[1, 2]), (2, 2), "a repaint uploads neither again");
+        assert_eq!(frame(&[1, 3]), (3, 2), "a new window replaces the old one");
+        assert_eq!(frame(&[1]), (3, 1), "a window no longer drawn is let go");
     }
 
     #[test]

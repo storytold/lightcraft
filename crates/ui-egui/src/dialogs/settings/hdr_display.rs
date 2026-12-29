@@ -8,7 +8,7 @@ use super::{LightcraftApp, Tokens};
 pub(super) fn hdr_display_switch(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "Show HDR photos in HDR on HDR displays");
     let hdr_status = match (app.hdr_active(), app.ui.settings.hdr_display) {
-        (true, true) => "Use Fit to see HDR highlights above SDR white. High zoom uses sharp SDR tiles.",
+        (true, true) => "Develop shows an HDR photo's highlights above SDR white at every zoom. Before, Compare and the second window use SDR.",
         (true, false) => "Turns off after a restart.",
         (false, true) if app.renderer.scrgb_window() => "The current display has no available HDR headroom. The preview shows the SDR rendition.",
         (false, true) => "This window isn't HDR (no HDR display or system support, or turned on since the start: restart).",

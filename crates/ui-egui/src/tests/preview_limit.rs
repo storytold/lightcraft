@@ -817,23 +817,43 @@ mod in_the_loupe {
         assert_eq!(h.app.renderer.textures[&Slot::Main].hdr.as_ref().unwrap().key, upload, "a repaint reuses the upload");
     }
 
-    #[test]
-    fn a_small_hdr_photo_uses_the_pixel_grid_at_explicit_zoom() {
-        let fixture = crate::tests_fixtures::SyntheticLibrary::new("hdr-pixel-zoom");
-        let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
-        h.app.hdr_presenter = Some(Box::new(HdrDisplay));
-        h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), T);
-        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
-        for (zoom, hdr) in [(crate::state::Zoom::Fit, true), (crate::state::Zoom::Percent(200.0), false), (crate::state::Zoom::Fit, true)] {
-            h.app.ui.zoom = zoom;
-            assert!(h.settle(SETTLE));
-            assert_eq!(h.app.loupe_hdr_drawn, hdr, "{zoom:?}");
+    /// An HDR display that notes whether the last photo it painted showed its pixel grid.
+    struct SamplingDisplay(Rc<std::cell::Cell<Option<bool>>>);
+    impl crate::hdr_view::HdrPresenter for SamplingDisplay {
+        fn headroom(&self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn paint(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
+            self.0.set(Some(false));
+            true
+        }
+        fn paint_pixel_grid(&self, _: &egui::Painter, _: egui::Rect, _: &std::sync::Arc<crate::hdr_view::HdrPixels>) -> bool {
+            self.0.set(Some(true));
+            true
         }
     }
 
-    // A fitted HDR edit returns to sharp SDR tiles at high zoom, including both sides of a comparison.
+    // Past 100 % an HDR photo stays HDR and shows its pixels as blocks, like the 8-bit image (#2643)
     #[test]
-    fn an_hdr_edit_keeps_sharp_sdr_tiles_at_high_zoom() {
+    fn a_small_hdr_photo_stays_hdr_on_the_pixel_grid_at_explicit_zoom() {
+        let fixture = crate::tests_fixtures::SyntheticLibrary::new("hdr-pixel-zoom");
+        let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
+        let pixel_grid = Rc::new(std::cell::Cell::new(None));
+        h.app.hdr_presenter = Some(Box::new(SamplingDisplay(pixel_grid.clone())));
+        h.request("ui.set", json!({"view": "detail", "right": "none", "filmstrip": false}), T);
+        h.app.run("develop.hdr", json!({"enabled": true})).unwrap();
+        for (zoom, grid) in [(crate::state::Zoom::Fit, false), (crate::state::Zoom::Percent(200.0), true), (crate::state::Zoom::Fit, false)] {
+            h.app.ui.zoom = zoom;
+            assert!(h.settle(SETTLE));
+            assert!(h.app.loupe_hdr_drawn, "{zoom:?}");
+            assert_eq!(pixel_grid.get(), Some(grid), "{zoom:?}");
+        }
+    }
+
+    // An HDR edit's After stays HDR in its sharp tile at high zoom, alone and in a comparison; its Before,
+    // soft proofs and mask overlays stay SDR.
+    #[test]
+    fn an_hdr_edit_keeps_sharp_hdr_tiles_at_high_zoom() {
         let (_fx, mut h, _) = detail();
         h.app.hdr_presenter = Some(Box::new(HdrDisplay));
         let r = h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
@@ -843,15 +863,20 @@ mod in_the_loupe {
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
         assert!(tile(&h, Slot::Region).is_some() && h.app.region_before_view.is_none(), "the zoomed After has a sharp tile");
-        assert!(!h.app.loupe_hdr_drawn && h.app.renderer.textures[&Slot::Main].hdr.is_none(), "no full-frame HDR render at high zoom");
+        let hdr_size = |h: &Headless, slot: Slot| h.app.renderer.textures.get(&slot).and_then(|t| t.hdr.as_ref()).map(|p| (p.width, p.height));
+        assert!(h.app.loupe_hdr_drawn, "the zoomed photo uses HDR");
+        assert_eq!(hdr_size(&h, Slot::Region), tile(&h, Slot::Region), "the HDR rendition of the same window");
+        let (w, hh) = hdr_size(&h, Slot::Main).expect("the whole frame under the tile is HDR too");
+        assert!(w.max(hh) <= SourceLevel::Preview.max_edge(), "no full-size HDR render of the whole frame: {w}×{hh}");
 
         let r = h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": true}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
         assert!(h.app.region_view.is_some(), "a soft proof of an HDR edit is a window");
+        assert!(!h.app.loupe_hdr_drawn && hdr_size(&h, Slot::Region).is_none(), "a soft proof stays SDR");
         h.request("engine.execute", json!({"command": "view.softProof", "params": {"on": false}}), T);
         h.settle(SETTLE);
-        assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "the unproofed zoom also uses the sharp tile");
+        assert!(tile(&h, Slot::Region).is_some() && h.app.loupe_hdr_drawn, "the unproofed zoom uses the sharp HDR tile again");
 
         for (command, params) in [("panel.masking", json!({})), ("mask.add", json!({"kind": "radial", "center": [0.4, 0.5], "rx": 0.2, "ry": 0.2}))] {
             let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
@@ -863,6 +888,7 @@ mod in_the_loupe {
         let d = h.app.session.develop_of(id).expect("settings");
         assert!(matches!(crate::panels::detail::view_overlay(&h.app, &d), lightcraft_pipeline::Overlay::Mask { .. }), "the mask overlay is shown");
         assert!(h.app.region_view.is_some(), "a mask overlay on an HDR edit is a window");
+        assert!(!h.app.loupe_hdr_drawn, "a mask overlay stays SDR");
         // A new mask with no adjustments still has an automatic overlay in the Masking panel.
         h.request("engine.execute", json!({"command": "panel.edit"}), T);
         h.app.ui.mask_overlay = false;
@@ -878,10 +904,16 @@ mod in_the_loupe {
             h.app.ui.before_after = mode;
             h.settle(SETTLE);
             assert!(h.app.region_before_view.is_some() && tile(&h, Slot::RegionBefore).is_some(), "sharp Before in {mode:?}");
-            assert!(tile(&h, Slot::Region).is_some() && !h.app.loupe_hdr_drawn, "sharp SDR After in {mode:?}");
+            assert!(hdr_size(&h, Slot::RegionBefore).is_none(), "SDR Before in {mode:?}");
+            assert!(tile(&h, Slot::Region).is_some() && h.app.loupe_hdr_drawn, "sharp HDR After in {mode:?}");
         }
 
         h.app.hdr_presenter = None;
+        h.step();
+        let after = h.app.renderer.textures[&Slot::Region].id();
+        let primitives = h.view.ctx.tessellate(h.view.shapes.clone(), h.view.ctx.pixels_per_point());
+        let drawn = primitives.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == after));
+        assert!(drawn && !h.app.loupe_hdr_drawn, "without HDR output the same tile shows its 8-bit image at once");
         h.settle(SETTLE);
         assert!(tile(&h, Slot::Region).is_some(), "the SDR After has a tile before the gesture");
         let at = h.app.canvas_rect.unwrap().center();
@@ -955,7 +987,7 @@ mod in_the_loupe {
                 Some(w.jobs.remove(pos).1)
             };
             let main = take(Slot::Main).expect("the canvas-sized whole frame");
-            assert!(!main.hdr_display);
+            assert!(main.hdr_display, "the whole frame under the After tile is HDR");
             assert_eq!(main.level, SourceLevel::Preview);
             assert!(main.request.max_w.max(main.request.max_h) <= SourceLevel::Preview.max_edge());
             let before = take(Slot::RegionBefore).expect("Before starts before Main returns");

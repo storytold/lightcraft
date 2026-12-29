@@ -1039,6 +1039,11 @@ impl Renderer {
         slot.texture_options(full_res, self.texture_zoom.get(&slot).copied().unwrap_or_default())
     }
 
+    /// Whether `slot` shows the pixels of its texture `tex` as blocks: a native-resolution render past 100 % (#2643).
+    pub(crate) fn shows_pixel_grid(&self, slot: Slot, tex: &Tex) -> bool {
+        self.texture_options(slot, tex.full_res) == PHOTO_TEXTURE
+    }
+
     /// Automatic Fit views can borrow Main while their own render is pending, but must not
     /// enlarge its explicit-zoom nearest sampler. Shrinking it is still linear and safe.
     pub fn main_for_fit(&self, photo: PhotoId, physical_bounds: [f32; 2]) -> Option<&Tex> {

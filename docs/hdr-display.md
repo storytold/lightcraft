@@ -58,8 +58,9 @@ the result into a half-float texture for upload. Slider drags stay in HDR when t
 draft. CPU drafts show the SDR rendition until the drag ends. The presenter compresses highlights
 near the display’s peak. It keeps the SDR rendition for soft proofs, diagnostic overlays, and CPU
 screenshots. The system manages the color profile of an HDR
-window. Use Fit in Develop to see the whole photo in HDR. At high zoom, both Before and After show sharp SDR tiles.
-Select Fit again to see After in HDR. Before stays in SDR at Fit. A crop that turns or moves the photo uses SDR during the adjustment.
+window. After stays in HDR at every zoom in Develop. At high zoom, the engine also renders the part on screen as a
+sharp HDR tile. Past 100%, a tile at the photo’s own resolution shows each pixel as a block, as in SDR.
+Before always uses SDR. A crop that turns or moves the photo uses SDR during the adjustment.
 Compare and the secondary window also use SDR. The secondary window uses your selected ICC profile, or the screen's profile while none is selected, even when the main window uses HDR.
 
 JordyUSA reported and contributed fixes for compressed highlights and SDR slider drafts on KWin.

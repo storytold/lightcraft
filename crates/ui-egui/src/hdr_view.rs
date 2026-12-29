@@ -88,6 +88,12 @@ pub trait HdrPresenter {
 
     /// Queue the photo in `rect`. Return false if the photo cannot be drawn and needs the SDR fallback.
     fn paint(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool;
+
+    /// [`Self::paint`], showing each magnified pixel as a block instead of blending it with its
+    /// neighbours. A presenter without that sampling blends.
+    fn paint_pixel_grid(&self, painter: &egui::Painter, rect: egui::Rect, pixels: &Arc<HdrPixels>) -> bool {
+        self.paint(painter, rect, pixels)
+    }
 }
 
 impl crate::LightcraftApp {
@@ -97,6 +103,21 @@ impl crate::LightcraftApp {
 
     pub(crate) fn hdr_active(&self) -> bool {
         self.hdr_headroom().is_some_and(|h| h > 1.0)
+    }
+
+    /// Paint the HDR rendition of `slot`'s texture `tex` in `rect`, sampled like its 8-bit image.
+    /// Whether it was painted: false without an HDR rendition, on a display with no headroom, and
+    /// for software screenshots (they drop paint callbacks). The caller then draws the 8-bit image.
+    pub(crate) fn paint_hdr(&self, painter: &egui::Painter, rect: egui::Rect, slot: crate::render::Slot, tex: &crate::render::Tex) -> bool {
+        if self.drawing_offscreen {
+            return false;
+        }
+        let (Some(presenter), Some(pixels)) = (self.hdr_presenter.as_ref(), tex.hdr.as_ref()) else { return false };
+        if self.renderer.shows_pixel_grid(slot, tex) {
+            presenter.paint_pixel_grid(painter, rect, pixels)
+        } else {
+            presenter.paint(painter, rect, pixels)
+        }
     }
 }
 
