@@ -258,7 +258,11 @@ impl OriginalGuard {
         // that file would change what the library reads. Compare the discovered links by identity
         // each time, even if they pointed elsewhere when checking the previous file.
         for entry in self.symlinks.get_or_init(|| self.find_symlinks()) {
-            refuse_if_same(&entry.path, &entry.what)?;
+            if let Err(error) = refuse_if_same(&entry.path, &entry.what)
+                && !separate_hard_link(&entry.path, target)
+            {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -396,6 +400,26 @@ impl OriginalGuard {
 fn entry_stamp(m: &std::fs::Metadata) -> Option<((u64, u64), i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     (m.ino() != 0).then_some(((m.dev(), m.ino()), m.ctime(), m.ctime_nsec()))
+}
+
+/// Atomic export replaces just one name. After an identity match, allow a separately
+/// named hard link only if both spellings actually appear in the directory listings.
+/// Never replace an intermediate symlink or infer distinct entries from case or accents.
+fn separate_hard_link(link: &Path, target: &Path) -> bool {
+    if !std::fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) || !lightcraft_catalog::safe_file::has_multiple_links(target) {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(link) else { return false };
+    // A name that resolves to another spelling is not evidence of a separate entry.
+    let Ok(output) = std::fs::canonicalize(target) else { return false };
+    if output.file_name() != target.file_name() || output == real {
+        return false;
+    }
+    let listed = |p: &Path| {
+        let Some(name) = p.file_name() else { return false };
+        std::fs::read_dir(folder_of(p)).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.file_name() == name)))
+    };
+    real.file_name() != target.file_name() && listed(&real) && listed(target) && std::fs::canonicalize(link).is_ok_and(|now| now == real)
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -570,6 +594,25 @@ mod tests {
         assert_eq!(symlinks.len(), 1, "only the symlink is resolved: {symlinks:?}");
         assert!(same_file(&symlinks[0].path, &real));
         assert!(g.others.get().is_none(), "an export overwrite doesn't scan every original");
+
+        let copy = d.join("out/copy.jpg");
+        if let Err(error) = std::fs::hard_link(&real, &copy) {
+            let _ = std::fs::remove_dir_all(&d);
+            lightcraft_testkit::skip!(System, "no hard links in {}: {error}", d.display());
+            return;
+        }
+        g.check(&copy).unwrap();
+        assert!(g.check_identity(&copy).is_err());
+        assert!(g.check(&real).is_err());
+        for alias in ["EXPORT.JPG", "export.jpg."] {
+            let path = d.join("out").join(alias);
+            if same_file(&real, &path) {
+                assert!(g.check(&path).is_err());
+            }
+        }
+        crate::export::write_file(copy.to_str().unwrap(), b"export").unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"export");
+        assert_eq!(std::fs::read(&link).unwrap(), b"pixels");
         let _ = std::fs::remove_dir_all(&d);
     }
 
