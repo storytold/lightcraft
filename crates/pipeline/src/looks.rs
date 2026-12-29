@@ -395,8 +395,9 @@ pub struct LookParams {
     pub camera: Arc<CameraRgb>,
     /// The profile amount (0..2): 0 renders the photo's starting look, 1 the measured look.
     pub amount: f32,
-    /// Contrast, Whites and Blacks on the look's display colour, as on a rendered photo; `None` at 0. Whites only where
-    /// process V4's calibrated Contrast and Blacks follow the rendering ([`crate::light_v3::applies`]).
+    /// Contrast, Whites and Blacks on the look's display colour, as on a rendered photo; `None` at 0. Contrast and Blacks not
+    /// where process V4's calibrated ones follow the rendering ([`crate::light_v3::applies`]), and Whites not from process V18,
+    /// whose curve stage follows it too.
     pub tone: Option<ToneMap>,
 }
 
@@ -411,7 +412,10 @@ impl LookParams {
         let (contrast, blacks) = if crate::light_v3::applies(s, info) { (0.0, 0.0) } else { (l.contrast, l.blacks) };
         // from process V43 Blacks above 0 has already lifted the scene the look reads
         let blacks = if crate::levels::blacks_lift_scene(s, info) { 0.0 } else { blacks };
-        let tone = (contrast != 0.0 || l.whites != 0.0 || blacks != 0.0).then(|| ToneMap::display(contrast, l.whites, blacks));
+        // from process V18 the curve stage applies Whites after the look, to both sides of the profile amount blend
+        let curve_stage = s.process.process() >= lightcraft_develop::Process::V18 && crate::proraw::active(s, info).is_none();
+        let whites = if curve_stage { 0.0 } else { l.whites };
+        let tone = (contrast != 0.0 || whites != 0.0 || blacks != 0.0).then(|| ToneMap::display(contrast, whites, blacks));
         Some(LookParams { look, camera, amount: (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32, tone })
     }
 }
@@ -970,6 +974,43 @@ mod tests {
             assert!(far <= 1, "{id} {amount}: {far} levels apart");
         }
         unregister("look:test/blue_levels");
+    }
+
+    /// Whites acts once under a measured look, in the curve stage after it: on a grey it is V43's curve alone, at any profile
+    /// amount (review on #6879). The look itself has Whites up to V17 only, whichever way the slider goes.
+    #[test]
+    fn whites_act_once_under_a_look() {
+        use lightcraft_develop::Process::{V17, V18, V42, V43};
+        register(look_of("look:test/whites", |lab| [(lab[0] / 100.0).clamp(0.0, 1.0); 3]));
+        let info = raw_info(Some(camera("X-T4")));
+        let src = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, _| [0.3 * (-(x as f32) / 16.0).exp2(); 3]);
+        let edit = |amount: f64, whites: f64| {
+            let mut s = bare("look:test/whites", amount);
+            s.light.whites = whites;
+            s
+        };
+        for (process, on_look) in [(V17, true), (V18, false), (V42, false), (V43, false)] {
+            for whites in [-60.0, 60.0] {
+                let s = DevelopSettings { process: process.version(), ..edit(100.0, whites) };
+                assert_eq!(LookParams::new(&s, &info).unwrap().tone.is_some(), on_look, "{process:?} at {whites}");
+            }
+        }
+        for amount in [0.0, 50.0, 100.0] {
+            let s = edit(amount, 60.0);
+            let frame = crate::frame_for(&src, &info, &s, true);
+            let of = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None };
+            let range = crate::local::frame_range((&src).into(), &info, &s, of).unwrap();
+            let reach = range.tones.as_ref().unwrap().reach(0.0, 0.0, &range.highlight_curve(), 0.0).unwrap();
+            let curve = crate::levels::whites(60.0, reach, 4096);
+            let (plain, got) = (rgba(&src, &info, &edit(amount, 0.0)), rgba(&src, &info, &s));
+            assert!(worst(&plain, &got) > 5, "{amount}: Whites lifts");
+            for (p, g) in plain.chunks(4).zip(got.chunks(4)) {
+                let want = 255.0 * curve.eval(f32::from(p[1]) / 255.0);
+                // (half a level of the plain render, times the curve's slope, and half of this one)
+                assert!((f32::from(g[1]) - want).abs() < 3.0, "{amount}: {} became {}, not {want}", p[1], g[1]);
+            }
+        }
+        unregister("look:test/whites");
     }
 
     /// The starting look of a photo decoded for a look, at amount 0 or with no look, is what the plain decode renders,

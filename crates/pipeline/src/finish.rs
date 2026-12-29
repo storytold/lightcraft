@@ -676,14 +676,7 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
-        let look = if s.process.process() >= Process::V18 && proraw.is_none() && l.whites != 0.0 && crate::looks::is_look_profile(&s.profile.id) {
-            // V18's curve stage applies Whites to both sides of the profile amount blend.
-            let mut look_settings = s.clone();
-            look_settings.light.whites = 0.0;
-            crate::looks::LookParams::new(&look_settings, info)
-        } else {
-            crate::looks::LookParams::new(s, info)
-        };
+        let look = crate::looks::LookParams::new(s, info);
         let tone = base_tone(s, info, peak);
         // (from the job's snapshot of the imported profiles, never a later lookup)
         let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
