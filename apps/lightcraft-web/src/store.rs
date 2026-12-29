@@ -283,6 +283,7 @@ mod tests {
             name: "Swap".into(),
             camera_model: "LightCraft Test Camera".into(),
             color: ColorData { illuminant: [21, 0], color_matrix: [Some(swap), None], ..Default::default() },
+            default_black_render: 0,
         };
         assert_ne!(
             lightcraft_engine::files::load_bytes_with(&dng, 64, Some(&profile)).unwrap().0.data,

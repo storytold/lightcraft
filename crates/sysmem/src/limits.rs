@@ -7,9 +7,10 @@
 //! (a limit set on a closer ancestor binds too, while a tighter limit farther up in an unusually
 //! deep hierarchy is not read): cgroup v2 `memory.max` / `memory.current`, and v1
 //! `memory.limit_in_bytes` / `memory.usage_in_bytes` on hosts that still mount it. Usage counts
-//! the cgroup's page cache, so its inactive file pages (`memory.stat`), which the kernel reclaims
-//! before it kills anything, count as room, as `MemAvailable` counts reclaimable cache. Elsewhere
-//! they return `None`: callers keep their platform's own way of asking.
+//! the cgroup's page cache, so its inactive and active file pages (`memory.stat`), which the kernel
+//! reclaims before it kills anything, count as room, as `MemAvailable` counts reclaimable cache: a
+//! photo read twice is on the active list. Elsewhere they return `None`: callers keep their
+//! platform's own way of asking.
 //!
 //! Where the cgroups are comes from `/proc/self/mountinfo`: the `cgroup2` mount, and the v1
 //! `cgroup` mount whose super options list `memory` (alone or co-mounted, e.g. `cpuset,memory`).
@@ -50,7 +51,7 @@ pub struct CgroupMemory {
     /// without one.
     pub limit: Option<u64>,
     /// Bytes the process can still be charged before it reaches a limit: the smallest
-    /// `limit − (usage − inactive file cache)` over the limited cgroups (saturating at 0), with a
+    /// `limit − (usage − file cache)` over the limited cgroups (saturating at 0), with a
     /// cgroup whose usage can't be read counting its whole limit. `None` without a limit, or when
     /// usage wasn't asked for.
     pub headroom: Option<u64>,
@@ -368,10 +369,10 @@ fn ancestors(base: &Path, rel: &[String]) -> Vec<PathBuf> {
 fn memory_of(dirs: &[CgroupDir], usage: bool) -> CgroupMemory {
     let mut out = CgroupMemory::default();
     for dir in dirs {
-        let (limit_file, usage_file, inactive_key) = if dir.v1 {
-            ("memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file")
+        let (limit_file, usage_file, cache_keys) = if dir.v1 {
+            ("memory.limit_in_bytes", "memory.usage_in_bytes", ["total_inactive_file", "total_active_file"])
         } else {
-            ("memory.max", "memory.current", "inactive_file")
+            ("memory.max", "memory.current", ["inactive_file", "active_file"])
         };
         let Some(limit) = read(&dir.path.join(limit_file)).as_deref().and_then(parse_limit) else {
             continue;
@@ -385,7 +386,8 @@ fn memory_of(dirs: &[CgroupDir], usage: bool) -> CgroupMemory {
         let room = match read(&dir.path.join(usage_file)).as_deref().and_then(parse_usage) {
             Some(used) => {
                 let stat = read(&dir.path.join("memory.stat")).unwrap_or_default();
-                limit.saturating_sub(used.saturating_sub(stat_value(&stat, inactive_key).unwrap_or(0)))
+                let cache = cache_keys.iter().filter_map(|key| stat_value(&stat, key)).fold(0, u64::saturating_add);
+                limit.saturating_sub(used.saturating_sub(cache))
             }
             None => limit,
         };
@@ -522,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_file_cache_counts_as_room() {
+    fn file_cache_counts_as_room() {
         assert_eq!(stat_value("anon 5\nfile 9\ninactive_file 7\n", "inactive_file"), Some(7));
         assert_eq!(stat_value("anon 5\ninactive_file lots\n", "inactive_file"), None);
         assert_eq!(stat_value("total_inactive_file 3\n", "inactive_file"), None, "whole keys only");
@@ -531,19 +533,22 @@ mod tests {
         let s = Scratch::new("v2-cache");
         s.write("x/memory.max", &(4 * GIB).to_string());
         s.write("x/memory.current", &(3 * GIB).to_string());
-        s.write("x/memory.stat", &format!("anon {}\nfile {}\ninactive_file {}\nactive_file 1\n", GIB, 2 * GIB, GIB));
+        s.write("x/memory.stat", &format!("anon {}\nfile {}\ninactive_file {}\nactive_file 0\n", GIB, 2 * GIB, GIB));
         assert_eq!(cgroup_memory_at(&s.0, None, "0::/x"), CgroupMemory { limit: Some(4 * GIB), headroom: Some(2 * GIB) });
+        // also pages read more than once (issue #6956), but not the rest of `file`: shared memory is not given back
+        s.write("x/memory.stat", &format!("anon {}\nfile {}\ninactive_file {}\nactive_file {}\n", GIB, 2 * GIB, GIB, GIB / 2));
+        assert_eq!(cgroup_memory_at(&s.0, None, "0::/x").headroom, Some(2 * GIB + GIB / 2));
         // a malformed stat file counts no cache, and more cache than usage leaves the whole limit
         s.write("x/memory.stat", "inactive_file -1\n");
         assert_eq!(cgroup_memory_at(&s.0, None, "0::/x").headroom, Some(GIB));
         s.write("x/memory.stat", &format!("inactive_file {}\n", 9 * GIB));
         assert_eq!(cgroup_memory_at(&s.0, None, "0::/x").headroom, Some(4 * GIB));
 
-        // v1 counts the hierarchy's cache under `total_inactive_file`
+        // v1 counts the hierarchy's cache under `total_inactive_file` and `total_active_file`
         s.write("memory/y/memory.limit_in_bytes", &(2 * GIB).to_string());
         s.write("memory/y/memory.usage_in_bytes", &(2 * GIB).to_string());
-        s.write("memory/y/memory.stat", &format!("inactive_file 1\ntotal_inactive_file {}\n", GIB));
-        assert_eq!(cgroup_memory_at(&s.0, None, "4:memory:/y").headroom, Some(GIB));
+        s.write("memory/y/memory.stat", &format!("inactive_file 1\nactive_file 1\ntotal_inactive_file {}\ntotal_active_file {}\n", GIB, GIB / 2));
+        assert_eq!(cgroup_memory_at(&s.0, None, "4:memory:/y").headroom, Some(GIB + GIB / 2));
     }
 
     #[test]

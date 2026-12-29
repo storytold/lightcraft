@@ -1,37 +1,61 @@
 //! The loupe's look-ahead: stand-ins and thumbnails for the photos it is likely to be stepped to
 //! next (PERF-CULL-2).
 
-use super::{LightcraftApp, PhotoId};
+use lightcraft_engine::{
+    memory::{NeighbourMemory, neighbour_room},
+    prep::{MAX_AHEAD, NeighbourCost, NeighbourPlan, Scope, marked},
+};
 
-/// How many photos ahead (in the direction of travel) the loupe makes its stand-in for, and how
-/// many behind (a step back is common when culling).
-const AHEAD: usize = 5;
-pub(super) const BEHIND: usize = 1;
-/// The look-ahead's priority: below the loupe's own render (100), above everything else.
-const AHEAD_PRIORITY: u32 = 96;
+use super::{LightcraftApp, PhotoId};
+use crate::render::AHEAD_SLOTS;
+
+/// The look-ahead follows all foreground loupe requests, including Before (90).
+const AHEAD_PRIORITY: u32 = 86;
+const AHEAD_THUMB_EDGE: usize = 256;
+const BEHIND: usize = 1;
+/// How many times one update plans again after letting go of running jobs (each pass must have let
+/// go of one more, and there are few that run at once).
+const PLAN_PASSES: usize = 12;
 /// How many photos on either side of the open one keep their thumbnails when the loupe trims them
 /// (what the filmstrip can show): the nearest of them, as many as the thumbnails' share of the
 /// memory budget holds ([`keep_window`]). It trims once the thumbnails are over what the grid keeps
 /// them to, see [`crate::render::Renderer::thumbs_over_limit`].
 const KEEP_AROUND: usize = 64;
-/// The thumbnail size the look-ahead asks for (the filmstrip's at 2x).
-const AHEAD_THUMB_EDGE: usize = 256;
 
-/// What [`look_ahead`] last worked out (see `LightcraftApp::look_ahead`).
+/// The last neighbour plan and the loupe's direction of travel.
 #[derive(Debug, Default)]
 pub struct LookAhead {
     /// The last photo the loupe showed, for the direction of travel.
     last: Option<PhotoId>,
     /// +1 forward (the default), -1 backward.
     dir: i8,
-    /// (photo, direction, catalog revision, visible list generation, edge, crop, which photos) the
-    /// requests were made for: a new source, filter or sort changes the neighbours without an edit,
-    /// and a change of the preparation settings what may be made.
-    made_for: Option<(PhotoId, i8, u64, u64, usize, bool, Prepare, u64)>,
+    made_for: Option<PlanKey>,
+    targets: Vec<(usize, PhotoId)>,
+    costs: Vec<NeighbourCost>,
+    plan: NeighbourPlan,
+    room: u64,
+    /// What the renderer's look-ahead jobs held when the plan was made ([`crate::render::Renderer::ahead_held`]).
+    held: u64,
+    /// Planned neighbours whose thumbnail was left to the view that has a request in flight for it:
+    /// asked for here once that view lets go of it.
+    held_back: Vec<PhotoId>,
+    memory: NeighbourMemory,
     /// Where a photo was last found in the visible list, and in which generation of it: a frame
     /// asks again for the same photo of the same list (the filmstrip, the look-ahead, the
     /// prefetch), and a scan of the whole view each time is what a big library can't afford.
     found: Option<(u64, PhotoId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlanKey {
+    photo: PhotoId,
+    direction: i8,
+    revision: u64,
+    visible_gen: u64,
+    edge: usize,
+    crop: bool,
+    prepare: Prepare,
+    epoch: u64,
 }
 
 /// Which photos the look-ahead may prepare, from Settings ▸ Performance for what the user is doing
@@ -40,13 +64,13 @@ pub struct LookAhead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Prepare {
     Nothing,
-    Photos(lightcraft_engine::prep::Scope),
+    Photos { ahead: usize, scope: Scope },
 }
 
 impl Prepare {
     /// For `ahead` photos ahead (the mode's count, 0 for the photo on screen only) of `scope`.
-    pub(crate) fn of(ahead: usize, scope: lightcraft_engine::prep::Scope) -> Prepare {
-        if ahead == 0 || scope == lightcraft_engine::prep::Scope::OnScreen { Prepare::Nothing } else { Prepare::Photos(scope) }
+    pub(crate) const fn of(ahead: usize, scope: Scope) -> Self {
+        if ahead == 0 || matches!(scope, Scope::OnScreen) { Self::Nothing } else { Self::Photos { ahead, scope } }
     }
 }
 
@@ -72,27 +96,13 @@ impl LookAhead {
         Some(at)
     }
 
-    /// The photos to prepare around `id` at position `i` of `ids`: [`AHEAD`] in the direction of
-    /// travel, nearest first, then [`BEHIND`] the other way, of those `prepare` allows. (The
-    /// stand-ins are cheap: as many as [`AHEAD`] whatever the mode's count, which is for the full
-    /// renders made ahead.)
-    fn targets(&self, app: &LightcraftApp, ids: &[PhotoId], i: usize, prepare: Prepare) -> Vec<PhotoId> {
-        let Prepare::Photos(scope) = prepare else { return Vec::new() };
-        let mut targets = self.targets_n(ids, i, AHEAD, BEHIND);
-        if scope == lightcraft_engine::prep::Scope::Marked {
-            targets.retain(|t| lightcraft_engine::prep::marked(&app.session, *t));
-        }
-        targets
-    }
-
-    /// `ahead` photos in the direction of travel from position `i` of `ids`, nearest first, then
-    /// `behind` the other way.
-    pub fn targets_n(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<PhotoId> {
+    #[cfg(test)]
+    fn targets_n(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<PhotoId> {
         self.targets_at(ids, i, ahead, behind).into_iter().map(|(_, id)| id).collect()
     }
 
-    /// [`Self::targets_n`] with each photo's position in `ids`.
-    pub fn targets_at(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<(usize, PhotoId)> {
+    /// Nearest first in the direction of travel, then one step back.
+    fn targets_at(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<(usize, PhotoId)> {
         let dir: isize = if self.dir < 0 { -1 } else { 1 };
         let at = |k: isize| {
             let j = i.checked_add_signed(k)?;
@@ -108,6 +118,11 @@ impl LookAhead {
     pub fn backward(&self) -> bool {
         self.dir < 0
     }
+
+    /// The photos to prepare ahead: (place in the view, photo, estimated decode memory).
+    pub(super) fn decode_targets(&self) -> impl Iterator<Item = (usize, PhotoId, u64)> + '_ {
+        self.plan.decode.iter().map(|&i| (self.targets[i].0, self.targets[i].1, self.costs[i].decode()))
+    }
 }
 
 /// Culling: make the loupe's stand-ins (the camera JPEG of an unedited raw, or a cached render) of
@@ -115,7 +130,7 @@ impl LookAhead {
 /// of after reading and decoding it (see [`Slot::QuickAhead`]).
 /// Only the photos `prepare` allows (Settings ▸ Performance): none at all asks for nothing, and drops the
 /// stand-ins still queued.
-pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bool, prepare: Prepare) {
+pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bool, prepare: Prepare, room: u64) {
     let rev = app.session.catalog.revision;
     let (visible_gen, ids) = app.session.visible_shared();
     if app.look_ahead.last != Some(id) {
@@ -134,21 +149,129 @@ pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop
         app.renderer.evict_thumbs(&keep);
     }
     // (the renderer's epoch: a reset drops the stand-ins made, which are then asked for again)
-    let want = (id, app.look_ahead.dir, rev, visible_gen, edge, crop, prepare, app.renderer.epoch());
-    if app.look_ahead.made_for == Some(want) {
+    let want = PlanKey { photo: id, direction: app.look_ahead.dir, revision: rev, visible_gen, edge, crop, prepare, epoch: app.renderer.epoch() };
+    let changed = app.look_ahead.made_for != Some(want);
+    if changed {
+        app.look_ahead.made_for = Some(want);
+        app.look_ahead.targets.clear();
+        app.look_ahead.costs.clear();
+        if let Prepare::Photos { ahead, scope } = prepare
+            && let Some(i) = app.look_ahead.position(&ids, visible_gen, id)
+        {
+            for (at, nid) in app.look_ahead.targets_at(&ids, i, ahead.min(usize::from(MAX_AHEAD)), BEHIND) {
+                if let Some(photo) = app.session.catalog.photo(nid)
+                    && !photo.is_video()
+                    && (scope != Scope::Marked || marked(&app.session, nid))
+                {
+                    app.look_ahead.targets.push((at, nid));
+                    let behind = (at < i) != app.look_ahead.backward();
+                    let quick = behind || i.abs_diff(at) < usize::from(AHEAD_SLOTS);
+                    let cost = NeighbourCost::of(photo, app.session.embedded_thumb_is_final(photo), quick.then_some(edge));
+                    // (without the crop applied the stand-in job has no small render to fall back to)
+                    app.look_ahead.costs.push(if crop { cost } else { cost.cached_only() });
+                }
+            }
+        }
+    }
+    // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
+    let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
+    // what the look-ahead's jobs hold changes when one is done: that frees room for new work
+    if !changed && !released && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
         return;
     }
-    app.look_ahead.made_for = Some(want);
-    let Some(i) = app.look_ahead.position(&ids, visible_gen, id) else { return };
-    let targets = app.look_ahead.targets(app, &ids, i, prepare);
-    // their thumbnails first (a small embedded JPEG each, a few ms): something to show at once
-    // even when a step outruns the full-size previews, and in full screen, where no filmstrip
-    // asks for them
-    for &nid in &targets {
-        crate::panels::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2);
+    // Settle the obsolete work of all three queues first: queued jobs are dropped, and running ones
+    // (which can't be stopped) go on holding their memory, as do kept ones that were asked for
+    // with more than the plan now charges. Only with that memory off the room is anything asked for.
+    let mut reserved = app.renderer.ahead_orphaned();
+    let mut plan = NeighbourPlan::default();
+    let mut jobs = Vec::new();
+    let mut settled = false;
+    // (each pass that finds more held plans again with less room, and there is little that runs at once)
+    for _ in 0..PLAN_PASSES {
+        plan = NeighbourPlan::new(&app.look_ahead.costs, room.saturating_sub(reserved));
+        jobs = plan
+            .quick
+            .iter()
+            .filter_map(|&(i, fallback)| {
+                let mut job = app.session.quick_view_job(app.look_ahead.targets[i].1, edge, crop)?;
+                if !fallback {
+                    // An embedded preview is budgeted as a JPEG, so don't fall back to a raw decode.
+                    job.small = None;
+                }
+                Some((job, app.look_ahead.costs[i].quick(fallback)))
+            })
+            .collect();
+        let mut excess = app.renderer.settle_ahead(&jobs);
+        let thumbnails: Vec<_> = plan
+            .thumbnails
+            .iter()
+            .map(|&i| (app.look_ahead.targets[i].1, app.look_ahead.costs[i].thumbnail_held(plan.thumbnail_fallback.contains(&i))))
+            .collect();
+        let photos: Vec<_> = thumbnails.iter().map(|&(id, _)| id).collect();
+        app.renderer.retain_ahead_thumbnails(&photos);
+        excess = excess.saturating_add(app.renderer.ahead_thumbnail_excess(&thumbnails));
+        let decodes: Vec<_> = plan.decode.iter().map(|&i| (super::prefetch_slot(app.look_ahead.targets[i].0), app.look_ahead.targets[i].1)).collect();
+        app.renderer.retain_prefetches(&decodes);
+        let held = app.renderer.ahead_orphaned().saturating_add(excess);
+        if held == reserved {
+            settled = true;
+            break;
+        }
+        reserved = held;
     }
-    let jobs = targets.into_iter().filter_map(|nid| app.session.quick_view_job(nid, edge, crop)).collect();
-    app.renderer.look_ahead(jobs, AHEAD_PRIORITY);
+    if !settled {
+        // (what is held is still growing: the next frame plans from the start, nothing is asked for now)
+        app.look_ahead.made_for = None;
+        return;
+    }
+    if changed || plan.quick != app.look_ahead.plan.quick {
+        app.renderer.submit_ahead(jobs, AHEAD_PRIORITY);
+    }
+    if changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback {
+        app.look_ahead.held_back.clear();
+        for &i in &plan.thumbnails {
+            let nid = app.look_ahead.targets[i].1;
+            // (a view's request for this photo stays in flight: taking it over would make it ours to cancel)
+            if app.renderer.thumbnail_held_by_view(nid) {
+                app.look_ahead.held_back.push(nid);
+                continue;
+            }
+            let existing = app.renderer.existing_thumbnails(nid);
+            // (the render behind an unreadable camera preview only where the plan set its room aside)
+            let fallback = plan.thumbnail_fallback.contains(&i);
+            crate::panels::grid::request_thumb_with(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback);
+            app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback));
+        }
+    }
+    app.look_ahead.plan = plan;
+    app.look_ahead.room = room;
+    app.look_ahead.held = app.renderer.ahead_held();
+}
+
+pub(super) fn clear(app: &mut LightcraftApp) {
+    if app.look_ahead.made_for.take().is_some() {
+        app.renderer.look_ahead(Vec::new(), AHEAD_PRIORITY);
+        app.renderer.retain_ahead_thumbnails(&[]);
+    }
+    app.renderer.retain_prefetches(&[]);
+}
+
+/// Speculation can resume on the same photo once headroom recovers. Finished plans need no tick.
+pub(super) fn room(app: &mut LightcraftApp, ctx: &egui::Context, foreground: u64) -> u64 {
+    let budget = lightcraft_engine::memory::budget() as u64;
+    let sampling = app.look_ahead.memory.poll();
+    let room = neighbour_room(budget, app.look_ahead.memory.available(), foreground);
+    if sampling {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    } else if cfg!(target_os = "linux") && (room < lightcraft_engine::memory::neighbour_share(budget) || app.renderer.neighbours_pending()) {
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+    }
+    room
+}
+
+#[cfg(test)]
+pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bool, prepare: Prepare) {
+    update(app, id, edge, crop, prepare, 384 << 20);
 }
 
 /// The photos around position `i` of `ids` whose thumbnails the loupe keeps: nearest first (the open

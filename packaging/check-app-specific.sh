@@ -15,10 +15,16 @@ import yaml
 manifests = []
 for name in ("ai.storyteller.lightcraft.yml", "ai.storyteller.lightcraft.bundle.yml"):
     with open("packaging/linux/flatpak/" + name) as source:
-        manifest = yaml.safe_load(source)
+        raw = source.read()
+    manifest = yaml.safe_load(raw)
     assert manifest["id"] == "ai.storyteller.lightcraft" and manifest["command"] == "lightcraft", name
     # Without this talk-name the sandbox hides the accessibility bus and Orca cannot see the app.
     assert "--talk-name=org.a11y.Bus" in manifest["finish-args"], f"{name} lost --talk-name=org.a11y.Bus"
+    # Deliberate sandbox boundary (#6001): the shared updater invokes flatpak-spawn --host through
+    # org.freedesktop.Flatpak, so manifests must not claim home/host access is ungranted.
+    assert "--talk-name=org.freedesktop.Flatpak" in manifest["finish-args"], f"{name} lost --talk-name=org.freedesktop.Flatpak"
+    assert "Deliberately not granted: home/host filesystem access" not in raw, f"{name} contradicts org.freedesktop.Flatpak"
+    assert "flatpak-spawn --host" in raw, f"{name} must document the org.freedesktop.Flatpak host-execution boundary"
     # Without the host's cursor themes the pointer vanishes on Wayland once a tool hides it (#1657).
     xcursor = [a for a in manifest["finish-args"] if a.startswith("--env=XCURSOR_PATH=")]
     assert xcursor == ["--env=XCURSOR_PATH=~/.icons:/run/host/user-share/icons:/run/host/share/icons:/app/share/icons:/usr/share/icons:/usr/share/runtime/share/icons:~/.cursors"], f"{name}: XCURSOR_PATH is {xcursor}"
@@ -63,5 +69,16 @@ unsupported = {name.lower() for name in declared} & {
     "com.adobe.photoshop-large-image",
 }
 assert not unsupported, f"Info.plist declares types LightCraft cannot open: {sorted(unsupported)}"
+
+# Only DNG appears in Finder's Open With menu (#3595). No app-owned types (#1951).
+assert not plist.get("UTExportedTypeDeclarations"), "LightCraft must not export a document type"
+document_types = plist.get("CFBundleDocumentTypes", [])
+assert len(document_types) == 1, f"Expected one DNG document type, got {document_types}"
+entry = document_types[0]
+assert entry.get("CFBundleTypeRole") == "Viewer", "LightCraft must be a DNG viewer"
+assert entry.get("LSHandlerRank") == "Alternate", "LightCraft must defer to the DNG owner"
+assert entry.get("LSItemContentTypes") == ["com.adobe.raw-image"], f"Unexpected DNG claim: {entry}"
+extra_claims = {"CFBundleTypeExtensions", "CFBundleTypeOSTypes", "CFBundleTypeMIMETypes"} & set(entry)
+assert not extra_claims, f"Unexpected document claims: {sorted(extra_claims)}"
 print("LightCraft macOS bundle types ok")
 PYEOF

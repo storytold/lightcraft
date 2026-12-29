@@ -93,6 +93,8 @@ fn save_delete_library_reimport_restores_edits() {
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
     s.execute("develop.set", &json!({"control": "effects.clarity", "value": 25})).unwrap();
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
     let edited = s.catalog.photo(id).unwrap().clone();
     let r = s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
     assert_eq!(r["written"][0], src.join("dune.xmp").to_string_lossy().as_ref(), "{r}");
@@ -110,6 +112,7 @@ fn save_delete_library_reimport_restores_edits() {
     let p = s.catalog.photos().find(|p| p.file_name == "dune.png").unwrap().clone();
     assert_eq!(p.develop, edited.develop, "develop settings restored exactly");
     assert_eq!(p.develop.masks.len(), 1);
+    assert_eq!(p.develop.masks[0].curve.blue.len(), 3, "the mask's local Curve");
     assert_eq!((p.rating, p.flag, p.label), (4, Flag::Pick, Some(ColorLabel::Blue)));
     assert_eq!(p.meta.title, "Dune");
     assert_eq!(p.meta.caption, "Evening light");
@@ -120,6 +123,77 @@ fn save_delete_library_reimport_restores_edits() {
     assert!(plain.develop.is_unedited() && plain.rating == 0);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The sidecar `text` as a LightCraft version without mask Curves and section eyes saves it after `edit`: it read
+/// `lc:settings` without them, and replaces what it owns.
+fn saved_by_a_version_without_mask_curves(text: &str, rating: i8, edit: impl Fn(&mut serde_json::Value)) -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(&lightcraft_meta::parse_xmp(text).unwrap().lc_settings.unwrap()).unwrap();
+    for mask in settings["masks"].as_array_mut().unwrap() {
+        let mask = mask.as_object_mut().unwrap();
+        mask.remove("curve");
+        mask.remove("disabled_sections");
+    }
+    edit(&mut settings);
+    let metadata = lightcraft_meta::Metadata { rating: Some(rating), ..Default::default() };
+    let fresh = lightcraft_meta::write_xmp_lc(&metadata, &[("settings", &settings.to_string()), ("flag", "none")]);
+    let owned: Vec<&str> = crate::sidecar::OWNED.iter().copied().filter(|p| !p.starts_with("lcKeep:")).collect();
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    lightcraft_meta::merge_xmp(text, &fresh, rules).unwrap()
+}
+
+/// A LightCraft version without mask Curves drops them from `lc:settings` when it saves a sidecar this one wrote: the
+/// copy it leaves alone gives them back to their masks, and only to those.
+#[test]
+fn mask_curves_outlive_a_save_by_a_version_without_them() {
+    let src = temp_dir("mask-curve-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    for kind in ["radial", "linear", "radial"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"), "nothing more is written without a mask Curve");
+    for mask in s.develop_of(id).unwrap().masks.iter().take(2).map(|m| m.id).collect::<Vec<_>>() {
+        s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
+    }
+    let second = s.develop_of(id).unwrap().masks[1].id;
+    s.execute("mask.sectionEnabled", &json!({"id": second, "section": "curve", "enabled": false})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // its save of a rating, read here
+    let older = saved_by_a_version_without_mask_curves(&ours, 3, |_| {});
+    std::fs::write(&xmp, &older).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+
+    // its other edits stay: a deleted mask's curve goes with it, a mask that only took over its id has none
+    let parse = |text: &str| {
+        let sc = crate::sidecar::parse_sidecar(text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        (d.masks.iter().map(|m| m.curve.blue.len()).collect::<Vec<_>>(), sc.warnings)
+    };
+    let deleted = saved_by_a_version_without_mask_curves(&ours, 3, |v| drop(v["masks"].as_array_mut().unwrap().remove(0)));
+    assert_eq!(parse(&deleted), (vec![3, 0], vec![]));
+    let replaced = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"] = v["masks"][1]["components"].clone());
+    let (curves, warnings) = parse(&replaced);
+    assert_eq!(curves, [0, 3, 0]);
+    assert_eq!(warnings.iter().flat_map(|w| w.fields.clone()).collect::<Vec<_>>(), ["Mask Curve"], "and it says so");
+
+    // a curve reset here is gone from the copy too
+    for mask in edited.masks.iter().map(|m| m.id) {
+        s.execute("curve.reset", &json!({"mask": mask})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"));
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 #[test]
@@ -608,9 +682,11 @@ fn default_lightroom_profiles_are_not_reported() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Foreign profile names and saved Upright matrices stay visible without pretending their
-/// proprietary colour or coordinate data was imported. Diagnostics are per-photo report data;
-/// importing a file without XMP remains quiet, and the source packet is never rewritten.
+/// Foreign profile names and saved Upright matrices that can't be applied stay visible without
+/// pretending their proprietary colour or coordinate data was imported (this packet's Upright
+/// version is not the measured one: `tests_upright` covers the matrices that are imported).
+/// Diagnostics are per-photo report data; importing a file without XMP remains quiet, and the
+/// source packet is never rewritten.
 #[test]
 fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     let src = temp_dir("xmp-diagnostics");
@@ -619,7 +695,7 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
       <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
         crs:CameraProfile="Camera Faithful" crs:Exposure2012="1.68" crs:PerspectiveUpright="1"
-        crs:UprightVersion="151388160" crs:UprightTransformCount="6"
+        crs:UprightVersion="151388161" crs:UprightTransformCount="6"
         crs:UprightCenterNormX="0.554156" crs:UprightCenterNormY="0.529745"
         crs:UprightTransform_1="0.897233402,-0.013204641,-0.030578613,-0.096087436,0.953621255,0.003270197,-0.157075841,-0.043520282,1.000000000"/>
     </rdf:RDF></x:xmpmeta>"#;
@@ -671,12 +747,18 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
         "{reread}"
     );
     assert!(reread["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "uprightGeometry" && w["mode"] == "auto"), "{reread}");
-    for (source, mode) in [("0", "off"), ("2", "level"), ("3", "vertical"), ("4", "full"), ("5", "guided"), ("9", "unknown")] {
+    // Lightroom's values: 2 Full, 3 Level, 4 Vertical (issue #205)
+    for (source, mode) in [("2", "full"), ("3", "level"), ("4", "vertical"), ("5", "guided"), ("9", "unknown")] {
         let mode_xmp = xmp.replace("crs:PerspectiveUpright=\"1\"", &format!("crs:PerspectiveUpright=\"{source}\""));
         std::fs::write(&sidecar, mode_xmp).unwrap();
         let reread = s.execute("photo.readMetadataFromFile", &json!({"ids": [p.id.0]})).unwrap();
         assert!(reread["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "uprightGeometry" && w["mode"] == mode), "{source}: {reread}");
     }
+    // with Upright Off Lightroom applies none of its saved matrices: nothing to warn about
+    std::fs::write(&sidecar, xmp.replace("crs:PerspectiveUpright=\"1\"", "crs:PerspectiveUpright=\"0\"")).unwrap();
+    let reread = s.execute("photo.readMetadataFromFile", &json!({"ids": [p.id.0]})).unwrap();
+    assert!(reread["warnings"].as_array().into_iter().flatten().all(|w| w["code"] != "uprightGeometry"), "{reread}");
+    std::fs::write(&sidecar, xmp).unwrap();
 
     // A foreign name colliding with a built-in profile label remains warning metadata only.
     let collision = src.join("collision.png");
@@ -916,6 +998,37 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #1386: the import gives every sidecar the photo's stored frame, so an empty `.xmp` beside a turned
+/// photo looked like one that said something. It isn't counted, and the photo is upright as it is without one.
+#[test]
+fn an_empty_sidecar_beside_a_turned_photo_says_nothing() {
+    let src = temp_dir("empty-sidecar-turned");
+    let bare = src.join("bare.jpg");
+    write_turned_jpeg(&bare, None);
+    let beside = src.join("beside.jpg");
+    write_turned_jpeg(&beside, None);
+    std::fs::write(
+        src.join("beside.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let import = |file: &Path| {
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+        let p = s.catalog.photo(only(&s)).unwrap().clone();
+        (r, p)
+    };
+    let (r, p) = import(&beside);
+    assert_eq!(r["sidecars"], 0, "an empty sidecar isn't counted: {r}");
+    assert!(r["warnings"].as_array().is_none_or(Vec::is_empty), "{r}");
+    assert_eq!((p.width, p.height), (24, 32), "the photo is upright");
+    let (_, without) = import(&bare);
+    assert_eq!((p.width, p.height), (without.width, without.height));
+    assert_eq!(p.develop, without.develop, "the same settings as without a sidecar");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2317,6 +2430,20 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session that probes and catalogues synthetic raws (stored as DNG) as NEFs, so Convert to DNG and Copy as DNG take them.
+fn nef_session() -> Session {
+    let mut s = Session::new().with_fs();
+    let real = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = real(path)?;
+        if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
+            info.format = "NEF".into();
+        }
+        Ok(info)
+    }));
+    s
+}
+
 /// A session whose one photo is `<dir>/shot.nef` as a NEF, selected (the bytes there are a synthetic DNG).
 fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
     let raw = dir.join("shot.nef");
@@ -2335,6 +2462,51 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     (s, id)
+}
+
+#[test]
+fn converting_preserves_infrared_on_the_original_and_same_source_copy() {
+    let dir = super::TestDir::new("todng-infrared");
+    let (mut s, id) = shot_nef_session(&dir);
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"name": "Infrared copy"})).unwrap()["ids"][0].as_u64().unwrap());
+    let set_infrared = |s: &mut Session, photo: PhotoId, enabled: bool| {
+        s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+        s.execute("develop.infrared", &json!({"enabled": enabled})).unwrap();
+    };
+    let assert_skipped = |s: &mut Session, infrared: PhotoId| {
+        let before = s.catalog.photo(id).unwrap().clone();
+        let copy_before = s.catalog.photo(copy).unwrap().clone();
+        let result = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(result["converted"].as_array().unwrap().is_empty(), "{result}");
+        assert_eq!(result["skipped"][0][0], id.0, "{result}");
+        let reason = result["skipped"][0][1].as_str().unwrap();
+        assert!(reason.contains("turn off Infrared camera look") && reason.contains(&format!("(photo {})", infrared.0)), "{result}");
+        assert!(!dir.join("shot.dng").exists());
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        assert_eq!(s.catalog.photo(copy).unwrap(), &copy_before);
+    };
+
+    set_infrared(&mut s, id, true);
+    assert_skipped(&mut s, id);
+    set_infrared(&mut s, id, false);
+    set_infrared(&mut s, copy, true);
+    assert_skipped(&mut s, copy);
+
+    let own_raw = dir.join("independent.nef");
+    std::fs::copy(dir.join("shot.nef"), &own_raw).unwrap();
+    s.catalog
+        .apply(lightcraft_catalog::Op::Relink {
+            id: copy,
+            file_name: "independent.nef".into(),
+            source: lightcraft_catalog::Source::File { path: own_raw.to_string_lossy().into_owned() },
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    let copy_before = s.catalog.photo(copy).unwrap().clone();
+    let result = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(result["converted"][0]["id"], id.0, "{result}");
+    assert_eq!(s.catalog.photo(copy).unwrap(), &copy_before);
 }
 
 #[test]
@@ -2589,19 +2761,6 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
         let r = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
         r["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap_or_default().to_string()).collect()
     };
-    // synthetic raws (stored as DNG), probed and catalogued as NEFs so Convert to DNG and Copy as DNG take them
-    let nef_session = || {
-        let mut s = Session::new().with_fs();
-        let real = s.media.file_probe.clone().unwrap();
-        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
-            let mut info = real(path)?;
-            if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
-                info.format = "NEF".into();
-            }
-            Ok(info)
-        }));
-        s
-    };
     // Convert to DNG
     let dir = temp_dir("todng-size");
     let raw = dir.join("shot.nef");
@@ -2644,6 +2803,88 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Copy as DNG import of the raw `DSC_1.nef` in `dir`, with `settings` as presets of those ids.
+fn copy_as_dng(dir: &std::path::Path, settings: &[(&str, serde_json::Value)]) -> (Session, crate::import::ImportOptions) {
+    std::fs::write(dir.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = nef_session();
+    for (id, settings) in settings {
+        s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+    }
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Copy,
+        destination: Some(dir.join("dest").to_string_lossy().into_owned()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    (s, opts)
+}
+
+/// Defaults chosen while a Copy as DNG import runs don't give its photos the infrared look their DNG can't hold.
+#[test]
+fn copy_as_dng_keeps_the_import_look_its_raws_were_converted_for() {
+    use crate::import::{ImportJob, commit_prepared};
+    let dir = super::TestDir::new("copy-dng-infrared-default-changed");
+    let (mut s, opts) = copy_as_dng(&dir, &[("plain", json!({"light": {"exposure": 1.0}})), ("ir", json!({"infrared": true}))]);
+    s.import_defaults.raw_preset = Some("plain".into());
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[dir.join("DSC_1.nef").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    s.import_defaults.raw_preset = Some("ir".into());
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(p.file_name.ends_with(".dng") && report.not_converted.is_empty(), "{report:?}");
+    let look = p.import_defaults();
+    assert!(!look.infrared && !p.develop.infrared && look.light.exposure == 1.0, "the look the import started with");
+}
+
+/// A preset that turns the infrared look off but can't be applied leaves the sidecar's on: the raw is kept.
+#[test]
+fn copy_as_dng_keeps_the_raw_when_the_preset_that_turns_infrared_off_does_not_apply() {
+    let dir = super::TestDir::new("copy-dng-infrared-bad-preset");
+    let (mut s, opts) = copy_as_dng(&dir, &[("bad", json!({"infrared": false, "light": {"exposure": "invalid"}}))]);
+    let demo = Session::with_demo();
+    let mut edited = lightcraft_catalog::Photo::clone(demo.catalog.photos().next().unwrap());
+    std::sync::Arc::make_mut(&mut edited.develop).infrared = true;
+    std::fs::write(dir.join("DSC_1.xmp"), demo.sidecar_packet_of(&edited)).unwrap();
+    let opts = crate::import::ImportOptions { preset: s.presets.iter().find(|p| p.id == "bad").cloned(), ..opts };
+    let paths = [dir.join("DSC_1.nef").to_string_lossy().into_owned()];
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(crate::media::uses_infrared(p, &p.develop), "{report:?}");
+    assert!(p.file_name.ends_with(".nef"), "{report:?}");
+    assert!(report.not_converted[0].reason.contains("Infrared"), "{report:?}");
+}
+
+/// Issue #6705: Copy as DNG baked the camera's ordinary colours into a photo whose settings use the infrared look. The
+/// raw is copied as it is instead, and the report says why.
+#[test]
+fn copy_as_dng_keeps_the_raw_of_a_photo_with_the_infrared_look() {
+    let dir = super::TestDir::new("copy-dng-infrared");
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    // the look the default preset gives (Before), and the one the import's own preset sets over it
+    for (before, infrared) in [(false, true), (true, false), (false, false)] {
+        let mut s = nef_session();
+        for (id, infrared) in [("default", before), ("ir", infrared)] {
+            let settings = json!({"infrared": infrared});
+            s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+        }
+        s.import_defaults.raw_preset = Some("default".into());
+        let dest = dir.join(format!("dest-{before}-{infrared}"));
+        let r = s
+            .execute(
+                "library.import",
+                &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true, "preset": "ir"}),
+            )
+            .unwrap();
+        let p = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+        let looks = [&p.import_defaults(), &*p.develop].map(|look| crate::media::uses_infrared(p, look));
+        assert_eq!(looks, [before, infrared], "{r}");
+        assert_eq!(p.file_name, if before || infrared { "DSC_1.nef" } else { "DSC_1.dng" }, "{r}");
+        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("Infrared")), before || infrared, "{r}");
+    }
+}
+
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to
 /// the original, added and stacked on top of it; a second one doesn't overwrite the first.
 #[test]
@@ -2669,6 +2910,66 @@ fn external_edit_copy_is_stacked() {
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();
     assert!(r2["path"].as_str().unwrap().ends_with("beach-Edit-Edit.tif") || r2["path"].as_str().unwrap().contains("-2"), "{r2}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Auto Sync drag open on the active photo is committed before any copy is rendered, so the recipient that is listed
+/// first gets a copy of the look it has now: a second Edit In of it renders the same bytes (the copy already there).
+#[test]
+fn external_edit_commits_an_auto_sync_drag_before_the_first_copy() {
+    let dir = temp_dir("extedit-sync-drag");
+    let mut s = Session::new().with_fs();
+    let mut import = |name: &str, seed: u8| {
+        let src = dir.join(name);
+        write_png(&src, seed);
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.active().unwrap()
+    };
+    let source = import("source.png", 9);
+    let recipient = import("recipient.png", 40);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [recipient.0, source.0], "active": source.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let r = s.execute("photo.editExternal", &json!({"ids": [recipient.0, source.0]})).unwrap();
+    assert!(s.interaction.is_none(), "the drag is committed");
+    assert_eq!(s.develop_of(recipient).unwrap().light.exposure, 1.0, "Auto Sync carried it");
+    let first = r["copies"][0]["id"].as_u64().unwrap();
+    assert_eq!(r["copies"][0]["original"].as_u64(), Some(recipient.0));
+    let again = s.execute("photo.editExternal", &json!({"ids": [recipient.0]})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(first), "the first copy already holds the recipient's look: {again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
+/// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
+/// replacing the first.
+#[test]
+fn external_edit_copy_is_written_where_files_have_no_id() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    for links in [true, false] {
+        let dir = temp_dir(if links { "extedit-no-id" } else { "extedit-no-id-nolinks" });
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let _no_ids = without_file_ids();
+        let _no_links = (!links).then(without_hard_links);
+        let first = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        let first_path = first["path"].as_str().unwrap().to_string();
+        assert!(first_path.ends_with("beach-Edit.tif"), "{first_path}");
+        let first_bytes = std::fs::read(&first_path).unwrap();
+        assert!(lightcraft_codecs::decode(&first_bytes, Default::default()).is_ok(), "links {links}");
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+        let second = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("links {links}: {e:?}"));
+        assert_ne!(second["path"].as_str().unwrap(), first_path, "links {links}: the first copy was replaced");
+        assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "links {links}");
+        let left: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+        assert!(left.is_empty(), "links {links}: temp files left: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Issue #3617: a second Edit In on a photo whose first copy is unchanged renders the same bytes. Import skips
@@ -3007,6 +3308,71 @@ fn reload_picks_up_changed_files() {
     assert_eq!(r["reloaded"], json!([id.0]));
     assert_ne!(s.thumb_job(id, 128).unwrap().key, key0, "the UI sees a new render key");
     assert_ne!(s.render_now(id, 32, 32).unwrap().image.data, before, "renders the new pixels");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reload keeps the preview key of an unchanged sparse import, then adopts a new hash
+/// when the same path holds changed bytes with identical size and probe facts.
+#[test]
+fn reload_preserves_a_header_probed_photo_until_the_file_changes() {
+    let dir = temp_dir("reload-unhashed");
+    let f = dir.join("x.cr3");
+    let mut bytes = crate::files::tests::sparse_cr3_with_preview();
+    let write_at = |bytes: &[u8], secs| {
+        use std::time::{Duration, UNIX_EPOCH};
+        std::fs::write(&f, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    write_at(&bytes, 1_700_000_000);
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let original_shape = (ph.width, ph.height, ph.file_size);
+    let (undo0, key0) = (s.undo.len(), s.thumb_job(id, 128).unwrap().key);
+    let reload = json!({"id": id.0});
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([]), "the same file is unchanged");
+    assert_eq!(s.undo.len(), undo0, "no Reload Changed Files step");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_none());
+
+    *bytes.last_mut().unwrap() = 1;
+    write_at(&bytes, 1_700_000_004);
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([id.0]));
+    let changed = s.catalog.photo(id).unwrap();
+    let expected_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    assert_eq!((changed.width, changed.height, changed.file_size), original_shape);
+    assert_eq!(changed.content_hash.as_deref(), Some(expected_hash.as_str()));
+    assert_ne!(s.thumb_job(id, 128).unwrap().key, key0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Read Metadata from File probes the whole original, hash included. A header-probed photo whose file is as imported
+/// stays without a hash, so its keys (and the smart preview's file name, derived from its content key) stay too.
+#[test]
+fn read_metadata_keeps_an_unchanged_header_probed_photo_unhashed() {
+    let dir = temp_dir("read-unhashed");
+    let f = dir.join("x.cr3");
+    std::fs::write(&f, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let (proxy0, packet) = (crate::smart::file_name(ph), s.sidecar_packet_of(ph));
+    let key0 = s.thumb_job(id, 128).unwrap().key;
+    std::fs::write(crate::sidecar::sidecar_path(&f.to_string_lossy(), crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "the sidecar was read: {r}");
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.content_hash.is_none(), "no hash adopted from the read");
+    assert_eq!(crate::smart::file_name(ph), proxy0, "the smart preview keeps its file name");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3797,4 +4163,163 @@ fn film_fields_round_trip_through_the_sidecar() {
     assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_country_code_edit_alone_writes_no_sidecar_but_other_text_does() {
+    let src = temp_dir("code-only");
+    let lib = temp_dir("code-only-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "FR"})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.country_code, "FR");
+    assert!(!src.join("a.xmp").exists(), "a code only the library holds makes no sidecar");
+    s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris", "countryCode": "DE"})).unwrap();
+    assert!(src.join("a.xmp").exists(), "other text still reaches the sidecar");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_country_code_alone_is_left_out_of_the_sidecar_write_per_photo_and_on_undo_and_redo() {
+    let src = temp_dir("code-per-photo");
+    let lib = temp_dir("code-per-photo-library");
+    write_png(&src.join("a.png"), 3);
+    write_png(&src.join("b.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+    s.execute("photo.setMeta", &json!({"ids": [a], "city": "Paris"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    let _ = std::fs::remove_file(src.join("b.xmp"));
+    // a already has the city, b has not: only b's text changes, so only b gets a sidecar
+    s.execute("photo.setMeta", &json!({"ids": [a, b], "city": "Paris", "countryCode": "FR"})).unwrap();
+    assert!(!src.join("a.xmp").exists() && src.join("b.xmp").exists(), "the sidecar of the photo changed in its code alone is left out");
+    // undo and redo of a code alone write none either
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "DE"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!src.join("a.xmp").exists(), "undo and redo of a country code alone write no sidecar");
+    // the same code again changes nothing a file holds
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "DE"})).unwrap();
+    assert!(!src.join("a.xmp").exists(), "a repeated code alone writes no sidecar");
+    // a position cleared on purpose is still written, undone and redone too
+    s.execute("photo.setMeta", &json!({"ids": [a], "gps": null, "countryCode": "IT"})).unwrap();
+    assert!(src.join("a.xmp").exists(), "an explicit position change keeps its sidecar write");
+    for step in ["edit.undo", "edit.redo"] {
+        std::fs::remove_file(src.join("a.xmp")).unwrap();
+        s.execute(step, &json!({})).unwrap();
+        assert!(src.join("a.xmp").exists(), "{step} of an explicit position change");
+    }
+    // a code alone on that photo, whose position is LightCraft's now, writes none, undone and redone neither
+    std::fs::remove_file(src.join("a.xmp")).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "ES"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!src.join("a.xmp").exists(), "a code alone on a photo with its own position");
+    // a code alone, the library saved, then other text, all in one command: the text still reaches the sidecar
+    s.execute_fn("test.saveBetween", |s| {
+        s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "PT"}))?;
+        s.execute("library.compact", &json!({}))?;
+        s.execute("photo.setMeta", &json!({"ids": [a], "title": "Later"}))
+    })
+    .unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).is_ok_and(|x| x.contains("Later")), "an edit after a save inside the command");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_later_country_code_request_does_not_suppress_an_earlier_write_in_the_same_command() {
+    let src = temp_dir("code-after-title");
+    let lib = temp_dir("code-after-title-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("photo.setMeta", &json!({"ids": [id], "title": "New"})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    // one command that edits the title and then sets a code alone (a macro or an automation batch)
+    s.depth += 1;
+    let log_start = s.pending_log.len();
+    s.execute("photo.setMeta", &json!({"ids": [id], "title": "Newer"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "FR"})).unwrap();
+    s.depth -= 1;
+    s.auto_write_sidecars_since(log_start);
+    assert!(src.join("a.xmp").exists(), "the title edit in the same command still reaches the sidecar");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A drag holds back the sidecar write of a rating committed while it runs. A later command that only sets the country
+/// code and cancels the drag must still write it, and a code change that failed must not hide another edit.
+#[test]
+fn a_country_code_request_does_not_drop_a_sidecar_write_owed_from_before() {
+    let src = temp_dir("code-cancel-drag");
+    let lib = temp_dir("code-cancel-drag-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert!(!src.join("a.xmp").exists() && s.interaction.as_ref().unwrap().deferred_sidecar, "the drag holds the write back");
+    s.execute_fn("test.codeAndCancel", |s| {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": "FR"}))?;
+        s.cancel_interaction()?;
+        Ok(json!(null))
+    })
+    .unwrap();
+    let xmp = std::fs::read_to_string(src.join("a.xmp")).expect("the rating's sidecar is written when the drag is cancelled");
+    assert!(xmp.contains("Rating"), "{xmp}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A virtual copy has its master's file, so a read put the master's sidecar over the copy's own settings and
+/// listed it as read. It is refused as a save refuses it, and the masters selected with it are still read.
+#[test]
+fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
+    let src = temp_dir("read-virtual-copy");
+    write_png(&src.join("lone.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let master = only(&s);
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 3})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [master.0]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [master.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    // both now differ from the file
+    s.execute("photo.rate", &json!({"ids": [copy.0], "rating": 5})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [master.0], "rating": 1})).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [master.0, copy.0]})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().rating, 5, "the copy keeps its own rating: {r}");
+    assert_eq!(s.catalog.photo(master).unwrap().rating, 3, "the master is read: {r}");
+    let ids = |key: &str| -> Vec<u64> { r[key].as_array().unwrap().iter().filter_map(|e| e["id"].as_u64()).collect() };
+    assert_eq!((ids("read"), ids("failed")), (vec![master.0], vec![copy.0]), "{r}");
+    // the reason a save gives for the same photo
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids": [copy.0]})).unwrap();
+    assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
 }

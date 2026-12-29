@@ -54,6 +54,8 @@ struct Ops {
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
+/// Makes the callers of [`DEV`] take turns creating it.
+static DEV_TURN: Mutex<()> = Mutex::new(());
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_WHY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -94,14 +96,16 @@ fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or("the app is closing")?),
     };
-    DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
+    // (a creation refused because another one given up on is still in the driver is returned as it
+    // is and not remembered: `init::once`)
+    crate::init::once(&DEV, &DEV_TURN, create_device)?.as_ref().map_err(|e| e.clone())
 }
 
-fn create_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-    crate::backend::with_init_marker(backends, || {
-        std::panic::catch_unwind(|| make_device(backends)).unwrap_or_else(|_| Err("device creation panicked".into()))
-    })
+/// The device, or why a creation was refused (not tried: nothing to remember).
+fn create_device() -> Result<Result<Dev, String>, String> {
+    let Some(backends) = crate::backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+    // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
+    crate::init::try_create(backends, move || make_device(backends))
 }
 
 fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -339,6 +343,15 @@ fn upload_mapped(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::B
     Ok(buffer)
 }
 
+/// What an upload gives, with the error `oom` its allocation raised, if any. Too little memory leaves a working
+/// device: only this upload fails, as in [`FaceGpu::finish`]. Any other failure to map the buffer is the device's.
+fn uploaded<T>(mapped: Result<T, String>, oom: Option<wgpu::Error>) -> Result<T, String> {
+    match oom {
+        Some(e) => Err(format!("the GPU ran out of memory: {e}")),
+        None => mapped.inspect_err(|why| mark_broken(why)),
+    }
+}
+
 impl FaceGpu {
     /// Bytes of weights this model keeps on the device.
     pub fn resident_bytes(&self) -> u64 {
@@ -347,7 +360,9 @@ impl FaceGpu {
 
     fn upload(&self, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
         check_device()?;
-        upload_mapped(&self.dev.device, label, data, usage).inspect_err(|why| mark_broken(why))
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mapped = upload_mapped(&self.dev.device, label, data, usage);
+        uploaded(mapped, pollster::block_on(scope.pop()))
     }
 
     /// Whether `bytes` more may stay on the device; counts them if so.
@@ -817,11 +832,12 @@ mod tests {
         assert_eq!(crate::validate_wgsl("faces_ops", include_str!("wgsl/faces_ops.wgsl")), Ok(()));
     }
 
+    /// The face kernels' device; without one the skip is recorded and the test ends.
     fn gpu() -> Option<Arc<FaceGpu>> {
         match accelerator() {
             Ok(a) => Some(a),
             Err(e) => {
-                eprintln!("no GPU for the face kernels, skipping: {e}");
+                lightcraft_testkit::skip!(Gpu, "no GPU for the face kernels ({e})");
                 None
             }
         }
@@ -829,14 +845,21 @@ mod tests {
 
     #[test]
     fn a_failed_mapped_upload_can_return_through_error_scopes() {
-        let Some(gpu) = gpu() else {
-            lightcraft_testkit::skip!(Gpu, "no face GPU device");
-            return;
-        };
+        let Some(gpu) = gpu() else { return };
         let scopes = gpu.scopes();
         let result = upload_mapped(&gpu.dev.device, "invalid face upload", &[0; 4], wgpu::BufferUsages::empty());
         drop(scopes);
         assert!(result.is_err());
+    }
+
+    /// Issue #6600: one upload that found no memory turned the GPU off for every face model.
+    #[test]
+    fn an_upload_out_of_memory_leaves_the_device_in_use() {
+        let why = "could not map the upload without memory";
+        let oom = wgpu::Error::OutOfMemory { source: "not enough memory left".into() };
+        let failed = uploaded::<()>(Err(why.into()), Some(oom)).unwrap_err();
+        assert!(failed.contains("out of memory"), "{failed}");
+        assert!(!broken_reason().is_some_and(|broken| broken.contains(why) || broken.contains("out of memory")));
     }
 
     /// The plain definition of a convolution, to check the kernels against.
@@ -940,7 +963,7 @@ mod tests {
     #[test]
     fn real_face_models_on_the_gpu_agree_with_the_cpu() {
         let Some(dir) = std::env::var_os("LC_FACE_MODELS").map(std::path::PathBuf::from) else {
-            eprintln!("LC_FACE_MODELS is not set: skipping");
+            lightcraft_testkit::skip!(Model, "set LC_FACE_MODELS to the folder of the face models");
             return;
         };
         if gpu().is_none() {

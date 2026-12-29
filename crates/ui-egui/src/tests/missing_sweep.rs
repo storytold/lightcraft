@@ -201,7 +201,7 @@ fn a_check_over_changing_photos_answers_what_still_holds() {
     }
     let cat = &mut h.app.session.catalog;
     cat.apply(Op::RemovePhoto { id: PhotoId(1) }).unwrap();
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     let relinked = Op::Relink {
         id: PhotoId(3),
         file_name: "y.jpg".into(),

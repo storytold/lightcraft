@@ -238,7 +238,7 @@ fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
 fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: usize, aspect: f32) {
     let (rw, rh) = if aspect >= 1.0 { (want, (want as f32 / aspect) as usize) } else { ((want as f32 * aspect) as usize, want) };
     if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
-        app.renderer.request(slot, job, 60);
+        app.request_view_render(slot, job, 60);
     }
     request_thumb(app, id);
 }
@@ -377,6 +377,9 @@ fn photo_tile(
         };
         let plain = shown_aspect.is_none_or(|a| crate::region::same_aspect(a, aspect));
         let view = if plain { request_window(app, &tile) } else { None };
+        if view.is_some_and(|v| v.needs_full_source) {
+            app.need_full_source(id);
+        }
         app.compare_windows[i as usize] = view;
         if view.is_none() {
             app.compare_tiles.retain(|(p, _), _| *p != i);
@@ -547,7 +550,15 @@ fn request_window(app: &mut LightcraftApp, v: &TileView) -> Option<crate::region
     // keyed as the renderer keys the texture (a display profile changes the key)
     let job = app.renderer.job_for(Slot::CompareRegion(v.pane), job);
     let look = job.settings.hash64();
-    let view = crate::region::RegionView { photo: v.id, before: false, key: job.key, full: (fw, fh), window: win, settings: look };
+    let view = crate::region::RegionView {
+        photo: v.id,
+        before: false,
+        key: job.key,
+        full: (fw, fh),
+        window: win,
+        settings: look,
+        needs_full_source: job.needs_full_source(),
+    };
     // windows of other photos, looks and zooms of this pane can't be drawn any more
     app.compare_tiles.retain(|(p, _), t| *p != v.pane || t.is_current(v.id, (fw, fh), look, false));
     app.compare_tiles.insert((v.pane, job.key), view);
@@ -571,13 +582,8 @@ fn draw_window(p: &egui::Painter, app: &LightcraftApp, pane: u8, id: PhotoId, lo
     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-/// Per frame, before the central view is shown: Compare and Reference keep two photos' originals
-/// decoded (their windows are cut from both); other views keep one and free the panes' windows.
-/// The Detail view's photo keeps its original even over the memory budget (a zoomed 64 MP raw);
-/// other views free the Detail view's windows (while one is shown the GPU copy of its original stays).
+/// Release window renders belonging to views that are no longer drawn.
 pub fn prepare(app: &mut LightcraftApp) {
-    let shown = if app.ui.view == ViewMode::Detail { app.session.active() } else { None };
-    app.session.media.set_on_screen(shown);
     if app.ui.view != ViewMode::Detail {
         app.region_view = None;
         app.region_before_view = None;

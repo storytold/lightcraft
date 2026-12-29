@@ -28,7 +28,6 @@ pub struct Display {
 impl Display {
     /// Load the ICC profile at `path`.
     pub fn load(path: &str) -> Result<Display, String> {
-        let path = path.trim();
         let bytes = crate::read_file::read_regular(path, MAX_PROFILE_BYTES as u64).map_err(|e| format!("{path}: {e} (an ICC profile)"))?;
         Display::from_bytes(path, &bytes)
     }
@@ -148,6 +147,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_screen_overlay_keeps_pixels_and_tracks_display_switches() {
+        use lightcraft_codecs::{NamedSpace, icc};
+        use lightcraft_pipeline::Overlay;
+
+        let mut session = crate::Session::with_demo();
+        let id = session.visible_cloned()[0];
+        let job = session.loupe_job(id, 64, 48, true).unwrap().draft().with_overlay(Overlay::ClipShadows);
+        let mut ids = Vec::new();
+        for space in [NamedSpace::DisplayP3, NamedSpace::AdobeRgb] {
+            let display = Arc::new(Display::from_bytes("monitor.icc", &icc::write_named(space)).unwrap());
+            let job = job.clone().with_display(Some(display.clone()));
+            let want = job.clone().run().rendered.unwrap();
+            let result = job.on_screen().run();
+            assert!(result.frame.is_none(), "overlays need the pixel path");
+            assert_eq!(result.display, Some(display.id()));
+            let got = result.rendered.unwrap();
+            assert_eq!(got.image.data, want.image.data);
+            assert_eq!(got.histogram, want.histogram);
+            ids.push(result.display);
+        }
+        assert_ne!(ids[0], ids[1]);
+    }
+
     /// Alt-drag previews on a profiled display (issue #937): the histogram stays the photo's (not
     /// the preview's), and the clipping view is tested and drawn in sRGB, so it stays black and white.
     #[test]
@@ -218,6 +241,12 @@ mod tests {
         assert_eq!(r["description"], "Display P3");
         let red = r["primaries"]["red"].as_array().unwrap();
         assert!((red[0].as_f64().unwrap() - 0.68).abs() < 2e-3 && (red[1].as_f64().unwrap() - 0.32).abs() < 2e-3, "{r}");
+        // A trailing non-breaking space distinguishes two valid filenames.
+        let exact = dir.join("p3.icc\u{a0}");
+        std::fs::write(&exact, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::AdobeRgb)).unwrap();
+        let other = Display::load_opt(&exact.to_string_lossy()).unwrap().unwrap();
+        assert_ne!(other.id(), d.id());
+        assert_eq!(other.path, exact.to_string_lossy());
         assert!(Display::load_opt("  ").unwrap().is_none());
         let e = Display::load(&bad.to_string_lossy()).unwrap_err();
         assert!(e.contains("not a valid ICC profile"), "{e}");
