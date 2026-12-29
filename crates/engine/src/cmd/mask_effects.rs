@@ -401,12 +401,12 @@ fn apply_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mine = set_masks(&d, &ids);
     let photos = 1 + others.len();
     if others.is_empty() {
-        s.set_develop(id, mine, &label)?;
+        s.set_develop_of_masks(id, mine, &label)?;
     } else {
         // one undo step for every photo
         let mut ops: Vec<_> = s.develop_op(id, mine, &label).into_iter().collect();
         ops.extend(others.into_iter().filter_map(|(x, o)| s.develop_op(x, o, &label)));
-        s.commit(&label, lightcraft_catalog::Op::Batch { ops })?;
+        s.editing_masks_of(id, |s| s.commit(&label, lightcraft_catalog::Op::Batch { ops }))?;
     }
     // the next mask made with this tool starts with the effect
     if p.get("remember").and_then(Value::as_bool).unwrap_or(true) {
@@ -686,7 +686,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Mask Effects",
             [],
             None,
-            "{path | paths: [file or folder], group?, dryRun?} — Lightroom Classic local adjustment presets (.lrtemplate), Camera Raw local correction presets (.xmp), .lceffect files and .zip bundles of these; folders and Lightroom's divider presets (\"10 ----- DETAIL ----- 10\") become groups; same-named effects are replaced → {imported: [{name, group, file, unmapped}], dividers: [{name, group, file}], failed: [[file, error]]}",
+            "{path | paths: [file or folder], group?, dryRun?} — Lightroom Classic local adjustment presets (.lrtemplate), Camera Raw local correction presets (.xmp), .lceffect files and .zip bundles of these; folders and Lightroom's divider presets (\"10 ----- DETAIL ----- 10\") become groups; same-named effects are replaced → {imported: [{name, group, file, unmapped}], dividers: [{name, group, file}], failed: [[file, error]], notSaved?: error (the effects were added but not written to disk yet)}",
             always,
             files::import_effects
         ),

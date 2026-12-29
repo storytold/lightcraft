@@ -16,6 +16,9 @@
 //! `<name>.xmp.bak-<time>` (never overwritten), then replaced. Writes are atomic (temp file,
 //! fsync, rename).
 //!
+//! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
+//! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there.
+//!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.
 //! When two catalogued files map to one stem sidecar, it belongs to one of them (a raw first, then
 //! the first by file name — [`Session::sidecar_naming`]); the others use `<file>.xmp`
@@ -33,7 +36,7 @@
 //! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
 //! a rendered file's are already in its pixels and are dropped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{EngineError, Result, Session};
+
+mod mask_curves;
 
 /// Sidecar file naming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,7 +440,10 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     let full =
         d.lc_settings.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| DevelopSettings::from_untrusted_json(&v).ok());
     out.develop = match full {
-        Some(s) => Some(DevelopPatch::Full(Box::new(s))),
+        Some(mut s) => {
+            out.warnings.extend(mask_curves::restore(&mut s, &d.properties));
+            Some(DevelopPatch::Full(Box::new(s)))
+        }
         None if crate::crs::has_adjustments(&d.properties) => {
             let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
@@ -498,11 +506,15 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
 
 /// Whether `info`, a fresh probe of photo `p`'s file, shows content that a reload would take: another hash or
 /// other dimensions than the catalog has. A physical Duplicate's stored hash is its original's plus `:dup<id>`, which its
-/// file's own hash doesn't carry: the two are compared without it.
+/// file's own hash doesn't carry: the two are compared without it. A header-probed original has no stored hash, so a
+/// whole-file probe's hash is never equal to it: such a photo whose file is as the import described it (same
+/// modification time, size, dimensions, kind, format and preview state) is unchanged, as Reload from Disk takes it, and
+/// keeps its path-based key (and with it its smart preview) instead of adopting the hash.
 pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool {
     info.width > 0
         && info.height > 0
         && (info.content_hash.as_deref() != crate::cmd::missing::stored_hash(p) || (info.width, info.height) != (p.width, p.height))
+        && !crate::cmd::convert::unchanged_unhashed_source(p, info)
 }
 
 /// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops_held`]) applied:
@@ -1334,7 +1346,7 @@ pub fn sidecar_packet_with(
             lc.push((key, value.as_str()));
         }
     }
-    lightcraft_meta::write_xmp_lc(&meta, &lc)
+    mask_curves::with_copy(lightcraft_meta::write_xmp_lc(&meta, &lc), &p.develop)
 }
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
@@ -1356,16 +1368,21 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
         .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
         .unwrap_or_default();
     let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
-    // into the first description (the one a merge takes the photo's properties from), declaring the namespace
+    with_property(packet, "crs", lightcraft_meta::CRS_NS, &element)
+}
+
+/// `packet` with `element`, a property in the namespace `uri` written with `prefix`, in its first description (the one a
+/// merge takes the photo's properties from), which declares the namespace.
+fn with_property(packet: String, prefix: &str, uri: &str, element: &str) -> String {
     let Some(start) = packet.find("<rdf:Description") else { return packet };
     let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
     let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
     let head_end = if self_closing { close - 1 } else { close };
     let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
-    let ns = if head.get(start..).is_some_and(|t| t.contains("xmlns:crs=")) {
+    let ns = if head.get(start..).is_some_and(|t| t.contains(&format!("xmlns:{prefix}="))) {
         String::new()
     } else {
-        format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
+        format!("\n    xmlns:{prefix}=\"{uri}\"")
     };
     if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
 }
@@ -1392,6 +1409,7 @@ pub const OWNED: &[&str] = &[
     "xmpRights:UsageTerms",
     "xmpRights:WebStatement",
     "lc:*",
+    mask_curves::PROPERTY,
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
@@ -1585,7 +1603,7 @@ fn sidecar_contents(
 /// are one separator, as a library can hold one folder spelled both ways (a Windows import and a folder
 /// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
 /// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
-fn stem_key(original: &str) -> String {
+pub(crate) fn stem_key(original: &str) -> String {
     sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
 }
 
@@ -1942,24 +1960,43 @@ impl StemOwners {
 /// The files the files an import adds are ranked against for the stem sidecars, batch after batch
 /// ([`ImportStems::against`]): by stem key, each file's rank and its path as [`identity_of`].
 #[derive(Default)]
-pub(crate) struct StemRivals(HashMap<String, Vec<(Rank, String)>>);
+pub(crate) struct StemRivals {
+    seen: HashMap<String, Vec<(Rank, String)>>,
+    /// Selected files known before the first batch, ordered so checking a future rival does
+    /// not scan the remaining files. A file drops out of this set as its own batch begins.
+    planned: HashMap<String, BTreeSet<(Rank, String)>>,
+}
 
 impl StemRivals {
     /// The files of library `cat`, passed over once.
-    pub(crate) fn of_library(cat: &lightcraft_catalog::Catalog) -> StemRivals {
-        let mut rivals = StemRivals::default();
+    pub(crate) fn add_library(&mut self, cat: &lightcraft_catalog::Catalog) {
         for p in cat.photos().filter(|p| p.copy_of.is_none()) {
             if let Some(path) = file_path(p) {
-                rivals.0.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
+                self.seen.entry(stem_key(path)).or_default().push((rank_of(path, p.kind, p.id.0), identity_of(path)));
             }
         }
-        rivals
     }
 
     /// Add the files a batch brought in (in the order they arrived): they rank after the library's.
     pub(crate) fn add<'a>(&mut self, arrived: impl Iterator<Item = (&'a str, MediaKind)>) {
         for (path, kind) in arrived {
-            self.0.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+            self.seen.entry(stem_key(path)).or_default().push((rank_of(path, kind, u64::MAX), identity_of(path)));
+        }
+    }
+
+    pub(crate) fn plan(&mut self, path: &str, kind: MediaKind) {
+        self.planned.entry(stem_key(path)).or_default().insert((rank_of(path, kind, u64::MAX), identity_of(path)));
+    }
+
+    pub(crate) fn consume(&mut self, path: &str, kind: impl FnOnce() -> MediaKind) {
+        if self.planned.is_empty() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.planned.entry(stem_key(path)) {
+            entry.get_mut().remove(&(rank_of(path, kind(), u64::MAX), identity_of(path)));
+            if entry.get().is_empty() {
+                entry.remove();
+            }
         }
     }
 }
@@ -2019,15 +2056,21 @@ impl ImportStems {
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
-    /// time: ranked against `rivals`, the library as the import found it and the files its earlier
-    /// batches brought in. A JPEG arriving in a later batch than its raw, or beside a raw the
-    /// library has, never takes the raw's packet.
+    /// time: ranked against the library, the files its earlier batches brought in, and selected
+    /// files the importer was able to rank ahead of time.
     pub(crate) fn against<'a>(rivals: &StemRivals, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         let (mut best, arriving_paths) = Self::arriving(incoming);
         for (key, e) in &mut best {
             // (the arriving file's own record, a trashed photo imported again, is not a rival)
-            let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
-            e.0 = others.map(|(rank, _)| rank).min().cloned();
+            let others = rivals.seen.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
+            // A tie with a future file goes to the earlier arrival, just as in one batch.
+            let future = rivals
+                .planned
+                .get(key)
+                .and_then(BTreeSet::first)
+                .map(|(rank, _)| rank)
+                .filter(|rank| e.1.as_ref().is_some_and(|(arriving, _)| (rank.0, rank.1.as_str()) < (arriving.0, arriving.1.as_str())));
+            e.0 = others.map(|(rank, _)| rank).chain(future).min().cloned();
         }
         Self::owners(best, None)
     }
