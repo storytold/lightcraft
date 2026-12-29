@@ -19,13 +19,18 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     if let Err(e) = check_preview_only(&app.session.catalog, &active, &ExportOptions { allow_preview_only, ..opts.clone() }) {
         return app.toast_error(ctx, e);
     }
+    let allowed: Result<Vec<_>, _> = active.iter().filter(|_| allow_preview_only).map(|id| preview_only_permission(app, &asked, *id)).collect();
+    let allowed = match allowed {
+        Ok(allowed) => allowed,
+        Err(e) => return app.toast_error(ctx, e),
+    };
     // The clipboard never receives file metadata, destinations or naming preferences.
     let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
     let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
     if let Some(fields) = params.as_object_mut() {
         fields.retain(|key, _| crate::export_task::clipboard_option(key));
         // (a raw the check above knows nothing about can turn out to have only its embedded JPEG while it is rendered)
-        fields.insert(lightcraft_engine::export::ALLOW_PREVIEW_ONLY.into(), allow_preview_only.into());
+        fields.insert(lightcraft_engine::export::ALLOW_PREVIEW_ONLY.into(), allowed.into());
     }
     if let Err(e) = app.run("app.copyPhoto", params) {
         app.toast_error(ctx, e);
@@ -302,13 +307,58 @@ fn preview_only_allowed(
     same_photos && opts.allow_preview_only && opts.format.is_rendered()
 }
 
-/// The photos the open dialog's permission is for: [`preview_only_photos`] while it holds ([`preview_only_allowed`]).
+/// The photos the open dialog's permission is for, as `allowPreviewOnly` lists them: [`preview_only_photos`] while it
+/// holds ([`preview_only_allowed`]).
 pub(crate) fn preview_only_approved(
     app: &mut LightcraftApp,
     opts: &lightcraft_engine::export::ExportOptions,
     photos: Option<&[lightcraft_catalog::PhotoId]>,
-) -> Vec<lightcraft_catalog::PhotoId> {
-    if preview_only_allowed(app, opts, photos) { preview_only_photos(app, photos).ids.clone() } else { Vec::new() }
+) -> Result<Vec<serde_json::Value>, String> {
+    if !preview_only_allowed(app, opts, photos) {
+        return Ok(Vec::new());
+    }
+    let found = preview_only_photos(app, photos);
+    found.ids.iter().map(|id| preview_only_permission(app, &found, *id)).collect()
+}
+
+/// The permission given for photo `id` of `found`, as `allowPreviewOnly` lists it: with the file it was given for
+/// ([`note_preview_only_files`]) when the library has no hash to tell that by.
+fn preview_only_permission(
+    app: &LightcraftApp,
+    found: &lightcraft_engine::export::PreviewOnlyPhotos,
+    id: lightcraft_catalog::PhotoId,
+) -> Result<serde_json::Value, String> {
+    if !found.unhashed.contains_key(&id) {
+        return Ok(serde_json::json!(id));
+    }
+    let Some(files) = app.caches.export_preview_only_files.get() else {
+        return Err(crate::i18n::tr("The original files are still being checked. Try again in a moment.").to_string());
+    };
+    Ok(serde_json::json!({"id": id, "file": files.get(&id).map_or("", String::as_str)}))
+}
+
+/// The permission was just given: a worker notes which files the photos have that the library has no hash of, so that
+/// another one put in place of one of them before the export is confirmed isn't taken for it.
+fn note_preview_only_files(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    opts: &mut lightcraft_engine::export::ExportOptions,
+    found: &lightcraft_engine::export::PreviewOnlyPhotos,
+) {
+    // (a new one each time: what a worker of an earlier choice still finds isn't for this one)
+    let noted = std::sync::Arc::new(std::sync::OnceLock::new());
+    app.caches.export_preview_only_files = noted.clone();
+    if found.unhashed.is_empty() {
+        return;
+    }
+    let paths = found.unhashed.clone();
+    let look = move || {
+        let _ = noted.set(lightcraft_engine::export::allowed_files(&paths));
+    };
+    if let Err(e) = crate::tasks::spawn(app, "Checking original files", None, look, |_, _, ()| {}) {
+        opts.allow_preview_only = false;
+        app.toast_error(ctx, e);
+    }
 }
 
 /// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken

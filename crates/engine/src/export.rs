@@ -54,7 +54,7 @@ pub use prepare::{
 use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
 #[cfg(test)]
 pub(crate) use preview_only::BEFORE_HASH;
-pub use preview_only::{PreviewOnlyPhotos, PreviewUse};
+pub use preview_only::{PreviewOnlyPhotos, PreviewUse, allowed_files};
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]
@@ -258,6 +258,10 @@ pub struct ExportOptions {
     /// JPEG is refused. `None`: every photo of the export. As short-lived as `allow_preview_only`.
     #[serde(skip)]
     pub preview_only_photos: Option<Vec<lightcraft_catalog::PhotoId>>,
+    /// Which files those photos had when `allow_preview_only` was chosen, for the ones whose file the library has no hash
+    /// of ([`allowed_files`]): another one that took its place since isn't the file allowed.
+    #[serde(skip)]
+    pub preview_only_files: std::collections::HashMap<lightcraft_catalog::PhotoId, String>,
 }
 
 #[cfg(test)]

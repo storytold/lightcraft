@@ -423,6 +423,37 @@ fn an_export_of_an_empty_list_writes_nothing() {
     }
 }
 
+/// An `id` that can't be a photo's exports nothing: not the selected photo in its place, whatever is allowed for it.
+#[test]
+fn an_export_of_an_invalid_id_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let p = b.session.catalog.photos().next().unwrap().clone();
+    let op = lightcraft_engine::catalog::Op::SetContent {
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: p.content_hash.clone(),
+        preview_only: Some("Nikon High Efficiency NEF".into()),
+        preview_checked: String::new(),
+    };
+    b.session.catalog.apply(op).unwrap();
+    b.session.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    let export = |b: &mut Headless, id: Value| {
+        let args = json!({"id": id, "dir": base.to_string_lossy(), "longEdge": 32, "format": "png", "allowPreviewOnly": true});
+        call_tool(b, "export", &args)
+    };
+    let r = export(&mut b, json!(-1));
+    assert!(r.is_error && format!("{:?}", r.content).contains("`id` must be"), "{r:?}");
+    assert!(!base.exists(), "nothing is written");
+    assert_eq!(b.session.selected(), [p.id], "the selection stays");
+    let r = export(&mut b, json!(p.id.0));
+    assert!(!r.is_error && base.exists(), "the photo itself is exported: {r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake

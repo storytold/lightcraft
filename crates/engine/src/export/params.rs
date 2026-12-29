@@ -40,6 +40,7 @@ impl Default for ExportOptions {
             hdr_transfer: HdrCurve::Pq,
             allow_preview_only: false,
             preview_only_photos: None,
+            preview_only_files: Default::default(),
         }
     }
 }
@@ -49,9 +50,16 @@ impl Default for ExportOptions {
 pub const TARGET_PARAMS: &[&str] = &["id", "ids", "path", "dir", "preset", "background"];
 
 /// The `app.export` param that allows an export from a raw's embedded JPEG ([`ExportOptions::allow_preview_only`]): `true`
-/// for every photo of the export, or the ids of the photos it is for ([`ExportOptions::preview_only_photos`]). It is
-/// neither an option nor a target: stored params (a preset, the last export) never keep it.
+/// for every photo of the export, or the ids of the photos it is for ([`ExportOptions::preview_only_photos`]), an id as
+/// `{id, file}` to say which file it is for too ([`ExportOptions::preview_only_files`]). It is neither an option nor a
+/// target: stored params (a preset, the last export) never keep it.
 pub const ALLOW_PREVIEW_ONLY: &str = "allowPreviewOnly";
+
+/// The photo an entry of an [`ALLOW_PREVIEW_ONLY`] list is for.
+fn allowed_photo(entry: &serde_json::Value) -> Option<lightcraft_catalog::PhotoId> {
+    let id = if entry["file"].is_string() { &entry["id"] } else { entry };
+    id.as_u64().map(lightcraft_catalog::PhotoId)
+}
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
@@ -327,7 +335,7 @@ impl ExportOptions {
                     boolean(k, v)?;
                 }
                 ALLOW_PREVIEW_ONLY => {
-                    if !v.is_boolean() && !v.as_array().is_some_and(|ids| ids.iter().all(Value::is_u64)) {
+                    if !v.is_boolean() && !v.as_array().is_some_and(|ids| ids.iter().all(|id| allowed_photo(id).is_some())) {
                         return Err(bad(format!("`{k}` must be true, false or a list of photo ids")));
                     }
                 }
@@ -574,10 +582,14 @@ impl ExportOptions {
             photos_album: s("photosAlbum").map_or(d.photos_album, |a| a.trim().to_string()),
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
             allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).is_some_and(|v| v.as_bool().unwrap_or(v.is_array())),
-            preview_only_photos: p
+            preview_only_photos: p.get(ALLOW_PREVIEW_ONLY).and_then(Value::as_array).map(|ids| ids.iter().filter_map(allowed_photo).collect()),
+            preview_only_files: p
                 .get(ALLOW_PREVIEW_ONLY)
                 .and_then(Value::as_array)
-                .map(|ids| ids.iter().filter_map(Value::as_u64).map(lightcraft_catalog::PhotoId).collect()),
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| Some((allowed_photo(entry)?, entry["file"].as_str()?.to_string())))
+                .collect(),
         }
     }
 

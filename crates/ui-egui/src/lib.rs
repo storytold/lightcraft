@@ -877,6 +877,8 @@ pub struct Caches {
     export_preview_only: Option<(u64, std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos>)>,
     /// Those the dialog's permission to do so is for, and their library ([`dialogs::preview_only_approved`]).
     export_preview_only_asked: (u64, std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos>),
+    /// Which files those the library has no hash of had when it was given, once a worker has looked.
+    export_preview_only_files: std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<lightcraft_catalog::PhotoId, String>>>,
     /// The problems of every saved smart album that has some ([`Caches::smart_album_problems`]).
     smart_problems: Option<(u64, std::sync::Arc<std::collections::HashMap<lightcraft_catalog::AlbumId, Vec<lightcraft_catalog::rules::Problem>>>)>,
     pub smart_problem_scans: usize,

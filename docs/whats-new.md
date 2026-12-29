@@ -543,7 +543,9 @@
   choose it for each export. Without it nothing is rendered, also when only some of the photos are affected. Export with
   Previous and Export with Preset don't ask: they refuse such photos and name them (issue #7062).
 - Agents and scripts: `app.export` and the MCP `export` tool take `allowPreviewOnly: true` for this, and the command
-  line `lightcraft-cli render … --opt allowPreviewOnly=true`. Without it the error names the photos.
+  line `lightcraft-cli render … --opt allowPreviewOnly=true`. Without it the error names the photos. An `id` that can't
+  be a photo's, such as -1, is an error in the MCP `export`, `set_develop` and `crop` tools: they took the active or
+  selected photos instead.
 
 ## 0.24.0 (2026-12-24)
 

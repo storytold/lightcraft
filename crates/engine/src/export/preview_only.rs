@@ -1,6 +1,7 @@
 //! A raw LightCraft can't decode is shown from the camera's embedded JPEG ([`lightcraft_catalog::Photo::preview_only`]).
 //! A rendered export would be made from that JPEG too, so it is refused unless the caller asks for it (issue #7062).
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use lightcraft_catalog::{Catalog, MediaKind, Photo, PhotoId, Source};
@@ -17,6 +18,9 @@ pub struct PreviewOnlyPhotos {
     pub names: Vec<String>,
     /// What tells each one's file from another put at its place and read since: its bytes' hash, where the catalog has it.
     files: Vec<String>,
+    /// The paths of those whose file the catalog has no hash of: a permission needs to say which file it is for
+    /// ([`allowed_files`]).
+    pub unhashed: HashMap<PhotoId, String>,
 }
 
 impl PreviewOnlyPhotos {
@@ -30,6 +34,11 @@ impl PreviewOnlyPhotos {
         for p in ids.iter().filter(|id| seen.insert(**id)).filter_map(|id| cat.photo(*id)).filter(|p| p.preview_only.is_some()) {
             found.ids.push(p.id);
             found.files.push(p.content_hash.clone().unwrap_or_else(|| format!("{} {:?}", p.file_size, p.source)));
+            if crate::cmd::missing::stored_hash(p).is_none()
+                && let Source::File { path } = &p.source
+            {
+                found.unhashed.insert(p.id, path.clone());
+            }
             if found.names.len() < Self::NAMED {
                 found.names.push(p.file_name.clone());
             }
@@ -78,7 +87,9 @@ impl PreviewUse {
             Some(hash) => Hash128::parse(hash),
             // (also a raw the library doesn't list as preview-only: that can turn out while it is exported, when another file
             // can be in its place)
-            None if allowed && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some()) => fingerprint(p),
+            None if allowed && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some()) => {
+                fingerprint(p, o.preview_only_files.get(&p.id).map(String::as_str))
+            }
             None => None,
         };
         PreviewUse { file_name: p.file_name.clone(), allowed, known, refused: OnceLock::new() }
@@ -144,8 +155,8 @@ impl ExportOptions {
 
 /// The hash of the bytes of a photo's file that the library took in without reading all of them (a Lightroom import
 /// describes a raw from its headers), read when its embedded JPEG is allowed. `None` when the file can't be read, or is
-/// not the one imported any more by its size or modification time.
-fn fingerprint(p: &Photo) -> Option<Hash128> {
+/// not the one imported any more by its size or modification time, or not the one `allowed` ([`allowed_files`]).
+fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
     use std::io::Read;
     let Source::File { path } = &p.source else { return None };
     // opened once: another file put at the path from here on is neither looked at nor read
@@ -165,8 +176,45 @@ fn fingerprint(p: &Photo) -> Option<Hash128> {
         change();
     }
     let hash = crate::cmd::missing::hash_reader((&file).take(p.file_size))?;
+    let is_allowed = || allowed.is_none_or(|then| stamp(&file).as_deref().unwrap_or(&hash) == then);
     // (asked again: the file can be written in place while it is read)
-    if is_imported() { Hash128::parse(&hash) } else { None }
+    if is_imported() && is_allowed() { Hash128::parse(&hash) } else { None }
+}
+
+/// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]; empty for one that can't be read, which no
+/// file matches. It waits for the disk and may read whole files ([`stamp`]), so it is not for the window's thread.
+pub fn allowed_files(paths: &HashMap<PhotoId, String>) -> HashMap<PhotoId, String> {
+    let stamps: Vec<_> =
+        paths.iter().map(|(id, path)| (*id, path, crate::read_file::open_regular(path).ok().and_then(|file| stamp(&file)))).collect();
+    // (after the quick look at all of them, so that none waits for another to be read)
+    stamps.into_iter().map(|(id, path, stamp)| (id, stamp.or_else(|| crate::cmd::missing::file_hash(path)).unwrap_or_default())).collect()
+}
+
+/// Which file of the disk `file` is, and when it last changed in any way. Another file at its place, or written into it,
+/// has another stamp also with the same size and modification time: a copy that keeps the dates can't set this one.
+/// `None` where the drive doesn't record it (FAT and exFAT: no such time, or the modification time again), so that only
+/// the bytes tell.
+fn stamp(file: &std::fs::File) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = file.metadata().ok()?;
+        let changed = (now.ctime(), now.ctime_nsec());
+        (changed != (now.mtime(), now.mtime_nsec())).then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use lightcraft_catalog::safe_file::{open_file_change_time, open_file_id};
+        use std::os::windows::fs::MetadataExt;
+        let modified = file.metadata().ok()?.last_write_time();
+        let changed = open_file_change_time(file).filter(|at| u64::try_from(*at) != Ok(modified))?;
+        Some(format!("{:?} {changed}", open_file_id(file)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
 }
 
 #[cfg(test)]

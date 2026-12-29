@@ -668,9 +668,11 @@ fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, Stri
     Ok(result)
 }
 
-/// Make `args.id` (if any) the active photo.
+/// Make `args.id` (if any) the active photo. One that can't be a photo's (-1) is an error: the tool would go on with
+/// whichever photo is selected.
 fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
-    if let Some(id) = args.get("id").and_then(Value::as_u64) {
+    if let Some(id) = args.get("id").filter(|id| !id.is_null()) {
+        let id = id.as_u64().ok_or("`id` must be a photo id (a whole number, 0 or more)")?;
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
     Ok(())

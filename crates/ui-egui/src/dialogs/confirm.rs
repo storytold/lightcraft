@@ -353,7 +353,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
         Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
             // (the selection may have changed since the dialog was drawn)
-            let approved = super::preview_only_approved(app, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
+            let approved = super::preview_only_approved(app, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()))?;
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
             if let Some((library, photos)) = photos {
                 if *library != app.session.library_generation() {

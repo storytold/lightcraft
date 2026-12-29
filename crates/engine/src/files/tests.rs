@@ -2317,7 +2317,7 @@ fn an_export_from_an_embedded_preview_needs_permission() {
     let named = |ids: serde_json::Value| ExportOptions::from_params(&json!({"format": "png", "longEdge": 16, "allowPreviewOnly": ids}));
     assert_eq!(export(&[sensor, preview], &named(json!([preview.0])).unwrap()).1.len(), 2);
     assert!(export(&[sensor, preview], &named(json!([sensor.0])).unwrap()).0.unwrap_err().contains("preview.cr3"));
-    assert!(named(json!(["1"])).is_err() && named(json!("yes")).is_err());
+    assert!(named(json!(["1"])).is_err() && named(json!("yes")).is_err() && named(json!([{"id": preview.0}])).is_err());
     assert!(export_photo(&mut s, preview, &refused, 1).is_err());
 
     let params = json!({"format": "png", "allowPreviewOnly": true});
