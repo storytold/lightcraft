@@ -21,20 +21,21 @@ pub(crate) struct ImportLibrary {
     dir: Option<PathBuf>,
     /// The folder as it was opened.
     opened: Option<PathBuf>,
-    /// Whether the folder could not be resolved (its disk was away): `dir` is only a guess then.
+    /// Whether the folder was not resolved (nobody asked yet, or its disk was away): it goes by `opened` then.
     away: bool,
     generation: u64,
 }
 
 impl ImportLibrary {
-    /// The open library. Resolving its folder asks the disk it is on: a slow one holds up who calls this.
-    pub(crate) fn current(s: &Session) -> Self {
-        Self::at(Self::folder(s), s.library_generation())
+    /// The open library, by the path it was opened by: no disk is asked.
+    pub(crate) fn unresolved(s: &Session) -> Self {
+        let opened = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+        Self { dir: None, away: opened.is_some(), opened, generation: s.library_generation() }
     }
 
-    /// The folder of the open library, as it was opened; `None`: it is not on a disk.
-    pub(super) fn folder(s: &Session) -> Option<PathBuf> {
-        s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
+    /// This library with its folder resolved, which asks the disk it is on: a slow one holds up who calls this.
+    pub(super) fn resolve(&self) -> Self {
+        Self::at(self.opened.clone(), self.generation)
     }
 
     /// The library in `folder`, which the session calls `generation`. If the folder can't be resolved it is
@@ -199,7 +200,7 @@ mod tests {
     }
 
     fn discard(s: &mut Session, files: Vec<Written>) {
-        let library = ImportLibrary::current(s);
+        let library = ImportLibrary::unresolved(s);
         s.import_leftovers.add(&library, None, files.into_iter().map(Leftover::Written));
         s.finish_import_cleanup();
     }

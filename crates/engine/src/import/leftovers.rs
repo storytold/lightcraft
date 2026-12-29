@@ -64,20 +64,21 @@ struct Waiting {
     key: Option<PathBuf>,
 }
 
-/// The catalog's file paths, resolved to compare by.
+/// The catalog's files, by the keys they compare by.
 #[derive(Debug, Default)]
 struct CatalogPaths {
-    seen: HashSet<String>,
     keys: HashSet<PathBuf>,
-    parents: HashMap<PathBuf, PathBuf>,
 }
 
 impl CatalogPaths {
-    fn add(&mut self, path: &str) {
-        if !self.seen.contains(path) {
-            self.keys.insert(compare_key_in(Path::new(path), &mut self.parents));
-            self.seen.insert(path.to_string());
-        }
+    /// Add the files `paths` lead to now, and return where their folders do. Where a folder led at an earlier call says
+    /// nothing: a link can be made to lead elsewhere before the catalog changes.
+    fn add(&mut self, paths: &[String]) -> HashMap<PathBuf, PathBuf> {
+        let mut parents = HashMap::new();
+        // (virtual copies share a file)
+        let files: HashSet<&String> = paths.iter().collect();
+        self.keys.extend(files.into_iter().map(|p| compare_key_in(Path::new(p), &mut parents)));
+        parents
     }
 }
 
@@ -98,24 +99,25 @@ struct Worker {
     catalog: CatalogPaths,
     /// The catalog ([`catalog_state`]) `catalog` was read from.
     read_at: (u64, u64),
-    /// `catalog`, while a thread adds the photos that joined.
+    /// `catalog`, while a thread adds the photos that joined or lead to another file.
     adding: Option<Receiver<CatalogPaths>>,
     answers: Receiver<Answer>,
     thread: JoinHandle<()>,
 }
 
 impl Worker {
-    /// Whether `catalog` has every path of the session's catalog. If not, a thread goes on to add those it lacks.
+    /// Whether `catalog` has every file of the session's catalog. If photos joined or were given another file, a thread
+    /// goes on to add theirs, also where the path is one it had: it can lead to another file by now.
     fn knows_the_catalog(&mut self, s: &Session, threads: &Threads) -> bool {
         let now = catalog_state(s);
         let then = std::mem::replace(&mut self.read_at, now);
         if then == now {
             return true;
         }
-        let new = |p: &&str| !self.catalog.seen.contains(*p);
-        let joined: Vec<String> = match s.catalog.photos_changed_since(then.1, Aspects::ALL).filter(|_| then.0 == now.0) {
-            Some(ids) => ids.iter().filter_map(|id| file_of(s.catalog.photo(*id)?)).filter(new).map(str::to_string).collect(),
-            None => catalog_files(s).filter(new).map(str::to_string).collect(),
+        let files = Aspects::FILE.with(Aspects::PRESENCE);
+        let joined: Vec<String> = match s.catalog.photos_changed_since(then.1, files).filter(|_| then.0 == now.0) {
+            Some(ids) => ids.iter().filter_map(|id| file_of(s.catalog.photo(*id)?)).map(str::to_string).collect(),
+            None => catalog_files(s).map(str::to_string).collect(),
         };
         if joined.is_empty() {
             return true;
@@ -124,7 +126,7 @@ impl Worker {
         let (tx, rx) = sync_channel(1);
         self.adding = Some(rx);
         let started = threads.start(move || {
-            joined.iter().for_each(|p| catalog.add(p));
+            catalog.add(&joined);
             let _ = tx.send(catalog);
         });
         if let Err(e) = started {
@@ -222,10 +224,10 @@ impl ImportLeftovers {
             l.generation != generation || matches!(l.is, Identity::Known { unresolved: Some(since), .. } if since.elapsed() >= ASK_AGAIN)
         };
         if self.library.as_ref().is_none_or(ask) {
-            let folder = ImportLibrary::folder(s);
+            let library = ImportLibrary::unresolved(s);
             let (tx, rx) = sync_channel(1);
             let work = move || {
-                let _ = tx.send(ImportLibrary::at(folder, generation));
+                let _ = tx.send(library.resolve());
             };
             match self.threads.start(work) {
                 Ok(_) => self.library = Some(OpenLibrary { generation, is: Identity::Asked(rx) }),
@@ -399,12 +401,12 @@ fn file_of(photo: &Photo) -> Option<&str> {
 /// The worker: resolve the catalog's `paths`, then read each file the catalog doesn't have. It ends when nobody listens.
 fn check_all(paths: &[String], files: &[Leftover], answers: &SyncSender<Answer>) {
     let mut catalog = CatalogPaths::default();
-    paths.iter().for_each(|p| catalog.add(p));
+    let mut parents = catalog.add(paths);
     // (these needn't be read)
     let cataloged: Vec<bool> = files
         .iter()
         .map(|f| {
-            let key = compare_key_in(f.path(), &mut catalog.parents);
+            let key = compare_key_in(f.path(), &mut parents);
             catalog.keys.contains(&key)
         })
         .collect();
@@ -483,6 +485,26 @@ mod tests {
         }
     }
 
+    /// An import is set up on the window's thread, which must not wait for the library's disk. The thread that prepares
+    /// the files looks the folder up, so its leftovers are known when the library is opened by another path.
+    #[test]
+    fn setting_an_import_up_does_not_ask_the_librarys_disk() {
+        let base = std::env::temp_dir().join(format!("lc-import-leftovers-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(base.join("lib"), false).unwrap();
+        for mode in [ImportMode::Add, ImportMode::Copy] {
+            let before = crate::import_move::RESOLVED.with(Cell::get);
+            let mut job = ImportJob::new(&mut s, ImportOptions { mode, ..Default::default() }).unwrap();
+            assert_eq!(crate::import_move::RESOLVED.with(Cell::get), before, "{mode:?}");
+            let batch = job.prepare_files(Vec::new(), &AtomicBool::new(false));
+            assert!(batch.library.is_some_and(|l| !l.is_away()), "{mode:?}: resolved with the files");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_dropped_imports_files_are_not_read_on_the_sessions_thread() {
         let (base, mut s, batch, copies) = dropped_import("thread");
@@ -535,6 +557,51 @@ mod tests {
         }
         assert_eq!(copies.iter().map(|c| c.is_file()).collect::<Vec<_>>(), [false, true, false], "only the catalog's file stays");
         assert!(!base.join("staging").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// While the files are read, a link in the path of the catalog's photos is made to lead to the copies' folder, and a
+    /// photo is relinked to a copy through it: that copy is the photo's file now.
+    #[test]
+    fn a_photo_relinked_through_a_link_that_leads_elsewhere_now_keeps_its_file() {
+        let (base, mut s, batch, copies) = dropped_import("retargeted");
+        let (before, link) = (base.join("before"), base.join("link"));
+        std::fs::create_dir_all(&before).unwrap();
+        for name in ["other.png", "moved.png"] {
+            std::fs::copy(&copies[0], before.join(name)).unwrap();
+        }
+        // (other bytes than the copies': they must not be known by their content)
+        for (name, byte) in [("other.png", 1u8), ("moved.png", 2)] {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new().append(true).open(before.join(name)).unwrap().write_all(&[byte]).unwrap();
+        }
+        if let Err(e) = link_folder(&before, &link) {
+            lightcraft_testkit::skip!(System, "can't make a folder link here: {e}");
+        } else {
+            let paths = ["other.png", "moved.png"].map(|n| link.join(n).to_string_lossy().into_owned());
+            let added = s.execute("library.import", &serde_json::json!({"paths": paths, "mode": "add"})).unwrap();
+            let id = added["imported"][1].as_u64().unwrap_or_else(|| panic!("{added}"));
+            batch.discard_uncommitted(&mut s);
+            drop(batch);
+            until_the_worker_starts(&mut s);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while s.import_leftovers.worker.as_ref().is_some_and(|w| w.held.is_none() && w.catalog.keys.is_empty()) {
+                assert!(Instant::now() < deadline);
+                // (only the catalog's answer is taken in: the files are settled below)
+                if let Some(w) = &mut s.import_leftovers.worker
+                    && let Ok(Answer::Catalog(catalog)) = w.answers.try_recv()
+                {
+                    w.catalog = catalog;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            unlink_folder(&link).unwrap();
+            link_folder(copies[1].parent().unwrap(), &link).unwrap();
+            let through = link.join(copies[1].file_name().unwrap());
+            s.execute("photo.relink", &serde_json::json!({"id": id, "path": through.to_string_lossy()})).unwrap();
+            s.finish_import_cleanup();
+            assert_eq!(copies.iter().map(|c| c.is_file()).collect::<Vec<_>>(), [false, true, false], "only the photo's file stays");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -605,6 +672,10 @@ mod tests {
         }
         drop(s);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn unlink_folder(at: &Path) -> std::io::Result<()> {
+        if cfg!(windows) { std::fs::remove_dir(at) } else { std::fs::remove_file(at) }
     }
 
     /// A link to the folder `to`, at `at`.

@@ -65,6 +65,7 @@ pub struct ImportJob {
     /// The session's prepared-import claims, shared with the thread this job moves to.
     claims: ImportClaims,
     /// The library this job prepares into: it can differ from the session's current one by the time a batch comes back.
+    /// Its folder is resolved with the first files, on the thread that prepares them.
     library_identity: ImportLibrary,
     /// Probes from a preceding scan (not read again). Taken back by the caller when the import ends.
     pub(crate) cache: HashMap<String, ProbeInfo>,
@@ -736,7 +737,7 @@ impl Prepared {
     /// original library is open again. The files are read and removed as the session polls.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn discard_uncommitted(&self, s: &mut Session) {
-        let library = self.library.clone().unwrap_or_else(|| ImportLibrary::current(s));
+        let library = self.library.clone().unwrap_or_else(|| ImportLibrary::unresolved(s));
         let ready = self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r) } else { None });
         let files = ready.flat_map(|r| r.on_disk(self.temporary_sources));
         s.import_leftovers.add(&library, self.claims.as_ref().map(|c| c.owner), files);
@@ -1218,7 +1219,7 @@ impl ImportJob {
             hashed: HashMap::new(),
             file_bytes: s.media.file_bytes.clone(),
             claims: s.import_claims.clone(),
-            library_identity: ImportLibrary::current(s),
+            library_identity: ImportLibrary::unresolved(s),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             region_frame: s.xmp.region_frame,
@@ -1549,6 +1550,7 @@ impl ImportJob {
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
             self.stem_rivals.add_library(&library);
+            self.library_identity = self.library_identity.resolve();
         }
         self.listed.new_batch();
         let opts = self.opts.clone();
