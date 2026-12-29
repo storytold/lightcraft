@@ -93,7 +93,7 @@ date, including an impossible one such as 2026-02-30, is left out with a warning
 without it. Such a time an earlier release stored on a library photo is cleared on reimport (with a warning when the
 catalog has no time for the photo), a new virtual copy doesn't inherit it, and undoing the import puts it back.
 
-A catalog that can't be read at all still fails the import, before anything changes, with an error that
+A catalog that can't be read at all still fails the import, before any photo is imported, with an error that
 names the file and says what is wrong, not "invalid parameters": "the Lightroom catalog … can't be read: …" (it
 is missing, not allowed, too large, too short to be a database, or changed while it was read), "the Lightroom catalog … is damaged: …" (the
 database or its write-ahead log is broken, or a table every catalog has — `AgLibraryRootFolder`,
