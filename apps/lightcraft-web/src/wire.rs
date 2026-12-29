@@ -32,6 +32,11 @@ pub struct WireJob {
     pub source_identity: Option<String>,
     #[serde(default)]
     pub infrared: bool,
+    /// The photo stores the infrared choice ([`lightcraft_engine::media::RawDecode::infrared_photo`]): its decode never
+    /// takes a typical camera's colour, also when the infrared look is off. The source key needs no part for it: the
+    /// engine's `source_identity` already tells it.
+    #[serde(default)]
+    pub infrared_photo: bool,
     pub level: SourceLevel,
     pub origin: Source,
     /// Decode the source at most this long.
@@ -169,6 +174,12 @@ impl WireJob {
                 SourceRef::File { infrared, .. } => *infrared,
                 SourceRef::Loaded(src) => src.infrared,
                 SourceRef::Fit { from, .. } => from.infrared,
+                SourceRef::Smart { .. } | SourceRef::Demo { .. } => false,
+            },
+            infrared_photo: match &job.source {
+                SourceRef::File { infrared_photo, .. } => *infrared_photo,
+                SourceRef::Loaded(src) => src.infrared_photo,
+                SourceRef::Fit { from, .. } => from.infrared_photo,
                 SourceRef::Smart { .. } | SourceRef::Demo { .. } => false,
             },
             level: job.level,
@@ -351,15 +362,27 @@ impl WorkerCore {
             None => {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
-                        let outliers = job.settings.removes_hot_pixels();
-                        let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref(), ..Default::default() };
+                        // (the decoded source states what it was decoded with: these same values)
+                        let with = lightcraft_engine::media::RawDecode {
+                            dcp: None,
+                            outliers: job.settings.removes_hot_pixels(),
+                            infrared: job.infrared,
+                            infrared_photo: job.infrared_photo,
+                            lens: lens.as_ref(),
+                            ..Default::default()
+                        };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
-                        if infrared && !info.raw {
+                        if with.infrared && !info.raw {
                             return Err("infrared requires the original RAW sensor data".into());
                         }
-                        DecodedSource { outliers, infrared, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        DecodedSource {
+                            outliers: with.outliers,
+                            infrared: with.infrared,
+                            infrared_photo: with.infrared_photo,
+                            lens: with.lens.copied(),
+                            ..DecodedSource::new(Arc::new(image), Some(info))
+                        }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -673,16 +696,20 @@ mod tests {
         assert!(err.contains("dabs"), "{err}");
     }
 
-    // Review of #6941: the worker fits the infrared look its job names, and nothing else of the photo's infrared choice.
-    // Under an imported camera profile the engine's sources hold the stored choice beside a look that is off: a File,
-    // Loaded or Fit job sends no infrared look then; without a profile it sends the look.
+    // Review of #6941: a job sends the infrared look it fits and, apart from it, the photo's stored infrared choice, from
+    // every source kind that knows it. Under an imported camera profile the look is off while the choice stays; the
+    // worker (which applies no imported profile) decodes with that choice and its decoded source says so, as the
+    // engine's own sources do, so the photo never takes a typical camera's colour there. A job from before the field
+    // existed has no stored choice.
     #[test]
-    fn a_job_sends_the_infrared_look_and_not_the_stored_choice() {
+    fn a_job_sends_the_infrared_look_and_the_stored_choice() {
         let mut s = Session::with_demo();
         let id = s.visible_cloned()[0];
         let mut job = s.thumb_job(id, 128).unwrap();
         let profile =
             lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default(), default_black_render: 0 };
+        let bytes = crate::store::png_bytes(64, 48);
+        let path = crate::store::original_path(&crate::store::content_hash(&bytes), "a.png");
         for (look, camera_profile) in [(true, None), (false, Some(("dcp:test".to_string(), Arc::new(profile))))] {
             let decoded = DecodedSource {
                 infrared: look,
@@ -691,7 +718,7 @@ mod tests {
             };
             let sources = [
                 SourceRef::File {
-                    path: "web/h1/a.nef".into(),
+                    path: path.clone(),
                     max_edge: 128,
                     loader: None,
                     fallback: None,
@@ -708,9 +735,23 @@ mod tests {
             ];
             for source in sources {
                 job.source = source;
-                assert_eq!(WireJob::from_job(&job, false, "Thumb").infrared, look, "the look, not the stored choice");
+                let wire = WireJob::from_job(&job, false, "Thumb");
+                // through JSON, as it crosses the worker boundary
+                let mut wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+                assert_eq!((wire.infrared, wire.infrared_photo), (look, true), "the look, and the stored choice");
+                if look {
+                    continue; // (the look needs raw sensor data, which this test file has not)
+                }
+                wire.origin = Source::File { path: path.clone() };
+                let mut core = WorkerCore::default();
+                core.render(&wire, Some(&bytes)).unwrap();
+                let src = core.sources.get(&wire.source_key()).cloned().unwrap();
+                assert!(src.infrared_photo && !src.infrared, "decoded with the stored choice, without the look");
             }
         }
+        let mut old = serde_json::to_value(WireJob::from_job(&job, false, "Thumb")).unwrap();
+        old.as_object_mut().unwrap().remove("infrared_photo");
+        assert!(!serde_json::from_value::<WireJob>(old).unwrap().infrared_photo, "an older job has no stored choice");
     }
 
     // a job from before windows existed has none
@@ -781,6 +822,7 @@ mod tests {
             cache_generation: 0,
             source_identity: None,
             infrared: false,
+            infrared_photo: false,
             level: SourceLevel::Thumb,
             origin,
             max_edge: 512,
