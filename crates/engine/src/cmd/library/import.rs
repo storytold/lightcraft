@@ -7,10 +7,20 @@ pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String,
     let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
     Ok(rd
         .flatten()
+        // (a dot name is hidden without reading anything)
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|e| {
-            let m = std::fs::metadata(e.path()).ok()?;
-            m.is_file().then(|| (e.path().to_string_lossy().to_string(), m.len()))
+            let path = e.path();
+            // through a link: its target's type and size
+            let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            // but a link's own hidden attribute, not its target's, as in a folder walk; any other
+            // file's is in the metadata just read (an entry of unknown type may be a link)
+            let hidden = if e.file_type().map_or(true, |t| t.is_symlink()) {
+                crate::walk::is_hidden_entry(&e)
+            } else {
+                crate::walk::is_hidden_with(&path, &m)
+            };
+            (!hidden).then(|| (path.to_string_lossy().to_string(), m.len()))
         })
         .collect())
 }
