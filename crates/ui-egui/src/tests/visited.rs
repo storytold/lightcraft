@@ -150,6 +150,7 @@ fn the_maps_location_filter_does_not_choose_what_other_views_select() {
     let mut sorted = pair.clone();
     sorted.sort_unstable();
     for (command, view) in [("view.survey", ViewMode::Survey), ("view.compare", ViewMode::Compare)] {
+        run(&mut h, "view.photoGrid", json!({}));
         run(&mut h, "library.select", json!({"ids": pair}));
         run(&mut h, command, json!({}));
         assert_eq!((h.app.ui.view, selected(&h)), (view, sorted.clone()));
