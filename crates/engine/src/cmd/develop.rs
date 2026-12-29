@@ -567,6 +567,11 @@ fn refit_constrained_crop_after_reset(d: &mut DevelopSettings, frame_in: Option<
 
 /// Signed angle (degrees, clockwise +) that turns the vector mapped from `(dx, dy)` by `h` at the
 /// image centre back to horizontal (`!vertical`) or vertical (`vertical`), folded into `(-90, 90]`.
+///
+/// Limitation: this linearises `h` at the image centre because `upright::level_degrees` only
+/// reports a scalar angle, not a line position. Under strong keystone correction an off-centre
+/// horizon can rotate by a slightly different amount than the centre (for example, Horizontal +40
+/// turns a line a quarter of a half-long-edge above centre by ~1.9° more than the centre).
 fn axis_turn_after(h: &Homography, dx: f64, dy: f64, vertical: bool) -> Option<f64> {
     const EPS: f64 = 1e-3;
     let a = h.apply(Point::new(-dx * EPS, -dy * EPS));
@@ -1814,16 +1819,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     p.get("guides").and_then(Value::as_array).map(|a| a.iter().filter_map(parse).collect()).unwrap_or_default();
                 let add = bool_or(p, "add", false);
                 edit(s, "geometry.guides", "Guided Perspective", |d| {
-                    let angle_reset = !guides.is_empty() && (add || !is_guide_removal(&d.geometry.guides, &guides)) && reset_for_perspective(d, w, h);
-                    if add {
-                        d.geometry.guides.extend(guides);
-                    } else {
-                        d.geometry.guides = guides;
-                    }
-                    let n = d.geometry.guides.len();
+                    let mut next = if add { d.geometry.guides.clone() } else { Vec::new() };
+                    next.extend(guides);
+                    let n = next.len();
                     if n > 4 {
-                        d.geometry.guides.drain(..n - 4);
+                        next.drain(..n - 4);
                     }
+                    let guides_changed = next != d.geometry.guides;
+                    let mode_changed = d.geometry.upright != Upright::Guided;
+                    let angle_reset = !next.is_empty()
+                        && (mode_changed || (guides_changed && (add || !is_guide_removal(&d.geometry.guides, &next))))
+                        && reset_for_perspective(d, w, h);
+                    d.geometry.guides = next;
                     d.geometry.upright = Upright::Guided;
                     d.geometry.upright_transform = None;
                     if angle_reset {

@@ -1561,6 +1561,11 @@ fn changing_upright_mode_or_adding_guides_resets_tilt_in_one_undo_step() {
     s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]]})).unwrap();
     assert_eq!(active_dev(&s).geometry.guides.len(), 1);
     assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Resubmitting the identical valid guide list while Guided is active preserves manual tilt adjustments.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]]})).unwrap();
+    assert_eq!(active_dev(&s).geometry.guides.len(), 1);
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
 }
 
 #[test]
