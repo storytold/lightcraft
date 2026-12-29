@@ -4,7 +4,7 @@
 
 use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::{DevelopSettings, MaskShape};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{Result, Session};
 
@@ -40,20 +40,26 @@ impl Session {
     /// ([`Session::carried_onto`]); `upright` the photo itself, for its Upright correction
     /// ([`crate::upright_transfer::settle`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
+    #[cfg(test)]
     pub(crate) fn paste_settings(
         &mut self,
         ids: &[PhotoId],
         source: Option<&str>,
-        mut partial: Value,
+        partial: Value,
         label: &str,
         upright: Option<&crate::upright_transfer::UprightSource>,
     ) -> Result<Value> {
+        crate::cmd::paste::PastePlan::of(self, "develop.paste", ids.to_vec(), source, partial, label, true, upright)?.run_here(self)
+    }
+
+    /// Readies `partial` for a paste onto `ids`: the AI selections it copies are left to be recomputed on each photo
+    /// (their count is returned) and are bounded. A build without the AI model (the web build, the CLI and MCP) cannot
+    /// recompute selections: its paste keeps the copied shapes, which render without the model.
+    pub(crate) fn paste_prepare(&mut self, ids: &[PhotoId], partial: &mut Value) -> Result<usize> {
         if ids.is_empty() {
-            return Ok(json!({"changed": 0}));
+            return Ok(0);
         }
-        // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
-        // the copied shapes, which render without the model, and applies everything immediately.
-        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
+        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(partial)? } else { 0 };
         // Bound inference work before expanding the settings to every target.
         if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
@@ -62,8 +68,27 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let paste = crate::cmd::paste_items(self, ids, source, &partial, upright);
-        let supplied = crate::Supplied::of_partial(&partial);
+        // (refused before any scan is read for a conversion the paste brings: the commit checks again)
+        if copied_ai > 0 {
+            self.segmenter.require_model()?;
+        }
+        Ok(copied_ai)
+    }
+
+    /// Writes the paste `paste` of `partial` (readied by [`Session::paste_prepare`], which found `copied_ai` AI
+    /// selections in it, and measured): one undo step, or a pending paste while the AI selections are recomputed.
+    /// `journal` is the command and the call that make this paste again ([`crate::cmd::paste::PasteRun::call`]): a
+    /// pending paste is journaled as that call when it writes, not by the command that asked for it, and not at all
+    /// when it is cancelled or fails.
+    pub(crate) fn paste_commit(
+        &mut self,
+        paste: crate::cmd::PasteItems,
+        partial: &Value,
+        copied_ai: usize,
+        label: &str,
+        journal: Option<(&'static str, Value)>,
+    ) -> Result<Value> {
+        let supplied = crate::Supplied::of_partial(partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
@@ -75,10 +100,17 @@ impl Session {
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
-                self.commit(label, Op::Batch { ops })?;
+                // (an Auto the paste worked out on the scans it read is stored as it is: no file is read again here)
+                self.commit_with_worked_out_wb(label, Op::Batch { ops }, &paste.auto_wb)?;
             }
             paste.failed.remember(self);
             return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
+        }
+        // (the queue may have moved while the frames of a conversion were measured)
+        #[cfg(feature = "sam")]
+        {
+            let ids: Vec<PhotoId> = paste.settings.iter().map(|(id, _)| *id).collect();
+            self.check_paste_queue(&ids, copied_ai)?;
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
@@ -88,8 +120,12 @@ impl Session {
             pending.supplied = supplied;
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
+            pending.auto_wb = paste.auto_wb;
+            pending.profiles = paste.profiles;
             let targets = pending.targets.len();
             if self.segmenter.background {
+                pending.journal = journal;
+                self.journal_later = true;
                 let task = pending.task.id();
                 // Do not jump ahead of jobs waiting between the previous completion and the next poll.
                 let queued = self.segmenter.paste.is_some() || !self.segmenter.paste_queue.is_empty();
@@ -100,7 +136,7 @@ impl Session {
                     pending.submit_next(self).map_err(crate::EngineError::Other)?;
                     self.segmenter.paste = Some(pending);
                 }
-                let mut out = json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
+                let mut out = serde_json::json!({"pending": true, "changed": 0, "targets": targets, "queued": queued, "task": task});
                 if !listed.is_empty() {
                     out["notMeasured"] = crate::cmd::negative::not_measured_json(&listed);
                 }
@@ -118,7 +154,10 @@ impl Session {
             Ok(crate::cmd::pasted(changed, &listed))
         }
         #[cfg(not(feature = "sam"))]
-        Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        {
+            let _ = journal;
+            Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        }
     }
 
     #[cfg(feature = "sam")]
@@ -248,6 +287,16 @@ pub(super) struct Pending {
     kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on, noted once the paste is committed.
     failed: crate::cmd::negative::NotMeasured,
+    /// The photos whose Auto white balance the paste worked out already ([`crate::cmd::PasteItems::auto_wb`]).
+    auto_wb: Vec<crate::WorkedWb>,
+    /// The undos and redos made when the paste was asked for ([`Session::rewinds`]): one made since would have its redo
+    /// history dropped by the paste's commit.
+    rewinds: u64,
+    /// The camera profiles the paste's scans were read with, when it read any ([`crate::cmd::PasteItems::profiles`]):
+    /// the measurement and the Auto it worked out are not written after they changed.
+    profiles: Option<u64>,
+    /// The command and call journaled when the paste writes ([`Session::paste_commit`]).
+    journal: Option<(&'static str, Value)>,
     #[cfg(test)]
     targets_checked: std::cell::Cell<usize>,
 }
@@ -317,6 +366,10 @@ impl Pending {
             supplied: crate::Supplied::default(),
             kept_profiles: HashSet::new(),
             failed: Default::default(),
+            auto_wb: Vec::new(),
+            rewinds: s.rewinds(),
+            profiles: None,
+            journal: None,
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
         })
@@ -437,7 +490,7 @@ impl Pending {
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
         if changed > 0 {
-            s.commit(&self.label, Op::Batch { ops })?;
+            s.commit_with_worked_out_wb(&self.label, Op::Batch { ops }, &self.auto_wb)?;
         }
         self.failed.remember(s);
         Ok(changed)
@@ -446,6 +499,18 @@ impl Pending {
     fn check_current(&self, s: &Session, targets: &[Target]) -> Result<()> {
         // A user edit, deletion, file replacement or library switch while waiting or computing
         // must not be overwritten.
+        // An undo or a redo since the paste was asked for: committing now would drop the redo history it made.
+        if s.rewinds() != self.rewinds {
+            return Err(crate::EngineError::Other(
+                "An undo or a redo happened while the AI masks were computed. No settings were pasted; try again.".into(),
+            ));
+        }
+        // What the paste measured and worked out on its scans holds only with the camera profiles they were read with.
+        if self.profiles.is_some_and(crate::cmd::negative::Unchanged::profiles_moved) {
+            return Err(crate::EngineError::Other(
+                "The camera profiles changed while the AI masks were computed. No settings were pasted; try again.".into(),
+            ));
+        }
         if !Arc::ptr_eq(&self.library, &s.library_identity)
             || !targets.iter().all(|t| {
                 #[cfg(test)]
@@ -525,8 +590,13 @@ impl Session {
             self.segmenter.paste = Some(pending);
         } else {
             let log_start = self.pending_log.len();
+            let journal = pending.journal.take();
             match pending.finish(self) {
                 Ok(changed) => {
+                    // (journaled here, where its undo step is: after the edits that committed while it computed)
+                    if let Some((id, call)) = journal {
+                        self.record_call(id, call);
+                    }
                     polled.changed |= changed > 0;
                     if self.xmp.auto_write {
                         self.auto_write_sidecars_since(log_start);

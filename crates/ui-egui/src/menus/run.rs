@@ -641,7 +641,7 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         // the scan is read at its full size and searched in the background
         return crate::film_defects::command(app, p);
     }
-    if matches!(id, "develop.negative" | "develop.negativeRoll")
+    if matches!(id, "develop.negative" | "develop.negativeRoll" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
         && let Some(r) = crate::negative_task::command(app, id, p)
     {
         // the frames are read in the background

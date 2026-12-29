@@ -22,7 +22,7 @@ fn size_param(p: &Value, c: &str) -> Result<usize> {
 /// Strokes one Lens Blur refinement brush keeps (a document can't grow without bound).
 const MAX_LENS_BLUR_STROKES: usize = 2000;
 
-fn active(s: &Session, c: &str) -> Result<PhotoId> {
+pub(super) fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
@@ -114,7 +114,7 @@ fn section_param(p: &Value, c: &str) -> Result<Section> {
     serde_json::from_value(v).map_err(|e| bad(c, e.to_string()))
 }
 
-fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
+pub(super) fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     match p.get("groups") {
         None | Some(Value::Null) => Ok(None),
         // (the old single Convert Negative group names both of the groups that replaced it)
@@ -128,10 +128,20 @@ pub(crate) struct PasteItems {
     pub(crate) settings: Vec<(PhotoId, DevelopSettings)>,
     /// Photos that kept their own profile in this carry.
     pub(crate) kept_profiles: HashSet<PhotoId>,
+    /// The photos a conversion could not be measured on ([`super::negative::MeasurePlan`]), once it has run.
     pub(crate) failed: super::negative::NotMeasured,
+    /// The Auto white balance a paste that measures read on its worker, for each target on Auto its commit may need
+    /// one for: the commit takes it ([`Session::commit_with_worked_out_wb`]) instead of reading the file.
+    pub(crate) auto_wb: Vec<crate::WorkedWb>,
+    /// The camera profiles the paste's reads were developed with ([`crate::camera_profiles::profiles_key`]), when any
+    /// was: a write after they changed would store a measurement and an Auto made in other colours
+    /// ([`super::negative::Unchanged::profiles_moved`]).
+    pub(crate) profiles: Option<u64>,
 }
 
-/// Prepare the settings `partial` gives each of `ids` for a paste or sync.
+/// Prepare the settings `partial` gives each of `ids` for a paste or sync, with the Upright correction settled from
+/// `upright`, the photo the settings come from ([`crate::upright_transfer::settle`]). A conversion that comes without its
+/// measurement onto a photo with none is not measured here: [`super::paste::PastePlan`] does that.
 pub(crate) fn paste_items(
     s: &mut Session,
     ids: &[PhotoId],
@@ -142,7 +152,7 @@ pub(crate) fn paste_items(
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut kept_profiles = HashSet::new();
-    let mut settings: Vec<_> = ids
+    let settings: Vec<_> = ids
         .iter()
         .filter_map(|id| {
             let current = s.develop_of(*id)?;
@@ -156,26 +166,7 @@ pub(crate) fn paste_items(
             Some((*id, d))
         })
         .collect();
-    let failed = super::negative::measure_unmeasured(s, &mut settings, partial);
-    PasteItems { settings, kept_profiles, failed }
-}
-
-/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
-/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
-/// the photos that could not be measured are returned with the reason.
-fn paste_ops(
-    s: &mut Session,
-    ids: &[PhotoId],
-    source: Option<&str>,
-    partial: &Value,
-    label: &str,
-    upright: Option<&crate::upright_transfer::UprightSource>,
-) -> (Vec<Op>, super::negative::NotMeasured) {
-    let PasteItems { settings, kept_profiles, failed } = paste_items(s, ids, source, partial, upright);
-    let supplied = crate::Supplied::of_partial(partial);
-    // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
-    let ops = settings.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, supplied, kept_profiles.contains(&id))).collect();
-    (ops, failed)
+    PasteItems { settings, kept_profiles, failed: Default::default(), auto_wb: Vec::new(), profiles: None }
 }
 
 /// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the
@@ -1847,75 +1838,43 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
-        cmd!(
-            "develop.pastePrevious",
-            "Paste Settings from Previous",
-            ["Edit"],
-            Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
-            has_active,
-            |s, p| {
-                let c = "develop.pastePrevious";
-                let prev =
-                    s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
-                let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
-                let prev_settings = s.develop_of(prev).unwrap_or_default();
-                let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
-                let prev_profile = prev_settings.profile.id.clone();
-                let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let source = s.catalog.photo(prev).map(|ph| crate::upright_transfer::source_of(ph, &prev_settings, &s.library_identity));
-                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous", source.as_ref())?;
-                out["from"] = json!(prev.0);
-                Ok(out)
-            }
-        ),
-        cmd!(
-            "develop.paste",
-            "Paste Edit Settings",
-            ["Edit"],
-            Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
-            has_clipboard,
-            |s, p| {
-                let c = "develop.paste";
-                let mut clip = s.clipboard.clone().unwrap_or_default();
-                if let Some(only) = groups_param(p, c)? {
-                    // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
-                    let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
-                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
-                    clip = lightcraft_develop::extract_groups(&full, &only);
-                }
-                let ids = s.targets(p)?;
-                // copied in another library: its photo ids say nothing about this one's
-                let source = s.clipboard_source.clone().filter(|from| from.taken_in(&s.library_identity));
-                s.paste_settings(&ids, None, clip, "Paste Settings", source.as_ref())
-            }
-        ),
-        cmd!(
-            "develop.sync",
-            "Sync Settings",
-            [],
-            None,
-            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
-            has_selection,
-            |s, p| {
-                let c = "develop.sync";
-                let id = active(s, c)?;
-                let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
-                let d = s.develop_of(id).unwrap_or_default();
-                let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
-                let source = s.catalog.photo(id).map(|ph| crate::upright_transfer::source_of(ph, &d, &s.library_identity));
-                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings", source.as_ref());
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Sync Settings", Op::Batch { ops })?;
-                }
-                failed.remember(s);
-                Ok(pasted(n, &failed.listed))
-            }
-        ),
+        // (with `ids` it needs no active photo: a journaled background paste names its photos and its source)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.pastePrevious",
+                "Paste Settings from Previous",
+                ["Edit"],
+                Some("Cmd+Alt+V"),
+                "{ids?, from?: photo id (default: the photo that was active before this one), groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+                has_active,
+                |s, p| super::paste::PastePlan::new(s, "develop.pastePrevious", p)?.run_here(s)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.paste",
+                "Paste Edit Settings",
+                ["Edit"],
+                Some("Cmd+V"),
+                "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed; the app reads those scans in the background and answers {pending: true, frames} unless `wait: true`); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+                has_clipboard,
+                |s, p| super::paste::PastePlan::new(s, "develop.paste", p)?.run_here(s)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.sync",
+                "Sync Settings",
+                [],
+                None,
+                "{groups?, ids?: the photos to copy to (default: the selected ones), from?: photo id (default: the active one)} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
+                has_selection,
+                |s, p| super::paste::PastePlan::new(s, "develop.sync", p)?.run_here(s)
+            )
+        },
         cmd!(
             "develop.quickAdjust",
             "Quick Develop",

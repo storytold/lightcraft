@@ -1195,8 +1195,14 @@ impl crate::Session {
         asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
-        use rayon::prelude::*;
         let reads = self.frame_reads(asked, level);
+        self.load_reads(reads, level).into_iter().map(|(read, r)| (read.id, r)).collect()
+    }
+
+    /// [`Session::sources_with`] of reads made already ([`Session::frame_reads`] at `level`), on this thread: each with its
+    /// pixels and the facts they come with ([`Session::read_facts`], as a worker gives them with [`ReadFacts::of`]).
+    fn load_reads(&mut self, reads: Vec<FrameRead>, level: SourceLevel) -> Vec<(FrameRead, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+        use rayon::prelude::*;
         let loaded: Vec<Result<super::source::DecodedSource, String>> = reads.par_iter().map(FrameRead::load).collect();
         loaded
             .into_iter()
@@ -1204,24 +1210,53 @@ impl crate::Session {
             .map(|(r, read)| {
                 // (the ones the camera profiles changed under are read again here, one by one)
                 let r = r.and_then(|r| read_fitting(r, || read.load_again(&mut self.media, level)));
-                let FrameRead { id, photo, learns, stores, .. } = read;
                 let r = r.map(|r| {
+                    // worked out before the insert: the cache's budget may evict this very entry, and the header facts
+                    // alone lack the decoder's camera colour
+                    let facts = self.read_facts(&read).of(&r);
                     let image = r.image.clone();
-                    let taught = r.file_facts().cloned().filter(|_| learns);
-                    // read before the insert: the cache's budget may evict this very entry, and
-                    // the header facts alone lack the decoder's camera colour
-                    let facts = match r.info {
-                        Some(_) => r.info_or(photo.as_deref().map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
-                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
-                    };
+                    let taught = r.file_facts().cloned().filter(|_| read.learns);
                     // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
-                    let kept = !stores || self.media.insert_source(id, level, r);
+                    let kept = !read.stores || self.media.insert_source(read.id, level, r);
                     if kept && let Some(info) = taught {
-                        self.learn_as_shot_wb(id, &info);
+                        self.learn_as_shot_wb(read.id, &info);
                     }
                     (image, facts)
                 });
-                (id, r)
+                (read, r)
+            })
+            .collect()
+    }
+
+    /// Where Auto white balance reads each of `asked` (a photo with the settings it will have) from. This is the one
+    /// choice every Auto of a photo's own makes, [`crate::Session::refresh_auto_wb`], a commit, and a paste's worker
+    /// reading ahead of its commit: the thumbnail level, so a cached thumbnail-level source first, else one fitted from
+    /// a cached preview or full source, else the file. What is in memory is settled here; a file is read only when a
+    /// read is loaded. [`Session::auto_wb_read`] works it out on a worker.
+    pub(crate) fn auto_wb_reads(&mut self, asked: &[(PhotoId, Arc<DevelopSettings>)]) -> Vec<FrameRead> {
+        let wanted: Vec<_> = asked.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
+        self.frame_reads(&wanted, SourceLevel::Thumb)
+    }
+
+    /// What Auto works out on the pixels of `read` (one of [`Session::auto_wb_reads`]) once a worker loads them, as
+    /// [`Session::auto_wb_here`] works it out on this thread.
+    pub(crate) fn auto_wb_read(&self, read: &FrameRead) -> AutoWbRead {
+        AutoWbRead { facts: self.read_facts(read) }
+    }
+
+    /// [`Session::auto_wb_reads`] loaded on this thread: each of `asked` with its Auto worked out, or why its pixels
+    /// don't load. A decode is kept in the cache as [`Session::sources_with`] keeps it.
+    pub(crate) fn auto_wb_here(&mut self, asked: &[(PhotoId, Arc<DevelopSettings>)]) -> Vec<Result<DevelopSettings, String>> {
+        // (the facts `load_reads` gives with the pixels are those `AutoWbRead::work_out` gives a worker's load)
+        let reads = self.auto_wb_reads(asked);
+        self.load_reads(reads, SourceLevel::Thumb)
+            .into_iter()
+            .zip(asked)
+            .map(|((_, r), (_, d))| {
+                let (image, info) = r?;
+                let mut next = (**d).clone();
+                crate::work_out_auto_wb(&image, &info, &mut next);
+                Ok(next)
             })
             .collect()
     }
@@ -1273,10 +1308,50 @@ impl crate::Session {
             self.learn_as_shot_wb(facts.id, &facts.info);
         }
     }
+
+    /// The facts [`Session::sources_with`] gives with the pixels of `read`, worked out before the read so that a worker
+    /// can give them with its own decode ([`ReadFacts::of`]).
+    pub(crate) fn read_facts(&self, read: &FrameRead) -> ReadFacts {
+        let photo = read.photo.as_deref();
+        ReadFacts {
+            header: photo.map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default(),
+            own: photo.map(|p| self.source_info_of(p)).unwrap_or_default(),
+        }
+    }
+}
+
+/// What [`Session::read_facts`] gives.
+pub(crate) struct ReadFacts {
+    /// The photo's header facts, for a decode that gave its own.
+    header: SourceInfo,
+    /// The photo's facts, for a decode that gave none.
+    own: SourceInfo,
+}
+
+impl ReadFacts {
+    /// The facts of `read`, a decode of the photo, as [`Session::sources_with`] gives them.
+    pub(crate) fn of(&self, read: &super::source::DecodedSource) -> SourceInfo {
+        match read.info {
+            Some(_) => read.info_or(self.header.clone()),
+            None => self.own.clone(),
+        }
+    }
+}
+
+/// What Auto white balance works out on a photo's pixels loaded on a worker ([`Session::auto_wb_read`]).
+pub(crate) struct AutoWbRead {
+    facts: ReadFacts,
+}
+
+impl AutoWbRead {
+    /// Work out in `d` (the photo's settings) the Auto white balance of `src`, a load of the read this came with.
+    pub(crate) fn work_out(&self, src: &super::source::DecodedSource, d: &mut DevelopSettings) {
+        crate::work_out_auto_wb(&src.image, &self.facts.of(src), d);
+    }
 }
 
 /// What an error says when the camera profiles changed during a photo's read, twice.
-const PROFILES_CHANGED: &str = "the camera profiles changed while the photo was read: try again";
+pub(crate) const PROFILES_CHANGED: &str = "the camera profiles changed while the photo was read: try again";
 
 /// `read`, a decode of a photo, as it is when its camera profiles are those there are now; else what `again` reads
 /// (its pixels and the facts the decoder gave come from one decode, not one that is stale), or an error when that is
@@ -1322,10 +1397,41 @@ pub(crate) struct FrameRead {
 }
 
 impl FrameRead {
+    /// A read of photo `id` served by `source`, a decode in memory.
+    #[cfg(test)]
+    pub(crate) fn of_decoded(id: PhotoId, source: super::source::DecodedSource) -> FrameRead {
+        FrameRead { id, photo: None, source: Some(SourceRef::Loaded(Box::new(source))), learns: false, stores: false, other_profile: false }
+    }
+
+    /// This read as if the camera profiles changed after it was planned: a decode in memory it would serve was made
+    /// with the profiles there were then.
+    #[cfg(test)]
+    pub(crate) fn with_profiles_moved(mut self) -> FrameRead {
+        match &mut self.source {
+            Some(SourceRef::Loaded(d)) => d.profiles = !d.profiles,
+            Some(SourceRef::Fit { from, .. }) => from.profiles = !from.profiles,
+            _ => {}
+        }
+        self
+    }
+
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
         let info = source.info.clone().filter(|_| self.learns)?;
         Some(LearnedFacts { id: self.id, info, profiles: source.developed_with(), from_proxy: source.from_proxy })
+    }
+
+    /// Whether what this read was asked for is developed with the camera profiles: a raw developed from its sensor
+    /// data, decoded in memory or to be decoded from its file. Decided by what was asked, not by how the read turns
+    /// out, so a read that fails, or is refused because the profiles changed under it, counts as one that loaded.
+    /// A JPEG or TIFF, a smart preview, a raw shown from its embedded preview and a demo scene are developed with none.
+    pub(crate) fn profiled(&self) -> bool {
+        match &self.source {
+            Some(SourceRef::Loaded(d)) => d.developed_with().is_some(),
+            Some(SourceRef::Fit { from, .. }) => from.developed_with().is_some(),
+            Some(SourceRef::File { .. }) => self.photo.as_deref().is_some_and(Photo::develops_raw),
+            Some(SourceRef::Demo { .. } | SourceRef::Smart { .. }) | None => false,
+        }
     }
 
     /// Decode the source.

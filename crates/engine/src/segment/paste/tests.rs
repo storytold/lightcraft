@@ -1,6 +1,7 @@
 use super::*;
 use lightcraft_develop::{Mask, MaskComponent, MaskOp, SegMask};
 use lightcraft_geom::Point;
+use serde_json::json;
 
 fn settings() -> DevelopSettings {
     let source = SegMask::from_logits(2, &[8.0, -8.0, -8.0, -8.0]);
@@ -782,6 +783,76 @@ fn background_paste_rejects_open_destination_interactions_without_changing_histo
     }
 }
 
+/// An undo of another photo while the AI masks of a paste are computed: committing the paste would drop the redo
+/// history the undo made, so it writes nothing and says why.
+#[cfg(feature = "sam")]
+#[test]
+fn an_undo_while_the_ai_masks_are_computed_writes_nothing() {
+    let (mut s, source, target) = copied();
+    let unrelated = s.catalog.photos().find(|p| p.id != source && p.id != target).unwrap().id;
+    let mut edited = (*s.develop_of(unrelated).unwrap()).clone();
+    edited.light.exposure = 0.7;
+    s.set_develop(unrelated, edited, "Unrelated edit").unwrap();
+    let before = s.develop_of(target).unwrap();
+    s.segmenter.paste = Some(completed_paste(&s, &[target]));
+    assert_eq!(s.undo_step().unwrap(), "Unrelated edit");
+    let redo = s.redo.len();
+    let polled = s.segment_poll();
+    assert!(!polled.changed);
+    assert!(polled.messages.iter().any(|m| m.contains("undo")), "{:?}", polled.messages);
+    assert_eq!(s.develop_of(target).unwrap(), before, "nothing is pasted");
+    assert_eq!(s.redo.len(), redo, "the redo history stays");
+}
+
+/// A paste with AI masks onto photos on Auto white balance commits the Auto its measuring worker worked out (on the
+/// settings before the masks were computed), unread, for a photo whose settings Auto reads alike; a photo whose worked
+/// numbers were for other pixels (another conversion, camera profile, infrared or hot-pixel setting) is read as before.
+#[cfg(feature = "sam")]
+#[test]
+fn an_ai_mask_paste_commits_the_auto_white_balance_its_worker_worked_out() {
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(5).collect();
+    assert_eq!(ids.len(), 5);
+    let mut on_auto = settings();
+    on_auto.wb.mode = lightcraft_develop::WbMode::Auto;
+    let mut pending = Pending::new(&s, ids.iter().map(|id| (*id, on_auto.clone())).collect(), "Paste Settings").unwrap();
+    // the worker's settings: the targets' before the masks are computed, with numbers no read of the demo gives; the
+    // first as the worker had them, each other one differing in one thing Auto reads
+    let differ: [fn(&mut DevelopSettings); 5] = [
+        |_| {},
+        |w| w.negative.enabled = !w.negative.enabled,
+        |w| w.profile.id = "another profile".into(),
+        |w| w.infrared = !w.infrared,
+        |w| w.detail.nr_outliers = !w.detail.nr_outliers,
+    ];
+    pending.auto_wb = pending
+        .targets
+        .iter()
+        .zip(differ)
+        .map(|(t, differ)| {
+            let mut w = t.settings.clone();
+            (w.wb.temp, w.wb.tint) = (7777.0, 13.0);
+            differ(&mut w);
+            crate::WorkedWb { id: t.id, settings: w, failed: None }
+        })
+        .collect();
+    complete(&mut pending);
+    s.segmenter.paste = Some(pending);
+    let polled = s.segment_poll();
+    assert!(polled.changed, "{:?}", polled.messages);
+    let taken = s.develop_of(ids[0]).unwrap();
+    assert!(taken.masks[0].components.iter().all(|c| match &c.shape {
+        MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => seg.is_some(),
+        _ => true,
+    }));
+    assert_eq!((taken.wb.mode, taken.wb.temp, taken.wb.tint), (lightcraft_develop::WbMode::Auto, 7777.0, 13.0), "the worker's Auto");
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        let read = s.develop_of(*id).unwrap();
+        assert_eq!(read.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!((read.wb.temp, read.wb.tint), (7777.0, 13.0), "target {n}: numbers worked out for other pixels are not taken");
+    }
+}
+
 #[cfg(feature = "sam")]
 #[test]
 fn background_paste_allows_interactions_on_unrelated_photos() {
@@ -926,6 +997,82 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     assert!(relit > 0, "a different look reused selections computed for another model input");
 }
 
+/// What a paste measured on its scans, and the Auto it worked out there, hold only with the camera profiles the scans
+/// were read with. A change of the profiles while the AI masks are computed (the key the paste recorded no longer
+/// the current one) makes the paste write nothing and say why, keeping the redo history: the active paste when it
+/// commits, and a queued one when it starts. With the key it recorded, the same paste is written.
+#[cfg(feature = "sam")]
+#[test]
+fn a_change_of_the_camera_profiles_while_the_ai_masks_are_computed_writes_nothing() {
+    let model = DamagedModel::new();
+    let now = crate::camera_profiles::profiles_key();
+    for (queued, recorded) in [(false, !now), (true, !now), (false, now)] {
+        let (mut s, source, target) = copied();
+        s.segmenter.dir = Some(model.0.clone());
+        // (a redo history to keep)
+        let unrelated = s.catalog.photos().find(|p| p.id != source && p.id != target).unwrap().id;
+        let mut edited = (*s.develop_of(unrelated).unwrap()).clone();
+        edited.light.exposure = 0.7;
+        s.set_develop(unrelated, edited, "Unrelated edit").unwrap();
+        s.undo_step().unwrap();
+        let (before, redo, commits) = (s.develop_of(target).unwrap(), s.redo.len(), s.commits());
+        let mut pending = Pending::new(&s, vec![(target, settings())], "Paste Settings").unwrap();
+        pending.profiles = Some(recorded);
+        if queued {
+            // (its masks not computed yet: it starts on this poll)
+            s.segmenter.paste_queue.push_back(pending);
+        } else {
+            complete(&mut pending);
+            s.segmenter.paste = Some(pending);
+        }
+        let polled = s.segment_poll();
+        let case = format!("queued {queued}, key moved {}", recorded != now);
+        if recorded == now {
+            assert!(polled.changed, "{case}: {:?}", polled.messages);
+            assert_ne!(s.develop_of(target).unwrap(), before, "{case}");
+            continue;
+        }
+        assert!(!polled.changed, "{case}");
+        assert!(polled.messages.iter().any(|m| m.contains("camera profiles changed")), "{case}: {:?}", polled.messages);
+        assert!(s.segmenter.paste.is_none() && s.segmenter.paste_queue.is_empty(), "{case}: nothing left to write");
+        assert_eq!(s.develop_of(target).unwrap(), before, "{case}: nothing is pasted");
+        assert_eq!((s.redo.len(), s.commits()), (redo, commits), "{case}: the redo history stays");
+    }
+}
+
+/// A paste of a conversion with AI masks that read a raw to measure it hands the camera profiles of its plan to the
+/// AI-mask paste it leaves pending, so the commit can check them; one that read no scan, or only scans developed with
+/// no camera profile (the demo scene here, as a JPEG or TIFF), hands none.
+#[cfg(feature = "sam")]
+#[test]
+fn a_measuring_paste_with_ai_masks_records_the_camera_profiles_of_its_plan() {
+    let model = DamagedModel::new();
+    for (measures, raw) in [(true, true), (true, false), (false, false)] {
+        let mut s = Session::with_demo();
+        let source = s.active().unwrap();
+        let target = s.catalog.photos().find(|p| p.id != source).unwrap().id;
+        if raw {
+            let scan = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| [0.2 + x as f32 / 200.0, 0.3, 0.1 + y as f32 / 200.0]));
+            let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+            s.media.insert_with_info(target, crate::media::SourceLevel::Preview, scan, info);
+        }
+        s.set_develop(source, settings(), "Source").unwrap();
+        s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+        let groups = if measures { json!(["light", "masks", "convertNegative"]) } else { json!(["light", "masks"]) };
+        s.execute("develop.copy", &json!({ "groups": groups })).unwrap();
+        s.segmenter.dir = Some(model.0.clone());
+        s.segmenter.background = true;
+        let plan = crate::cmd::paste::PastePlan::new(&mut s, "develop.paste", &json!({"ids": [target.0]})).unwrap();
+        assert_eq!(plan.frames(), usize::from(measures));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let out = plan.run(&never, &|_, _| {}).unwrap().apply(&mut s).unwrap();
+        assert_eq!(out["pending"], true, "{out}");
+        let pending = s.segmenter.paste.as_ref().unwrap();
+        let expected = raw.then(crate::camera_profiles::profiles_key);
+        assert_eq!(pending.profiles, expected, "measures {measures}, raw {raw}");
+    }
+}
+
 /// A new version of the photo's profile, imported while a paste runs, is another picture to the model: what it finds
 /// there must not be remembered for the version before it.
 #[cfg(feature = "sam")]
@@ -963,4 +1110,84 @@ fn a_profile_imported_between_two_selections_gets_its_own_answers() {
     import(&mut s, &old);
     assert_eq!(run(&mut s, None), 1, "only the first selection was made on the old version");
     assert_eq!(run(&mut s, None), 0, "both are known now");
+}
+
+/// A paste whose AI masks are recomputed in the background is journaled when it commits, as the call that names its
+/// photos, after an edit that committed while it computed; one cancelled while it computes is not journaled at all.
+/// Replaying the journal pastes the same settings. Both as the command asks it and as the app writes a paste that
+/// measured a conversion first ([`crate::cmd::paste::PasteRun::call`]).
+#[cfg(feature = "sam")]
+#[test]
+fn a_pending_ai_mask_paste_is_journaled_when_it_commits_and_never_when_cancelled() {
+    let model = DamagedModel::new();
+    let session = |measured: bool| {
+        let mut s = Session::with_demo();
+        let source = s.active().unwrap();
+        let others: Vec<_> = s.catalog.photos().filter(|p| p.id != source).take(2).map(|p| p.id).collect();
+        let (target, blocker) = (others[0], others[1]);
+        s.set_develop(source, settings(), "Source").unwrap();
+        let groups = if measured {
+            s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+            json!(["light", "masks", "convertNegative"])
+        } else {
+            json!(["light", "masks"])
+        };
+        s.execute("develop.copy", &json!({ "groups": groups })).unwrap();
+        s.segmenter.dir = Some(model.0.clone());
+        s.segmenter.background = true;
+        // (an earlier paste still computing: the one asked here waits in the queue, where the test answers it)
+        s.segmenter.paste = Some(completed_paste(&s, &[blocker]));
+        (s, source, target)
+    };
+    let paste = |s: &mut Session, target: PhotoId, measured: bool| {
+        let p = json!({"ids": [target.0]});
+        let out = if measured {
+            let plan = crate::cmd::paste::PastePlan::new(s, "develop.paste", &p).unwrap();
+            assert_eq!(plan.frames(), 1);
+            let run = plan.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+            let call = run.call();
+            s.execute_call("develop.paste", &call, |s| run.apply(s)).unwrap()
+        } else {
+            s.execute("develop.paste", &p).unwrap()
+        };
+        assert_eq!(out["pending"], true, "{out}");
+    };
+    let pastes = |s: &Session| s.journal.iter().filter(|(c, _)| c == "develop.paste").count();
+    for measured in [false, true] {
+        // cancelled while its masks are computed: nothing written, nothing journaled
+        let (mut s, _, target) = session(measured);
+        let before = s.develop_of(target).unwrap();
+        paste(&mut s, target, measured);
+        assert_eq!(pastes(&s), 0, "measured {measured}: journaled before it wrote");
+        s.activity.cancel(s.segmenter.paste_queue.back().unwrap().task.id()).unwrap();
+        s.segment_poll();
+        s.segment_poll();
+        assert!(!s.segmenter.busy());
+        assert_eq!(s.develop_of(target).unwrap(), before);
+        assert_eq!(pastes(&s), 0, "measured {measured}: a cancelled paste is journaled");
+
+        // an unrelated edit commits while the masks are computed: it comes first in the journal
+        let (mut s, source, target) = session(measured);
+        let start = s.journal.len();
+        paste(&mut s, target, measured);
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.9}})).unwrap();
+        assert!(s.segment_poll().changed, "the earlier paste commits");
+        complete(s.segmenter.paste_queue.front_mut().unwrap());
+        assert!(s.segment_poll().changed, "measured {measured}: the paste commits");
+        let calls: Vec<_> = s.journal[start..].iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(calls, ["develop.set", "develop.paste"], "measured {measured}");
+        let (_, call) = s.journal.last().unwrap();
+        assert_eq!(call["ids"], json!([target.0]), "measured {measured}: the call names its photos");
+
+        // replayed in order, the journal pastes the same settings
+        let (mut r, _, _) = session(measured);
+        for (c, p) in &s.journal[start..] {
+            r.execute(c, p).unwrap();
+        }
+        assert!(r.segment_poll().changed);
+        complete(r.segmenter.paste_queue.front_mut().unwrap());
+        assert!(r.segment_poll().changed);
+        assert_eq!(r.develop_of(target).unwrap(), s.develop_of(target).unwrap(), "measured {measured}");
+        assert_eq!(r.develop_of(source).unwrap(), s.develop_of(source).unwrap(), "measured {measured}");
+    }
 }
