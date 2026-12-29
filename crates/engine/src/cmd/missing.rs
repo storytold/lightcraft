@@ -381,7 +381,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         // A virtual copy has its original's content facts. At another file that can't be read they are not its own:
         // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
-        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        // The same file under another spelling (case, a symlinked folder, `..`) is not a move, as in `at_destination`.
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs
+            || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(&abs))));
         if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
             ops.push(Op::SetContent {
                 id,

@@ -3,8 +3,10 @@
 //! previews and exports agree, in the frame the photo is shown in. When settings move or change
 //! (issue #205):
 //!
-//! - between entries of the same file (a photo and its virtual copies) the correction moves too,
-//!   turned by the difference in their Rotate Left / Right;
+//! - between entries of the same file the correction moves too, turned by the difference in their
+//!   Rotate Left / Right. Entries are the same file when they have the same path, or when they
+//!   belong to the same original (a photo and its virtual copies) and have the same stored content
+//!   hash; a virtual copy relinked to another file is not;
 //! - between different files the rest of the Geometry group moves (the Upright mode, the Transform
 //!   sliders, Guided guides, Constrain Crop), not the correction: the target keeps its own while
 //!   its mode stays the same, else solves its own (a correction found for one scene is wrong for
