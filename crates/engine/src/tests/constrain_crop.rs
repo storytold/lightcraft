@@ -210,6 +210,25 @@ fn pasted_and_synced_geometry_fits_each_photos_crop() {
     }
 }
 
+/// A lens setting that moves no pixels leaves a crop drawn by hand over the blank corners; one that does fits it again.
+#[test]
+fn only_lens_settings_that_warp_fit_the_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap().0;
+    constrain(&mut s, true);
+    vertical(&mut s, -60.0);
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    for control in ["optics.vignetting", "optics.defringePurple"] {
+        for params in [json!({"control": control, "value": 10.0}), json!({"ids": [id], "control": control, "value": 12.0})] {
+            s.execute("develop.set", &params).unwrap();
+            assert_eq!(crop(&s).rect, whole, "{params}");
+        }
+    }
+    s.execute("develop.set", &json!({"control": "optics.distortion", "value": 10.0})).unwrap();
+    assert!(smaller(crop(&s).rect, whole) && fits(&s), "{:?}", crop(&s).rect);
+}
+
 /// The same for commands that edit several photos by id or each from its own value.
 #[test]
 fn geometry_edits_of_several_photos_fit_each_crop() {

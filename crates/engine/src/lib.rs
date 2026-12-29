@@ -3295,8 +3295,8 @@ impl Session {
     }
 
     /// "Constrain Crop" keeps the stored crop inside the warped photo, as Lightroom does (issue
-    /// #1927): turning it on, or an edit that changes the warp (Geometry, Upright, lens corrections,
-    /// their sections' eyes) while it is on, shrinks the crop about its centre until no blank corner
+    /// #1927): turning it on, or an edit that changes the warp (Geometry, Upright, lens corrections
+    /// that move pixels, their sections' eyes) while it is on, shrinks the crop about its centre until no blank corner
     /// is left, so the Crop tool shows what the render keeps. An edit of the crop itself is left as
     /// drawn (the render still constrains it).
     pub(crate) fn fit_constrained_crop(&self, id: PhotoId, mut d: DevelopSettings) -> DevelopSettings {
@@ -3306,8 +3306,10 @@ impl Session {
         let Some(photo) = self.catalog.photo(id) else { return d };
         let before = &photo.develop;
         let turned_on = !before.geometry.constrain_crop;
+        // (vignetting and defringe change pixels where they are)
+        let lens_warp = |o: &lightcraft_develop::Optics| (o.remove_ca, o.lens_profile, o.profile_distortion, o.distortion, o.ca_red, o.ca_blue);
         let warp_changed = before.geometry != d.geometry
-            || before.optics != d.optics
+            || lens_warp(&before.optics) != lens_warp(&d.optics)
             || before.orientation != d.orientation
             || ["geometry", "optics"].iter().any(|s| before.section_enabled(s) != d.section_enabled(s));
         let crop_edited = before.crop.geometry != d.crop.geometry;
