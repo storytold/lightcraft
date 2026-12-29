@@ -134,11 +134,16 @@ fn fetch_on_worker(
         .name("lc-folder-read".into())
         .spawn(move || {
             let stamp = FileStamp::read(&path);
-            let read = acquire_packet(&photo, lookup, lookup.region_frame);
-            let probe = match &read {
-                Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
-                _ => OriginalProbe::default(),
-            };
+            // (a panic is this photo's error, which the job goes on after)
+            let (read, probe) = crate::guard::catch("reading the photo's metadata", || {
+                let read = acquire_packet(&photo, lookup, lookup.region_frame);
+                let probe = match &read {
+                    Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
+                    _ => OriginalProbe::default(),
+                };
+                (read, probe)
+            })
+            .unwrap_or_else(|e| (Err(e), OriginalProbe::default()));
             // (nobody is left to tell when the job was stopped or dropped meanwhile)
             let _ = send.send(Fetched { stamp, read, probe });
         })
@@ -400,8 +405,10 @@ impl FolderMetadataJob {
                     self.probing = Some(probing);
                     return Poll::Pending;
                 }
-                // (the worker died: do the read here, as a plain one does)
-                Err(TryRecvError::Disconnected) => None,
+                // (another worker would most likely end the same way, again and again)
+                Err(TryRecvError::Disconnected) => {
+                    return Poll::Ready(Err(EngineError::Other("reading the photo's files stopped before it was done".into())));
+                }
                 Ok(fetched) => {
                     // what was read no longer says what the file or the catalog holds
                     let stale = photo.is_none_or(|now| {
