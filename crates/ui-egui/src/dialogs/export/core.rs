@@ -182,7 +182,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
-    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
+    let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos, open_with } = dlg else { return };
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
@@ -206,6 +206,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
+    super::after_export::row(app, ui, open_with);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
 }
 
@@ -1232,6 +1233,7 @@ mod sdk_export_tests {
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         let mut draft = Dialog::Export {
+            open_with: None,
             opts: Default::default(),
             full_size: false,
             resize: Resize::long_edge(1080),

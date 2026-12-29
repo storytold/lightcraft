@@ -77,6 +77,9 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
             "To hand this editor the original file itself instead (the raw, without a copy: DxO PhotoLab, for example), right-click a photo → Edit In → Open Original in Other Editor (RAW, no copy).",
         ),
     );
+    if app.services.open_all_with.is_some() {
+        export_applications(app, ui, t);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     lens_profiles(app, ui, t);
     // (last, so the sections above keep their places)
@@ -100,8 +103,41 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     );
 }
 
-/// The two fields naming a program Edit In starts ([`program_field`]).
-const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor"];
+/// All program paths share the same protection against client input, clipboard replies and accessibility actions.
+const PROGRAM_FIELDS: [&str; 3] = ["field:photocraftPath", "field:externalEditor", "field:exportProgram"];
+
+fn export_applications(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    heading(ui, t, "After export");
+    hint(ui, t, crate::i18n::tr("Enter the full path to an application, such as an .exe on Windows. Choose it in Export for each batch."));
+    row(ui, t, crate::i18n::tr("Application"), |ui| {
+        program_field(app, ui, "field:exportProgram", crate::i18n::tr("Application path"), |s| &mut s.export_program_draft);
+    });
+    row(ui, t, "", |ui| {
+        let path = app.ui.settings.export_program_draft.trim();
+        let can_add = !path.is_empty() && !app.ui.settings.export_applications.iter().any(|saved| saved == path);
+        if library_launch_button(ui, "button:exportAddProgram", "Add application", can_add) && !app.synthetic_in_flight {
+            if let Err(e) = crate::export_task::post_export::check_program(path) {
+                app.toast_error(ui.ctx(), e);
+            } else {
+                app.ui.settings.export_applications.push(path.to_owned());
+                app.ui.settings.export_program_draft.clear();
+            }
+        }
+    });
+    let mut remove = None;
+    for (i, program) in app.ui.settings.export_applications.iter().enumerate() {
+        row(ui, t, "", |ui| {
+            let id = format!("exportProgram{i}");
+            path_label(ui, &id, program, egui::TextStyle::Body.resolve(ui.style()), t.text, 90.0);
+            if library_launch_button(ui, &format!("button:removeExportProgram{i}"), "Remove", true) && !app.synthetic_in_flight {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        app.ui.settings.export_applications.remove(i);
+    }
+}
 
 /// The field naming a program Edit In starts (`widget`, holding the setting `value` picks). Only
 /// the user's own typing sets it, since a client must not choose what runs (#2551): what a pass
@@ -216,7 +252,7 @@ fn library_launch_input(ui: &egui::Ui) -> bool {
     ui.is_enabled() && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
-/// Only General's Open/New controls; their command and picker owners stay unchanged.
+/// Native buttons in General. Sizing passes can't change the application list or open a picker.
 fn library_launch_button(ui: &mut egui::Ui, alias: &str, label: &str, can: bool) -> bool {
     use craft::ui::contract::{Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());

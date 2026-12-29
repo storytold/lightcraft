@@ -381,6 +381,9 @@ pub enum Dialog {
     },
     /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
     Export {
+        /// A local choice for this dialog only, never restored by a preset or a client.
+        #[serde(skip)]
+        open_with: Option<crate::export_task::OpenWith>,
         opts: lightcraft_engine::export::ExportOptions,
         full_size: bool,
         resize: lightcraft_engine::export::Resize,

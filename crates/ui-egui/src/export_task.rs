@@ -18,9 +18,12 @@ use serde_json::{Value, json};
 use crate::LightcraftApp;
 
 mod clipboard;
+pub(crate) mod post_export;
 pub(crate) use clipboard::{can_copy_photo, clipboard_option, copy_photo, is_copying};
+pub use post_export::OpenWith;
 
 pub struct ExportTask {
+    open_with: Option<OpenWith>,
     pub total: usize,
     /// Photos started so far and the file in progress.
     pub progress: Arc<Mutex<(usize, String)>>,
@@ -56,6 +59,7 @@ impl ExportTask {
 /// for, so it exports them as they were then. Its row in the activity stack says it is waiting; ✕ there
 /// drops it.
 pub struct Queued {
+    open_with: Option<OpenWith>,
     items: Vec<PreparedExport>,
     opts: ExportOptions,
     to: Destination,
@@ -79,6 +83,7 @@ pub fn start(
     to: Destination,
     after: Option<AfterExport>,
     warning: Option<String>,
+    open_with: Option<OpenWith>,
 ) -> Result<Value, String> {
     if exports_waiting_or_running(app) {
         app.services.write_shared.as_ref().ok_or("no background writer")?;
@@ -90,10 +95,10 @@ pub fn start(
         // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
         let guard = app.session.activity.start("export", "Waiting to export", Cancel::Flag(cancel.clone()));
         guard.progress(0, total as u64);
-        app.export_queue.push_back(Queued { items, opts, to, warning, cancel, row: guard });
+        app.export_queue.push_back(Queued { items, opts, to, warning, cancel, row: guard, open_with });
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
     }
-    start_now(app, items, opts, to, after, warning)
+    start_now(app, items, opts, to, after, warning, open_with)
 }
 
 /// Each waiting export holds its prepared photos: as many wait as the activity line takes, no more. Asked before an
@@ -153,10 +158,10 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             break;
         }
-        let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
+        let Some(Queued { mut items, opts, to, warning, open_with, .. }) = app.export_queue.pop_front() else { break };
         let total = items.len();
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
-        match start_now(app, items, opts, to, None, warning.clone()) {
+        match start_now(app, items, opts, to, None, warning.clone(), open_with) {
             Ok(_) => break,
             Err(e) => {
                 // automation was told `queued` for it: `export.last` says it never ran
@@ -183,6 +188,7 @@ fn start_now(
     to: Destination,
     after: Option<AfterExport>,
     warning: Option<String>,
+    open_with: Option<OpenWith>,
 ) -> Result<Value, String> {
     // a queued export reserves Apple Photos now, when the one before it has let go of it
     let after = match after {
@@ -202,6 +208,7 @@ fn start_now(
     let row = guard.handle();
     // translated here: the language is the UI thread's, and the worker would show English
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
+    let hand_off = open_with.is_some();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
@@ -212,11 +219,12 @@ fn start_now(
             !c.load(Ordering::Relaxed)
         });
         let photos = files.as_ref().ok().and_then(|files| {
-            if !after.is_none() {
-                // Photos can't be stopped once asked: no ✕ from here, before the last look at
-                // the cancel flag, so a cancel either stops the export before Photos or is refused
+            if !after.is_none() || hand_off {
+                // Freeze cancellation before Photos or the desktop handoff commits to opening files.
                 row.set_cancellable(false);
-                if let Ok(mut g) = p.lock() {
+                if !after.is_none()
+                    && let Ok(mut g) = p.lock()
+                {
                     g.1 = adding;
                 }
             }
@@ -228,7 +236,7 @@ fn start_now(
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning, limit_from });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning, limit_from, open_with });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -278,7 +286,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     work();
     let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None, open_with: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -332,7 +340,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     work();
     let row = app.session.activity.start("export", "Printing to PDF", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None, open_with: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -457,16 +465,22 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             let total = task.total;
             let warning = task.warning.clone();
             let limit_from = task.limit_from;
-            app.export = None;
+            let open_with = app.export.take().and_then(|task| task.open_with);
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
-            let warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
+            let mut warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
             let save_error = app.session.record_history_exports(history).err();
             let mut msg = match files {
                 Ok(files) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);
+                    let open_error = open_with.and_then(|choice| choice.open(app, &files, cancelled).err());
                     let mut last = json!({"files": files, "cancelled": cancelled, "applePhotos": photos});
+                    if let Some(error) = open_error {
+                        m += &crate::i18n::tr_format!(" · Could not open the export: {error}", error = error);
+                        last["openError"] = json!(error);
+                        warned = true;
+                    }
                     if let Some(w) = &warning {
                         m += " · ";
                         m += crate::i18n::tr(w);
