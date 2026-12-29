@@ -135,6 +135,8 @@ impl State {
             if !self.gone.is_empty() {
                 self.gone.clear();
                 self.gone_generation += 1;
+                self.gone_log.clear();
+                self.gone_log_floor = self.gone_generation;
             }
             self.queued.clear();
             self.queue.clear();
@@ -453,22 +455,22 @@ impl Availability {
                 let ok = scope.run(|| probe(&path));
                 let notify = {
                     let mut st = lock(&state);
-                    let invalidated = st.ask_probe.take().is_some_and(|p| p.invalidated);
-                    if invalidated && !st.known.contains_key(&path) {
-                        // Keep the request and its wake preference while it is retried.
-                        st.scopes.insert(path.clone(), scope);
-                        st.queue.push_back(path);
-                        continue;
-                    }
-                    let notify = st.queued.remove(&path).unwrap_or_default();
-                    // A restore supplied a newer answer, so no retry is needed.
-                    if invalidated {
-                        continue;
-                    }
                     if st.known_for != asker {
-                        // asked under other roots than the cache is for now: the answer is not kept
+                        // asked under other roots than the cache is for now: leave the new scope's queue untouched
                         false
                     } else {
+                        let invalidated = st.ask_probe.take().is_some_and(|p| p.invalidated);
+                        if invalidated && !st.known.contains_key(&path) {
+                            // Keep the request and its wake preference while it is retried.
+                            st.scopes.insert(path.clone(), scope);
+                            st.queue.push_back(path);
+                            continue;
+                        }
+                        let notify = st.queued.remove(&path).unwrap_or_default();
+                        // A restore supplied a newer answer, so no retry is needed.
+                        if invalidated {
+                            continue;
+                        }
                         let (changed, gone_changed) = st.record(path, ok);
                         notify && (changed || gone_changed)
                     }

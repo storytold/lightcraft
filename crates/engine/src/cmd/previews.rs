@@ -328,8 +328,9 @@ impl PreviewBuild {
         let render = || run_photo_cancellable(jobs, Some(self), force);
         #[cfg(not(target_arch = "wasm32"))]
         if self.background {
+            let roots = crate::file_access::handoff();
             return match self.pool(light.load(Ordering::Relaxed)) {
-                Ok(pool) => pool.install(render),
+                Ok(pool) => pool.install(|| roots.run(render)),
                 Err(e) => {
                     *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                     None

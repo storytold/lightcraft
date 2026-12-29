@@ -1288,7 +1288,8 @@ pub fn same_identity(a: &Path, b: &Path) -> io::Result<bool> {
     #[cfg(windows)]
     {
         let _ = (ma, mb);
-        file_ids(a, b).and_then(|(ia, ib)| same_file_id(ia, ib, true))
+        let (ia, ib) = file_identities(a, b)?;
+        same_windows_identity(ia, ib).ok_or_else(|| io::Error::other("cannot compare Windows file identities"))
     }
     #[cfg(not(any(unix, windows)))]
     {

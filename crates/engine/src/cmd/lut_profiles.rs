@@ -500,6 +500,10 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
         .collect();
     for (p, ok) in s.lut_profiles.iter_mut().zip(allowed) {
         if !ok {
+            if p.look.is_some() {
+                // Keep saved XMP look settings without reading the denied file.
+                p.publish(&mut catalogue, None, None);
+            }
             continue;
         }
         if p.look.is_some() {

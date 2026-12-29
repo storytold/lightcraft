@@ -1439,7 +1439,9 @@ pub(crate) fn import_selected(s: &mut crate::Session, path: &Path, update_existi
     crate::file_access::check_read(path).map_err(error)?;
     // (a backup zip has no -wal that is read; a live catalog's is)
     if !crate::lightroom_backup::is_backup(path) {
-        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal_path = PathBuf::from(wal);
         crate::file_access::check_read(&wal_path).map_err(error)?;
     }
     let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?.with_file_types(file_types);

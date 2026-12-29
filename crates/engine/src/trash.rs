@@ -88,7 +88,9 @@ pub trait Bin: Send + Sync {
 pub struct SystemBin;
 
 impl Bin for SystemBin {
+    /// Move `path` to the system Trash after verifying write-root access.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        crate::file_access::check_write(path).map_err(BinError::Failed)?;
         system_trash(path)
     }
 
