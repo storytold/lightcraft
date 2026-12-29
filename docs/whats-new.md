@@ -536,6 +536,12 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### A batch of commands stops when the editor doesn't open
+- For agents and scripts: when **Edit In** made its copies but the editor didn't open them, or a photo got no copy, a
+  batch counted the step as done and went on. The same went for **Open Original** when only some files opened. The MCP
+  `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as failed and keep its
+  result, which names the copies. A batch stops there unless it is told to go on (issue #7405).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
