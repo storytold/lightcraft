@@ -491,6 +491,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             continue;
         }
         let merged = info.panorama == Some(true);
+        let file_profile = info.embedded_lens.is_some_and(|lens| lens.source == LensSource::File);
         let incomplete = item.complete_only
             && !merged
             && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
@@ -521,8 +522,17 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             if item.verify_panorama || (merged && !item.replacement) {
                 if id == item.id {
                     verify_root = true;
-                } else if in_scope && check_panorama(s, p, &info, &item, true, &mut ops) {
-                    changed.push(id);
+                } else if in_scope {
+                    match check_panorama(s, p, &info, &item, true, &mut ops) {
+                        Some(true) => {
+                            changed.push(id);
+                            if file_profile {
+                                found.push(id);
+                            }
+                        }
+                        Some(false) => {}
+                        None => family_complete = false,
+                    }
                 }
                 continue;
             }
@@ -541,7 +551,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                 };
                 if lens_changed {
                     changed.push(id);
-                    if info.embedded_lens.is_some() {
+                    if info.embedded_lens.is_some() && (!merged || file_profile) {
                         found.push(id);
                     }
                 }
@@ -562,8 +572,11 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
         }
         // The root's pending replacement includes any database profiles the read left alone on same-file copies.
         if verify_root {
-            if check_panorama(s, root, &info, &item, family_complete, &mut ops) {
+            if check_panorama(s, root, &info, &item, family_complete, &mut ops) == Some(true) {
                 changed.push(item.id);
+                if file_profile {
+                    found.push(item.id);
+                }
             }
         } else if let Some(missed) = root_miss {
             record_lookup(root, &item, missed, fresh, family_complete, info.panorama, &mut ops);
@@ -587,12 +600,13 @@ fn matches_probe(p: &Photo, info: &ProbeInfo) -> bool {
 
 /// A verification sweep preserves pending work. A full explicit lookup
 /// can also settle a replacement for the database it actually read.
-fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, complete: bool, ops: &mut Vec<Op>) -> bool {
-    let mut changed = false;
-    if info.panorama == Some(true) && database_profile(p) {
-        let Some(removed) = apply_photo_lookup(s, p, info, item.automatic, false, ops) else { return false };
-        changed = removed;
-    }
+fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, complete: bool, ops: &mut Vec<Op>) -> Option<bool> {
+    let file_profile = info.embedded_lens.is_some_and(|lens| lens.source == LensSource::File);
+    let changed = if info.panorama == Some(true) && (database_profile(p) || (p.embedded_lens.is_none() && file_profile)) {
+        apply_photo_lookup(s, p, info, item.automatic, false, ops)?
+    } else {
+        false
+    };
     let (old, stamps) = panorama_check(&p.lens_checked);
     let (pending, miss) = lens_checks(&p.lens_checked);
     if complete && !item.automatic && info.panorama == Some(true) && pending == Some(item.checked.as_str()) {
@@ -602,11 +616,18 @@ fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, comp
         let checked = import_check(info.panorama) + stamps;
         ops.push(Op::SetLensChecked { id: p.id, checked });
     }
-    changed
+    Some(changed)
 }
 
 /// Append lens and name changes. A deferred journal upgrade leaves the photo untouched.
 fn apply_photo_lookup(s: &Session, p: &Photo, info: &ProbeInfo, automatic: bool, incomplete: bool, ops: &mut Vec<Op>) -> Option<bool> {
+    let filtered;
+    let info = if info.panorama == Some(true) && info.embedded_lens.is_some_and(|lens| lens.source == LensSource::Database) {
+        filtered = ProbeInfo { embedded_lens: None, ..info.clone() };
+        &filtered
+    } else {
+        info
+    };
     let lens = if incomplete { Vec::new() } else { crate::cmd::convert::lens_ops(p.id, p, info) };
     if automatic && !lens.is_empty() && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&lens)) {
         return None;

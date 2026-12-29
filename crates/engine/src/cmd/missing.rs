@@ -386,7 +386,15 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // The photo moved; its old file family did not. Only it can take
     // the new probe's merge flag. Keep pending replacements on both sides.
     if !confirmed {
-        stale_misses.extend(convert::file_family(&s.catalog, id).into_iter().filter(|&member| member != id));
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        for member in convert::file_family(&s.catalog, id).into_iter().filter(|&member| member != id) {
+            if !stale_misses.contains(&member)
+                && let Some(sibling) = s.catalog.photo(member)
+                && let Some(checked) = super::lens_refresh::without_lens_miss(&sibling.lens_checked, moved)
+            {
+                ops.push(Op::SetLensChecked { id: member, checked });
+            }
+        }
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
     let checked = super::lens_refresh::reloaded_check(&ph.lens_checked, panorama, !confirmed);
