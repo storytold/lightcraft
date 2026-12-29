@@ -1357,11 +1357,11 @@ fn no_follow(opts: &OpenOptions) -> OpenOptions {
     o
 }
 
-/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix) or a FIFO no one reads
-/// (`O_NONBLOCK`'s `ENXIO`).
+/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix, `EMLINK` on FreeBSD) or a FIFO
+/// no one reads (`O_NONBLOCK`'s `ENXIO`).
 fn refused_by_the_open(e: &io::Error) -> bool {
     #[cfg(unix)]
-    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO));
+    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK | libc::ENXIO));
     #[cfg(not(unix))]
     {
         let _ = e;
