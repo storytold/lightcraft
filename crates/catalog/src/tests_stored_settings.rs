@@ -1,7 +1,6 @@
 //! The stored form of develop settings ([`crate::stored`]), on its own: settings are stored as
-//! their difference from the defaults and read back exactly. Nothing writes this form into a
-//! library yet (the next change does); the tests name the `serialize_with` functions the way the
-//! ops and photos will.
+//! their difference from the defaults and read back exactly. The tests name the `serialize_with`
+//! functions the way the ops and photos do (what a whole record stores is in `tests_stored`).
 
 use std::sync::Arc;
 
@@ -26,7 +25,7 @@ struct Record {
 }
 
 fn record_of(develop: Arc<DevelopSettings>) -> Record {
-    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false }];
+    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false, control: None }];
     let versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: develop.clone(), auto: false }];
     let step = history[0].clone();
     Record { develop, step, history, versions }

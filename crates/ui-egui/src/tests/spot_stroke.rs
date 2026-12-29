@@ -119,7 +119,7 @@ fn the_wheel_over_the_photo_sizes_and_feathers_the_brush_instead_of_zooming() {
 
 #[test]
 fn a_smooth_scrolling_mouse_sizes_the_brush_too() {
-    // macOS reports a Magic Mouse, a smooth-scrolling wheel and a trackpad in points, not lines
+    // macOS reports a smooth-scrolling wheel in points, not lines
     let mut h = remove_tool();
     let c = h.app.image_rect.expect("photo drawn").center();
     h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
@@ -131,7 +131,7 @@ fn a_smooth_scrolling_mouse_sizes_the_brush_too() {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, y),
             phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
+            source: egui::MouseWheelSource::Wheel,
             modifiers,
         });
         h.step();
@@ -142,6 +142,106 @@ fn a_smooth_scrolling_mouse_sizes_the_brush_too() {
     assert!((h.app.ui.remove_size / size - 1.21).abs() < 0.01, "two lines' worth of points: ×1.1², got {} from {size}", h.app.ui.remove_size);
     assert_eq!(h.app.ui.remove_feather, feather - 5.0, "Shift+scroll feathers");
     assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan), "nor does it zoom or pan");
+}
+
+/// A two-finger swipe, and the glide after it, pan the zoomed photo both ways with a brush open, and change neither the
+/// brush nor the spot under the pointer (issue #7215).
+#[test]
+fn a_swipe_pans_the_zoomed_photo_and_leaves_the_brush_and_the_spots_alone() {
+    let mut h = remove_tool();
+    let r = h.request(
+        "engine.execute",
+        json!({"command": "spot.add", "params": {"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]}}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    for (right, tool) in [("remove", "heal"), ("masking", "brush")] {
+        let r = h.request("ui.set", json!({"right": right, "tool": tool, "zoom": {"percent": 200.0}, "pan": [0.5, 0.5]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        // (the photo's middle, where the spot is)
+        pointer(&mut h, "move", 0.5, 0.5);
+        for source in ["trackpad", "momentum"] {
+            let before = (h.app.ui.remove_size, h.app.ui.remove_feather, h.app.ui.brush_size, spots(&h));
+            let photo = h.app.image_rect.expect("photo drawn");
+            let r = h.request("ui.scroll", json!({"source": source, "dx": 30.0, "dy": -20.0}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            for _ in 0..30 {
+                h.step();
+            }
+            let moved = h.app.image_rect.expect("photo drawn").min - photo.min;
+            assert!(moved.x > 1.0 && moved.y < -1.0, "{right}, {source}: the photo follows the fingers, moved {moved:?}");
+            assert_eq!((h.app.ui.remove_size, h.app.ui.remove_feather, h.app.ui.brush_size, spots(&h)), before, "{right}, {source}");
+        }
+    }
+}
+
+/// A wheel notch or a swipe's event, with its points or lines.
+fn scroll(unit: egui::MouseWheelUnit, delta: egui::Vec2, source: egui::MouseWheelSource, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, source, modifiers }
+}
+
+/// Three events of a trackpad swipe, a frame each, then frames enough for any glide to end.
+fn swipe_three_times(h: &mut Headless, modifiers: egui::Modifiers) {
+    for _ in 0..3 {
+        h.events.push(scroll(egui::MouseWheelUnit::Point, egui::vec2(4.0, -3.0), egui::MouseWheelSource::Trackpad, modifiers));
+        h.step();
+    }
+    for _ in 0..30 {
+        h.step();
+    }
+}
+
+/// A swipe that starts while a wheel notch is still gliding pans by its own movement: none of the glide with it. Shift
+/// and ⌥ turn it onto one axis, as they do without the notch.
+#[test]
+fn a_swipe_during_a_wheel_notchs_glide_pans_without_the_glide() {
+    for (modifiers, fingers) in [
+        (egui::Modifiers::NONE, egui::vec2(12.0, -9.0)),
+        (egui::Modifiers::SHIFT, egui::vec2(3.0, 0.0)),
+        (egui::Modifiers::ALT, egui::vec2(0.0, 3.0)),
+    ] {
+        let mut h = remove_tool();
+        let r = h.request("ui.set", json!({"zoom": {"percent": 200.0}, "pan": [0.5, 0.5]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        pointer(&mut h, "move", 0.5, 0.5);
+        let photo = h.app.image_rect.expect("photo drawn").min;
+        let size = h.app.ui.remove_size;
+        // a notch up, then at once a swipe down and to the right: the glide would push the photo the other way
+        h.events.push(scroll(egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0), egui::MouseWheelSource::Wheel, egui::Modifiers::NONE));
+        h.step();
+        swipe_three_times(&mut h, modifiers);
+        let moved = h.app.image_rect.expect("photo drawn").min - photo;
+        assert!((moved - fingers).abs().max_elem() <= 1.0, "{modifiers:?}: the photo moves as far as the fingers, moved {moved:?}");
+        assert!(h.app.ui.remove_size > size, "the notch still sized the brush");
+    }
+}
+
+/// A notch that was zooming the photo is over once a swipe starts, also when the Remove tool was opened in between: the
+/// swipe pans, and neither it nor what is left of the glide zooms.
+#[test]
+fn a_swipe_during_a_wheel_zooms_glide_pans_and_does_not_zoom() {
+    for open_remove in [false, true] {
+        let mut h = remove_tool();
+        let r = h.request("ui.set", json!({"right": "edit", "zoom": {"percent": 200.0}, "pan": [0.5, 0.5]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(T);
+        pointer(&mut h, "move", 0.5, 0.5);
+        let before = h.app.ui.zoom;
+        h.events.push(scroll(egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0), egui::MouseWheelSource::Wheel, egui::Modifiers::NONE));
+        h.step();
+        let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
+        assert_ne!(zoom, before, "the notch zooms");
+        if open_remove {
+            h.app.ui.right = crate::state::RightPanel::Remove;
+        }
+        swipe_three_times(&mut h, egui::Modifiers::NONE);
+        assert_eq!(h.app.ui.zoom, zoom, "Remove opened: {open_remove}");
+        let photo = h.app.image_rect.expect("photo drawn").size();
+        let moved = egui::vec2((pan.0 - h.app.ui.pan.0) * photo.x, (pan.1 - h.app.ui.pan.1) * photo.y);
+        assert!((moved - egui::vec2(12.0, -9.0)).abs().max_elem() <= 1.0, "Remove opened: {open_remove}, moved {moved:?}");
+    }
 }
 
 #[test]

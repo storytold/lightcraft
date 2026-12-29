@@ -67,3 +67,54 @@ fn read_metadata_reads_the_files_in_the_background() {
     assert!(toast.contains("1 photo") && toast.contains("changed"), "{toast:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A command the window carries out in the background is refused, as the engine refuses every other one, when it names
+/// an interaction that isn't the live one (issue #7190).
+#[test]
+fn background_commands_that_name_an_ended_interaction_do_not_start() {
+    let mut h = crate::headless::Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [900.0, 700.0], 1.0);
+    for id in [1, 2] {
+        let path = std::env::temp_dir().join(format!("lc-ui-ended-interaction-{}-{id}.jpg", std::process::id())).to_string_lossy().to_string();
+        let p = Photo::new(PhotoId(id), Source::File { path }, "synthetic.jpg", "JPEG", 640, 480, "2026-10-08");
+        h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    h.app.session.media.file_probe = Some(std::sync::Arc::new(|_: &str| Err("no such file".to_string())));
+    h.app.run("library.select", json!({"ids": [1, 2]})).unwrap();
+    let ended = h.app.run("develop.beginInteraction", json!({})).unwrap()["interaction"].as_u64().unwrap();
+    h.app.run("develop.endInteraction", json!({})).unwrap();
+    let commands = [
+        ("photo.readMetadataFromFile", json!({"ids": [1, 2]})),
+        ("photo.reload", json!({"ids": [1, 2]})),
+        ("develop.auto", json!({})),
+        ("develop.autoFix", json!({})),
+        ("develop.negative", json!({"photos": [1, 2]})),
+        ("develop.negativeRoll", json!({"photos": [1, 2]})),
+        ("library.findSimilar", json!({"id": 1})),
+    ];
+    let mut started = Vec::new();
+    for (id, params) in commands {
+        for serial in [0, ended] {
+            let mut params = params.clone();
+            params["interaction"] = json!(serial);
+            h.app.ui.status.clear();
+            let answer = h.app.run(id, params.clone());
+            if !answer.as_ref().is_err_and(|e| e.contains("interaction") && *e == h.app.ui.status) {
+                started.push((id, serial, format!("{answer:?}, status {:?}", h.app.ui.status)));
+            }
+            assert!(h.settle(std::time::Duration::from_secs(30)));
+            h.app.ui.status.clear();
+            let answer = h.request("engine.execute", json!({"command": id, "params": params}), std::time::Duration::from_secs(30));
+            if !answer["error"].to_string().contains("interaction") || !h.app.ui.status.contains("interaction") {
+                started.push((id, serial, format!("{answer}, status {:?}", h.app.ui.status)));
+            }
+            assert!(h.settle(std::time::Duration::from_secs(30)));
+        }
+    }
+    assert!(started.is_empty(), "{started:?}");
+    // a refused paste says why in the window, whoever asked for it
+    let told = |h: &mut crate::headless::Headless| h.app.ui.toast.take().is_some_and(|t| t.0.contains("interaction"));
+    told(&mut h);
+    assert!(h.app.run("develop.paste", json!({"interaction": ended})).is_err() && told(&mut h));
+    h.request("engine.execute", json!({"command": "develop.paste", "params": {"interaction": ended}}), std::time::Duration::from_secs(30));
+    assert!(told(&mut h));
+}

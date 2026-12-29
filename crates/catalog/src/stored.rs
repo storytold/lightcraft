@@ -1,16 +1,23 @@
-//! The stored form of develop settings, and what a library's missing develop settings read as.
+//! The stored form of catalog records: what `catalog.snap` and `catalog.log` hold.
 //!
-//! A develop setting a record leaves out reads as its default (the types' `Deserialize`: a missing
-//! field takes its default), so libraries whose records state every setting load as they are.
-//! This module is the writing half of leaving them out: the settings of a photo, and those of its
-//! history steps and versions, stored as their **difference from
-//! [`DevelopSettings::default`]** (`{}` for unedited settings on the first process; new settings
-//! are on the latest one, which is never left out, so an unedited new photo stores only its
-//! `process`). Nothing writes it yet: the next
-//! change switches the records over (the `serialize_with` functions [`settings`], [`step`],
-//! [`history`] and [`versions`] are what its ops name, and its photos are stored with them; the
-//! import look, which is optional, gets a writer of its own there), and until then records state
-//! settings whole.
+//! A [`Photo`] has a **public form** (its `Serialize`: every field stated; what `catalog.query`
+//! returns and what the Local browse fingerprint, [`Photo::fingerprint`], is made from) and this
+//! **stored form**, which states only what was set:
+//!
+//! - fields of a photo and of its [`Meta`] that are empty, zero or unset are left out;
+//! - develop settings (the photo's, and those of its history steps, versions and import look) are
+//!   stored as their difference from [`DevelopSettings::default`] (`{}` for unedited settings on
+//!   the first process; new settings are on the latest one, which is never left out, so an unedited
+//!   new photo stores only its `process`).
+//!
+//! Most photos of a library are never edited or described, and their records were mostly
+//! defaults: about 3.2 kB each for a photo with no metadata, nearly all of it the default develop
+//! settings. Reading needs nothing of its own: both forms are read by the types' `Deserialize`,
+//! where a missing field takes its default, so libraries with full records (catalog formats up to
+//! 37) load as they are.
+//!
+//! A library that could not be upgraded at open, or whose header lacks a setting this build has,
+//! gets **whole records**, the public form, until a snapshot is written ([`writing_full`]).
 //!
 //! **Settings are never stored in a form that reads back differently.** A value is left out only
 //! where leaving it out of the defaults reads back as the defaults. That is not so for `process`,
@@ -29,12 +36,11 @@
 //! could have stated is taken from them, and no more than [`max_stated`] of it ([`other_defaults`]):
 //! what they hold is copied into every record that leaves it out. A build whose own differ reads the
 //! library's settings over the library's defaults, not over its own ([`reading_over`]), and then
-//! rewrites the library with its own. A build that only
-//! has more settings than the library states reads it as it is: a setting the library never
-//! heard of takes this build's default, until the library's next snapshot states it. Once records
-//! leave settings out (the next change), such a library is rewritten to state them first
-//! ([`states_every_setting`]), and until that is written its records state develop settings
-//! whole ([`writing_full`]).
+//! rewrites the library with its own. A build that has more settings than the library states reads
+//! a setting the library never heard of as its own default, and rewrites the library to state it
+//! ([`states_every_setting`]) before a record that leaves it out is appended; until that rewrite is
+//! written (a full disk, a volume that can't be written to) the library opens all the same and its
+//! records are written whole ([`writing_full`]).
 //!
 //! That works where a setting is a value in a struct, which the settings are, and because the
 //! library states every setting, also those the settings' own JSON leaves out at their default
@@ -47,12 +53,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use lightcraft_develop::DevelopSettings;
-use serde::ser::SerializeSeq;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::photo_map::PhotoMap;
 use crate::shared::has_negative_zero;
-use crate::{HistoryStep, Version};
+use crate::{ColorLabel, CopyrightStatus, Flag, HistoryStep, MediaKind, Meta, Photo, PhotoId, Source, Version};
 
 // ---- develop settings
 
@@ -267,13 +274,13 @@ fn reads_the_same(theirs: &Value) -> bool {
 /// Whether a library that states `theirs` as its defaults states every setting this build has
 /// (a build that adds a setting is the one this is for): a record written from now on leaves out
 /// what equals this build's default of that setting, so the library must state it first.
-#[allow(dead_code, reason = "called by the journal in the change that switches the records over")]
+/// A list with entries states nothing: [`prune`] drops it, leaving the setting with no default.
 pub(crate) fn states_every_setting(theirs: &Value) -> bool {
     fn has(theirs: &Value, ours: &Value) -> bool {
         match (theirs, ours) {
             (Value::Object(t), Value::Object(o)) => o.iter().all(|(k, y)| t.get(k).is_some_and(|x| has(x, y))),
             (Value::Object(_), _) | (_, Value::Object(_)) => false,
-            _ => true,
+            _ => !theirs.as_array().is_some_and(|a| !a.is_empty()),
         }
     }
     has(theirs, &base().1)
@@ -577,22 +584,22 @@ impl<'d> Serializer for Sections<'d> {
 }
 
 thread_local! {
-    /// Settings written on this thread are written whole, not as their difference from the
-    /// defaults ([`writing_full`]).
+    /// Records written on this thread are written whole, in their public form, not as the stored
+    /// one ([`writing_full`]).
     static WRITING_FULL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// While any of them lives, develop settings written on this thread are stored whole, as records
-/// are now, so a record reads back the same over whatever defaults its library states (a value the
-/// settings' own JSON leaves out at its default is left out here too): for a
-/// library whose header doesn't state every setting this build has yet, where a difference from
-/// this build's defaults would leave out what the header gives no default for.
+/// While any of them lives, records written on this thread are whole: photos, metadata and develop
+/// settings in their public form, as formats before 38 wrote them, byte for byte. That is for a
+/// library left in an older format, whose readers know nothing of the stored form, and for one
+/// whose header doesn't state every setting this build has yet, where a difference from this
+/// build's defaults would leave out what the header gives no default for.
 ///
 /// The guards are counted, not restored: they may overlap and be dropped in any order, and
-/// settings are stored as their difference again once the last one is gone. A guard stays on the
-/// thread it was made on (it is not `Send`), and has to be held for as long as it should act
+/// records are compact again once the last one is gone. A guard stays on the thread it was made
+/// on (it is not `Send`), and has to be held for as long as it should act
 /// (`let _ = writing_full();` would drop it at once).
-#[must_use = "settings are stored whole only while the guard is held"]
+#[must_use = "records are written whole only while the guard is held"]
 pub(crate) struct WritingFull(std::marker::PhantomData<*const ()>);
 
 impl Drop for WritingFull {
@@ -602,10 +609,14 @@ impl Drop for WritingFull {
     }
 }
 
-#[allow(dead_code, reason = "called by the journal in the change that switches the records over")]
 pub(crate) fn writing_full() -> WritingFull {
     let _ = WRITING_FULL.try_with(|w| w.set(w.get().saturating_add(1)));
     WritingFull(std::marker::PhantomData)
+}
+
+/// Whether a [`WritingFull`] guard is held on this thread.
+fn writing_whole() -> bool {
+    WRITING_FULL.try_with(|w| w.get() > 0).unwrap_or(false)
 }
 
 /// Develop settings in their stored form.
@@ -613,7 +624,7 @@ struct StoredSettings<'a>(&'a DevelopSettings);
 
 impl Serialize for StoredSettings<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        if WRITING_FULL.try_with(|w| w.get() > 0).unwrap_or(false) {
+        if writing_whole() {
             return self.0.serialize(s);
         }
         let d = defaults();
@@ -673,7 +684,6 @@ impl Serialize for StoredSettings<'_> {
 }
 
 /// `serialize_with` for settings in an [`crate::Op`].
-#[allow(dead_code, reason = "named by the ops and photos in the change that switches the records over")]
 pub(crate) fn settings<S: Serializer>(v: &Arc<DevelopSettings>, s: S) -> Result<S::Ok, S::Error> {
     StoredSettings(v).serialize(s)
 }
@@ -684,12 +694,14 @@ struct StoredStep<'a> {
     settings: StoredSettings<'a>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a crate::HistoryControl>,
 }
 
 impl<'a> StoredStep<'a> {
     fn of(step: &'a HistoryStep) -> Self {
-        let HistoryStep { label, settings, start } = step;
-        StoredStep { label, settings: StoredSettings(settings), start: *start }
+        let HistoryStep { label, settings, start, control } = step;
+        StoredStep { label, settings: StoredSettings(settings), start: *start, control: control.as_ref() }
     }
 }
 
@@ -722,19 +734,389 @@ impl<T, R: Serialize> Serialize for StoredList<'_, T, R> {
 }
 
 /// `serialize_with` for a history step in an [`crate::Op`].
-#[allow(dead_code, reason = "named by the ops and photos in the change that switches the records over")]
 pub(crate) fn step<S: Serializer>(v: &HistoryStep, s: S) -> Result<S::Ok, S::Error> {
     StoredStep::of(v).serialize(s)
 }
 
 /// `serialize_with` for a history in an [`crate::Op`].
-#[allow(dead_code, reason = "named by the ops and photos in the change that switches the records over")]
 pub(crate) fn history<S: Serializer>(v: &[HistoryStep], s: S) -> Result<S::Ok, S::Error> {
     StoredList(v, StoredStep::of).serialize(s)
 }
 
 /// `serialize_with` for versions in an [`crate::Op`].
-#[allow(dead_code, reason = "named by the ops and photos in the change that switches the records over")]
 pub(crate) fn versions<S: Serializer>(v: &[Version], s: S) -> Result<S::Ok, S::Error> {
     StoredList(v, StoredVersion::of).serialize(s)
+}
+
+// ---- metadata
+
+fn no<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// [`Meta`] in its stored form: the fields that say something.
+struct StoredMeta<'a>(&'a Meta);
+
+impl StoredMeta<'_> {
+    fn is_empty(&self) -> bool {
+        *self.0 == Meta::default()
+    }
+}
+
+impl Serialize for StoredMeta<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if writing_whole() {
+            return self.0.serialize(s);
+        }
+        #[derive(Serialize)]
+        struct Fields<'a> {
+            #[serde(skip_serializing_if = "str::is_empty")]
+            camera: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            make: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            lens: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            lens_make: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            focal_mm: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            aperture: Option<f32>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            shutter: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            exposure_time: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            iso: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            flash: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            exposure_bias: Option<f32>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            serial_number: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            location: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            city: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            state: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            country: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            country_code: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            gps: Option<(f64, f64)>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            title: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            caption: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            alt_text: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            extended_description: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            copyright: &'a str,
+            #[serde(skip_serializing_if = "CopyrightStatus::is_unknown")]
+            copyright_status: CopyrightStatus,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            usage_terms: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            copyright_url: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            creator: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            film_stock: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            film_camera: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            film_lens: &'a str,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            keywords: &'a [String],
+            #[serde(skip_serializing_if = "<[lightcraft_meta::Region]>::is_empty")]
+            regions: &'a [lightcraft_meta::Region],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            focus: &'a Option<lightcraft_meta::FocusPoint>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fuji_recipe: &'a Option<lightcraft_meta::FujiRecipe>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            fuji_recipe_known: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            fuji_recipe_recheck: bool,
+        }
+        // every field by name: a new one doesn't compile until it has a stored form
+        let Meta {
+            camera,
+            make,
+            lens,
+            lens_make,
+            focal_mm,
+            aperture,
+            shutter,
+            exposure_time,
+            iso,
+            flash,
+            exposure_bias,
+            serial_number,
+            location,
+            city,
+            state,
+            country,
+            country_code,
+            gps,
+            title,
+            caption,
+            alt_text,
+            extended_description,
+            copyright,
+            copyright_status,
+            usage_terms,
+            copyright_url,
+            creator,
+            film_stock,
+            film_camera,
+            film_lens,
+            keywords,
+            regions,
+            focus,
+            fuji_recipe,
+            fuji_recipe_known,
+            fuji_recipe_recheck,
+        } = self.0;
+        Fields {
+            camera,
+            make,
+            lens,
+            lens_make,
+            focal_mm: *focal_mm,
+            aperture: *aperture,
+            shutter,
+            exposure_time: *exposure_time,
+            iso: *iso,
+            flash: *flash,
+            exposure_bias: *exposure_bias,
+            serial_number,
+            location,
+            city,
+            state,
+            country,
+            country_code,
+            gps: *gps,
+            title,
+            caption,
+            alt_text,
+            extended_description,
+            copyright,
+            copyright_status: *copyright_status,
+            usage_terms,
+            copyright_url,
+            creator,
+            film_stock,
+            film_camera,
+            film_lens,
+            keywords,
+            regions,
+            focus,
+            fuji_recipe,
+            fuji_recipe_known: *fuji_recipe_known,
+            fuji_recipe_recheck: *fuji_recipe_recheck,
+        }
+        .serialize(s)
+    }
+}
+
+/// `serialize_with` for metadata in an [`crate::Op`].
+pub(crate) fn meta<S: Serializer>(v: &Meta, s: S) -> Result<S::Ok, S::Error> {
+    StoredMeta(v).serialize(s)
+}
+
+// ---- photos
+
+/// A [`Photo`] in its stored form.
+struct StoredPhoto<'a>(&'a Photo);
+
+impl Serialize for StoredPhoto<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if writing_whole() {
+            return self.0.serialize(s);
+        }
+        #[derive(Serialize)]
+        struct Fields<'a, H: Serialize, V: Serialize> {
+            id: PhotoId,
+            source: &'a Source,
+            file_name: &'a str,
+            #[serde(skip_serializing_if = "no")]
+            kind: MediaKind,
+            format: &'a str,
+            width: u32,
+            height: u32,
+            #[serde(skip_serializing_if = "no")]
+            file_size: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            captured: Option<&'a str>,
+            imported: &'a str,
+            #[serde(skip_serializing_if = "StoredMeta::is_empty")]
+            meta: StoredMeta<'a>,
+            #[serde(skip_serializing_if = "no")]
+            rating: u8,
+            #[serde(skip_serializing_if = "no")]
+            flag: Flag,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            label: Option<ColorLabel>,
+            develop: StoredSettings<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            edited: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            versions: Option<V>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            history: Option<H>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            history_cursor: Option<usize>,
+            #[serde(skip_serializing_if = "<[u64]>::is_empty")]
+            history_exports: &'a [u64],
+            #[serde(skip_serializing_if = "no")]
+            deleted: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            deleted_at: Option<&'a str>,
+            #[serde(skip_serializing_if = "no")]
+            local: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            duration: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            as_shot_wb: Option<(f64, f64)>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source_relative_wb: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content_hash: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            header_probe_source: &'a Option<Box<crate::HeaderProbeSource>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            dng_origin: &'a Option<Box<(String, String)>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            embedded_lens: &'a Option<Box<lightcraft_develop::EmbeddedLens>>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            lens_checked: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            proraw_local_tone: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            copy_of: Option<PhotoId>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            copy_name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            import_look: Option<StoredSettings<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sidecar_read_profile: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            analysis: &'a Option<crate::Analysis>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            preview_only: Option<&'a str>,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            preview_checked: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            sensor_promoted: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_baseline: Option<u64>,
+        }
+        // every field by name: a new one doesn't compile until it has a stored form
+        let Photo {
+            id,
+            source,
+            file_name,
+            kind,
+            format,
+            width,
+            height,
+            file_size,
+            captured,
+            imported,
+            meta,
+            rating,
+            flag,
+            label,
+            develop,
+            edited,
+            versions,
+            history,
+            history_cursor,
+            history_exports,
+            deleted,
+            deleted_at,
+            local,
+            duration,
+            as_shot_wb,
+            source_relative_wb,
+            content_hash,
+            header_probe_source,
+            dng_origin,
+            embedded_lens,
+            lens_checked,
+            proraw_local_tone,
+            copy_of,
+            copy_name,
+            import_look,
+            sidecar_read_profile,
+            analysis,
+            preview_only,
+            preview_checked,
+            sensor_promoted,
+            local_baseline,
+        } = self.0;
+        Fields {
+            id: *id,
+            source,
+            file_name,
+            kind: *kind,
+            format,
+            width: *width,
+            height: *height,
+            file_size: *file_size,
+            captured: captured.as_deref(),
+            imported,
+            meta: StoredMeta(meta),
+            rating: *rating,
+            flag: *flag,
+            label: *label,
+            develop: StoredSettings(develop),
+            edited: edited.as_deref(),
+            versions: (!versions.is_empty()).then_some(StoredList(versions.as_slice(), StoredVersion::of)),
+            history: (!history.is_empty()).then_some(StoredList(history.as_slice(), StoredStep::of)),
+            history_cursor: *history_cursor,
+            history_exports,
+            deleted: *deleted,
+            deleted_at: deleted_at.as_deref(),
+            local: *local,
+            duration: *duration,
+            as_shot_wb: *as_shot_wb,
+            source_relative_wb: *source_relative_wb,
+            content_hash: content_hash.as_deref(),
+            header_probe_source,
+            dng_origin,
+            embedded_lens,
+            lens_checked,
+            proraw_local_tone: *proraw_local_tone,
+            copy_of: *copy_of,
+            copy_name: copy_name.as_deref(),
+            import_look: import_look.as_deref().map(StoredSettings),
+            sidecar_read_profile: sidecar_read_profile.as_deref(),
+            analysis,
+            preview_only: preview_only.as_deref(),
+            preview_checked,
+            sensor_promoted: *sensor_promoted,
+            local_baseline: *local_baseline,
+        }
+        .serialize(s)
+    }
+}
+
+/// `serialize_with` for the photo of an [`crate::Op`].
+pub(crate) fn photo<S: Serializer>(v: &Photo, s: S) -> Result<S::Ok, S::Error> {
+    StoredPhoto(v).serialize(s)
+}
+
+/// `serialize_with` for the catalog's photos.
+pub(crate) fn photos<S: Serializer>(v: &PhotoMap, s: S) -> Result<S::Ok, S::Error> {
+    let mut map = s.serialize_map(Some(v.len()))?;
+    for (id, p) in v.iter() {
+        map.serialize_entry(id, &StoredPhoto(p))?;
+    }
+    map.end()
 }
