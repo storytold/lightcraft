@@ -725,11 +725,6 @@ fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, ma
             let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
             Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
         }
-        (strip::Outcome::Declined(NoFrame::FormatMismatch), _) => Err(NoFrame::FormatMismatch),
-        (strip::Outcome::Found(strip), Some(mut border)) => {
-            border.format = border.format.or(Some(strip.format));
-            by_border(border)
-        }
         (_, Some(f)) => by_border(f),
         (strip::Outcome::Declined(e), None) => Err(e),
         (_, None) => Err(NoFrame::NoStructure),
@@ -1045,6 +1040,29 @@ mod tests {
             let found = find_frame(&scan, w, h, Some(base.map(|v| v * scale)), 0.0).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
             assert!(found.rect[0] >= 0.05 && found.rect[2] <= 0.95 && found.rect[2] - found.rect[0] > 0.6, "scale {scale}: {found:?}");
         }
+    }
+
+    /// A holder hides the film's edges, so the strip reader's scale is off: it neither overrules the
+    /// border on a stated format nor names the border's rectangle.
+    #[test]
+    fn the_border_is_not_relabelled_by_the_strip_reader() {
+        let scan: Vec<[f32; 3]> = (0..600 * 400)
+            .map(|i| {
+                let (u, v) = ((i % 600) as f32 / 600.0, (i / 600) as f32 / 400.0);
+                if (0.11..0.89).contains(&u) && (0.11..0.89).contains(&v) {
+                    let t = 0.5 + 0.25 * ((u * 23.0).sin() + (v * 31.0 + u * 7.0).cos());
+                    BASE.map(|b| b * (0.25 + 0.4 * t))
+                } else if (0.08..0.92).contains(&u) && (0.10..0.90).contains(&v) {
+                    BASE
+                } else {
+                    [0.002; 3]
+                }
+            })
+            .collect();
+        let read = |format| super::find_frame(&scan, 600, 400, None, 0.0, format, Method::Holder).expect("a frame");
+        let stated = read(Some(Format::F69));
+        assert!(stated.rect[0] > 0.09 && stated.rect[2] < 0.91, "{stated:?}");
+        assert_eq!(read(None).format, None);
     }
 
     #[test]
