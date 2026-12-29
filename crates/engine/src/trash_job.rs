@@ -32,10 +32,13 @@ use lightcraft_catalog::{
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
+use crate::availability::Availability;
 use crate::cmd::bad;
 use crate::rename::{MoveFs, RealFs};
-use crate::sidecar::{SidecarNaming, sidecar_path};
-use crate::trash::{Bin, BinError, Place, Returned, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, files, list, sidecar_owner_names};
+use crate::sidecar::{SidecarNaming, sidecar_candidates};
+use crate::trash::{
+    Bin, BinError, FileMark, Place, Ran, Returned, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, files, list, sidecar_owner_names,
+};
 use crate::{EngineError, Result, Session};
 
 /// Below this threshold, probe first to avoid listing folders without sidecars. A match
@@ -54,7 +57,7 @@ struct TrashLease {
     recovery: Arc<Mutex<Vec<TrashRecovery>>>,
     /// The session's file availability (the clone shares its cache): what a work that is dropped
     /// puts back is published to it without a session at hand.
-    availability: crate::availability::Availability,
+    availability: Availability,
 }
 
 impl TrashLease {
@@ -136,6 +139,7 @@ pub struct TrashPlan {
     no_file: Vec<PhotoId>,
     /// Photos only browsed in Local, left alone.
     browsed: usize,
+    include_local: bool,
     going: HashSet<PhotoId>,
     /// The files, as recorded, of the photos that stay in the folders of the named photos.
     staying: HashSet<PathBuf>,
@@ -143,6 +147,25 @@ pub struct TrashPlan {
     library: Arc<()>,
     revision: u64,
     lease: TrashLease,
+    /// What the files looked like when the person was asked about them
+    /// ([`ResolvedTrashPlan::only_as_marked`]).
+    marks: Option<FileMarks>,
+}
+
+/// What photos' files looked like when the person was shown them, so that only those files move.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileMarks(HashMap<PhotoId, Option<FileMark>>);
+
+impl FileMarks {
+    /// Look at each file (any thread). Files not reached before `cancelled` have no mark.
+    pub fn read<'a>(files: impl IntoIterator<Item = (PhotoId, &'a Path)>, cancelled: impl Fn() -> bool) -> Self {
+        Self(files.into_iter().take_while(|_| !cancelled()).map(|(id, path)| (id, FileMark::of(path))).collect())
+    }
+
+    /// Whether the file at `path` is the one marked for photo `id`.
+    fn still(&self, id: PhotoId, path: &Path) -> bool {
+        self.0.get(&id).is_some_and(|was| was.is_some() && *was == FileMark::of(path))
+    }
 }
 
 /// A reversible Trash job ready to run without borrowing the session.
@@ -153,6 +176,13 @@ pub struct ResolvedTrashPlan {
 }
 
 impl ResolvedTrashPlan {
+    /// Move a file only while it is the one in `marks`. One that changed since, or has no mark,
+    /// stays with its photo and is listed in `failed`.
+    pub fn only_as_marked(mut self, marks: FileMarks) -> Self {
+        self.plan.marks = Some(marks);
+        self
+    }
+
     /// Cancellation or a library change stops subsequent moves. A move already in progress
     /// can finish, so join the worker before editing the same files through another catalog.
     /// A disk without a Trash is reported for a later, explicitly approved synchronous retry.
@@ -189,6 +219,8 @@ struct EraseCandidate {
     path: PathBuf,
     disk: Option<Arc<Disk>>,
     identity: Option<EraseIdentity>,
+    /// A Local report is limited to its confirmed original even if Trash becomes available.
+    from_local: bool,
 }
 
 pub(crate) struct TrashRetryReports {
@@ -206,8 +238,10 @@ impl TrashRetryReports {
         s.trash_retry_survey.as_ref().filter(|reports| Arc::ptr_eq(&reports.library, &s.library_identity))
     }
 
-    pub(crate) fn contains(&self, report: &str, id: PhotoId) -> bool {
-        self.candidates.get(&id).is_some_and(|candidate| candidate.report.as_deref() == Some(report))
+    pub(crate) fn contains(&self, report: &str, id: PhotoId, require_local: bool) -> bool {
+        self.candidates
+            .get(&id)
+            .is_some_and(|candidate| candidate.report.as_deref() == Some(report) && (!require_local || candidate.evidence.from_local))
     }
 
     pub(crate) fn ids<'a>(&'a self, report: &'a str) -> impl Iterator<Item = PhotoId> + 'a {
@@ -226,12 +260,14 @@ struct EraseIdentity {
     changed: (i64, i64),
     #[cfg(unix)]
     modified: (i64, i64),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     size: u64,
     #[cfg(unix)]
     links: u64,
     #[cfg(windows)]
     created: std::time::SystemTime,
+    #[cfg(windows)]
+    last_write: std::time::SystemTime,
 }
 
 impl EraseIdentity {
@@ -254,7 +290,7 @@ impl EraseIdentity {
         })
     }
 
-    /// Pin a multiply linked inode while unlinking so its new ctime can be read
+    /// Pin a multiply linked inode during a move or unlink so its new ctime can be read
     /// from the same inode, without trusting whatever is now at another path.
     #[cfg(unix)]
     fn open_link(self, path: &Path) -> Option<std::fs::File> {
@@ -280,8 +316,10 @@ impl EraseIdentity {
         let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
         let info = winapi_util::file::information(&handle).ok()?;
         let inode = info.file_index();
-        let created = handle.metadata().ok()?.created().ok()?;
-        (inode != 0).then_some(Self { device: info.volume_serial_number(), inode, created })
+        let meta = handle.metadata().ok()?;
+        let created = meta.created().ok()?;
+        let last_write = meta.modified().ok()?;
+        (inode != 0).then_some(Self { device: info.volume_serial_number(), inode, size: meta.len(), created, last_write })
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -342,6 +380,15 @@ impl Survey {
 impl TrashPlan {
     /// The checks `photo.trashFiles` makes before anything (in its words), and what stays.
     pub fn new(s: &Session, ids: &[PhotoId], c: &str) -> Result<TrashPlan> {
+        Self::with_scope(s, ids, c, false)
+    }
+
+    /// A confirmed file operation from Local can include browsed-only records.
+    pub fn including_local(s: &Session, ids: &[PhotoId], c: &str) -> Result<TrashPlan> {
+        Self::with_scope(s, ids, c, true)
+    }
+
+    fn with_scope(s: &Session, ids: &[PhotoId], c: &str, include_local: bool) -> Result<TrashPlan> {
         if !s.trash.works_here() {
             return Err(bad(c, "moving files to the Trash is not available here yet: nothing was changed"));
         }
@@ -354,12 +401,12 @@ impl TrashPlan {
         if let Some(gone) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
             return Err(bad(c, format!("no such photo {}", gone.0)));
         }
-        // each photo once; photos only browsed in Local are not the library's to take out
+        // Each photo once. The catalog command skips records only browsed in Local.
         let mut named_ids: Vec<PhotoId> = Vec::new();
         let mut once: HashSet<PhotoId> = HashSet::new();
         let mut browsed = 0usize;
         for id in ids.iter().filter(|id| once.insert(**id)) {
-            if s.catalog.photo(*id).is_some_and(|p| p.local) {
+            if !include_local && s.catalog.photo(*id).is_some_and(|p| p.local) {
                 browsed += 1;
             } else {
                 named_ids.push(*id);
@@ -395,12 +442,14 @@ impl TrashPlan {
             named,
             no_file,
             browsed,
+            include_local,
             going,
             staying,
             bin: Arc::clone(&s.trash),
             library: Arc::clone(&s.library_identity),
             revision: s.catalog.revision,
             lease,
+            marks: None,
         })
     }
 
@@ -449,7 +498,7 @@ impl TrashPlan {
                     return None;
                 }
                 let identity = meta.ok().and_then(|meta| EraseIdentity::of(&p.file, &meta));
-                Some((p.id, EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity }))
+                Some((p.id, EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity, from_local: self.include_local }))
             })
             .collect();
         let order = candidates.iter().map(|(id, _)| *id).collect();
@@ -516,7 +565,7 @@ impl TrashPlan {
         }
         let selected = self.named.iter().map(|p| (p.id, Some(p.path.as_str()))).chain(self.no_file.iter().map(|id| (*id, None)));
         for (id, path) in selected {
-            if s.catalog.photo(id).is_none_or(|p| p.local) || file_of(s, id) != path {
+            if s.catalog.photo(id).is_none_or(|p| p.local && !self.include_local) || file_of(s, id) != path {
                 return Err(EngineError::Other(format!("photo {} changed before its files could be moved", id.0)));
             }
         }
@@ -538,9 +587,9 @@ impl TrashPlan {
             real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
         }
         let Ownership { near, mut beside } = self.ownership(paths(), &real_folders);
-        let TrashPlan { named, no_file, browsed, bin, library, going, revision, lease, .. } = self;
-        let erase: HashMap<_, _> =
-            named.iter().filter(|p| erase.contains(&p.id)).filter_map(|p| Some((p.id, survey.candidates.get(&p.id)?))).collect();
+        let TrashPlan { named, no_file, browsed, include_local, bin, library, going, revision, lease, marks, .. } = self;
+        let erase: HashMap<_, _> = erase.iter().filter_map(|id| Some((*id, survey.candidates.get(id)?))).collect();
+        let (changed, no_file): (Vec<_>, Vec<_>) = no_file.into_iter().partition(|id| erase.get(id).is_some_and(|c| c.from_local));
         // The other photos of one selected file are found one folder and name at a time.
         let mut by_place: HashMap<(String, String), Vec<&Planned>> = HashMap::new();
         let mut entries = HashSet::new();
@@ -568,6 +617,8 @@ impl TrashPlan {
             entry_owners,
             moved_links: HashMap::new(),
             erase: &erase,
+            include_local,
+            marks: marks.as_ref(),
             should_stop: &stopped,
             confirmed: HashMap::new(),
             real_folders: &real_folders,
@@ -582,13 +633,20 @@ impl TrashPlan {
             missing: HashSet::new(),
             shared: HashSet::new(),
             no_trash: Vec::new(),
-            changed_originals: Vec::new(),
+            changed_originals: changed.into_iter().map(|id| id.0).collect(),
             #[cfg(unix)]
-            unlink_identities: HashMap::new(),
+            changed_link_identities: HashMap::new(),
             retry_candidates: HashMap::new(),
             failed: Vec::new(),
             stopped: 0,
         };
+        // Mark stale records before processing any photo that might share their file.
+        for p in &named {
+            if w.requires_reported_original(p.id) {
+                let disk = disk_of(&p.folder).map(Arc::new);
+                w.check_reported_original(p, disk.as_ref(), EraseIdentity::read(&p.file));
+            }
+        }
         let total = named.len() as u64;
         for (i, p) in order.iter().copied().enumerate() {
             if stopped() {
@@ -661,6 +719,7 @@ impl TrashPlan {
             failed: w.failed,
             stopped: w.stopped,
             browsed,
+            include_local,
             revision,
             moved_links: w.moved_links,
             real_folders,
@@ -679,21 +738,141 @@ fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Optio
     Some(folders.get(path.parent()?)?.as_ref()?.join(path.file_name()?))
 }
 
-/// Recheck the catalog after redo, indexing each sidecar folder only once for this step.
-pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
-    let mut indexed = HashSet::new();
-    let mut kept = Kept::default();
-    move |sidecar| {
-        let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
-        let Some(key) = photo_folder_index_key(text) else { return true };
-        if indexed.insert(key.clone()) {
+/// The library's photos that may use a sidecar, indexed one folder at a time.
+#[derive(Default)]
+struct LibraryKept {
+    indexed: HashSet<String>,
+    kept: Kept,
+}
+
+impl LibraryKept {
+    /// Index the folder `sidecar` is in, unless it is already.
+    fn index(&mut self, s: &Session, sidecar: &Path) {
+        let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) else { return };
+        if self.indexed.insert(key.clone()) {
             for id in s.catalog.photos_in_folder_any_case(&key) {
                 if let Some(path) = file_of(s, id) {
-                    kept.add_under(&key, Path::new(path));
+                    self.kept.add_under(&key, Path::new(path));
                 }
             }
         }
-        kept.holds(&key, &stem.to_string_lossy().to_lowercase())
+    }
+
+    /// Whether a photo may use `sidecar`: also when it can't be told (its folder is not indexed).
+    fn holds(&self, sidecar: &Path) -> bool {
+        let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
+        let Some(key) = photo_folder_index_key(text) else { return true };
+        !self.indexed.contains(&key) || self.kept.holds(&key, &stem.to_string_lossy().to_lowercase())
+    }
+}
+
+/// Recheck the catalog after redo, indexing each sidecar folder only once for this step.
+pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
+    let mut library = LibraryKept::default();
+    move |sidecar| {
+        library.index(s, sidecar);
+        library.holds(sidecar)
+    }
+}
+
+/// The file work of an Undo or Redo of Move Files to Trash, left to the caller by
+/// [`Session::execute_trash_history_apart`]: the catalog step is done and the step's history entry
+/// waits while [`HistoryFiles::run`] puts the files back or moves them to the Trash again, on any
+/// thread. [`HistoryDone::finish`] then records the result. Holds the Trash lease until then.
+#[must_use = "the files are put back or moved only when this is run"]
+pub struct HistoryFiles {
+    step: TrashStep,
+    /// Whether the entry waits on the undo stack (a redo) or on the redo stack (an undo).
+    on_undo: bool,
+    label: String,
+    bin: Arc<dyn Bin>,
+    /// Who may use the sidecars a redo takes, as of after its catalog step.
+    library_kept: LibraryKept,
+    library: Arc<()>,
+    lease: TrashLease,
+}
+
+impl HistoryFiles {
+    /// Take the lease for `step`. `None`: another job holds it.
+    pub(crate) fn begin(s: &Session, step: &TrashStep, on_undo: bool, label: &str) -> Option<Self> {
+        let lease = TrashLease::take(s, "edit.undo").ok()?;
+        let mut library_kept = LibraryKept::default();
+        if let TrashStep::Again(groups) = step {
+            for place in groups.iter().flat_map(|group| &group.sidecars) {
+                if matches!(place, Place::Back(_)) {
+                    library_kept.index(s, place.path());
+                }
+            }
+        }
+        Some(Self {
+            step: step.clone(),
+            on_undo,
+            label: label.to_string(),
+            bin: Arc::clone(&s.trash),
+            library_kept,
+            library: Arc::clone(&s.library_identity),
+            lease,
+        })
+    }
+
+    /// Do the file work. It never touches the catalog, and a panic is reported by
+    /// [`HistoryDone::finish`].
+    pub fn run(self) -> HistoryDone {
+        let Self { step, on_undo, label, bin, library_kept, library, lease } = self;
+        let ran = crate::guard::catch(WHAT, || {
+            let ran = step.run(bin.as_ref(), |sidecar| library_kept.holds(sidecar));
+            for path in ran.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
+                lease.availability.found(path);
+            }
+            for path in ran.left.iter().filter_map(|p| p.to_str()) {
+                lease.availability.invalidate(path);
+            }
+            ran
+        });
+        HistoryDone { step, ran, on_undo, label, bin, library, lease }
+    }
+}
+
+/// What [`HistoryFiles::run`] did, for the session to record ([`HistoryDone::finish`]).
+#[must_use = "the history entry waits for this"]
+pub struct HistoryDone {
+    step: TrashStep,
+    ran: std::result::Result<Ran, String>,
+    on_undo: bool,
+    label: String,
+    bin: Arc<dyn Bin>,
+    library: Arc<()>,
+    lease: TrashLease,
+}
+
+impl HistoryDone {
+    /// Put the reversing step on the history entry that waited for it, then release the lease.
+    /// Returns the step's label with a note when not everything was done. Files still in the
+    /// Trash that no history entry can restore any more are kept for
+    /// [`Session::retry_trash_restores`].
+    pub fn finish(self, s: &mut Session) -> Option<String> {
+        let Self { step, ran, on_undo, label, bin, library, lease } = self;
+        let (next, note) = match ran {
+            Ok(Ran { next, note, .. }) => (next, note),
+            // (the files may be anywhere: the step stays, to be tried again)
+            Err(why) => (step, Some(format!("the files could not be moved: {why}"))),
+        };
+        if Arc::ptr_eq(&library, &s.library_identity) {
+            let stack = if on_undo { &mut s.undo } else { &mut s.redo };
+            match stack.iter_mut().rev().find(|entry| matches!(entry.trash, Some(TrashStep::Pending))) {
+                Some(entry) => entry.trash = Some(next),
+                // a new edit discarded the redo history while an undo's files were on their way
+                None if !on_undo => s.retain_trash_restores(next.into_recovery_groups()),
+                None => {}
+            }
+        } else {
+            let folder = lease.library_lock.as_deref().and_then(LibraryLock::folder).cloned();
+            let recovery = TrashRecovery::new(bin, library, folder, next.into_recovery_groups());
+            if recovery.pending() > 0 {
+                lease.recovery.lock().unwrap_or_else(PoisonError::into_inner).push(recovery);
+            }
+        }
+        note.map(|note| crate::noted(label, Some(note)))
     }
 }
 
@@ -750,6 +929,9 @@ struct Worker<'a> {
     /// The original targets of moved symlinks, for following a new owner's path at finish.
     moved_links: MovedLinks,
     erase: &'a HashMap<PhotoId, &'a EraseCandidate>,
+    include_local: bool,
+    /// The files the person was shown: only those move.
+    marks: Option<&'a FileMarks>,
     should_stop: &'a dyn Fn() -> bool,
     /// What a real attempt said about a folder's Trash this run (over the survey's hint), and for
     /// "no Trash" the disk it was said of.
@@ -774,7 +956,7 @@ struct Worker<'a> {
     no_trash: Vec<u64>,
     changed_originals: Vec<u64>,
     #[cfg(unix)]
-    unlink_identities: HashMap<EraseIdentity, EraseIdentity>,
+    changed_link_identities: HashMap<EraseIdentity, EraseIdentity>,
     retry_candidates: HashMap<PhotoId, EraseCandidate>,
     failed: Vec<Value>,
     stopped: usize,
@@ -806,8 +988,32 @@ impl<'a> Worker<'a> {
 
     fn no_trash(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
         self.no_trash.push(p.id.0);
-        self.retry_candidates.insert(p.id, EraseCandidate { path: p.file.clone(), disk, identity });
+        let from_local = self.include_local || self.requires_reported_original(p.id);
+        self.retry_candidates.insert(p.id, EraseCandidate { path: p.file.clone(), disk, identity, from_local });
         self.stay(p);
+    }
+
+    fn requires_reported_original(&self, id: PhotoId) -> bool {
+        self.erase.get(&id).is_some_and(|candidate| candidate.from_local)
+    }
+
+    fn check_reported_original(&mut self, p: &Planned, disk: Option<&Arc<Disk>>, identity: Option<EraseIdentity>) -> bool {
+        if disk.map(Arc::as_ref).zip(identity).is_some_and(|(disk, identity)| self.approved_entry(p, disk, identity)) {
+            return true;
+        }
+        self.changed_originals.push(p.id.0);
+        // A replacement at the same location can be offered for fresh consent when the
+        // survey confirms that disk has no Trash. A relink needs a new Trash question.
+        if self.survey.folders.get(&p.folder).is_some_and(|f| f.trash == TrashHere::No && f.disk.as_ref() == disk)
+            && disk.is_some()
+            && identity.is_some()
+            && self.erase.get(&p.id).is_some_and(|candidate| candidate.path == p.file && candidate.disk.as_ref() == disk)
+        {
+            self.no_trash(p, disk.cloned(), identity);
+        } else {
+            self.stay(p);
+        }
+        false
     }
 
     /// Whether the work was stopped: then `p` stays, and is counted as such.
@@ -894,7 +1100,10 @@ impl<'a> Worker<'a> {
             // gone from a folder that is there: the photo just leaves. A folder that isn't
             // there says nothing about the file (a disk that is away): the photo stays
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if p.folder.is_dir() {
+                if self.requires_reported_original(p.id) {
+                    self.changed_originals.push(p.id.0);
+                    self.stay(p);
+                } else if p.folder.is_dir() {
                     self.missing.insert(p.id);
                     self.leave(p.id);
                 } else {
@@ -908,6 +1117,10 @@ impl<'a> Worker<'a> {
                 return;
             }
         };
+        if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
+            self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
+            return;
+        }
         // Wait for consent before asking the Trash to take a file expected to need erasure. Only a
         // file that is there, and that no photo that stays uses, is asked about: a photo whose file
         // is gone, or stays with another photo, leaves as on any other disk. (The other photos
@@ -951,11 +1164,30 @@ impl<'a> Worker<'a> {
         // An unknown folder may need a second question, even when nothing can be erased yet.
         let attempted_disk = disk_of(&p.folder).map(Arc::new);
         let attempted_identity = attempted_disk.as_ref().and_then(|_| EraseIdentity::read(&p.file));
+        for alias in others.iter().copied() {
+            if self.requires_reported_original(alias.id)
+                && (alias.file == p.file || crate::walk::same_link(&alias.file, &p.file))
+                && !self.check_reported_original(alias, attempted_disk.as_ref(), attempted_identity)
+            {
+                self.stay(p);
+                return;
+            }
+        }
+        if self.requires_reported_original(p.id) && !self.check_reported_original(p, attempted_disk.as_ref(), attempted_identity) {
+            return;
+        }
+        #[cfg(unix)]
+        let link =
+            attempted_identity.filter(|_| !self.erase.is_empty()).and_then(|identity| identity.open_link(&p.file).map(|handle| (identity, handle)));
         if self.stopped_at(p) {
             return;
         }
         match Trashed::take(&p.file, self.bin) {
             Ok(original) => {
+                #[cfg(unix)]
+                if let (Some((before, handle)), Whereabouts::At { path, .. }) = (link, &original.now) {
+                    self.record_link_change(&p.file, before, &handle, Some(path));
+                }
                 if let (Some(entry), Some(target)) = (entry, target)
                     && let Some(key) = EntryOwners::key(&entry)
                 {
@@ -986,16 +1218,33 @@ impl<'a> Worker<'a> {
         };
         let approved_now = approved.identity == Some(identity);
         #[cfg(unix)]
-        let approved_now = approved_now || self.unlink_identities.get(&identity).copied().is_some_and(|before| approved.identity == Some(before));
+        let approved_now =
+            approved_now || self.changed_link_identities.get(&identity).copied().is_some_and(|before| approved.identity == Some(before));
         approved_now
     }
 
     #[cfg(unix)]
-    fn record_unlink(&mut self, entry: &Path, before: EraseIdentity, handle: &std::fs::File) {
+    fn record_link_change(&mut self, entry: &Path, before: EraseIdentity, handle: &std::fs::File, destination: Option<&Path>) {
         let after = handle.metadata().ok().and_then(|meta| EraseIdentity::of(entry, &meta));
-        if let Some(after) = after.filter(|after| after.links == before.links - 1 && after.modified == before.modified && after.size == before.size) {
-            let approved = self.unlink_identities.remove(&before).unwrap_or(before);
-            self.unlink_identities.insert(after, approved);
+        if let Some(after) = after.filter(|after| {
+            after.device == before.device
+                && after.inode == before.inode
+                && after.modified == before.modified
+                && after.size == before.size
+                && after.links == before.links - u64::from(destination.is_none())
+                && destination.is_none_or(|path| EraseIdentity::read(path) == Some(*after))
+        }) {
+            let approved = self.changed_link_identities.remove(&before).unwrap_or(before);
+            self.changed_link_identities.insert(after, approved);
+        }
+    }
+
+    fn unconfirmed_erase(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
+        self.changed_originals.push(p.id.0);
+        if self.requires_reported_original(p.id) {
+            self.stay(p);
+        } else {
+            self.no_trash(p, disk, identity);
         }
     }
 
@@ -1019,8 +1268,7 @@ impl<'a> Worker<'a> {
             .as_deref()
             .filter(|disk| self.erase.get(&p.id).is_some_and(|candidate| candidate.path == p.file && self.erase_disk(p.id) == Some(*disk)))
         else {
-            self.changed_originals.push(p.id.0);
-            self.no_trash(p, current, EraseIdentity::read(&p.file));
+            self.unconfirmed_erase(p, current, EraseIdentity::read(&p.file));
             return;
         };
         let Some(name) = p.file.file_name() else {
@@ -1047,8 +1295,7 @@ impl<'a> Worker<'a> {
         // Other selected spellings of this entry also need consent for its current identity.
         let aliases = others.iter().copied().filter(|q| q.file == p.file || crate::walk::same_link(&q.file, &entry));
         if disk_of(&p.folder).as_ref() != Some(disk) {
-            self.changed_originals.push(p.id.0);
-            self.no_trash(p, None, None);
+            self.unconfirmed_erase(p, None, None);
             return;
         }
         if self.stopped_at(p) {
@@ -1079,7 +1326,7 @@ impl<'a> Worker<'a> {
             Ok(()) => {
                 #[cfg(unix)]
                 if let Some((before, handle)) = link.filter(|(before, _)| Some(*before) == identity) {
-                    self.record_unlink(&entry, before, &handle);
+                    self.record_link_change(&entry, before, &handle, None);
                 }
                 self.went(p, Trashed { from: p.file.clone(), now: Whereabouts::Erased }, others);
             }
@@ -1221,17 +1468,10 @@ impl EntryOwners {
     }
 }
 
-/// The 4 names a sidecar of `original` is looked for under: that of its stem and that of its whole
-/// name, each as `.xmp` and `.XMP`.
+/// The names a sidecar of `original` is looked for under: every one LightCraft reads it from
+/// ([`sidecar_candidates`]).
 fn sidecar_names(original: &str) -> Vec<PathBuf> {
-    let mut names = Vec::with_capacity(4);
-    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
-        let lower = sidecar_path(original, naming);
-        let upper = lower.with_extension("XMP");
-        names.push(lower);
-        names.push(upper);
-    }
-    names
+    sidecar_candidates(original, SidecarNaming::Stem).collect()
 }
 
 /// A snapshot of one folder after the originals have moved. XMP entries are never owners,
@@ -1456,6 +1696,7 @@ pub struct TrashWork {
     failed: Vec<Value>,
     stopped: usize,
     browsed: usize,
+    include_local: bool,
     revision: u64,
     real_folders: HashMap<PathBuf, Option<PathBuf>>,
     moved_links: MovedLinks,
@@ -1650,6 +1891,12 @@ struct RestoredTrash {
 impl TrashRecovery {
     /// Recover files left behind by Undo when its catalog redo is discarded.
     pub(crate) fn from_history(s: &Session, groups: impl IntoIterator<Item = Returned>) -> Self {
+        let folder = s.library.as_ref().and_then(|l| l.lock.as_deref()).and_then(LibraryLock::folder).cloned();
+        Self::new(Arc::clone(&s.trash), Arc::clone(&s.library_identity), folder, groups)
+    }
+
+    /// The files of `groups` that are still in the Trash, at a known place, for `library`.
+    fn new(bin: Arc<dyn Bin>, library: Arc<()>, folder: Option<OpenedFolder>, groups: impl IntoIterator<Item = Returned>) -> Self {
         let pending = groups
             .into_iter()
             .map(|Returned { original, sidecars, aliases }| RecoveryGroup {
@@ -1666,8 +1913,7 @@ impl TrashRecovery {
             })
             .filter(|g| g.pending() > 0)
             .collect();
-        let folder = s.library.as_ref().and_then(|l| l.lock.as_deref()).and_then(LibraryLock::folder).cloned();
-        Self { bin: Arc::clone(&s.trash), library: Arc::clone(&s.library_identity), folder, pending }
+        Self { bin, library, folder, pending }
     }
 
     pub fn pending(&self) -> usize {
@@ -1861,6 +2107,7 @@ impl TrashWork {
             mut failed,
             stopped,
             browsed,
+            include_local,
             revision,
             real_folders,
             moved_links,
@@ -1885,7 +2132,9 @@ impl TrashWork {
         let changed: Vec<PhotoId> = removed
             .iter()
             .copied()
-            .filter(|id| s.catalog.photo(*id).is_none_or(|p| p.local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref()))
+            .filter(|id| {
+                s.catalog.photo(*id).is_none_or(|p| p.local && !include_local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
+            })
             .collect();
         // (erased files can't come back: they are counted all the same)
         let mut lost = 0usize;
@@ -1957,6 +2206,8 @@ impl TrashWork {
         }
         let before = s.visible_cloned();
         let n = removed.len();
+        // counted while the records are there
+        let in_my_photos = removed.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local)).count();
         let whose = if n == 1 { "Photo's".to_string() } else { format!("{n} Photos'") };
         let label = if trashed == 0 && erased_now > 0 { format!("Erase {whose} Files") } else { format!("Move {whose} Files to Trash") };
         // a slider drag open on one of the photos that leave is its own undo step first, as for
@@ -2017,7 +2268,7 @@ impl TrashWork {
             entry.trash = Some(TrashStep::PutBack(taken.into_iter().map(|(_, taken)| taken).collect()));
         }
         crate::cmd::library::select_after_deletion(s, &before);
-        Ok(json!({
+        let mut result = json!({
             "removed": n,
             "trashed": trashed,
             "erased": erased,
@@ -2030,6 +2281,11 @@ impl TrashWork {
             "skipped": browsed,
             "stopped": stopped,
             "pendingRestores": recovery.pending(),
-        }))
+        });
+        // Local's records need not be in My Photos: say how many of those that left were
+        if include_local {
+            result["removedFromMyPhotos"] = json!(in_my_photos);
+        }
+        Ok(result)
     }
 }

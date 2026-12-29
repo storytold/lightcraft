@@ -43,8 +43,11 @@ pub struct Walked {
     pub entries: usize,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
-    /// entry inside a listed folder that couldn't be examined.
+    /// entry inside a listed folder that couldn't be examined ([`Walked::unexamined`]).
     pub unreadable: usize,
+    /// Entries of listed folders that were left out because they couldn't be examined: the listing broke off
+    /// or skipped one, or its kind or a link's folder couldn't be read. Not one that was deleted meanwhile.
+    pub unexamined: usize,
     /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
     /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
     pub inaccessible: usize,
@@ -332,6 +335,37 @@ pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits
     walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
+/// What [`list_folder`] read, as a [`NoteFolder`] takes it: the entries, whether that is all of them, and the folder's time.
+pub(crate) type Listing = (Vec<(std::ffi::OsString, EntryKind)>, bool, Option<std::time::SystemTime>);
+
+/// The names in folder `dir` alone, with no question to the disk about any of them: no folder is entered, and a link is
+/// named without a look at where it leads. `None` when it can't be listed, or `cancel` was set meanwhile.
+pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<Listing> {
+    let modified = settled_time(dir);
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in std::fs::read_dir(dir).ok()? {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if names.len() >= MAX_ENTRIES {
+            complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_file() => EntryKind::File(None),
+            Ok(t) if t.is_dir() => EntryKind::Folder,
+            _ => EntryKind::Other,
+        };
+        names.push((entry.file_name(), kind));
+    }
+    Some((names, complete, modified))
+}
+
 fn walk(
     root: &Path,
     library: Option<&Path>,
@@ -378,6 +412,7 @@ fn walk(
         let mut complete = true;
         for e in rd {
             let Ok(e) = e else {
+                out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
                 continue;
             };
@@ -419,7 +454,13 @@ fn walk(
             if is_hidden {
                 continue;
             }
-            let Ok(ft) = ft else { continue };
+            let ft = match ft {
+                Ok(ft) => ft,
+                Err(e) => {
+                    out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                    continue;
+                }
+            };
             let dir = if ft.is_symlink() {
                 if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
                     continue;
@@ -432,7 +473,13 @@ fn walk(
                         if !enter(&p) {
                             continue;
                         }
-                        let Ok(c) = std::fs::canonicalize(&p) else { continue };
+                        let c = match std::fs::canonicalize(&p) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                                continue;
+                            }
+                        };
                         if !linked.insert(c) {
                             continue;
                         }

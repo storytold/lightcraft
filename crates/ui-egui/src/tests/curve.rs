@@ -281,6 +281,184 @@ fn curve_points_from_an_agent_are_stored_in_order() {
     assert!(c[1].0 < c[2].0, "dragged up to its neighbour, not past it: {c:?}");
 }
 
+/// Detail view with the Masking panel on a new radial mask (selected) and its Curve group open.
+fn mask_curve_open() -> (Headless, u32) {
+    let services = Services { png: None, ..Default::default() };
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1200.0, 2600.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "panel.masking", json!({}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let mask = h.app.session.active_mask.expect("the new mask is selected");
+    h.step();
+    h.step();
+    click_widget(&mut h, "section:maskCurve", 1);
+    h.step();
+    (h, mask)
+}
+
+fn mask_curve(h: &Headless, id: u32) -> lightcraft_develop::PointCurves {
+    develop(h).masks.iter().find(|m| m.id == id).expect("the mask").curve.clone()
+}
+
+#[test]
+fn a_masks_curve_editor_edits_that_masks_curve_only() {
+    let (mut h, mask) = mask_curve_open();
+    assert!(h.app.ui.mask_group_open("maskCurve"), "the Curve group opens");
+    let r = h.request("ui.widgets", json!({"filter": "maskCurve"}), T);
+    let ids: Vec<String> = r["result"].as_array().unwrap().iter().filter_map(|w| w["id"].as_str().map(str::to_string)).collect();
+    for id in ["maskCurve", "maskCurveChannel:master", "maskCurveChannel:red", "maskCurveChannel:green", "maskCurveChannel:blue"] {
+        assert!(ids.iter().any(|x| x == id), "{id} on screen: {ids:?}");
+    }
+    assert!(!ids.iter().any(|x| x == "maskCurveChannel:parametric"), "no parametric curve in a mask: {ids:?}");
+    // dragging the middle of the RGB curve up adds a point to the mask's curve, in one undo step
+    let r = h.request("ui.widgets", json!({"filter": "maskCurve"}), T);
+    let side = r["result"].as_array().unwrap().iter().find(|w| w["id"] == "maskCurve").unwrap()["rect"][2].as_f64().unwrap();
+    let undo_before = h.app.session.undo.len();
+    let r = h.request("ui.dragWidget", json!({"id": "maskCurve", "fx": 0.5, "fy": 0.5, "dx": 0.0, "dy": -0.2 * side, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&mask_curve(&h, mask).master);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert!((c[1].0 - 0.5).abs() < 0.03 && (c[1].1 - 0.7).abs() < 0.03, "{c:?}");
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step per drag");
+    assert_eq!(develop(&h).curve, lightcraft_develop::ToneCurve::default(), "the Tone Curve stays linear");
+    // `mask: null` edits the photo's Tone Curve
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.05], [1.0, 1.0]], "mask": null}));
+    assert_eq!(develop(&h).curve.master.len(), 2, "mask: null is the Tone Curve");
+    // another channel, then double-click resets only it
+    click_widget(&mut h, "maskCurveChannel:red", 1);
+    assert_eq!(h.app.ui.mask_curve_channel, "red");
+    assert_eq!(h.app.ui.curve_channel, "parametric", "the Tone Curve's channel is remembered apart");
+    exec(&mut h, "develop.curve", json!({"channel": "red", "points": S_CURVE, "mask": mask}));
+    h.step();
+    click_widget(&mut h, "maskCurveChannel:red", 2);
+    let c = mask_curve(&h, mask);
+    assert!(c.red.is_empty() && c.master.len() == 3, "only red resets: {c:?}");
+}
+
+#[test]
+fn a_masks_curve_takes_the_point_curve_presets_and_resets() {
+    let (mut h, mask) = mask_curve_open();
+    click_widget(&mut h, "dropdown:maskCurvePreset", 1);
+    click_widget(&mut h, "maskCurvePreset:Strong Contrast", 1);
+    let c = mask_curve(&h, mask);
+    assert_eq!(c.master.len(), 5, "the preset's S-curve: {c:?}");
+    assert!(develop(&h).curve.master.is_empty(), "applied to the mask, not the photo");
+    // saving from the mask's dropdown saves the mask's curve
+    exec(&mut h, "develop.curve", json!({"channel": "blue", "points": [[0.0, 0.08], [1.0, 1.0]], "mask": mask}));
+    h.step();
+    click_widget(&mut h, "dropdown:maskCurvePreset", 1);
+    click_widget(&mut h, "maskCurvePresetMenu:save", 1);
+    let mut dlg = h.app.ui.dialog.take().expect("a name prompt opens");
+    match &mut dlg {
+        crate::state::Dialog::TextPrompt { command, value, params, .. } => {
+            assert_eq!(command, "curve.savePreset");
+            assert_eq!(params["mask"], mask, "{params}");
+            *value = "Mask Look".into();
+        }
+        _ => panic!("a name prompt opens"),
+    }
+    let r = crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg);
+    assert!(r.is_ok(), "{r:?}");
+    h.step();
+    let saved = h.app.session.curve_presets.iter().find(|p| p.name == "Mask Look").expect("saved").clone();
+    assert_eq!((saved.master.len(), saved.blue.len()), (5, 2));
+    // the Reset button under the graph resets the mask's whole curve
+    click_widget(&mut h, "button:maskCurveReset", 1);
+    assert!(mask_curve(&h, mask).is_empty());
+}
+
+/// A mask's Curve follows the overlay rules of its sliders (`panels::detail::overlay_mask`): a mask whose only
+/// setting is its curve shows its effect rather than its overlay (the photo's Tone Curve doesn't count), and a drag on
+/// its curve hides even an overlay switched on with O until the point is let go.
+#[test]
+fn a_masks_curve_is_judged_without_the_overlay() {
+    use crate::panels::detail::view_overlay;
+    use lightcraft_pipeline::Overlay;
+    let (mut h, mask) = mask_curve_open();
+    let shown = |h: &mut Headless| {
+        h.app.ui.mask_hover = None;
+        h.app.ui.mask_hover_prev = None;
+        matches!(view_overlay(&h.app, &develop(h)), Overlay::Mask { .. })
+    };
+    assert!(shown(&mut h), "a new mask without settings shows its overlay");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE, "mask": null}));
+    assert!(!develop(&h).curve.master.is_empty() && shown(&mut h), "a Tone Curve edit is no setting of the mask: its overlay stays");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE, "mask": mask}));
+    assert!(!shown(&mut h), "with a curve it shows its effect");
+    let r = h.request("ui.key", json!({"key": "o"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(shown(&mut h), "O shows it");
+    // press on the curve's middle and drag: ui.pointer takes positions relative to the photo
+    h.step();
+    let img = h.app.image_rect.expect("the photo on screen");
+    let graph = h.app.widgets.iter().find(|(id, _)| id == "maskCurve").expect("the mask's curve").1;
+    let at = |kind: &str, dy: f32| json!({"kind": kind, "x": (graph.center().x - img.left()) / img.width(), "y": (graph.center().y + dy - img.top()) / img.height()});
+    for event in [at("down", 0.0), at("move", -6.0), at("move", -12.0)] {
+        let r = h.request("ui.pointer", json!({"events": [event]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    }
+    assert!(!shown(&mut h), "nothing shows while a point of the mask's curve is dragged");
+    let r = h.request("ui.pointer", json!({"events": [at("up", -12.0)]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(shown(&mut h), "it comes back when the point is let go");
+}
+
+/// The pointer on the mask's curve graph, `dy` points from its middle.
+fn on_mask_curve(h: &mut Headless, kind: &str, graph: egui::Rect, dy: f32) {
+    let img = h.app.image_rect.expect("the photo on screen");
+    let (x, y) = ((graph.center().x - img.left()) / img.width(), (graph.center().y + dy - img.top()) / img.height());
+    let r = h.request("ui.pointer", json!({"events": [{"kind": kind, "x": x, "y": y}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+/// A drag of a point of a mask's Curve belongs to that mask. When another mask is selected, the group folds or the
+/// panel closes during it, it ends there as one undo step, and the rest of the gesture changes nothing.
+#[test]
+fn a_mask_curve_drag_ends_with_its_mask_or_its_editor() {
+    for ending in ["another mask", "group folded", "panel closed"] {
+        let (mut h, first) = mask_curve_open();
+        exec(&mut h, "mask.add", json!({"kind": "radial"}));
+        let second = h.app.session.active_mask.expect("the new mask is selected");
+        assert_ne!(first, second);
+        exec(&mut h, "mask.select", json!({"id": first}));
+        h.step();
+        h.step();
+        let graph = h.app.widgets.iter().find(|(id, _)| id == "maskCurve").expect("the mask's curve").1;
+        let undo_before = h.app.session.undo.len();
+        for (kind, dy) in [("down", 0.0), ("move", -10.0), ("move", -20.0)] {
+            on_mask_curve(&mut h, kind, graph, dy);
+        }
+        assert!(h.app.session.interaction_serial().is_some() && h.app.ui.mask_curve_drag.is_some(), "{ending}: a drag is under way");
+        let dragged = mask_curve(&h, first);
+        assert_eq!(dragged.master.len(), 3, "{ending}: {dragged:?}");
+        match ending {
+            "another mask" => {
+                exec(&mut h, "mask.select", json!({"id": second}));
+            }
+            "group folded" => h.app.ui.toggle_mask_group("maskCurve"),
+            _ => h.app.ui.right = crate::state::RightPanel::Edit,
+        }
+        h.step();
+        h.step();
+        assert_eq!(h.app.session.interaction_serial(), None, "{ending}: the interaction is closed");
+        assert!(h.app.ui.mask_curve_drag.is_none() && h.app.ui.dragging_control.is_none(), "{ending}");
+        for (kind, dy) in [("move", -60.0), ("move", -90.0), ("up", -90.0)] {
+            on_mask_curve(&mut h, kind, graph, dy);
+        }
+        assert!(mask_curve(&h, second).is_empty(), "{ending}: the other mask's curve is untouched");
+        assert_eq!(mask_curve(&h, first), dragged, "{ending}: the drag's own mask keeps what it did");
+        assert_eq!(h.app.session.undo.len(), undo_before + 1, "{ending}: one undo step");
+        exec(&mut h, "edit.undo", json!({}));
+        assert!(mask_curve(&h, first).is_empty(), "{ending}");
+    }
+}
+
 #[test]
 fn clicking_to_add_a_point_puts_it_on_the_curve() {
     let mut h = curve_open("master");
@@ -891,4 +1069,240 @@ fn curve_channels_report_the_selection_and_the_input_caption_is_a_live_region() 
         assert_eq!((after.0, after.2, after.3), (before.0, before.2, before.3), "the same live node, and the focus stays: {before:?} then {after:?}");
         assert_ne!(after.1, before.1, "its text changes, which is what a screen reader hears");
     }
+}
+
+/// A hand on the graph, one frame at a time (60 per simulated second): where the tests below lift a
+/// rocking finger, `ui.drag` would only ever move the pointer at an even pace.
+struct Hand<'a> {
+    h: &'a mut Headless,
+    at: [f32; 2],
+}
+
+impl<'a> Hand<'a> {
+    fn press(h: &'a mut Headless, at: [f32; 2]) -> Self {
+        h.events.extend([egui::Event::PointerMoved(egui::pos2(at[0], at[1])), button(at, true)]);
+        h.step();
+        Self { h, at }
+    }
+
+    /// `frames` frames moving by `dy` points in all.
+    fn slide(&mut self, dy: f32, frames: usize) -> &mut Self {
+        for _ in 0..frames {
+            self.at[1] += dy / frames as f32;
+            self.h.events.push(egui::Event::PointerMoved(egui::pos2(self.at[0], self.at[1])));
+            self.h.step();
+        }
+        self
+    }
+
+    /// `frames` frames with the finger resting.
+    fn rest(&mut self, frames: usize) -> &mut Self {
+        for _ in 0..frames {
+            self.h.step();
+        }
+        self
+    }
+
+    fn lift(&mut self) {
+        self.h.events.push(button(self.at, false));
+        self.h.step();
+        self.h.step();
+    }
+
+    /// A last move of `dy` points and the release, in one frame.
+    fn lift_after(&mut self, dy: f32) {
+        self.at[1] += dy;
+        self.h.events.push(egui::Event::PointerMoved(egui::pos2(self.at[0], self.at[1])));
+        self.lift();
+    }
+}
+
+fn button(at: [f32; 2], pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: egui::pos2(at[0], at[1]), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// A rocking finger that lifts springs back, and its contact point slides up for a few frames before
+/// the click ends (#4228): the parametric drag ends on the amount the hand rested at, as one undo step.
+#[test]
+fn lifting_the_finger_after_a_rest_keeps_the_rested_amount() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let before = develop(&h).curve;
+    let undo_before = h.app.session.undo.len();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 10).rest(12);
+    let rested = develop(hand.h).curve.lights;
+    assert!(rested < 60.0, "the drag pulled Lights down: {rested}");
+    // the lift: 20 pt back up in four frames (67 ms), as measured on a trackpad
+    hand.slide(-20.0, 4);
+    assert!(develop(hand.h).curve.lights > rested, "the jerk itself still shows while the click is held");
+    hand.lift();
+    let after = develop(&h).curve;
+    assert_eq!(after.lights, rested, "the release keeps what the hand rested at, not the jerk");
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for the gesture");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).curve, before, "undo takes the whole gesture back");
+}
+
+/// The same for a point of the point curve, which follows the pointer's position, not its motion.
+#[test]
+fn lifting_the_finger_after_a_rest_leaves_the_point_where_it_rested() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let undo_before = h.app.session.undo.len();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12);
+    let rested = pts(&develop(hand.h).curve.master);
+    assert!(rested[1].1 < 0.45, "the drag pulled the point down: {rested:?}");
+    hand.slide(-20.0, 4);
+    assert!(pts(&develop(hand.h).curve.master)[1].1 > rested[1].1, "the jerk itself still moves the point while the click is held");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), rested, "the point stays where the hand rested");
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for the gesture");
+}
+
+/// egui starts a drag only once the pointer has passed its threshold, so a pull of one frame lands
+/// the drag's first frame already where the hand then rests: the rest still counts as coming after
+/// a move, on both curves.
+#[test]
+fn a_rest_right_after_a_one_frame_pull_still_drops_the_jerk() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 1).rest(12);
+    let rested = develop(hand.h).curve.lights;
+    assert!(rested < 60.0, "the pull moved Lights: {rested}");
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(develop(&h).curve.lights, rested, "parametric: the release keeps the rested amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 1).rest(12);
+    let rested = pts(&develop(hand.h).curve.master);
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(pts(&develop(&h).curve.master), rested, "point curve: the point stays where the hand rested");
+}
+
+/// The release's own frame moves nothing on the graph, but how far the pointer went in it still
+/// counts: past a jerk's reach, the motion is the hand's and the drag keeps its last held value.
+#[test]
+fn a_release_frame_that_goes_farther_than_a_jerk_keeps_the_last_value() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = develop(hand.h).curve.lights;
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(develop(&h).curve.lights, held, "parametric: the release keeps the last held amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = pts(&develop(hand.h).curve.master);
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(pts(&develop(&h).curve.master), held, "point curve: the point stays where it was last held");
+}
+
+/// Picking another photo while the click is held ends the drag's interaction: the release does not
+/// put the first photo's rested value onto the second.
+#[test]
+fn changing_the_photo_before_the_release_leaves_the_new_photo_alone() {
+    for channel in ["parametric", "master"] {
+        let mut h = curve_open(channel);
+        if channel == "parametric" {
+            exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+        } else {
+            exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+        }
+        h.step();
+        let first = h.app.session.active().expect("a photo");
+        let second = h.app.session.catalog.photos().map(|p| p.id).find(|&id| id != first).expect("a second photo");
+        let r = curve_graph_rect(&mut h);
+        let at = if channel == "parametric" { on_curve(r, &graph(&h), 0.625) } else { [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]] };
+        let mut hand = Hand::press(&mut h, at);
+        hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+        // no frame in between, so the release still comes within a jerk of the rest
+        hand.h.app.run("library.select", json!({"ids": [second.0], "active": second.0})).unwrap();
+        let before = develop(hand.h).curve;
+        hand.lift();
+        assert_eq!(h.app.session.active(), Some(second), "{channel}");
+        assert_eq!(develop(&h).curve, before, "{channel}: the release leaves the new photo's curve alone");
+    }
+}
+
+/// A curve changed from outside (an automation client) while the click is held is not overwritten
+/// with the rested point at the release, after the jerk or before the drag moves on.
+#[test]
+fn a_curve_changed_from_outside_during_the_hold_is_not_overwritten_at_the_release() {
+    let start = json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]});
+    let outside = json!({"channel": "master", "points": [[0.0, 0.0], [0.25, 0.3], [0.75, 0.8], [1.0, 1.0]]});
+
+    // changed after the jerk, just before the release
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start.clone());
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+    hand.h.app.run("develop.curve", outside.clone()).unwrap();
+    let set = pts(&develop(hand.h).curve.master);
+    assert_eq!(set.len(), 4, "the outside change took: {set:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), set, "the list stays as it was set");
+
+    // changed during the rest, with the drag carrying on over it
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start);
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(6);
+    hand.h.app.run("develop.curve", outside).unwrap();
+    hand.rest(6).slide(-20.0, 3);
+    let held = pts(&develop(hand.h).curve.master);
+    assert_eq!(held.len(), 4, "the drag carries on over the new list: {held:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), held, "the release keeps what was last held");
+}
+
+/// A drag that keeps moving until the click ends is the hand's own motion: it ends where the pointer
+/// was, even when it rested on the way.
+#[test]
+fn a_drag_that_moves_up_to_the_release_ends_where_the_pointer_was() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    // without a rest; then a rest followed by a pull too long to be a lifting finger
+    hand.slide(40.0, 6);
+    let moving = develop(hand.h).curve.lights;
+    hand.lift();
+    assert_eq!(develop(&h).curve.lights, moving, "a drag without a rest ends on its last frame");
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    let pull = crate::widgets::release_settle::JERK_DISTANCE + 40.0;
+    assert!(pull < 0.5 * r[3], "the pull stays on the graph: {pull} of {}", r[3]);
+    hand.slide(-10.0, 4).rest(12).slide(-pull, 6);
+    let pulled = develop(hand.h).curve.lights;
+    hand.lift();
+    assert_eq!(develop(&h).curve.lights, pulled, "a quick pull after a pause is kept");
 }

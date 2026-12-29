@@ -68,7 +68,7 @@ fn denoise_stage_compares_cpu_and_gpu() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16));
-    let p = Params { tile: 512, overlap: 64, gain: m.gain, clip: Some(1.0), parallel: threads };
+    let p = Params { tile: 512, overlap: 64, gain: m.gain, clip: Some(1.0), protect_saturated: true, parallel: threads };
     println!(
         "{name}: {}x{}, {:.2} MP, {} tiles, {} CPU workers, {:.1} MB/workspace, {:.1} GMAC/tile",
         raw.width,

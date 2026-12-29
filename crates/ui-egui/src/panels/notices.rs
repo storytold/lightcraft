@@ -190,33 +190,131 @@ pub enum HostImport {
     Idle,
     /// The host is holding or classifying opens.
     Pending,
-    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    /// Quit Anyway gave up these opens. The host puts them aside and resets this state.
     Discard,
+    /// The quit was cancelled after all: the host takes back what it put aside and resets this state.
+    Restore,
+}
+
+/// Files that Quit Anyway gave up while they waited to be imported. The app may still ask about unsaved changes, and a
+/// Cancel there brings them back (issue #6948).
+#[derive(Default)]
+pub(crate) struct GivenUp {
+    /// Files that waited for the running import, for the library open now.
+    waiting: Vec<String>,
+    /// Files that waited for a library to open.
+    pending: Vec<String>,
+    /// The host put opens of its own aside.
+    host: bool,
+}
+
+impl GivenUp {
+    /// Take the files not imported yet out of `app`, so that [`may_close`] does not ask about them again.
+    pub(crate) fn take(app: &mut LightcraftApp) {
+        app.quit_given_up.waiting.append(&mut app.waiting_import.files);
+        app.waiting_import = Default::default();
+        if let Some(problem) = &mut app.library_problem {
+            app.quit_given_up.pending.append(&mut problem.pending_import);
+        }
+        Self::take_from_host(app);
+    }
+
+    fn take_from_host(app: &mut LightcraftApp) {
+        app.quit_given_up.host |= matches!(app.host_import, HostImport::Pending | HostImport::Restore);
+        app.host_import = HostImport::Discard;
+    }
+
+    /// The quit was cancelled: give everything back.
+    pub(crate) fn restore(app: &mut LightcraftApp) {
+        let GivenUp { waiting, pending, host } = std::mem::take(&mut app.quit_given_up);
+        app.waiting_import.files.extend(waiting);
+        match &mut app.library_problem {
+            Some(problem) => problem.pending_import.extend(pending),
+            None => app.waiting_import.files.extend(pending),
+        }
+        if host {
+            app.host_import = HostImport::Restore;
+        }
+    }
+
+    /// Whether some of the files are meant for the library open now: it must stay open until the quit is decided.
+    pub(crate) fn needs_library(app: &LightcraftApp) -> bool {
+        let given = &app.quit_given_up;
+        let host = given.host || app.host_import == HostImport::Restore;
+        !given.waiting.is_empty()
+            || (!given.pending.is_empty() && app.library_problem.is_none())
+            || (host && !crate::panels::library_problem::holds_drops(app))
+    }
+}
+
+/// The app stays open without a question (a text edit the engine refuses): the quit is over, as after Cancel. Not while
+/// it still waits for an answer or for Trash work, which go on with it.
+pub(crate) fn quit_refused(app: &mut LightcraftApp) {
+    if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
+        return;
+    }
+    app.quit_confirmed = false;
+    app.quit_tasks_confirmed = false;
+    app.quit_force_trash = false;
+    GivenUp::restore(app);
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
-/// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
-/// written are retried — the log, then a snapshot of everything in memory.
+/// can be cancelled (an import, an export…) are asked about first; then any cancelled Trash work
+/// settles on later frames; then changes that couldn't be written are retried — the log, then a
+/// snapshot of everything in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
+    // Once Quit Anyway accepted the task warning it stays accepted until the prompt is cancelled:
+    // the host keeps reporting the close request for a few frames while the window goes away.
+    may_close_with(app, !app.quit_tasks_confirmed)
+}
+
+/// The task warning was accepted with Quit Anyway: do not ask about those tasks again, but still
+/// check what could not be written to disk.
+fn may_close_after_tasks(app: &mut LightcraftApp) -> bool {
+    may_close_with(app, false)
+}
+
+fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
+    // (already waiting for the files: the request that started the wait goes on from `poll_trash_quit`)
+    if app.quit_waiting_for_trash.is_some() {
+        return false;
+    }
     if app.quit_confirmed {
-        return true;
+        return !crate::trash_run::defer_quit(app);
     }
     // whether a prompt raised here covers the host's opens ([`logic`] asks again if not)
     app.quit_warned_of_opens = app.host_import == HostImport::Pending;
-    // before the library is touched: a Cancel here keeps working with it
-    let running = app.session.activity.running_cancellable();
-    let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
-    // an import handed its files this tick (files that waited for a library, #2779) is listed only
-    // from its first tick on, and files still waiting will be imported too
-    let unlisted = app.import.as_ref().is_some_and(|t| !t.listed())
-        || !app.waiting_import.files.is_empty()
-        || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())
-        || app.host_import == HostImport::Pending;
-    if unlisted && !running.iter().any(|t| t.kind == "import") {
-        names.push(crate::i18n::tr("Importing"));
+    // An open that is waiting for the host is asked about even after the task warning was accepted:
+    // Quit Anyway on a later prompt would drop it unasked. The tasks themselves were cancelled.
+    let waiting_open = app.host_import == HostImport::Pending;
+    if check_tasks || waiting_open {
+        // before the library is touched: a Cancel here keeps working with it
+        let running = if check_tasks { app.session.activity.running_cancellable() } else { Vec::new() };
+        let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
+        // an import handed its files this tick (files that waited for a library, #2779) is listed only
+        // from its first tick on, and files still waiting will be imported too
+        let unlisted = waiting_open
+            || (check_tasks
+                && (app.import.as_ref().is_some_and(|t| !t.listed())
+                    || !app.waiting_import.files.is_empty()
+                    || app.library_problem.as_ref().is_some_and(|p| !p.pending_import.is_empty())));
+        if unlisted && !running.iter().any(|t| t.kind == "import") {
+            names.push(crate::i18n::tr("Importing"));
+        }
+        // A cancelled Immich run is off the activity list before its last poll sets `finished`; the
+        // downloads it already finished still have to join the library, so quitting waits for it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if check_tasks && names.is_empty() && app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+            names.push(crate::i18n::tr("Importing from Photo Server"));
+        }
+        if !names.is_empty() {
+            app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+            return false;
+        }
     }
-    if !names.is_empty() {
-        app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
+    // A task already stopping can still hand back catalog changes.
+    if crate::trash_run::defer_quit(app) {
         return false;
     }
     // what the catalog log's thread was handed is written first, and what it holds read now: a
@@ -229,6 +327,7 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     // a snapshot of everything in memory saves what the log couldn't take
     let mut closed = Ok(());
     if flushed.is_err() || app.session.unsaved().is_some() {
+        crate::lightroom_import::drain_index_before_close(app);
         closed = app.session.close_library();
         if let Err(e) = &closed {
             log::error!("quit: library not saved: {e}");
@@ -250,6 +349,31 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     }
 }
 
+/// Resume normal quit after Trash work has reported back, or offer a way out of a stalled wait.
+pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
+    const STALL_SECONDS: f64 = 5.0;
+    let Some(since) = app.quit_waiting_for_trash else { return };
+    if app.trash_run.is_none() && !app.session.trash_busy() {
+        app.quit_waiting_for_trash = None;
+        if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
+            app.quit_prompt = None;
+        }
+        app.ui.quit = true;
+    } else if app.quit_prompt.is_none() && app.tick_now() - since >= STALL_SECONDS {
+        // (a run was stopped by the quit request, and stays stopped if the quit is cancelled)
+        let text = if app.trash_run.is_some() {
+            crate::i18n::tr(
+                "LightCraft is still waiting for the current file operation. Moving files was stopped: photos not reached stay in the library, also if you cancel quitting. If you force quit, some files may be moved to the Trash without those changes being recorded in the library.",
+            )
+        } else {
+            crate::i18n::tr(
+                "LightCraft is still waiting for the current file operation. If you force quit, some files may stay where they are now, not as the library records them.",
+            )
+        };
+        app.quit_prompt = Some(QuitPrompt::TrashStalled(text.to_string()));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Retry,
@@ -264,6 +388,7 @@ fn prompt_id(app: &LightcraftApp) -> Option<&'static str> {
     match (&app.quit_prompt, app.notices.is_empty()) {
         (Some(QuitPrompt::Tasks(_)), _) => Some("quit-tasks"),
         (Some(QuitPrompt::Unsaved(_)), _) => Some("quit-unsaved"),
+        (Some(QuitPrompt::TrashStalled(_)), _) => Some("quit-trash-stalled"),
         (None, false) => Some("settings-notice"),
         (None, true) => None,
     }
@@ -705,10 +830,27 @@ pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
     (!stale).then_some(notice)
 }
 
-/// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
-/// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
-/// notice is removed when acknowledged. Returns without drawing when no prompt is up.
+/// Draw the prompt owning input and act on its answer.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if let Some(QuitPrompt::TrashStalled(text)) = app.quit_prompt.clone() {
+        let buttons = [("quitForce", "Force Quit", Choice::QuitAnyway), ("quitCancel", "Cancel Quit", Choice::Cancel)];
+        let Some(i) = window(ctx, "quit-trash-stalled", "Waiting for Trash to finish", &text, &buttons, &mut app.notice_input) else {
+            return;
+        };
+        app.quit_prompt = None;
+        app.quit_waiting_for_trash = None;
+        if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
+            app.quit_force_trash = true;
+            app.ui.quit = true;
+            ctx.request_repaint();
+        } else {
+            app.quit_confirmed = false;
+            app.quit_tasks_confirmed = false;
+            app.quit_force_trash = false;
+            GivenUp::restore(app);
+        }
+        return;
+    }
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
         let Some(i) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, &buttons, &mut app.notice_input) else {
@@ -716,21 +858,22 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
+            app.quit_tasks_confirmed = true;
             app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
-            app.waiting_import = Default::default();
-            if let Some(problem) = &mut app.library_problem {
-                problem.pending_import.clear();
-            }
-            app.host_import = HostImport::Discard;
+            GivenUp::take(app);
             if app.import.as_ref().is_some_and(|t| !t.listed()) {
                 app.import = None;
             }
-            // unsaved changes still get their own question
-            if may_close(app) {
+            // unsaved changes still get their own question; the task warning was just accepted
+            if may_close_after_tasks(app) {
                 app.ui.quit = true;
             }
+        } else {
+            app.quit_tasks_confirmed = false;
+            app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -752,17 +895,24 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 // focus to the safe Cancel/OK choice.
                 app.notice_input.reset_to(None);
                 clear_prompt_focus(ctx);
-                if may_close(app) {
+                // a task warning accepted earlier in this quit sequence stays accepted
+                let accepted = app.quit_tasks_confirmed;
+                if may_close_with(app, !accepted) {
                     app.ui.quit = true;
                 }
             }
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
-                app.host_import = HostImport::Discard;
+                GivenUp::take_from_host(app);
                 app.ui.quit = true;
             }
-            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
+                app.quit_tasks_confirmed = false;
+                app.quit_prompt = None;
+                app.quit_force_trash = false;
+                GivenUp::restore(app);
+            }
         }
         return;
     }
@@ -793,6 +943,78 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{DRIVE_ALMOST_FULL, Notice, PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
+
+    /// A cancelled Immich run stays unfinished until its last poll. Quit Anyway must not meet the
+    /// same warning again on the close-request frames that follow the accepted task warning.
+    #[test]
+    fn quit_anyway_does_not_ask_twice_about_a_cancelled_immich_import() {
+        let lib = std::env::temp_dir().join(format!("lightcraft-notices-quit-immich-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.immich_store = Some(lib.join("immich.json"));
+        session.open_library(&lib, false).unwrap();
+        session.execute("immich.servers", &serde_json::json!({"add": {"url": "http://127.0.0.1:1", "apiKey": "k", "name": "Home"}})).unwrap();
+        session.execute("immich.import", &serde_json::json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+        session.cancel_immich_import();
+        assert!(session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()));
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        let ctx = egui::Context::default();
+        app.install_framework(&ctx);
+        assert!(!super::may_close(&mut app));
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))));
+        // the prompt's first button: Quit Anyway
+        app.notice_input.activate = Some(0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(app.quit_tasks_confirmed);
+        assert!(app.ui.quit, "the accepted task warning reaches the unsaved-data check and quits");
+        assert!(super::may_close(&mut app), "a following close-request frame keeps the accepted warning");
+        assert!(app.quit_prompt.is_none());
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// Cancelling the Trash-wait prompt gives up the accepted task warning: a later quit must ask
+    /// about a new running task again.
+    #[test]
+    fn cancelling_the_trash_wait_prompt_asks_about_running_tasks_again() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.quit_tasks_confirmed = true;
+        app.quit_confirmed = true;
+        app.quit_prompt = Some(crate::QuitPrompt::TrashStalled("waiting".into()));
+        // the prompt's second button: Cancel Quit
+        app.notice_input.activate = Some(1);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert!(!app.quit_tasks_confirmed, "the accepted task warning is cleared");
+        assert!(!app.quit_confirmed);
+        assert!(app.quit_prompt.is_none());
+        let _task = app.session.activity.start("export", "Exporting", lightcraft_engine::activity::Cancel::Yes);
+        assert!(!super::may_close(&mut app));
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))), "the running task is asked about again");
+    }
+
+    /// After Quit Anyway on the Tasks prompt, an open that reaches the host while the Unsaved prompt
+    /// shows is asked about again: the Unsaved prompt's Quit Anyway would drop it unasked.
+    #[test]
+    fn an_open_raised_after_the_task_warning_was_accepted_is_asked_about() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.quit_tasks_confirmed = true;
+        app.quit_prompt = Some(crate::QuitPrompt::Unsaved("unsaved".into()));
+        app.quit_warned_of_opens = false;
+        app.host_import = super::HostImport::Pending;
+        super::logic(&mut app, &ctx);
+        assert!(matches!(app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))), "the open is listed again");
+        assert!(app.quit_warned_of_opens);
+        // without a waiting open the accepted warning stays accepted
+        app.quit_prompt = None;
+        app.host_import = super::HostImport::Idle;
+        assert!(super::may_close(&mut app));
+    }
 
     /// A library switch between `logic` and drawing leaves the previous library's low-disk notice queued for
     /// that frame: it is not drawn, nor answered (CodeRabbit on #3577).

@@ -1,12 +1,12 @@
 //! Photo pins and their clusters.
 //!
 //! A map view projects each photo with a GPS position once ([`MapPoint::new`], when the set of
-//! photos changes) and then, every frame, groups the points on screen into [`Cluster`]s with
-//! [`cluster`]: the world (at the view's zoom) is cut into square cells of `cell` screen pixels and
-//! the points in one cell become one cluster, drawn at their mean position. The cells are anchored
-//! to the world, not the screen, so panning never regroups the pins; zooming in splits clusters as
-//! the cells shrink on the ground. The cost is one hash lookup per point on screen (about a
-//! millisecond for 50 000 points), so it runs on the UI thread.
+//! photos changes) and groups the points on screen into [`Cluster`]s with [`cluster`] when the view
+//! or the points it draws change: the world (at the view's zoom) is cut into square cells of `cell`
+//! screen pixels and the points in one cell become one cluster, drawn at their mean position. The
+//! cells are anchored to the world, not the screen, so panning never regroups the pins; zooming in
+//! splits clusters as the cells shrink on the ground. The cost is one hash lookup per point on
+//! screen (about a millisecond for 50 000 points), so it runs on the UI thread.
 
 use std::collections::HashMap;
 

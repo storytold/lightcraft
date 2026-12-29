@@ -1,6 +1,7 @@
 //! Export presets: built-in ones ([`crate::export::builtin_presets`]) and the user's, saved with the
 //! library. `app.export {preset}` (desktop app, MCP, `lightcraft-cli run`) starts from a preset's
-//! params; the call's own params override them (see [`Session::export_params`]).
+//! params; the call's own params override them, and a size it names replaces the preset's whole size
+//! (see [`Session::export_params`]).
 
 use serde_json::{Value, json};
 
@@ -40,7 +41,8 @@ impl Session {
     }
 
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed). Unknown preset names are an error.
+    /// call's own (`preset` itself removed). A size the call names replaces the preset's whole size,
+    /// whichever size param each uses. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -56,8 +58,28 @@ impl Session {
             .ok_or_else(|| format!("unknown export preset `{name}` (see export.presets)"))?;
         // a preset saved by another version may hold keys this one doesn't know: not the caller's typo
         let mut out = crate::export::ExportOptions::known_keys(&preset.params);
+        let size = |k: &str| crate::export::ExportOptions::SIZE_PARAMS.contains(&k);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
+            // the size params are read in a fixed order, not "the call's first": a preset's `resize`
+            // or `longEdge` left in place would win over the call's `percent`
+            if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
+                // `dontEnlarge` isn't part of the size: the preset's stays, also one inside its `resize`,
+                // unless the call's `resize` has its own (one beside `resize` would win over it)
+                let flag = |v: Option<&Value>| v.and_then(|v| v.get("dontEnlarge")).and_then(Value::as_bool);
+                if flag(own.get("resize")).is_some() {
+                    o.remove("dontEnlarge");
+                } else if let (Some(nested), None | Some(Value::Null)) = (flag(o.get("resize")), o.get("dontEnlarge")) {
+                    o.insert("dontEnlarge".to_string(), json!(nested));
+                }
+                // (a `fit` beside a size of the preset's is about that size; one alone is about whatever the call asks for)
+                let sized = o.iter().any(|(k, v)| size(k) && !v.is_null());
+                o.retain(|k, _| !size(k) && !(sized && k == "fit"));
+            }
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+                // a null size or `dontEnlarge` is "not given": it leaves the preset's as it is
+                if (size(k) || k == "dontEnlarge") && v.is_null() && o.contains_key(k) {
+                    continue;
+                }
                 o.insert(k.clone(), v.clone());
             }
         }
@@ -197,14 +219,24 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original",
+            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, notSaved?}; replaces an existing output, never an original; `notSaved` is the error when the History boundaries of the sheet's photos could not be saved (the sheet is written)",
             always, |s, p| {
                 let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run(&mut |_, _| true)).map_err(|e| bad("export.contactSheet", e))?;
+                let mut work = crate::contact_sheet::prepare(s, p).map_err(|e| bad("export.contactSheet", e))?;
+                let history = std::mem::take(&mut work.history);
+                let doc = work.run(&mut |_, _| true).map_err(|e| bad("export.contactSheet", e))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
                 crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
-                Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
+                // The sheet is written: a boundary that can't be recorded or saved is told beside the reply, not instead
+                // of it. Here the save is the one after the command (`not_saved_in_result`), the record the rest.
+                s.not_saved_in_result = true;
+                let saved = s.record_history_exports(history);
+                let mut reply = json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()});
+                if let Err(e) = saved {
+                    reply["notSaved"] = json!(e.to_string());
+                }
+                Ok(reply)
             }
         ),
         cmd!(

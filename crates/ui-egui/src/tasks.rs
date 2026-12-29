@@ -34,7 +34,8 @@ pub struct Tasks {
     /// The Smart Preview status queries in flight, as (library generation, photo id).
     pub(crate) smart_status: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
     /// The control request whose command is being run, for a command that finishes in a task (a Redo of Convert to
-    /// DNG that reads the DNG again first): the task takes it and answers it when it ends.
+    /// DNG that reads the DNG again first, Export with Previous checking its folder, Open Original checking its
+    /// files): the task takes it and answers it when it ends.
     pub(crate) reply_later: Option<std::sync::mpsc::Sender<serde_json::Value>>,
 }
 
@@ -126,6 +127,18 @@ fn start<T: Send + 'static>(
     job();
     app.tasks.running.push(Task { label: label.to_string(), rx, guard, follow: None, library: None });
     Ok(())
+}
+
+/// Block until the worker of task `label` has finished, leaving its result for the next [`poll`].
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_until_ready(app: &mut LightcraftApp, label: &str) {
+    for t in app.tasks.running.iter_mut().filter(|t| t.label == label) {
+        if let Ok(finish) = t.rx.recv() {
+            let (tx, rx) = channel::<Finish>();
+            let _ = tx.send(finish);
+            t.rx = rx;
+        }
+    }
 }
 
 /// Apply finished tasks (called every frame).

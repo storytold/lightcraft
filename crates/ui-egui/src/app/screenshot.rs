@@ -329,6 +329,12 @@ impl LightcraftApp {
                 {
                     tex.insert(t.id(), crate::softpaint::CpuTexture::linear(px.clone()));
                 }
+                // Immich's offscreen thumbnails use private User ids, so they cannot be displaced by
+                // the renderer's independently allocated Managed ids (or collide with its User ids).
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(task) = self.immich_task.as_ref() {
+                    task.add_shadow_textures(&mut tex);
+                }
                 tex
             })
         });

@@ -96,6 +96,13 @@ pub fn with_grid_interner<T>(map: HashMap<String, u32>, f: impl FnOnce() -> T) -
     })
 }
 
+/// Whether a grid interner is active on this thread ([`with_grid_interner`]): masks are then
+/// written as references into the snapshot's table, so what is written for equal settings
+/// depends on it.
+pub fn interning_grids() -> bool {
+    INTERNER.with(|i| i.borrow().is_some())
+}
+
 impl Serialize for SegMask {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
