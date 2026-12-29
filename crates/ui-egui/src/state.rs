@@ -1479,6 +1479,8 @@ impl UiState {
     pub(crate) fn grading_pick_wheel(&self, session: &lightcraft_engine::Session) -> Option<&'static str> {
         let (library, photo, wheel) = self.grading_pick_target?;
         (self.tool == "gradingPicker"
+            && self.view == ViewMode::Detail
+            && !self.fullscreen
             && self.right == RightPanel::Edit
             && self.section_open("color")
             && self.flyout_open("grading")

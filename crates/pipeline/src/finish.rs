@@ -1040,6 +1040,7 @@ fn color_probe(stop: Stop, ops: &ColorOps, d: [f32; 3], l_sat: f32, l_hue: f32) 
         ColorInput::Point => Some(ops.apply(d, 0.0, 0.0)),
         // The B&W probe needs the band angle even at zero chroma.
         ColorInput::Bw => Some(ops.bw_input(d, l_sat, l_hue)),
+        ColorInput::Grading => Some(ops.apply(d, l_sat, l_hue)),
         ColorInput::MaskPoint => None,
     }
 }
@@ -1163,7 +1164,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 
             // --- colour
             // A colour probe uses the same resolved ops, truncated at its target.
-            // Only the B&W mix follows the mask's saturation and hue.
+            // The B&W mix and Color Grading follow the mask's saturation and hue.
             if let Some(value) = color_probe(stop, &fp.ops, d, l_sat, l_hue) {
                 *px = store(vx_u + x, vy_u + y, value);
                 continue;

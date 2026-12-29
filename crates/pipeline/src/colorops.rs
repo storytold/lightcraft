@@ -29,6 +29,8 @@ pub enum ColorInput {
     /// A new Point Color entry follows any existing entries.
     Point,
     Bw,
+    /// Input to Color Grading with the photo sampled in color.
+    Grading,
     /// The masks' own Point Color: after the photo's colour tools, and the Point Color the masks in the settings hold.
     MaskPoint,
 }
@@ -362,6 +364,28 @@ mod tests {
                 let actual = band_weights(h);
                 assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4), "{actual:?} vs {expected:?}");
             }
+        }
+    }
+
+    #[test]
+    fn grading_probe_excludes_a_profiles_wheels_and_bw_conversion() {
+        let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.05, 0.25, 0.03]);
+        let pos = lightcraft_geom::Point::new(0.5, 0.5);
+        let mut info = crate::SourceInfo::default();
+        let mut look = DevelopSettings { treatment: lightcraft_develop::Treatment::Bw, ..Default::default() };
+        look.grading.global.hue = 20.0;
+        look.grading.global.sat = 100.0;
+        info.profiles
+            .set("test:grading-look", crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
+        for process in [Process::V17, Process::V18] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            let plain = sample(&src, &info, &s, pos, ColorInput::Grading).unwrap();
+            assert!(plain[1] > 0.0);
+            s.profile.id = "test:grading-look".into();
+            let resolved = crate::profiles::effective(&s, &info);
+            assert_eq!(resolved.treatment, lightcraft_develop::Treatment::Bw);
+            assert!(resolved.grading.global.sat > 0.0);
+            assert_eq!(sample(&src, &info, &s, pos, ColorInput::Grading).unwrap(), plain);
         }
     }
 

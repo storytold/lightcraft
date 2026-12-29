@@ -1477,6 +1477,7 @@ impl LightcraftApp {
         }
         let t0 = monotonic_ms();
         crate::library_open::run_pending(self, ctx);
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);

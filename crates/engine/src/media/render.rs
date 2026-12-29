@@ -966,7 +966,7 @@ fn develop_on_screen(
     }
 }
 
-pub(crate) fn hide_grading_wheels(g: &mut lightcraft_develop::ColorGrading, hidden: [bool; 4]) {
+fn hide_grading_wheels(g: &mut lightcraft_develop::ColorGrading, hidden: [bool; 4]) {
     for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
         if off {
             *wheel = lightcraft_develop::Wheel::default();

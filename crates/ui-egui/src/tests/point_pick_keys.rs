@@ -229,6 +229,40 @@ fn the_grading_picker_survives_ui_updates_but_not_losing_its_photo() {
 }
 
 #[test]
+fn the_grading_eyedropper_opens_detail_and_only_stays_armed_there() {
+    let mut h = grading_edit();
+    let before = develop(&h).grading;
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    arm_grading_with_mouse(&mut h);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    let swatch = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id.accesskit_id();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, node) = tree.nodes.iter().find(|(id, _)| *id == swatch).unwrap();
+    assert_eq!(node.description(), Some("Color Grading eyedropper is active"));
+    assert!(cursor_node(&h).is_some());
+
+    for (i, leave) in [json!({"fullscreen": true}), json!({"view": "photoGrid"})].into_iter().enumerate() {
+        if i > 0 {
+            arm_grading_with_mouse(&mut h);
+        }
+        let r = h.request("ui.set", leave, T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.ui.tool.is_empty());
+        assert!(h.app.ui.grading_pick_target.is_none());
+        let r = h.request("ui.set", json!({"view": "detail", "fullscreen": false}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let center = h.app.image_rect.unwrap().center();
+        click_at(&mut h, center);
+        assert_eq!(develop(&h).grading, before);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
 fn the_grading_eyedropper_can_be_opened_and_used_by_keyboard() {
     let mut h = grading_edit();
     let swatch = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id;

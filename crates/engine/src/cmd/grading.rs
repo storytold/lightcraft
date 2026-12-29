@@ -1,6 +1,9 @@
 //! Color Grading wheel commands for copying, pasting, resetting, and choosing colors.
 
+use lightcraft_color::perceptual::{lch_to_lab, oklab_to_2020, rgb_to_hsv};
+use lightcraft_color::{REC2020, SRGB, transfer::linear_to_srgb};
 use lightcraft_develop::{ColorGrading, Wheel};
+use lightcraft_pipeline::finish::gamut_map_to;
 use serde_json::{Value, json};
 
 use super::develop::edit_if_changed;
@@ -90,16 +93,24 @@ fn pick_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.pickWheelColor";
     let wheel = wheel_param(p, C)?;
     let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    let hidden = match p.get("hidden") {
-        Some(value) => serde_json::from_value::<[bool; 4]>(value.clone()).map_err(|_| bad(C, "`hidden` must contain four booleans"))?,
-        None => [false; 4],
+    // Older callers can still pass the eye flags. Every wheel is neutral for a sample.
+    if let Some(value) = p.get("hidden").filter(|value| !value.is_null()) {
+        serde_json::from_value::<[bool; 4]>(value.clone()).map_err(|_| bad(C, "`hidden` must contain four booleans"))?;
+    }
+    let sample = super::color::grading_sample(s, C, x, y)?;
+    // An OkLCh chroma of 0.30 is a vivid sRGB colour and maps to full wheel saturation.
+    let sat = (sample[1] / 0.30 * 100.0).round().min(100.0);
+    let hue = if sat == 0.0 {
+        0.0
+    } else {
+        // Hue uses the same sRGB convention as the wheel and its swatch. Leave room for highlights above SDR white.
+        let working = oklab_to_2020(lch_to_lab(sample)).map(f64::from);
+        let linear = REC2020.to_space(&SRGB).apply(working).map(|v| v as f32);
+        let peak = linear.into_iter().fold(1.0, f32::max);
+        let (rgb, _) = gamut_map_to(linear, SRGB.luma().map(|v| v as f32), peak);
+        rgb_to_hsv(rgb.map(|v| linear_to_srgb((v / peak).clamp(0.0, 1.0))))[0].round().rem_euclid(360.0)
     };
-    let rgb = super::color::probe(s, C, x, y, |d| {
-        super::color::no_grain(d);
-        crate::media::hide_grading_wheels(&mut d.grading, hidden);
-    })?;
-    let [h, sat, _] = lightcraft_color::perceptual::rgb_to_hsv(rgb);
-    apply_wheel_color(s, C, wheel, f64::from(h.round().rem_euclid(360.0)), f64::from((sat * 100.0).round()))
+    apply_wheel_color(s, C, wheel, f64::from(hue), f64::from(sat))
 }
 
 fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
@@ -159,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick Grading Wheel Color",
             [],
             None,
-            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates, hidden?: [shadows, midtones, highlights, global] booleans} — sample hue and saturation → {hue, sat}",
+            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates, hidden?: [shadows, midtones, highlights, global] booleans or null} — sample the photo in color at (x, y) with all grading wheels neutral, including any marked in hidden. Set the named wheel’s hue and chroma-based saturation in one undo step when they change and return {hue, sat}",
             can_edit_wheel,
             pick_wheel_color
         ),

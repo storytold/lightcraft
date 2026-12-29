@@ -194,12 +194,9 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             if !map.rect.contains(q) {
                 return;
             }
-            if let Some(wheel) = app.ui.grading_pick_wheel(&app.session)
-                && let Some(photo) = app.session.active()
-            {
+            if let Some(wheel) = app.ui.grading_pick_wheel(&app.session) {
                 let n = map.norm(q);
-                let hidden = app.ui.grading_hidden_for(photo);
-                match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y, "hidden": hidden})) {
+                match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y})) {
                     Ok(color) => {
                         let hue = color["hue"].as_f64().unwrap_or_default();
                         let sat = color["sat"].as_f64().unwrap_or_default();

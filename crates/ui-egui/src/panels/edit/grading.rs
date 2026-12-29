@@ -337,7 +337,9 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
     let value = crate::i18n::tr_format!("Hue {hue:.0}°, saturation {sat:.0}%", hue = wheel.hue, sat = wheel.sat);
     let glyph = WheelSwatch { color: wheel_color(wheel.hue as f32, (wheel.sat as f32 / 100.0).clamp(0.0, 1.0)) };
     let (_, rect) = ui.allocate_space(vec2(28.0, 28.0));
-    let shown = IconButton::new(IconSpec::glyph(&glyph)).id(id).label(name.clone()).tooltip(format!("{name}\n{value}")).show_at(ui, rect);
+    let armed = app.ui.grading_pick_wheel(&app.session) == Some(key);
+    let shown =
+        IconButton::new(IconSpec::glyph(&glyph)).id(id).label(name.clone()).tooltip(format!("{name}\n{value}")).selected(armed).show_at(ui, rect);
     if eye_measuring(ui) {
         return;
     }
@@ -375,6 +377,7 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
         if !eye_measuring(ui) {
             crate::widgets::register_response("gradingColor:photo", pick.response.rect, &pick.response);
             if pick.ran {
+                app.ui.view = crate::state::ViewMode::Detail;
                 app.ui.grading_pick_target = Some((app.session.library_generation(), photo, key));
                 app.ui.tool = "gradingPicker".into();
             }
@@ -385,6 +388,9 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
         node.set_value(value);
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
+        if armed {
+            node.set_description(crate::i18n::tr("Color Grading eyedropper is active").to_string());
+        }
     });
 }
 
