@@ -171,20 +171,28 @@ fn shown(h: &Headless) -> Option<String> {
     h.app.session.browse.as_ref().filter(|_| h.app.session.source == LibrarySource::Folder).map(|b| b.path.clone())
 }
 
-/// Only its reader finds out that a Local folder is deleted, after the step: it is passed over then, without an error.
+/// Only its reader finds out that a Local folder is deleted, after the step: it is passed over then, without an error,
+/// in each view it was visited in. A brush taken up meanwhile is put down.
 #[test]
 fn back_passes_over_a_deleted_local_folder() {
     let mut h = demo();
     let (base, [near, far]) = local("gone");
     browse(&mut h, &near);
     browse(&mut h, &far);
+    run(&mut h, "view.photoGrid", json!({}));
     run(&mut h, "library.source", json!({"kind": "picks"}));
     h.app.ui.toast = None;
     std::fs::remove_dir_all(&far).unwrap();
 
+    crate::import::HELD_RESOLVES.lock().unwrap().push(far.clone());
     press(&mut h, "back");
+    assert_eq!(shown(&h).as_ref(), Some(&far));
+    let point = lightcraft_geom::Point::new(0.5, 0.5);
+    h.app.gesture = Some(crate::panels::detail::Gesture::Brush { points: vec![point], pressure: vec![], live: None });
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != far);
     settle(&mut h);
     assert_eq!(shown(&h).as_ref(), Some(&near));
+    assert!(h.app.gesture.is_none());
     press(&mut h, "forward");
     settle(&mut h);
     assert_eq!(h.app.session.source, LibrarySource::Picks, "the deleted folder isn't on the way forward either");
@@ -205,6 +213,23 @@ fn back_to_only_a_deleted_local_folder_stays_where_it_was() {
     settle(&mut h);
     assert_eq!(h.app.session.source, LibrarySource::Picks);
     assert!(!h.app.visited.can_go(false) && !h.app.visited.can_go(true));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A folder left before its reader resolved it is asked for again as it was then: its spelling may name another one.
+#[test]
+fn back_asks_for_a_folder_that_was_not_resolved_the_same_way_again() {
+    let mut h = demo();
+    let (base, [near, far]) = local("asked");
+    let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    browse(&mut h, &far);
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(shown(&h).as_ref(), Some(&near), "as spelled meanwhile");
+    assert_eq!(h.app.scan.as_ref().and_then(|scan| scan.unresolved()), Some(given.as_str()));
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
     let _ = std::fs::remove_dir_all(&base);
 }
 

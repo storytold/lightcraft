@@ -62,15 +62,20 @@ struct Visit {
     unselected: bool,
     /// The photos of Compare.
     compared: Option<(u64, u64)>,
-    /// A Local folder whose spelling its reader hasn't confirmed yet.
-    unread: bool,
+    /// A Local folder that its reader hasn't resolved yet.
+    reading: bool,
+    /// The path that folder was asked for by, when it isn't spelled so: until it is resolved, only this tells which
+    /// folder it is (`link/..` on Unix).
+    asked: Option<String>,
 }
 
 impl Visit {
     fn of(app: &mut LightcraftApp) -> Self {
         let place = Place::of(app);
-        let unread = place.browse.is_some() && app.scan.as_ref().is_some_and(crate::import::ScanTask::unresolved);
-        let mut visit = Self { place, selection: Selection::default(), unselected: false, compared: None, unread };
+        let unresolved = place.browse.as_ref().zip(app.scan.as_ref().and_then(crate::import::ScanTask::unresolved));
+        let reading = unresolved.is_some();
+        let asked = unresolved.filter(|(browse, asked)| browse.path != *asked).map(|(_, asked)| asked.to_owned());
+        let mut visit = Self { place, selection: Selection::default(), unselected: false, compared: None, reading, asked };
         visit.keep(app);
         visit
     }
@@ -109,17 +114,18 @@ impl Visited {
         if forward { &mut self.forward } else { &mut self.back }
     }
 
-    /// A Local folder starts being read: what an earlier reader didn't answer stays as it is.
+    /// A Local folder starts being read. A folder that an earlier reader didn't resolve is asked for again by Back.
     pub fn reading(&mut self) {
         self.opening = None;
         for visit in self.back.iter_mut().chain(&mut self.forward).chain(&mut self.now) {
-            visit.unread = false;
+            visit.reading = false;
         }
     }
 
     /// The reader found the Local folder, which is spelled `path`.
     pub fn found(&mut self, path: &str) {
-        for visit in self.back.iter_mut().chain(&mut self.forward).chain(&mut self.now).filter(|visit| visit.unread) {
+        for visit in self.back.iter_mut().chain(&mut self.forward).chain(&mut self.now).filter(|visit| visit.reading) {
+            visit.asked = None;
             if let Some(browse) = visit.place.browse.as_mut() {
                 browse.path = path.to_owned();
             }
@@ -172,28 +178,39 @@ pub(crate) fn note(app: &mut LightcraftApp) {
 
 /// Go one place back or forward. A place that is gone (a deleted album, a folder without photos) is passed over.
 pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String> {
-    // (a slider or brush still held must not go on with another photo)
-    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })) {
-        app.gesture = None;
-        app.brush_live = None;
-    }
-    app.try_end_drag()?;
+    let_go(app)?;
     note(app);
     step(app, forward, true)
 }
 
-/// The reader of the Local folder on show didn't find it. If Back or Forward opened it, go on to the next place, or
-/// return to the one left when there is none.
+/// End what is held: a slider or brush must not go on with the photo of another place.
+fn let_go(app: &mut LightcraftApp) -> Result<(), String> {
+    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })) {
+        app.gesture = None;
+        app.brush_live = None;
+    }
+    app.try_end_drag()
+}
+
+/// The reader of the Local folder on show didn't find it. If Back or Forward opened it, go on to the next place that
+/// isn't this folder, or return to the one left when there is none.
 pub(crate) fn pass_over(app: &mut LightcraftApp) -> bool {
     note(app);
-    app.visited.opening.take().is_some_and(|forward| step(app, forward, false).is_ok() || step(app, !forward, false).is_ok())
+    let Some(forward) = app.visited.opening.take() else { return false };
+    let folder = |visit: &Visit| visit.place.browse.as_ref().map(|browse| (browse.path.clone(), visit.asked.clone()));
+    if let Some(gone) = app.visited.now.as_ref().and_then(folder) {
+        for side in [&mut app.visited.back, &mut app.visited.forward] {
+            side.retain(|visit| folder(visit).as_ref() != Some(&gone));
+        }
+    }
+    let_go(app).is_ok() && (step(app, forward, false).is_ok() || step(app, !forward, false).is_ok())
 }
 
 /// Go to the next place `forward` or back; `keep` the one on show on the other side.
 fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, String> {
     while let Some(visit) = app.visited.side(forward).pop() {
         // (what lay between is gone)
-        if visit.place == Place::of(app) {
+        if visit.asked.is_none() && visit.place == Place::of(app) {
             continue;
         }
         match open_source(app, &visit) {
@@ -210,7 +227,7 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
         }
         open_view(app, &visit);
         let now = Visit::of(app);
-        app.visited.opening = now.unread.then_some(forward);
+        app.visited.opening = now.reading.then_some(forward);
         let left = app.visited.now.replace(now).filter(|_| keep);
         app.visited.side(!forward).extend(left);
         let (back, forward) = (app.visited.back.len(), app.visited.forward.len());
@@ -223,7 +240,7 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
 /// selection stays: the photo stepped to in Detail is the active one in the grid.
 fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
     let place = &visit.place;
-    let same = place.same_source(&Place::of(app));
+    let same = visit.asked.is_none() && place.same_source(&Place::of(app));
     if !same {
         let source = |kind: &str| json!({"kind": kind});
         let params = match place.source {
@@ -234,7 +251,7 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
             LibrarySource::Missing => source("missing"),
             LibrarySource::Album(id) => json!({"kind": "album", "id": id.0}),
             LibrarySource::LibraryFolder => json!({"kind": "libraryFolder", "path": place.folder}),
-            LibrarySource::Folder => json!(place.browse),
+            LibrarySource::Folder => json!(place.browse.clone().map(|browse| Browse { path: visit.asked.clone().unwrap_or(browse.path), ..browse })),
         };
         app.run(if place.source == LibrarySource::Folder { "library.browse" } else { "library.source" }, params)?;
     }
