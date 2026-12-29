@@ -698,7 +698,7 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
     let from_centre = |r: &(usize, usize)| ((r.0 + r.1) / 2).abs_diff(centre);
     // a dark part of the scene splits a picture: runs that together are a frame, none of them one
     let joined = (0..runs.len())
-        .flat_map(|i| (i + 2..=runs.len()).filter_map(move |j| Some(i..j)))
+        .flat_map(|i| (i + 2..=runs.len()).map(move |j| i..j))
         .filter_map(|r| runs.get(r))
         .filter(|parts| !parts.iter().any(|&r| a_frame(r)))
         .filter_map(|parts| Some((parts.first()?.0, parts.last()?.1)))
