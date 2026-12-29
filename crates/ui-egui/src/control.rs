@@ -671,6 +671,7 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         app.tasks.reply_later = Some(req.reply.clone());
     }
     let r = app.run(id, params);
+    crate::visited::note(app);
     ctx.request_repaint();
     if app.tasks.reply_later.take().is_none() && later && r.is_ok() {
         return Outcome::Later;

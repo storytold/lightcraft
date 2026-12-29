@@ -536,6 +536,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Back and Forward
+The arrows at the top left go back to the album, folder or view you were in before, with the photo you had selected, and forward again. The keys are Alt+Left and Alt+Right.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

@@ -247,6 +247,7 @@ impl LightcraftApp {
             drop_cancel_requested: false,
             synthetic: vec![],
             side_button_presses: vec![],
+            visited: Default::default(),
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],
@@ -422,6 +423,7 @@ impl LightcraftApp {
         if self.ui.last_person.as_deref().is_some_and(same) {
             self.ui.last_person = Some(to.to_string());
         }
+        self.visited.rename_person(from, to);
         if let Some((Some(name), photo)) = self.ui.person_from.clone()
             && same(&name)
         {
@@ -1509,6 +1511,7 @@ impl LightcraftApp {
         self.sync_theme(ctx);
         // (also here, for a view changed without a command)
         self.forget_person_from_outside_loupe();
+        crate::visited::note(self);
         self.logic_background(ctx);
         // A Local browse visit can change even while the Library panel is hidden.
         crate::panels::left::observe_browse(self, ctx);

@@ -367,6 +367,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok())
         && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
     {
+        app.visited.respell(&b.path, &root);
         b.path = root;
         app.session.keep_active_in_view();
     }

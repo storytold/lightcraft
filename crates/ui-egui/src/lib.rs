@@ -71,6 +71,7 @@ pub mod theme;
 mod thumb;
 mod title_bar;
 pub mod trash_run;
+mod visited;
 pub mod widgets;
 pub mod window_place;
 
@@ -346,10 +347,12 @@ pub struct LightcraftApp {
     pub synthetic: Vec<egui::Event>,
     /// The mouse's side buttons, Back / Forward (`Extra1` / `Extra2`), pressed in this host frame's
     /// input with no other mouse button down (presses made mid-drag are left out). These are the
-    /// mouse's buttons, not the top bar's Back / Forward (`view.back`).
+    /// mouse's buttons, not the top bar's Back / Forward (`view.historyBack`).
     /// [`Self::raw_input_hook`] takes their events out of egui's input, so no widget treats them
     /// as a press (a slider would jump to the pointer, issue #3303); the shortcuts read them here.
     pub(crate) side_button_presses: Vec<egui::PointerButton>,
+    /// The places Back and Forward go to.
+    pub(crate) visited: visited::Visited,
     /// A gesture was canceled after its synthetic pointer press reached egui. The next
     /// [`Self::raw_input_hook`] cancels that press before egui's next input pass, without a
     /// `PointerMoved` (which can start a drag) or a `PointerButton` release (which can become a
