@@ -1407,7 +1407,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         camera_tone,
         denoised: None,
         camera_profile: None,
-        outliers: false,
+        hot_pixels: lightcraft_develop::HotPixelStrength::Off,
         infrared: false,
         lens: None,
         from_proxy: true,

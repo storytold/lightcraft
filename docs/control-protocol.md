@@ -204,6 +204,14 @@ out as `Custom` values first, because a number merged into such a mode would oth
 reads it (the panel would show 5800 while the photo stayed at as shot); a partial that names a `mode` itself stays
 authoritative. Partials naming both fields mean the same as before.
 
+Set Remove Hot Pixels for a raw with `develop.merge`, using
+`{"settings":{"detail":{"nr_outliers":"aggressive"}}}`. The values are `"off"`,
+`"normal"` and `"aggressive"`. Legacy `false` reads as Off and `true` as Normal.
+Leaving the key out of a merge keeps the photo's strength. In saved settings, Off omits
+the key, Normal continues to store `true`, and Aggressive stores `"aggressive"`.
+Newly imported raws start at Normal. Disabling Detail bypasses the correction until Detail
+is enabled again.
+
 The desktop UI command `app.copyPhoto` sends the active edited photo to the clipboard
 as 8-bit sRGB pixels without file metadata. Set `longEdge`, `shortEdge`, `width`, `height`,
 `megapixels`, `percent` or the `resize` object as for `app.export`. With both width and height,

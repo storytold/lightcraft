@@ -10,8 +10,10 @@ use std::sync::Arc;
 use super::job::PreparedItem;
 use crate::media::{DecodedSource, FileLoader, ProbeInfo, SourceLevel, SourceRef};
 use crate::presets::preset_brings_auto_wb;
-use crate::sidecar::SidecarData;
+use crate::sidecar::{DevelopPatch, SidecarData};
+use lightcraft_develop::HotPixelStrength;
 use lightcraft_raw::dcp::DcpProfile;
+use serde_json::Value;
 
 /// What a new photo's file gave for its Auto white balance: the thumbnail source it decodes to, or the Autos measured on
 /// it, one for each conversion of a negative the photo's settings may end with. Auto depends on the pixels, the decoder's facts and the conversion of a negative alone
@@ -24,7 +26,7 @@ pub(super) struct AutoRead {
     src: DecodedSource,
     /// One Auto per distinct conversion; empty while the pixels are kept.
     measured: Vec<Measured>,
-    /// The same file decoded separately for the import look's camera profile or infrared mode.
+    /// The same file decoded separately for the import look's camera profile, infrared or hot-pixel setting.
     look: Option<Box<AutoRead>>,
     /// The profile the settings it was read for name ([`AutoReader::note_profiles`]): an imported camera profile, which may
     /// have been missing, or another one.
@@ -124,7 +126,7 @@ impl AutoRead {
     }
 
     /// Store in `d`, the settings of photo `p`, the Auto white balance of this read, when it is the source they develop
-    /// from (their camera profile, infrared mode and the photo's chosen lens match the read). `false`: it is not, and
+    /// from (its camera profile, infrared, hot-pixel setting and chosen lens match the read). `false`: it is not, and
     /// `d` is unchanged.
     pub(super) fn apply(&self, s: &crate::Session, p: &lightcraft_catalog::Photo, d: &mut lightcraft_develop::DevelopSettings) -> bool {
         self.apply_own(s, p, d) || self.look.as_ref().is_some_and(|l| l.apply_own(s, p, d))
@@ -211,6 +213,7 @@ pub(super) struct AutoReader {
     own_profile: Option<String>,
     /// The infrared setting the import's own preset names, if any.
     own_infrared: Option<bool>,
+    own_hot_pixels: HotPixelPatch,
     /// How to select a default preset for each file ([`super::ImportDefaults::preset_for`]).
     defaults: super::ImportDefaults,
     /// The default presets that name Auto (by id).
@@ -218,6 +221,7 @@ pub(super) struct AutoReader {
     default_profiles: HashMap<String, String>,
     /// The default presets that turn on infrared (by id).
     infrared_defaults: HashSet<String>,
+    hot_pixel_defaults: HashMap<String, HotPixelPatch>,
     /// The imported camera profiles those names stand for, as a decode takes them.
     profiles: HashMap<String, (String, Arc<DcpProfile>)>,
     /// The imported LUT profiles: one made for another camera does not go on a photo.
@@ -234,6 +238,31 @@ fn infrared_named(preset: &lightcraft_develop::Preset) -> Option<bool> {
     preset.settings.get("infrared").and_then(serde_json::Value::as_bool)
 }
 
+/// The two fields that can change an import's effective hot-pixel correction.
+#[derive(Clone, Copy, Default)]
+struct HotPixelPatch {
+    strength: Option<HotPixelStrength>,
+    detail_enabled: Option<bool>,
+}
+
+impl HotPixelPatch {
+    fn read(v: &Value) -> Self {
+        Self {
+            strength: v.pointer("/detail/nr_outliers").and_then(|value| serde_json::from_value(value.clone()).ok()),
+            detail_enabled: v.get("disabled_sections").and_then(Value::as_array).map(|sections| !sections.iter().any(|s| s == "detail")),
+        }
+    }
+
+    fn apply(self, d: &mut lightcraft_develop::DevelopSettings) {
+        if let Some(strength) = self.strength {
+            d.detail.hot_pixels = strength;
+        }
+        if let Some(enabled) = self.detail_enabled {
+            d.set_section_enabled("detail", enabled);
+        }
+    }
+}
+
 impl AutoReader {
     pub(super) fn new(s: &crate::Session, opts: &super::ImportOptions) -> Self {
         let own_preset = opts.preset.as_ref().is_some_and(preset_brings_auto_wb);
@@ -246,10 +275,12 @@ impl AutoReader {
             negative_defaults: HashSet::new(),
             own_profile: opts.preset.as_ref().and_then(profile_named),
             own_infrared: opts.preset.as_ref().and_then(infrared_named),
+            own_hot_pixels: opts.preset.as_ref().map(|p| HotPixelPatch::read(&p.settings)).unwrap_or_default(),
             defaults: d.clone(),
             auto_defaults: HashSet::new(),
             default_profiles: HashMap::new(),
             infrared_defaults: HashSet::new(),
+            hot_pixel_defaults: HashMap::new(),
             profiles: s.media.camera_profiles_by_id(),
             luts: s.lut_profiles.clone(),
             loader: s.media.file_loader.clone(),
@@ -271,6 +302,7 @@ impl AutoReader {
             if let Some(id) = profile_named(p) {
                 reader.default_profiles.insert(p.id.clone(), id);
             }
+            reader.hot_pixel_defaults.insert(p.id.clone(), HotPixelPatch::read(&p.settings));
         }
         reader
     }
@@ -310,16 +342,19 @@ impl AutoReader {
     }
 
     /// How the thumbnail source `r`'s import look develops from is read, when that needs a read of its own: the look
-    /// names Auto and uses a different camera profile or infrared mode. `None`: the primary read serves it.
+    /// names Auto and has different decode settings. `None`: the primary read serves it.
     pub(super) fn ask_look(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }
         let look = self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned();
         let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), false);
+        let hot_pixels = self.hot_pixels_of(r, false);
         let settings = self.profile_of(r);
-        (infrared != self.infrared_of(&r.info, r.sidecar.as_ref(), true) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
-            .then(|| self.source_of(r, look, infrared))
+        (infrared != self.infrared_of(&r.info, r.sidecar.as_ref(), true)
+            || hot_pixels != self.hot_pixels_of(r, true)
+            || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+        .then(|| self.source_of(r, look, infrared, hot_pixels))
     }
 
     /// Whether the settings of the new photo `r` may end on an Auto a read has to work out: the import's preset names
@@ -355,7 +390,36 @@ impl AutoReader {
             .unwrap_or(default)
     }
 
-    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>, infrared: bool) -> SourceRef {
+    fn hot_pixels_of(&self, r: &super::job::ReadyFile, settings: bool) -> HotPixelStrength {
+        if !r.info.develops_raw() {
+            return HotPixelStrength::Off;
+        }
+        let mut d = lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0);
+        if let Some(default) = self.default_for(&r.info).and_then(|id| self.hot_pixel_defaults.get(id)) {
+            default.apply(&mut d);
+        }
+        if settings {
+            if let Some(develop) = r.sidecar.as_ref().and_then(|sc| sc.develop.as_ref()) {
+                match develop {
+                    DevelopPatch::Full(full) => {
+                        d.detail.hot_pixels = full.detail.hot_pixels;
+                        d.set_section_enabled("detail", full.section_enabled("detail"));
+                    }
+                    DevelopPatch::Partial(partial) => HotPixelPatch::read(partial).apply(&mut d),
+                }
+            }
+            self.own_hot_pixels.apply(&mut d);
+        }
+        d.hot_pixel_strength()
+    }
+
+    fn source_of(
+        &self,
+        r: &super::job::ReadyFile,
+        camera_profile: Option<(String, Arc<DcpProfile>)>,
+        infrared: bool,
+        hot_pixels: HotPixelStrength,
+    ) -> SourceRef {
         SourceRef::File {
             path: r.stored.clone(),
             max_edge: SourceLevel::Thumb.max_edge(),
@@ -363,7 +427,7 @@ impl AutoReader {
             fallback: None,
             denoise: None,
             camera_profile,
-            outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
+            hot_pixels,
             infrared,
             lens: None,
             reduced: None,
@@ -383,7 +447,7 @@ impl AutoReader {
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned() };
         let infrared = self.infrared_of(&r.info, r.sidecar.as_ref(), settings);
-        Some(self.source_of(r, profile, infrared))
+        Some(self.source_of(r, profile, infrared, self.hot_pixels_of(r, settings)))
     }
 
     /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
@@ -621,6 +685,32 @@ mod tests {
         assert_eq!(mode(reader(Some(true)).ask(&raw_file(Some("unsupported variant")))), Some(false));
         file.info.format = "DNG".into();
         assert_eq!(mode(reader(Some(true)).ask(&file)), Some(false));
+    }
+
+    #[test]
+    fn auto_reads_use_the_requested_hot_pixel_strength() {
+        use HotPixelStrength::{Aggressive, Normal, Off};
+        use serde_json::json;
+
+        let mut s = crate::Session::new();
+        s.presets.push(auto_preset("raw-default"));
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        let reader = AutoReader::new(&s, &super::super::ImportOptions::default());
+        let mode = |source| match source {
+            Some(SourceRef::File { hot_pixels, .. }) => Some(hot_pixels),
+            _ => None,
+        };
+        let mut file = raw_file(None);
+        file.sidecar =
+            Some(SidecarData { develop: Some(DevelopPatch::Partial(json!({"detail": {"nr_outliers": "aggressive"}}))), ..Default::default() });
+        assert_eq!(mode(reader.ask(&file)), Some(Aggressive));
+        assert_eq!(mode(reader.ask_look(&file)), Some(Normal));
+        file.sidecar = Some(SidecarData {
+            develop: Some(DevelopPatch::Partial(json!({"detail": {"nr_outliers": "aggressive"}, "disabled_sections": ["detail"]}))),
+            ..Default::default()
+        });
+        assert_eq!(mode(reader.ask(&file)), Some(Off));
+        assert_eq!(mode(reader.ask_look(&file)), Some(Normal));
     }
 
     /// An imported camera profile that is no longer imported still replaces the fitted look in the decode.

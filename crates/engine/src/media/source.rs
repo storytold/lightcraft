@@ -1,4 +1,5 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
+use lightcraft_develop::HotPixelStrength;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
 /// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
@@ -130,7 +131,9 @@ pub struct RawDecode<'a> {
     /// The photo's imported camera profile ([`crate::cmd::dcp_profiles`]): a raw file is developed with its colour model.
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
-    pub outliers: bool,
+    pub hot_pixels: HotPixelStrength,
+    /// A caller's snapshotted replacement limit, when decoding outside the session's process.
+    pub hot_pixel_limit: Option<f64>,
     /// Decode for a measured look ([`crate::files::load_vec_for_look`]): a camera with looks leaves its starting
     /// colour's hue/saturation table to the look's finishing stage.
     pub for_look: bool,
@@ -207,7 +210,7 @@ pub struct DecodedSource {
     /// another one (or none) doesn't stand in for it.
     pub camera_profile: Option<String>,
     /// Decoded with a raw's single outlier photosites replaced (`detail.nr_outliers`).
-    pub outliers: bool,
+    pub hot_pixels: HotPixelStrength,
     /// Decoded or built as an infrared source.
     pub infrared: bool,
     /// The profile chosen by hand the raw was decoded with ([`RawDecode::lens`]): its camera look was fitted with it, so
@@ -232,7 +235,7 @@ impl DecodedSource {
             camera_tone: None,
             denoised: None,
             camera_profile: None,
-            outliers: false,
+            hot_pixels: HotPixelStrength::Off,
             infrared: false,
             lens: None,
             from_proxy: false,
@@ -271,11 +274,11 @@ impl DecodedSource {
         self.lens.as_ref() == lens || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
-    /// Whether this source can stand for one decoded with `outliers`: a raw decode must match it; anything without a
-    /// mosaic (a rendered file, a smart preview, a demo scene) has nothing the flag would change. A smart preview's
+    /// Whether this source can stand for one decoded with `hot_pixels`: a raw decode must match it; anything without a
+    /// mosaic (a rendered file, a smart preview, a demo scene) has nothing the setting would change. A smart preview's
     /// facts say `raw` for a raw photo, so it is told apart by `from_proxy`.
-    pub fn fits_outliers(&self, outliers: bool) -> bool {
-        self.outliers == outliers || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
+    pub fn fits_hot_pixels(&self, hot_pixels: HotPixelStrength) -> bool {
+        self.hot_pixels == hot_pixels || self.from_proxy || !self.info.as_ref().is_some_and(|i| i.raw)
     }
 
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
@@ -395,7 +398,7 @@ pub enum SourceRef {
         /// The photo's imported camera profile (id and profile): its raw file is developed with it.
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
-        outliers: bool,
+        hot_pixels: HotPixelStrength,
         /// Fit the camera look for an infrared photo.
         infrared: bool,
         /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
@@ -438,10 +441,10 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, hot_pixels, infrared, lens, reduced } => {
                 let with = RawDecode {
                     dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
-                    outliers: *outliers,
+                    hot_pixels: *hot_pixels,
                     infrared: *infrared,
                     lens: lens.as_deref(),
                     ..RawDecode::default()
@@ -454,14 +457,14 @@ impl SourceRef {
                     (Some(l), _) => l(path, *max_edge, with).map(|(image, info, reduced)| DecodedSource {
                         reduced,
                         camera_profile: made_with.clone(),
-                        outliers: *outliers,
+                        hot_pixels: *hot_pixels,
                         infrared: *infrared,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
                     (None, Some(l)) => l(path, *max_edge, with).map(|(image, info)| DecodedSource {
                         camera_profile: made_with.clone(),
-                        outliers: *outliers,
+                        hot_pixels: *hot_pixels,
                         infrared: *infrared,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
@@ -489,7 +492,7 @@ impl SourceRef {
                                     camera_tone: None,
                                     denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(Arc::new(t)) })),
                                     camera_profile: made_with.clone(),
-                                    outliers: *outliers,
+                                    hot_pixels: *hot_pixels,
                                     infrared: *infrared,
                                     lens: made_lens,
                                     from_proxy: false,

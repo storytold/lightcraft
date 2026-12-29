@@ -3010,7 +3010,7 @@ fn a_batch_retries_a_failed_measurement_when_the_raw_decode_would_change() {
     assert!(first["notMeasured"].is_string(), "{first}");
     assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current raw preview");
     s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
-    assert!(s.develop_of(crate::PhotoId(ids[0])).unwrap().removes_hot_pixels());
+    assert_eq!(s.develop_of(crate::PhotoId(ids[0])).unwrap().hot_pixel_strength(), lightcraft_develop::HotPixelStrength::Normal);
     assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 1, "the old preview no longer represents the scan");
 }
 
@@ -3018,13 +3018,16 @@ fn a_batch_retries_a_failed_measurement_when_the_raw_decode_would_change() {
 fn an_uncached_batch_retries_a_changed_raw_decode() {
     use crate::media::{RawDecode, SourceLevel};
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_develop::HotPixelStrength::{Aggressive, Normal};
     let mut s = Session::new();
     let id = PhotoId(1);
     let mut photo = Photo::new(id, Source::File { path: "scan.dng".into() }, "scan.dng", "DNG", 96, 64, "2026-01-01T00:00:00");
     photo.kind = MediaKind::Raw;
+    std::sync::Arc::make_mut(&mut photo.develop).detail.hot_pixels = Normal;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, decode: RawDecode<'_>| {
-        let pixels = if decode.outliers { roll_frame(0.0) } else { lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]) };
+        let pixels =
+            if decode.hot_pixels == Aggressive { roll_frame(0.0) } else { lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]) };
         Ok((pixels, lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
     }));
     s.execute("library.select", &json!({"ids":[id]})).unwrap();
@@ -3033,7 +3036,7 @@ fn an_uncached_batch_retries_a_changed_raw_decode() {
     assert!(first["notMeasured"].is_string(), "{first}");
     assert!(!s.media.has_source(id, SourceLevel::Preview));
     assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current scan");
-    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
+    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":"aggressive"}}})).unwrap();
     s.execute("develop.negative", &p).unwrap();
     assert!(negative_of(&s, id.0).measured.is_some(), "the new decode has a tonal range");
 }

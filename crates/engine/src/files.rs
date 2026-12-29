@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{MediaKind, Meta};
 use lightcraft_color::cct::xy_to_temp_tint;
+use lightcraft_develop::HotPixelStrength;
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::SourceInfo;
 use lightcraft_raster::Rgb32f;
@@ -148,11 +149,20 @@ pub fn set_hot_pixel_limit(share: f64) -> bool {
     HOT_PIXEL_LIMIT.swap(share.to_bits(), std::sync::atomic::Ordering::Relaxed) != share.to_bits()
 }
 
+/// Apply the same mosaic correction before development and AI Denoise.
+pub(crate) fn suppress_hot_pixels(raw: &mut lightcraft_raw::RawImage, strength: HotPixelStrength, limit: f64) -> usize {
+    match strength {
+        HotPixelStrength::Off => 0,
+        HotPixelStrength::Normal => raw.suppress_hot_pixels_with(limit),
+        HotPixelStrength::Aggressive => raw.suppress_hot_pixels_aggressively(limit),
+    }
+}
+
 /// What [`hot_pixel_limit`] adds to the render cache keys of `settings`: nothing at the default limit or when they
 /// don't remove hot pixels, so those renders stay valid whatever the limit.
 pub fn hot_pixel_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
     let limit = hot_pixel_limit();
-    if !settings.removes_hot_pixels() || limit.to_bits() == lightcraft_raw::HOT_PIXEL_MAX_SHARE.to_bits() {
+    if settings.hot_pixel_strength().is_off() || limit.to_bits() == lightcraft_raw::HOT_PIXEL_MAX_SHARE.to_bits() {
         return 0;
     }
     limit.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)

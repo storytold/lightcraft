@@ -1182,6 +1182,70 @@ impl Default for Grain {
     }
 }
 
+/// Strength of the raw mosaic's isolated hot-photosite correction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HotPixelStrength {
+    #[default]
+    Off,
+    Normal,
+    Aggressive,
+}
+
+impl HotPixelStrength {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+
+    /// A raw with no recorded import look may originally have had either legacy setting.
+    /// Aggressive is always an explicit choice.
+    pub fn legacy_baseline(self) -> Self {
+        match self {
+            Self::Aggressive => Self::Normal,
+            legacy => legacy,
+        }
+    }
+}
+
+impl Serialize for HotPixelStrength {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the legacy JSON (including render hashes) for Off and Normal.
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Normal => serializer.serialize_bool(true),
+            Self::Aggressive => serializer.serialize_str("aggressive"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HotPixelStrength {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Strength;
+
+        impl serde::de::Visitor<'_> for Strength {
+            type Value = HotPixelStrength;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("off, normal, aggressive, or a legacy boolean")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, on: bool) -> Result<Self::Value, E> {
+                Ok(if on { HotPixelStrength::Normal } else { HotPixelStrength::Off })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, strength: &str) -> Result<Self::Value, E> {
+                match strength {
+                    "off" => Ok(HotPixelStrength::Off),
+                    "normal" => Ok(HotPixelStrength::Normal),
+                    "aggressive" => Ok(HotPixelStrength::Aggressive),
+                    _ => Err(E::unknown_variant(strength, &["off", "normal", "aggressive"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Strength)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Detail {
@@ -1196,12 +1260,10 @@ pub struct Detail {
     pub nr_color_detail: f64,
     pub nr_color_smoothness: f64,
     /// Replace single outlier photosites (noise spikes far above all their same-colour neighbours) in the
-    /// raw mosaic before demosaicing, so they do not become coloured dots (#1345). On for newly imported
-    /// raws ([`crate::DevelopSettings::for_raw`]); off for edits saved before it existed, so they look the
-    /// same. Raw files only. Omitted when off, so settings saved before it keep their JSON (and hash, and with it
-    /// their cached thumbnails).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub nr_outliers: bool,
+    /// raw mosaic before demosaicing, so they do not become coloured dots. Normal for newly imported raws
+    /// ([`crate::DevelopSettings::for_raw`]). Omitted when Off so existing edits keep their JSON and cache keys.
+    #[serde(rename = "nr_outliers", skip_serializing_if = "HotPixelStrength::is_off")]
+    pub hot_pixels: HotPixelStrength,
 }
 
 impl Default for Detail {
@@ -1219,7 +1281,7 @@ impl Default for Detail {
             nr_color: 0.0,
             nr_color_detail: 50.0,
             nr_color_smoothness: 50.0,
-            nr_outliers: false,
+            hot_pixels: HotPixelStrength::Off,
         }
     }
 }

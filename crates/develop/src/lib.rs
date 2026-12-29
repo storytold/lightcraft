@@ -42,7 +42,7 @@ impl DevelopSettings {
         s.wb.tint = as_shot_tint;
         s.detail.sharpen_amount = 40.0;
         s.detail.nr_color = 25.0;
-        s.detail.nr_outliers = true;
+        s.detail.hot_pixels = HotPixelStrength::Normal;
         s
     }
 
@@ -63,7 +63,7 @@ impl DevelopSettings {
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
-            detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+            detail.insert("nr_outliers".into(), serde_json::json!(self.detail.hot_pixels));
         }
         if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
             enhance.entry("denoise_on").or_insert(Value::Null);
@@ -263,10 +263,9 @@ impl DevelopSettings {
         std::borrow::Cow::Owned(d)
     }
 
-    /// Whether a raw is decoded with its single outlier photosites replaced: Remove Hot Pixels is on and the Detail
-    /// section's eye is too (an Edit-panel section that is off contributes nothing, as in [`Self::effective`]).
-    pub fn removes_hot_pixels(&self) -> bool {
-        self.detail.nr_outliers && self.section_enabled("detail")
+    /// The hot-pixel correction applied to the raw mosaic. The Detail section's eye bypasses it.
+    pub fn hot_pixel_strength(&self) -> HotPixelStrength {
+        if self.section_enabled("detail") { self.detail.hot_pixels } else { HotPixelStrength::Off }
     }
 
     /// How much of the AI-denoised picture to mix in, 0 (none) to 1 (all of it): the Denoise amount, unless the Detail
@@ -306,7 +305,7 @@ impl DevelopSettings {
                 self.enhance.denoise_on = None;
                 self.enhance.denoise_model = None;
                 // not a slider: reset like them, to the general default (off)
-                self.detail.nr_outliers = false;
+                self.detail.hot_pixels = HotPixelStrength::Off;
             }
             // the creative profile is not a control: the chosen look goes back to the default one,
             // and so does the camera's own local tone mapping
@@ -372,7 +371,7 @@ impl DevelopSettings {
                 self.enhance.denoise_enabled() != base.enhance.denoise_enabled()
                     // the remembered model is not an edit while AI Denoise contributes nothing
                     || (self.enhance.denoise_model != base.enhance.denoise_model && self.enhance.denoise_enabled())
-                    || self.detail.nr_outliers != base.detail.nr_outliers
+                    || self.detail.hot_pixels != base.detail.hot_pixels
             }
             Section::Optics => {
                 self.optics.remove_ca != base.optics.remove_ca
@@ -445,35 +444,46 @@ mod tests {
         assert!(!id(&[(0.0, 0.0), (1.0, 0.9)]), "off the diagonal");
     }
 
-    /// Remove Hot Pixels (#1345) is on for a newly imported raw and off for everything else, and an edit saved
-    /// before the box existed reads as off, so it renders as it did.
     #[test]
-    fn hot_pixel_box_is_on_for_new_raws_only() {
-        assert!(DevelopSettings::for_raw(5500.0, 10.0).detail.nr_outliers);
-        assert!(!DevelopSettings::default().detail.nr_outliers);
-        let mut saved = DevelopSettings::for_raw(5500.0, 10.0).to_json();
+    fn hot_pixel_settings_keep_legacy_defaults_and_serialization() {
+        use HotPixelStrength::{Aggressive, Normal, Off};
+
+        let raw = DevelopSettings::for_raw(5500.0, 10.0);
+        assert_eq!(raw.hot_pixel_strength(), Normal);
+        assert_eq!(DevelopSettings::default().hot_pixel_strength(), Off);
+        let mut saved = raw.to_json();
         let detail = saved.get_mut("detail").and_then(|d| d.as_object_mut()).unwrap();
-        assert!(detail.remove("nr_outliers").is_some());
+        assert_eq!(detail.remove("nr_outliers"), Some(Value::Bool(true)));
         let read = DevelopSettings::from_json(&saved).unwrap();
-        assert!(!read.detail.nr_outliers);
+        assert_eq!(read.detail.hot_pixels, Off);
         assert_eq!(read.detail.nr_color, 25.0, "the rest of the saved edit is kept");
-        assert_ne!(read.hash64(), DevelopSettings::for_raw(5500.0, 10.0).hash64(), "cached renders are told apart");
-        // off is omitted: an edit saved before the box keeps its JSON, and so its hash and cached thumbnails
         assert_eq!(read.to_json(), saved);
-        // copying Detail still carries the box when it is off
+        assert_ne!(read.hash64(), raw.hash64());
         let copied = crate::extract_groups(&read, &[crate::SettingsGroup::Detail]);
         assert_eq!(copied["detail"]["nr_outliers"], false);
-        let mut target = DevelopSettings::for_raw(5500.0, 10.0).to_json();
-        crate::presets::deep_merge(&mut target, &copied);
-        assert!(!DevelopSettings::from_json(&target).unwrap().detail.nr_outliers);
-        // the Detail eye switches it off for the decode too, and Reset Detail resets it like the sliders
-        let mut raw = DevelopSettings::for_raw(5500.0, 10.0);
-        assert!(raw.removes_hot_pixels());
-        raw.set_section_enabled("detail", false);
-        assert!(!raw.removes_hot_pixels());
-        raw.set_section_enabled("detail", true);
-        raw.reset_section(Section::Detail);
-        assert!(!raw.detail.nr_outliers && !raw.removes_hot_pixels());
+        assert_eq!(raw.merged(&copied).unwrap().hot_pixel_strength(), Off);
+
+        for (value, strength) in [
+            (serde_json::json!("off"), Off),
+            (serde_json::json!("normal"), Normal),
+            (serde_json::json!("aggressive"), Aggressive),
+            (Value::Bool(false), Off),
+            (Value::Bool(true), Normal),
+        ] {
+            let d = raw.merged(&serde_json::json!({"detail": {"nr_outliers": value}})).unwrap();
+            assert_eq!(d.hot_pixel_strength(), strength);
+            assert_eq!(DevelopSettings::from_json(&d.to_json()).unwrap(), d);
+        }
+
+        let mut aggressive = raw.merged(&serde_json::json!({"detail": {"nr_outliers": "aggressive"}})).unwrap();
+        assert_ne!(aggressive.hash64(), raw.hash64());
+        assert_eq!(aggressive.merged(&serde_json::json!({"detail": {"sharpen_amount": 30.0}})).unwrap().hot_pixel_strength(), Aggressive);
+        aggressive.set_section_enabled("detail", false);
+        assert_eq!(aggressive.hot_pixel_strength(), Off);
+        aggressive.set_section_enabled("detail", true);
+        assert_eq!(aggressive.hot_pixel_strength(), Aggressive);
+        aggressive.reset_section(Section::Detail);
+        assert_eq!(aggressive.detail.hot_pixels, Off);
     }
 
     #[test]

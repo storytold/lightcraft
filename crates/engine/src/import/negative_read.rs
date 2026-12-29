@@ -17,7 +17,7 @@ use super::job::PreparedItem;
 use super::{Photo, PhotoId, Source};
 use crate::media::{FileLoader, ProbeInfo, SourceRef};
 use crate::sidecar::SidecarData;
-use lightcraft_develop::{DevelopSettings, NegativeMeasurement, Preset};
+use lightcraft_develop::{DevelopSettings, HotPixelStrength, NegativeMeasurement, Preset};
 use lightcraft_raw::dcp::DcpProfile;
 
 /// What a measurement of a scan reads of the photo's settings: the framing the scan is measured in, the balance choice
@@ -31,7 +31,7 @@ struct ScanInputs {
     /// The imported camera profile the scan is decoded with.
     profile: Option<String>,
     /// Remove Hot Pixels (a raw's decode).
-    outliers: bool,
+    hot_pixels: HotPixelStrength,
     infrared: bool,
 }
 
@@ -43,7 +43,7 @@ impl ScanInputs {
             border: d.negative.measure_border,
             neutral: d.negative.measure_neutral,
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
-            outliers: d.removes_hot_pixels(),
+            hot_pixels: d.hot_pixel_strength(),
             infrared: d.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&d.profile.id),
         }
     }
@@ -264,7 +264,7 @@ impl ScanReader {
                     fallback: None,
                     denoise: None,
                     camera_profile: profile.clone(),
-                    outliers: d.removes_hot_pixels(),
+                    hot_pixels: d.hot_pixel_strength(),
                     infrared: crate::media::uses_infrared(&p, d),
                     lens: crate::media::chosen_lens(&p),
                     reduced: None,

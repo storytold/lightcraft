@@ -169,7 +169,7 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
     (&["enhance", "denoise_on"], |s| serde_json::to_value(s.enhance.denoise_on).unwrap_or(Value::Null)),
-    (&["detail", "nr_outliers"], |s| Value::Bool(s.detail.nr_outliers)),
+    (&["detail", "nr_outliers"], |s| serde_json::json!(s.detail.hot_pixels)),
     (&["enhance", "denoise_model"], |s| serde_json::to_value(s.enhance.denoise_model.clone()).unwrap_or(Value::Null)),
     (&["lens_blur", "area"], |s| serde_json::to_value(s.lens_blur.area).unwrap_or(Value::Null)),
     (&["lens_blur", "blur_strokes"], |s| serde_json::to_value(s.lens_blur.blur_strokes.clone()).unwrap_or(Value::Null)),

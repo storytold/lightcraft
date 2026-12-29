@@ -262,7 +262,7 @@ fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
         && crate::cmd::converts_alike(a, b)
         && a.profile == b.profile
         && a.infrared == b.infrared
-        && a.removes_hot_pixels() == b.removes_hot_pixels()
+        && a.hot_pixel_strength() == b.hot_pixel_strength()
 }
 
 impl Session {

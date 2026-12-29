@@ -1985,25 +1985,26 @@
   conversion to DNG).
 
 ### Remove Hot Pixels
-- Detail ▸ Noise Reduction has a new box, Remove Hot Pixels (raws only), on for newly imported raws (issue #1345).
-  At high ISO single photosites read far brighter than all their neighbours and turn into small red, green or blue
-  dots that noise reduction only makes fainter. They are now replaced before the raw is developed. A point of light
-  spread over neighbouring photosites, such as a star, is kept; untick the box for star fields that need every
-  single-photosite point. Photos edited earlier keep their look: the box is off for them.
-- Raws you haven't edited that were imported before the box existed show their camera's preview again, as their
-  thumbnail and as the loupe's first picture, instead of being developed from the raw for the thumbnail
-  (issue #4255). The box doesn't count either way: a raw whose only change is Remove Hot Pixels switched on or
-  off keeps its camera preview too.
-- A raw that would have more than 0.2 % of its photosites replaced is left unchanged: such a photo doesn't look like
-  hot pixels on a sensor. Stars and other points of light that are kept don't count, so a dense star field still
-  loses its hot pixels. Settings ▸ Performance ▸ Hot pixel limit sets the share (0.05 % to 1 %).
-- Raws you haven't edited that were imported before the box existed no longer count as edited (issue #4255): they
-  lose the edited badge in the grid and filmstrip, the Edited filter and smart albums with a Has Edits rule leave
-  them out, leaving one no longer saves an automatic version, and lens data read later (Reload from Disk, a lens
-  database update) turns their lens correction on, as for other unedited raws. The box doesn't count either way:
-  switching only Remove Hot Pixels on or off isn't an edit, unless the raw has a recorded import look (a default
-  preset records one only when it changes the settings, so a raw imported with a preset that leaves the camera
-  defaults has none).
+- Detail ▸ Noise Reduction lets you choose Off, Normal or Aggressive on raw photos
+  (issue #7286). Normal keeps the existing correction and remains the import default.
+  Aggressive looks for fainter isolated hot photosites with the same point-light check and
+  replacement limit. Saved edits retain their existing look.
+- At high ISO single photosites read far brighter than all their neighbours and turn into small red, green or blue
+  dots that noise reduction only makes fainter. Remove Hot Pixels replaces them before the raw is developed
+  (issue #1345). A point of light spread over neighbouring photosites, such as a star, is kept. Choose Off for
+  star fields that need every single-photosite point. Photos whose edits predate Remove Hot Pixels use Off.
+- Raws you haven't edited that were imported before Remove Hot Pixels existed show their camera's preview again,
+  as their thumbnail and as the loupe's first picture (issue #4255). A raw whose only change is switching between
+  Off and Normal keeps its camera preview too. Aggressive requires a raw render.
+- A raw that would have more than 0.2 % of its photosites replaced is left unchanged. Preserved stars and other
+  points of light are excluded from the count, so a dense star field can still lose its hot pixels. Settings ▸
+  Performance ▸ Hot pixel limit sets the share (0.05 % to 1 %).
+- Raws you haven't edited that were imported before Remove Hot Pixels existed no longer count as edited
+  (issue #4255). They lose the edited badge in the grid and filmstrip, the Edited filter and smart albums with a
+  Has Edits rule leave them out, leaving one no longer saves an automatic version, and lens data read later
+  (Reload from Disk, a lens database update) turns their lens correction on, as for other unedited raws. With a
+  recorded import look, any change in strength counts as an edit. Otherwise either legacy setting counts as
+  unedited.
 
 ### Raising Exposure keeps raw highlights (process 5)
 - Raising Exposure on a raw no longer turns the brightest tones the sensor recorded white (issue #1632). The tone

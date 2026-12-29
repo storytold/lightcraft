@@ -1811,7 +1811,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             fallback: None,
             denoise: None,
             camera_profile: None,
-            outliers: false,
+            hot_pixels: lightcraft_engine::develop::HotPixelStrength::Off,
             infrared: false,
             lens: None,
             reduced: None,

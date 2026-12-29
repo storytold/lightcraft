@@ -1,4 +1,5 @@
 use super::*;
+use lightcraft_develop::HotPixelStrength::{Aggressive, Normal, Off};
 
 fn session() -> crate::Session {
     let mut s = crate::Session::new();
@@ -85,9 +86,11 @@ fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
     let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
     raw.kind = MediaKind::Raw;
     let imported_now = raw.camera_defaults();
-    assert!(imported_now.detail.nr_outliers, "a raw imported now has the box on");
+    assert_eq!(imported_now.detail.hot_pixels, Normal);
     let mut imported_before = imported_now.clone();
-    imported_before.detail.nr_outliers = false;
+    imported_before.detail.hot_pixels = Off;
+    let mut aggressive = imported_now.clone();
+    aggressive.detail.hot_pixels = Aggressive;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
     for (settings, what) in [(imported_before, "imported before the box"), (imported_now, "imported now")] {
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(settings.clone()), label: "set".into(), edited: None }).unwrap();
@@ -100,6 +103,8 @@ fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
         assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "{what}: an edit is still rendered");
     }
+    s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(aggressive), label: "set".into(), edited: None }).unwrap();
+    assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "Aggressive takes a raw render");
 }
 
 /// A virtual copy shares its master's file and, unedited, its settings; its loupe stand-ins
@@ -657,33 +662,33 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
 /// A raw photo's smart preview has no mosaic left: it stands in with the box on or off, so an offline raw keeps
 /// reusing the decoded proxy instead of reading the file again for every render.
 #[test]
-fn a_smart_preview_fits_either_hot_pixel_setting() {
+fn a_smart_preview_fits_every_hot_pixel_strength() {
     let raw = SourceInfo { raw: true, ..Default::default() };
     let decoded = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(raw));
-    assert!(decoded.fits_outliers(false) && !decoded.fits_outliers(true), "a raw decode must match the box");
+    assert!(decoded.fits_hot_pixels(Off) && !decoded.fits_hot_pixels(Normal) && !decoded.fits_hot_pixels(Aggressive));
     let proxy = DecodedSource { from_proxy: true, ..decoded };
-    assert!(proxy.fits_outliers(false) && proxy.fits_outliers(true));
+    assert!(proxy.fits_hot_pixels(Off) && proxy.fits_hot_pixels(Normal) && proxy.fits_hot_pixels(Aggressive));
 }
 
 /// The Remove Hot Pixels box decides how a raw is decoded (#1345): the loader is told, and a source decoded with
 /// the other setting is not reused. A rendered file has no mosaic, so its source stays.
 #[test]
-fn hot_pixel_box_decodes_the_raw_again() {
+fn changing_hot_pixel_strength_decodes_the_raw_again() {
     let mut s = session();
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     let raw = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let is_raw = raw.clone();
     s.media.file_loader = Some(Arc::new(move |_, _, with: crate::media::RawDecode<'_>| {
-        log.lock().unwrap().push(with.outliers);
+        log.lock().unwrap().push(with.hot_pixels);
         Ok((Rgb32f::new(8, 8), SourceInfo { raw: is_raw.load(std::sync::atomic::Ordering::Relaxed), ..Default::default() }))
     }));
-    let set = |s: &mut crate::Session, on: bool| {
+    let set = |s: &mut crate::Session, strength| {
         let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
-        d.detail.nr_outliers = on;
+        d.detail.hot_pixels = strength;
         // a new edit each time, so a render cached for earlier settings is not simply shown again
         d.light.exposure += 0.1;
-        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "box".into(), edited: None }).unwrap();
+        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "Remove Hot Pixels".into(), edited: None }).unwrap();
     };
     let render = |s: &mut crate::Session| {
         let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
@@ -691,22 +696,26 @@ fn hot_pixel_box_decodes_the_raw_again() {
     };
     render(&mut s);
     render(&mut s);
-    assert_eq!(*asked.lock().unwrap(), [false], "decoded once, then cached");
-    set(&mut s, true);
+    assert_eq!(*asked.lock().unwrap(), [Off], "decoded once, then cached");
+    set(&mut s, Normal);
     render(&mut s);
     render(&mut s);
-    assert_eq!(*asked.lock().unwrap(), [false, true], "switched on: decoded again with the filter, then cached");
-    set(&mut s, false);
+    assert_eq!(*asked.lock().unwrap(), [Off, Normal], "Normal is decoded and then cached");
+    set(&mut s, Aggressive);
     render(&mut s);
-    assert_eq!(*asked.lock().unwrap(), [false, true, false]);
-    // not a raw: the box changes nothing, the cached source is kept
+    render(&mut s);
+    assert_eq!(*asked.lock().unwrap(), [Off, Normal, Aggressive], "Aggressive takes a different decode from Normal");
+    set(&mut s, Off);
+    render(&mut s);
+    assert_eq!(*asked.lock().unwrap(), [Off, Normal, Aggressive, Off]);
+    // A rendered file keeps its cached source at either strength.
     raw.store(false, std::sync::atomic::Ordering::Relaxed);
     s.media.forget(PhotoId(1));
-    set(&mut s, false);
+    set(&mut s, Off);
     render(&mut s);
-    set(&mut s, true);
+    set(&mut s, Aggressive);
     render(&mut s);
-    assert_eq!(*asked.lock().unwrap(), [false, true, false, false]);
+    assert_eq!(*asked.lock().unwrap(), [Off, Normal, Aggressive, Off, Off]);
 }
 
 /// With the Detail section's eye off, Remove Hot Pixels contributes nothing either: the raw is decoded without it.
@@ -716,19 +725,19 @@ fn detail_eye_off_decodes_the_raw_without_hot_pixel_removal() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = asked.clone();
     s.media.file_loader = Some(Arc::new(move |_, _, with: crate::media::RawDecode<'_>| {
-        log.lock().unwrap().push(with.outliers);
+        log.lock().unwrap().push(with.hot_pixels);
         Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, ..Default::default() }))
     }));
     for eye in [true, false] {
         let mut d = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
-        d.detail.nr_outliers = true;
+        d.detail.hot_pixels = Aggressive;
         d.set_section_enabled("detail", eye);
         d.light.exposure += 0.1;
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(d), label: "eye".into(), edited: None }).unwrap();
         let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
         s.accept(&r);
     }
-    assert_eq!(*asked.lock().unwrap(), [true, false]);
+    assert_eq!(*asked.lock().unwrap(), [Aggressive, Off]);
 }
 
 /// CodeRabbit on #3544: a stand-in job decoding a camera JPEG when Discard Preview Cache clears the

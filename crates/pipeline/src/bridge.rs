@@ -282,7 +282,7 @@ pub fn to_craft_settings(s: &lc::DevelopSettings) -> DevelopSettings {
             nr_color: s.detail.nr_color,
             nr_color_detail: s.detail.nr_color_detail,
             nr_color_smoothness: s.detail.nr_color_smoothness,
-            nr_outliers: s.detail.nr_outliers,
+            nr_outliers: !s.detail.hot_pixels.is_off(),
         },
         calibration: to_craft_calibration(&s.calibration),
         masks: s
@@ -389,7 +389,8 @@ pub fn apply_craft_profile_fields(dst: &mut lc::DevelopSettings, src: &DevelopSe
         nr_color: src.detail.nr_color,
         nr_color_detail: src.detail.nr_color_detail,
         nr_color_smoothness: src.detail.nr_color_smoothness,
-        nr_outliers: src.detail.nr_outliers,
+        // Correction ran on the mosaic before profile resolution. Keep the original strength.
+        hot_pixels: dst.detail.hot_pixels,
     };
     dst.calibration = from_craft_calibration(&src.calibration);
 }

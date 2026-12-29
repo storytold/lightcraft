@@ -707,7 +707,7 @@ fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
     let hot = (96, 80);
     let mut x = setup_with("hot-pixels", true, hot_pixel_dng(192, 160, hot));
     let id = photo(&x.s);
-    assert!(x.s.develop_of(id).unwrap().removes_hot_pixels(), "on for a newly imported raw");
+    assert_eq!(x.s.develop_of(id).unwrap().hot_pixel_strength(), lightcraft_develop::HotPixelStrength::Normal);
     set_amount(&mut x.s, 100.0);
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 192, "height": 160}));
     // how far the brightest channel of the 5 × 5 pixels around the hot photosite stands above the median of its
@@ -759,10 +759,11 @@ fn a_photo_asked_for_is_still_made_after_remove_hot_pixels_changes() {
     let id = photo(&x.s);
     set_amount(&mut x.s, 80.0);
     x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
-    let remove_hot_pixels = |s: &mut Session, on: bool| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": on}}})).unwrap();
+    let strength = |s: &mut Session, mode: &str| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": mode}}})).unwrap();
     // waiting for its turn: it keeps its place
+    strength(&mut x.s, "off");
     x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
-    remove_hot_pixels(&mut x.s, false);
+    strength(&mut x.s, "normal");
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(matches!(x.s.denoise_photo_state(id), PhotoState::Queued { .. }), "{:?}", x.s.denoise_photo_state(id));
     // being made (the job waits in the loader until it is released): the job stops and the photo is made again
@@ -778,14 +779,14 @@ fn a_photo_asked_for_is_still_made_after_remove_hot_pixels_changes() {
     });
     x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
     entered_rx.recv_timeout(timeout).unwrap();
-    let (_, without_box) = x.s.denoise_running_product().unwrap();
-    remove_hot_pixels(&mut x.s, true);
+    let (_, normal) = x.s.denoise_running_product().unwrap();
+    strength(&mut x.s, "aggressive");
     // (the stopped job's load, and the one of the job that follows if the model is loaded again)
     release_tx.send(()).unwrap();
     release_tx.send(()).unwrap();
     pump_until_ready(&mut x.s, 1);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
-    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, without_box, "the picture is the one made with Remove Hot Pixels on");
+    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, normal, "Aggressive uses a different product from Normal");
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
 }
@@ -838,7 +839,7 @@ fn a_hovered_preset_that_switches_remove_hot_pixels_does_not_run_the_model() {
     assert!(x.s.denoise_auto());
     let denoised = x.s.render_now(id, 160, 160).unwrap().image;
     let mut preset = (*x.s.develop_of(id).unwrap()).clone();
-    preset.detail.nr_outliers = !preset.detail.nr_outliers;
+    preset.detail.hot_pixels = lightcraft_develop::HotPixelStrength::Aggressive;
     let runs = x.runs.load(Ordering::Relaxed);
     let hover = x.s.preview_job(id, 160, 160, true, &preset).unwrap().run();
     let thumbnail = x.s.variant_job(id, &preset, 160).unwrap().run();

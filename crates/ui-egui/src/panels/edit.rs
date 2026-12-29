@@ -6,7 +6,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
+use lightcraft_develop::{ControlSpec, DevelopSettings, HotPixelStrength, Section, Track, WbMode, controls};
 use lightcraft_engine::cmd::dcp_profiles::is_dcp_id;
 use lightcraft_geom::Point;
 use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
@@ -76,6 +76,28 @@ pub(crate) use sliders::reload_preview_only;
 pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{cancel_captured_slider, captured_slider_is_live, control, control_override, end_hidden_drag, preview_only_panel_notice};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
+
+fn hot_pixel_strength(app: &mut LightcraftApp, ui: &mut egui::Ui, current: HotPixelStrength) {
+    use crate::i18n::tr;
+    use craft::ui::contract::Entry;
+
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        let label = tr("Remove Hot Pixels");
+        ui.add(egui::Label::new(RichText::new(label).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label)).wrap());
+        let entries = [
+            Entry::new(HotPixelStrength::Off, tr("Off")),
+            Entry::new(HotPixelStrength::Normal, tr("Normal")),
+            Entry::new(HotPixelStrength::Aggressive, tr("Aggressive")),
+        ];
+        let width = ui.available_width();
+        if let Some(strength) = crate::widgets::select(ui, "combo:detail.nrOutliers", label, current, &entries, None, Some(width))
+            && let Err(e) = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": strength}}, "label": "Remove Hot Pixels"}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+}
 
 /// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
 fn wb_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -600,14 +622,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         {
             control(app, ui, d, c, true);
         }
-        // single outlier photosites, replaced in the raw mosaic (#1345): raws only
         if app.session.catalog.photo(id).is_some_and(|p| p.develops_raw()) {
-            egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
-                let mut on = d.detail.nr_outliers;
-                if crate::dialogs::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
-                    let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
-                }
-            });
+            hot_pixel_strength(app, ui, d.detail.hot_pixels);
         }
         ui.add_space(gap.section);
     });
@@ -772,3 +788,49 @@ mod vignette_style_flow_tests;
 #[cfg(test)]
 #[path = "edit/camera_local_tone_flow_tests.rs"]
 mod camera_local_tone_flow_tests;
+
+#[cfg(test)]
+mod hot_pixel_tests {
+    use super::*;
+    use crate::i18n::tr;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::NodeT};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    use lightcraft_engine::{Selection, Session};
+
+    #[test]
+    fn keyboard_changes_the_raw_strength_and_announces_its_value() {
+        let mut session = Session::new();
+        let id = session.catalog.alloc_photo_id();
+        let mut photo = Photo::new(id, Source::File { path: "mosaic.dng".into() }, "mosaic.dng", "DNG", 100, 100, "2026-01-01");
+        photo.kind = MediaKind::Raw;
+        photo.develop = std::sync::Arc::new(photo.camera_defaults());
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.selection = Selection::single(id);
+        let app = LightcraftApp::new(session, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        app.install_framework(&ctx);
+        let mut h = Harness::builder().with_context(ctx).with_size(vec2(320.0, 160.0)).build_ui_state(
+            move |ui, app: &mut LightcraftApp| {
+                let current = app.session.develop_of(id).unwrap().detail.hot_pixels;
+                hot_pixel_strength(app, ui, current);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(3);
+        let combo = h
+            .root()
+            .children_recursive()
+            .find(|n| n.accesskit_node().role() == Role::ComboBox && n.accesskit_node().label().as_deref() == Some(tr("Remove Hot Pixels")))
+            .expect("a named Remove Hot Pixels dropdown");
+        assert!(combo.is_focused());
+        assert_eq!(combo.accesskit_node().value().as_deref(), Some(tr("Aggressive")));
+        assert_eq!(h.state().session.develop_of(id).unwrap().detail.hot_pixels, HotPixelStrength::Aggressive);
+    }
+}
