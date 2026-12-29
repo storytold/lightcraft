@@ -709,8 +709,8 @@ pub(crate) struct Measured<'a> {
     pub frame: &'a Frame,
     /// Its width and height.
     pub size: (usize, usize),
-    /// The frame is the whole photo. A crop takes its light from there ([`crate::hs_range::FrameRange::measured_on`]), so the
-    /// stages that move only the light are left out for it.
+    /// This measure gives Shadows the light of the whole photo. Any other one takes it from there
+    /// ([`crate::hs_range::FrameRange::measured_on`]), so the stages that move only the light are left out for it.
     pub whole: bool,
     /// The output keeps the source's transparency ([`crate::RenderRequest::alpha`]): its pixels have their straight colour.
     pub straight: bool,

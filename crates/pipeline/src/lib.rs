@@ -177,6 +177,10 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// A small picture of the whole raw, upright, which is developed the same way from the sensor's samples whatever size the
+    /// source was decoded at (`docs/hs-range.md` names two exceptions among thumbnails). From process V42 global Shadows takes the
+    /// light of the photo from it, so that thumbnails, previews and exports lift it alike. `None`: it is measured on the source.
+    pub metering: Option<Arc<Rgb32f>>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
@@ -211,6 +215,7 @@ impl Default for SourceInfo {
             proraw: None,
             native_long: None,
             alpha: None,
+            metering: None,
             native_size: None,
             profiles: Default::default(),
         }
@@ -663,7 +668,8 @@ pub struct Plan<'a> {
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights, or V42 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows takes its tones from the uncropped photo.
+    /// every render of the photo (a window, a preview, an export) shares it. The light that Shadows follows is that of the uncropped
+    /// photo, for a raw on [`SourceInfo::metering`].
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -727,17 +733,19 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut keep = None;
     let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let range_of = |frame: &geometry::Frame, whole, haze| {
+    let range_of = |source, frame: &geometry::Frame, whole, haze| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
-    // (a crop keeps the light of its photo, which is measured on a frame of its own; the crop tool shows that very frame)
+    // Shadows follows the light of the whole photo. It is measured on the picture that all sources of a raw share, and otherwise on
+    // this source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
+    let photo_source = info.metering.as_ref().map_or(source, Src::Shared);
     let photo = (measure && hs_range::shadows_relative(s, lr_tone))
-        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(src, info, s) })
-        .filter(|photo| *photo != frame);
-    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame, photo.is_none(), haze.as_ref()) } else { None };
+        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
+        .filter(|photo| info.metering.is_some() || *photo != frame);
+    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(source, &frame, photo.is_none(), haze.as_ref()) } else { None };
     if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
-        && let Some(light) = range_of(photo, true, None)
+        && let Some(light) = range_of(photo_source, photo, true, None)
     {
         range.measured_on(&light);
     }

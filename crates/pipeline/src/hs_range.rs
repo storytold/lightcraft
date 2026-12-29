@@ -18,7 +18,8 @@ use lightcraft_raster::{Plane, par_join};
 pub struct FrameRange {
     pub lo: f32,
     pub hi: f32,
-    /// The width of the whole photo's range, for the Highlights that Shadows follows in a crop of it.
+    /// The width of the whole photo's range where that was measured apart ([`Self::measured_on`]), for the Highlights that Shadows
+    /// follows.
     pub photo_span: Option<f32>,
     /// The frame's light, where Shadows reads it ([`shadows_relative`]).
     pub light: Option<FrameLight>,
@@ -121,8 +122,8 @@ impl FrameRange {
         Some(FrameRange { lo, hi: at(P_HI), photo_span: None, light: None })
     }
 
-    /// Takes what Shadows reads from `photo`, the whole photo this frame is a crop of: its light, and how strong Highlights
-    /// is there. Highlights itself still follows the crop.
+    /// Takes what Shadows reads from `photo`, a measure of the whole photo: its light, and how strong Highlights is there. This
+    /// frame shows all of that photo or a crop of it, and Highlights itself still follows this frame.
     pub(crate) fn measured_on(&mut self, photo: &FrameRange) {
         self.photo_span = Some(photo.hi - photo.lo);
         if let (Some(light), Some(whole)) = (&mut self.light, &photo.light) {

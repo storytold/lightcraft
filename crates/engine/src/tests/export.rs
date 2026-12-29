@@ -2688,6 +2688,56 @@ fn shadows_does_not_follow_how_transparent_a_part_of_the_photo_is() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review of #6877: thumbnails and previews of a raw are developed from blocks of its photosites and large exports from each of
+/// them, which brings out small clipped lights differently. Shadows lifts the rest of the photo as far in all of them, and about as
+/// far as the export's own pixels ask for.
+#[test]
+fn shadows_lifts_a_raw_as_far_in_a_preview_as_in_an_export() {
+    use crate::media::{SourceLevel, SourceRef};
+    use lightcraft_pipeline::{OutputDepth, OutputSpace};
+    let dir = temp_dir("export-raw-shadows");
+    let raw = dir.join("glitter.dng");
+    // a dark ramp, and right of it an almost black half with single clipped photosites
+    let (w, h) = (4800usize, 800usize);
+    let sample = |x: usize, y: usize| match (x < w / 2, x % 7 == 0 && y % 5 == 0) {
+        (true, _) => 270 + (x * 1500 / w) as u16,
+        (false, true) => 16000,
+        (false, false) => 262,
+    };
+    let data = (0..w * h).map(|i| sample(i % w, i / w)).collect();
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    // the mean of the left third in a thumbnail, a preview, an export, and an export that measures its own pixels
+    let mut means = |shadows: i32| {
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.shadows", "value": shadows})).unwrap();
+        let mut own = s.export_job(id, 1600, 1600, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+        let mut full = own.source.load_source().unwrap();
+        assert!(full.info.as_mut().unwrap().metering.take().is_some());
+        own.source = SourceRef::Loaded(Box::new(full));
+        let shots = [
+            s.render_now(id, 512, 512).unwrap(),
+            s.render_now(id, 1600, 1600).unwrap(),
+            s.render_export(id, 1600, 1600, OutputSpace::Srgb, OutputDepth::U8).unwrap(),
+            own.run().rendered.unwrap(),
+        ];
+        for level in [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full] {
+            assert!(s.media.has_source(id, level), "{level:?} is decoded");
+        }
+        shots.map(|shot| {
+            let img = shot.image;
+            let px = (0..img.height).flat_map(|y| (0..img.width / 3).map(move |x| (x, y)));
+            px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / (img.height * (img.width / 3)) as f64
+        })
+    };
+    let (off, on) = (means(0), means(100));
+    let [thumb, preview, full, own] = std::array::from_fn(|i| on[i] - off[i]);
+    assert!((thumb - full).abs() < 0.1 && (preview - full).abs() < 0.1, "Shadows lifts by {thumb}, {preview} and {full}");
+    assert!(own > 2.0 && (full - own).abs() < 0.25 * own, "{full}, but {own} by its own pixels");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #2976: a transparency plane that does not fit the source's pixels fails the export
 /// with an error; the file is never written as flattened RGB in its place.
 #[test]

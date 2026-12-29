@@ -310,17 +310,19 @@ impl DecodedSource {
         mixed
     }
 
-    /// Cache cost: pixels, decoder tables, mattes, transparency, denoised twin and room for its lazy mix.
+    /// Cache cost: pixels, decoder tables, mattes, transparency, metering picture, denoised twin and room for its lazy mix.
     pub fn bytes(&self) -> usize {
         let mattes = self.info.as_ref().and_then(|i| i.mattes.as_ref()).map_or(0, |m| m.bytes());
         let local = self.info.as_ref().and_then(|i| i.local_tone.as_ref()).map_or(0, |t| t.map.gains.capacity().saturating_mul(4));
         let color = self.info.as_ref().and_then(|i| i.camera_color.as_ref()).map_or(0, |c| c.bytes());
         let alpha = self.info.as_ref().and_then(|i| i.alpha.as_ref()).map_or(0, |a| a.data.capacity().saturating_mul(4));
+        let metering = self.info.as_ref().and_then(|i| i.metering.as_ref()).map_or(0, |m| m.data.capacity().saturating_mul(12));
         self.image
             .data
             .len()
             .saturating_mul(12)
             .saturating_add(64 + std::mem::size_of::<SourceInfo>())
+            .saturating_add(metering)
             .saturating_add(mattes)
             .saturating_add(local)
             .saturating_add(color)
