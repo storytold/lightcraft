@@ -206,6 +206,13 @@ fn pasted_and_synced_geometry_fits_each_photos_crop() {
             s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
             carry(&mut s, json!({"groups": ["geometry"]}));
             assert_eq!(crop(&s).rect, whole, "{command}: a crop drawn by hand stays");
+            // a crop copied with a new warp is the one asked for, also where the photo has the same one already
+            vertical(&mut s, 0.0);
+            s.selection = crate::Selection::single(a);
+            s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+            carry(&mut s, json!({"groups": ["crop", "geometry"]}));
+            assert_eq!(s.develop_of(b).unwrap().geometry.vertical, -60.0, "{command}");
+            assert_eq!(crop(&s).rect, whole, "{command}: a copied crop stays as copied");
         }
     }
 }
@@ -225,7 +232,20 @@ fn only_lens_settings_that_warp_fit_the_crop() {
             assert_eq!(crop(&s).rect, whole, "{params}");
         }
     }
-    s.execute("develop.set", &json!({"control": "optics.distortion", "value": 10.0})).unwrap();
+    // controls that have no effect now: the profile's amount while the profile is off, distortion while Optics is
+    let set = |s: &mut Session, control: &str, value: f64| {
+        s.execute("develop.set", &json!({"ids": [id], "control": control, "value": value})).unwrap();
+    };
+    s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": false}}})).unwrap();
+    set(&mut s, "optics.profileDistortion", 50.0);
+    assert_eq!(crop(&s).rect, whole, "the profile is off");
+    s.execute("develop.sectionEnabled", &json!({"section": "optics", "enabled": false})).unwrap();
+    set(&mut s, "optics.distortion", 10.0);
+    assert_eq!(crop(&s).rect, whole, "the section is off");
+    s.execute("develop.sectionEnabled", &json!({"section": "optics", "enabled": true})).unwrap();
+    assert!(smaller(crop(&s).rect, whole) && fits(&s), "its eye brings the distortion in: {:?}", crop(&s).rect);
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "optics.distortion", "value": 20.0})).unwrap();
     assert!(smaller(crop(&s).rect, whole) && fits(&s), "{:?}", crop(&s).rect);
 }
 

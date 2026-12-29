@@ -107,6 +107,20 @@ impl Warp {
             || (self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.warp.is_some() || l.has_stages()))
     }
 
+    /// The part that moves pixels: without the gains, and without a lens correction that has no effect.
+    pub(crate) fn mapping(&self) -> Warp {
+        let lens = self.lens.filter(|l| self.lens_dist != 0.0 && (l.warp.is_some() || l.has_stages()));
+        Warp {
+            lens: lens.map(|l| EmbeddedLens { vignette: None, ..l }),
+            lens_dist: if lens.is_some() { self.lens_dist } else { 0.0 },
+            persp: self.persp,
+            persp_inv: self.persp_inv,
+            k1: self.k1,
+            ca: self.ca,
+            ..Warp::identity(self.w, self.h)
+        }
+    }
+
     /// Whether the embedded lens warp is a `WarpRectilinear2` chain, whose degree-14 polynomials are ill-conditioned
     /// in `f32` (terms of 1e5 cancelling to 1): a renderer that works in `f32` must sample on the CPU.
     pub fn needs_f64(&self) -> bool {

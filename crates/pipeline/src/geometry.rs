@@ -108,6 +108,13 @@ impl Frame {
         f
     }
 
+    /// Whether both frames show each pixel of the photo at the same place, crop and flips aside: what a control changes
+    /// that only brightens the photo, or has no effect now (its section or the lens profile is off), is the same.
+    pub fn same_mapping(&self, other: &Frame) -> bool {
+        let mapping = |f: &Frame| f.warp.as_ref().filter(|w| w.moves_pixels()).map(Warp::mapping);
+        (self.orient, self.ow, self.oh) == (other.orient, other.ow, other.oh) && mapping(self) == mapping(other)
+    }
+
     /// Shrink the crop about its centre until it contains no area outside the warped source. Lens
     /// corrections (profile, embedded camera warp, manual distortion, lateral CA) always do this, as
     /// a corrected lens never shows the blank past the photo's edge (issue #2361); perspective only

@@ -3299,30 +3299,29 @@ impl Session {
     /// that move pixels, their sections' eyes) while it is on, shrinks the crop about its centre until no blank corner
     /// is left, so the Crop tool shows what the render keeps. An edit of the crop itself is left as
     /// drawn (the render still constrains it).
-    pub(crate) fn fit_constrained_crop(&self, id: PhotoId, mut d: DevelopSettings) -> DevelopSettings {
+    pub(crate) fn fit_constrained_crop(&self, id: PhotoId, d: DevelopSettings) -> DevelopSettings {
+        self.fit_carried_crop(id, d, &Value::Null)
+    }
+
+    /// [`Session::fit_constrained_crop`] for settings `partial` brought from another photo: a crop among them is an
+    /// edit of the crop, also where it is the one the photo has.
+    pub(crate) fn fit_carried_crop(&self, id: PhotoId, mut d: DevelopSettings, partial: &Value) -> DevelopSettings {
         if !d.geometry.constrain_crop {
             return d;
         }
         let Some(photo) = self.catalog.photo(id) else { return d };
         let before = &photo.develop;
         let turned_on = !before.geometry.constrain_crop;
-        // (vignetting and defringe change pixels where they are)
-        let lens_warp = |o: &lightcraft_develop::Optics| (o.remove_ca, o.lens_profile, o.profile_distortion, o.distortion, o.ca_red, o.ca_blue);
-        let warp_changed = before.geometry != d.geometry
-            || lens_warp(&before.optics) != lens_warp(&d.optics)
-            || before.orientation != d.orientation
-            || ["geometry", "optics"].iter().any(|s| before.section_enabled(s) != d.section_enabled(s));
-        let crop_edited = before.crop.geometry != d.crop.geometry;
-        if !(turned_on || (warp_changed && !crop_edited)) {
+        let crop_edited = before.crop.geometry != d.crop.geometry || partial.pointer("/crop/geometry").is_some();
+        if crop_edited && !turned_on {
             return d;
         }
-        let frame = lightcraft_pipeline::geometry::Frame::with_lens(
-            photo.width.max(1) as usize,
-            photo.height.max(1) as usize,
-            &d,
-            true,
-            photo.embedded_lens.as_deref(),
-        );
+        let (w, h) = (photo.width.max(1) as usize, photo.height.max(1) as usize);
+        let frame_of = |s: &DevelopSettings| lightcraft_pipeline::geometry::Frame::with_lens(w, h, s, true, photo.embedded_lens.as_deref());
+        let frame = frame_of(&d);
+        if !turned_on && frame.same_mapping(&frame_of(before)) {
+            return d;
+        }
         d.crop.geometry.rect = frame.crop.rect;
         d
     }
@@ -3460,7 +3459,7 @@ impl Session {
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
-                let synced = self.fit_constrained_crop(x, synced);
+                let synced = self.fit_carried_crop(x, synced, &delta);
                 // (the delta's masks are the active photo's before they turned with it: here too, the ones the photo
                 // already has turn, unless the edit supplied them all and none turned)
                 let named = Supplied::of_partial(&delta);

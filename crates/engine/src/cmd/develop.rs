@@ -153,7 +153,7 @@ pub(crate) fn paste_items(
             if kept_own {
                 kept_profiles.insert(*id);
             }
-            Some((*id, s.fit_constrained_crop(*id, d)))
+            Some((*id, s.fit_carried_crop(*id, d, partial)))
         })
         .collect();
     let failed = super::negative::measure_unmeasured(s, &mut settings, partial);
