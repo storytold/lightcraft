@@ -5,10 +5,11 @@
 ### The first window fits a small screen
 - On a first launch the window opens at its default size of 1600 × 1000 points only where the screen has room for it
   and its frame: across, the window leaves 16 points for its frame; down, 80 points for its title bar and the
-  taskbar, top bar or menu bar. Where the system says how far down it put the window, and that place is near the top
-  of the screen with room for the smallest height below it, the window keeps that place and its real frame and ends
-  48 points above the bottom of the screen, for the taskbar; a place on another screen that can't be read this way
-  (Wayland, a screen above or below the first) keeps the estimate. So a 1920 × 1080 screen keeps 1600 × 1000, while
+  taskbar, top bar or menu bar. Where the system says where it put the window, and that place lies within the
+  screen's width and at most 80 points down with room for the smallest height below it, the window keeps that place
+  and its real frame and ends 48 points above the bottom of the screen, for the taskbar; any other place (Wayland, a
+  screen left of, above or below the first) keeps the estimate, and a wider screen to the right whose top is up to 80
+  points lower may open shorter by that offset. So a 1920 × 1080 screen keeps 1600 × 1000, while
   a 1366 × 768 laptop opens at 1350 × 688, a 1280 × 1024 monitor at 1264 × 944 and a 2048 × 1000 display at
   1600 × 920, a little less tall for a window the system put lower. The window goes below its smallest size (900 × 560
   points at the interface's normal size) only on a screen smaller than that. This estimate is used only where the

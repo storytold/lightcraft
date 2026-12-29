@@ -821,8 +821,9 @@ fn first_window_at(screen: [f32; 2], frame: [f32; 2], at: Option<[f32; 2]>) -> [
 
 /// A first window the system put lower than the top of its screen is fitted from where it is, downwards only: on a
 /// 1366 × 768 screen with a 48-point taskbar and a 32-point title bar, one whose outer top is 40 points down ends at
-/// the taskbar, not 40 points into it. Across, and for one the system doesn't place (Wayland), one placed above the
-/// screen (negative) or too low to be on it, the screen-only estimate stands (review of #6963).
+/// the taskbar, not 40 points into it. Across, and for one the system doesn't place (Wayland), one placed left of or
+/// above the desktop's origin (negative), past the screen's width or more than 80 points down, the screen-only
+/// estimate stands (review of #6963).
 #[test]
 fn a_first_window_is_fitted_from_where_it_is() {
     let screen = [1366.0_f32, 768.0];
@@ -838,10 +839,8 @@ fn a_first_window_is_fitted_from_where_it_is() {
         assert!(bottom <= usable_bottom + SAME_WITHIN && bottom >= usable_bottom - SAME_WITHIN, "{at:?} {frame:?}: {fit:?} ends at {bottom}");
         assert_eq!(fit[0], estimated[0], "{at:?} {frame:?}: across is the estimate");
     }
-    // (a place left of the desktop's origin is a place across, which isn't read: down still counts)
-    assert_eq!(first_window_at(screen, frame, Some([-1300.0, 40.0])), first_window_at(screen, frame, Some([40.0, 40.0])));
-    // above the screen, or too low for the smallest height below it: the estimate
-    for at in [[40.0, -700.0], [0.0, 150.0], [0.0, 400.0], [40.0, 768.0 + 40.0]] {
+    // left of the desktop's origin, past the screen's width, above the screen, or lower than 80 points: the estimate
+    for at in [[-1300.0, 40.0], [1366.0, 40.0], [40.0, -700.0], [0.0, 81.0], [0.0, 150.0], [0.0, 400.0], [40.0, 768.0 + 40.0]] {
         assert_eq!(first_window_at(screen, frame, Some(at)), estimated, "{at:?}");
     }
     // a screen with room for the default keeps it when the window is placed high enough, and fits it when it isn't
@@ -881,6 +880,24 @@ fn a_first_window_on_a_second_screen_is_not_misread() {
             }
         }
     }
+}
+
+/// A first start on a 1920 × 1080 screen right of a 2560 × 1440 one and offset down from its top (centred, 100 or
+/// 50 points lower) keeps 1600 × 1000, the estimate: its place is past its own width (review of #6963, w6). One
+/// that still passes the rule, a 2560 × 1080 screen right of a 1920 × 1080 one whose top lies 50 points lower, opens
+/// shorter than its room by at most that offset.
+#[test]
+fn a_first_window_on_an_offset_side_screen_keeps_the_estimate() {
+    let frame = [16.0_f32, 39.0];
+    let screen = [1920.0_f32, 1080.0];
+    let estimated = first_window_at(screen, frame, None);
+    for offset in [180.0_f32, 100.0, 50.0] {
+        assert_eq!(first_window_at(screen, frame, Some([2577.0, offset + 26.0])), estimated, "offset {offset}");
+    }
+    let (wide, offset) = ([2560.0_f32, 1080.0], 50.0_f32);
+    let room = wide[1] - 26.0 - frame[1] - 48.0;
+    let fit = first_window_at(wide, frame, Some([1937.0, offset + 26.0]));
+    assert!(fit[1] + SAME_WITHIN >= room - offset && fit[1] < room - SAME_WITHIN, "{fit:?} vs room {room}");
 }
 
 /// A slow first paint (the first usable pass after the show at 5.1 s) uses up none of the waits that follow it: a

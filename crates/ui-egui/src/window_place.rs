@@ -369,18 +369,19 @@ const FIRST_WINDOW_KEPT: [f32; 2] = [16.0, 80.0];
 /// What the desktop keeps below a first window whose frame and place are known, in system points: a taskbar or panel
 /// along the bottom (40 to 48 points on Windows); a bar above it is already in its place.
 const TASKBAR_KEPT: f32 = 48.0;
-/// The share of its screen's height the top of a first window lies within when the system put it there (a cascade
-/// below the screen's top, or centred): a place lower down is on another screen, one below the first.
-const FIRST_WINDOW_TOP_WITHIN: f32 = 0.25;
+/// How far below its screen's top, in system points, the top of a first window the system put there lies (a cascade
+/// below the top): a place lower down may be on another screen.
+const FIRST_WINDOW_TOP_WITHIN: f32 = 80.0;
 /// The inner size a first window of inner `size` has room for on `screen` (system points) when its smallest height is
 /// `min_height`. Across, and wherever the rule below doesn't hold, the room is estimated from the screen alone
 /// ([`FIRST_WINDOW_KEPT`]). Down, where the system says where the window is with its frame (`outer`), the room is
 /// counted from its outer top, with the frame it really has and a taskbar ([`TASKBAR_KEPT`]); the window keeps its
 /// place, so its title bar stays where the system put it. That place is on the desktop, and egui doesn't say where the
-/// screen starts on it, so it is taken for the screen's own only where it can be: not above zero, within the top
-/// quarter of the screen ([`FIRST_WINDOW_TOP_WITHIN`]), and leaving at least `min_height`. A screen beside the first
-/// and aligned with its top has the same top, so it is counted right; one above (negative) or below (a place a whole
-/// screen down) is not. The place across is never used: a screen to the right starts at the first one's width.
+/// screen starts on it, so it is taken for the screen's own only where a wrong guess costs little: its left within
+/// the screen's width from zero, its top 0 to [`FIRST_WINDOW_TOP_WITHIN`] points down, and leaving at least
+/// `min_height`. Every screen left of, above or below the first, and one to the right that is not wider than it, fails
+/// this. One to the right that is wider and whose top lies 0 to 80 points lower than the first one's still passes:
+/// the window there opens shorter than its room by at most that offset. The place across is never used.
 fn first_window_room(outer: Option<egui::Rect>, size: [f32; 2], screen: [f32; 2], min_height: f32) -> [f32; 2] {
     let estimated = [screen[0] - FIRST_WINDOW_KEPT[0], screen[1] - FIRST_WINDOW_KEPT[1]];
     let Some(outer) = outer else {
@@ -389,7 +390,8 @@ fn first_window_room(outer: Option<egui::Rect>, size: [f32; 2], screen: [f32; 2]
     let at = outer.min.y;
     let frame = outer.height() - size[1];
     let down = screen[1] - at - frame.max(0.0) - TASKBAR_KEPT;
-    let placed_here = at >= 0.0 && at <= screen[1] * FIRST_WINDOW_TOP_WITHIN && frame >= -SAME_WITHIN && frame < screen[1];
+    let across = (0.0..screen[0]).contains(&outer.min.x);
+    let placed_here = across && (0.0..=FIRST_WINDOW_TOP_WITHIN).contains(&at) && frame >= -SAME_WITHIN && frame < screen[1];
     if placed_here && down >= min_height { [estimated[0], down] } else { estimated }
 }
 
