@@ -172,3 +172,63 @@ fn the_constrain_crop_command_toggles_and_tightens_the_crop() {
     assert!(s.execute("geometry.constrainCrop", &json!({"enabled": null})).is_err(), "only omission toggles");
     assert!(constrained(&s), "a refused value changes nothing");
 }
+
+/// Issue #7399: Geometry settings that arrive from another photo fit each photo's own crop as an edit of it would, also
+/// where Constrain Crop was on already and only the warp is new. A crop that is pasted too, or settings that warp
+/// nothing new, leave the crop as it was drawn.
+#[test]
+fn pasted_and_synced_geometry_fits_each_photos_crop() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    for command in ["develop.paste", "develop.sync", "develop.pastePrevious"] {
+        for already_on in [false, true] {
+            let mut s = Session::with_demo();
+            let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+            let (a, b) = (ids[0], ids[1]);
+            let select = |s: &mut Session, id: lightcraft_catalog::PhotoId| s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            select(&mut s, b);
+            constrain(&mut s, already_on);
+            select(&mut s, a);
+            constrain(&mut s, true);
+            vertical(&mut s, -60.0);
+            let carry = |s: &mut Session, groups: serde_json::Value| {
+                s.selection = crate::Selection::single(a);
+                s.execute("develop.copy", &groups).unwrap();
+                match command {
+                    "develop.sync" => s.selection = crate::Selection { ids: vec![a, b], active: Some(a) },
+                    _ => drop(select(s, b)),
+                }
+                s.execute(command, &groups).unwrap();
+                s.selection = crate::Selection::single(b);
+            };
+            carry(&mut s, json!({"groups": ["geometry"]}));
+            assert!(smaller(crop(&s).rect, whole) && fits(&s), "{command}, on before: {already_on}: {:?}", crop(&s).rect);
+            // drawn by hand since: the same settings again warp nothing new
+            s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+            carry(&mut s, json!({"groups": ["geometry"]}));
+            assert_eq!(crop(&s).rect, whole, "{command}: a crop drawn by hand stays");
+        }
+    }
+}
+
+/// The same for commands that edit several photos by id or each from its own value.
+#[test]
+fn geometry_edits_of_several_photos_fit_each_crop() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        s.selection = crate::Selection::single(*id);
+        constrain(&mut s, true);
+    }
+    let both: Vec<_> = ids.iter().map(|id| id.0).collect();
+    for (command, params) in [
+        ("develop.set", json!({"ids": both, "control": "geometry.vertical", "value": -40.0})),
+        ("develop.quickAdjust", json!({"ids": both, "control": "geometry.vertical", "delta": -20.0})),
+    ] {
+        let before: Vec<_> = ids.iter().map(|id| s.develop_of(*id).unwrap().crop.geometry.rect).collect();
+        s.execute(command, &params).unwrap();
+        for (id, before) in ids.iter().zip(before) {
+            s.selection = crate::Selection::single(*id);
+            assert!(smaller(crop(&s).rect, before) && fits(&s), "{command} on {}: {:?}", id.0, crop(&s).rect);
+        }
+    }
+}

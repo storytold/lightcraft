@@ -529,6 +529,11 @@
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
 
+### Pasted Geometry settings fit the crop with Constrain Crop on
+- Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
+  moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
+  `develop.set` with `ids` do the same (issue #7399).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
