@@ -554,6 +554,70 @@ fn a_relink_while_a_thumbnail_is_written_keeps_only_a_newer_one() {
     }
 }
 
+/// The same while a build is about to write a thumbnail that is only in memory, as its first write failed: the relink clears
+/// it there when its shape tells it is another, and the build's copy of it is not written.
+#[test]
+fn a_relink_before_a_thumbnail_is_written_again_keeps_only_a_newer_one() {
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering, mpsc};
+    let dir = TestDir::new("crop-relink-before-write");
+    for (same_shape, newer) in [(true, false), (false, false), (false, true)] {
+        let what = format!("{same_shape}-{newer}");
+        let file = dir.join(format!("{what}.png"));
+        let own = plain_png(400, 600, true);
+        std::fs::write(&file, &own).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.forget(id);
+        let writable = Arc::new(AtomicBool::new(false));
+        let gate = writable.clone();
+        s.media.attach_disk_cache(&dir.join(format!("{what} cache")), 1 << 30, Some(Arc::new(move || gate.load(Ordering::SeqCst))));
+
+        std::fs::write(&file, if same_shape { plain_png(400, 600, false) } else { plain_png(600, 400, false) }).unwrap();
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        let (cache, key) = jobs[0].cache.clone().unwrap();
+        assert!(!crate::cmd::previews::run_photo(jobs, false), "{what}: the disk takes no write");
+        assert!(cache.get_memory(key).is_some() && cache.disk().unwrap().get(key).is_none(), "{what}: only in memory");
+        writable.store(true, Ordering::SeqCst);
+
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        assert_eq!(jobs[0].cache.as_ref().unwrap().1, key, "{what}");
+        let (taken, started) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        let build = std::thread::spawn(move || {
+            crate::media::BEFORE_WRITING_CACHED.set(Some(Box::new(move || {
+                let _ = taken.send(());
+                let _ = wait.recv();
+            })));
+            crate::cmd::previews::run_photo(jobs, false)
+        });
+        started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let found = dir.join(format!("{what} found.png"));
+        std::fs::write(&found, &own).unwrap();
+        s.execute("photo.relink", &json!({"id": id.0, "path": found.to_string_lossy()})).unwrap();
+        assert!(same_shape || cache.get(key).is_none(), "{what}");
+        if newer {
+            let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+            assert!(crate::cmd::previews::run_photo(jobs, true), "{what}");
+        }
+        drop(go_on);
+        assert!(!build.join().unwrap(), "{what}: the photo isn't built");
+        if same_shape {
+            // (nothing tells that the one in memory is another picture, but it goes no further)
+            assert!(cache.disk().unwrap().get(key).is_none(), "{what}");
+            continue;
+        }
+        for kept in [cache.get_memory(key), cache.disk().unwrap().get(key).map(Arc::new)] {
+            assert_eq!(kept.is_some(), newer, "{what}");
+            if let Some(kept) = kept {
+                let [red, _, blue, _] = kept.data[kept.data.len() / 2];
+                assert!(red < blue, "{what}: the picture that was in its place");
+            }
+        }
+        shows_its_own_file(&mut s, id, &what);
+    }
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {

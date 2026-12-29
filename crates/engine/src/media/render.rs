@@ -4,6 +4,12 @@ use super::{
     Arc, DevelopSettings, Hash128, Histogram, PhotoId, PreviewCache, Quality, RenderRequest, Rendered, Rgb32f, Rgba8, Source, SourceInfo, StageCache,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next job that has a cached picture and is about to write it to disk (tests only).
+    pub(crate) static BEFORE_WRITING_CACHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Everything needed to render one photo, detached from the session.
 #[derive(Clone)]
 pub struct RenderJob {
@@ -542,7 +548,13 @@ impl RenderJob {
                 if self.original_keys.cache == Some(key) {
                     return None;
                 }
-                keep_thumbnail(cache.put_at(self.cache_generation, key, img.clone()))
+                #[cfg(test)]
+                if let Some(run) = BEFORE_WRITING_CACHED.take() {
+                    run();
+                }
+                // (one that is no longer the photo's file is not kept: rendered again)
+                let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, key, img.clone()));
+                self.shapes.keep(true, cache, self.cache_generation, key, put)?
             } else {
                 Ok(())
             };
