@@ -183,7 +183,7 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
-/// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
+/// adjustments (Effect, Amount, the groups of sliders, Curve, Point Color, Lens Blur).
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
@@ -659,7 +659,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Point Color and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Curve, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -687,9 +687,10 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the foldable groups of a mask's sliders or its Point Color (what [`crate::state::UiState::mask_open_groups`] names).
+/// Whether `id` is one of the foldable groups of a mask's sliders, its Curve or its Point Color (what
+/// [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    id == layout::POINT_COLOR_GROUP || layout::GROUPS.iter().any(|group| group.id == id)
+    [layout::CURVE_GROUP, layout::POINT_COLOR_GROUP].contains(&id) || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
@@ -2399,7 +2400,7 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
     // (an edit changes one component; an undo can also bring back one that the background has taken away since)
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
-    let in_place = one_edited && edits_masks_in_place(app, id);
+    let in_place = one_edited && edits_masks_in_place(app, id, target.photo);
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
     match moved_to(old, new, target.component, edited).filter(still_it) {
@@ -2414,27 +2415,16 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     }
 }
 
-/// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
-/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
-fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+/// Command `id`, or the step it took back or did again, changes the masks of `photo` that are there. Any other (a paste, a History
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids. A step
+/// says what made it ([`lightcraft_engine::UndoEntry::edits_masks_in_place`]), not its label: `develop.merge` takes any.
+fn edits_masks_in_place(app: &LightcraftApp, id: &str, photo: PhotoId) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
         _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
     };
-    // (the labels of the edits of a mask's components)
-    const IN_PLACE: [&str; 9] = [
-        "Edit Mask",
-        "Color Range",
-        "Refine",
-        "Invert Component",
-        "Duplicate Component",
-        "Delete Component",
-        "Rename Component",
-        "Change Component Mode",
-        "Object Mask",
-    ];
-    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
+    step.is_some_and(|s| s.edits_masks_in_place(photo))
 }
 
 /// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
