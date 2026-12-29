@@ -2018,13 +2018,26 @@ fn stage_history(
             continue;
         }
         let mut push = |label: &str, settings, start| {
-            ops.push(Op::PushHistory { id, step: lightcraft_catalog::HistoryStep { label: label.into(), settings, start } });
+            if let Some(step) = history_step(label, settings, start) {
+                ops.push(Op::PushHistory { id, step });
+            }
         };
         if stored.history.is_empty() {
             push(lightcraft_catalog::IMPORT_STEP, had.clone(), true);
         }
         push("Import Lightroom Catalog", settings, false);
     }
+}
+
+/// A History step of this import: one that belongs to no control (like a preset or a paste), as an older catalog's steps
+/// have none. It starts from a step read with only its label, so the fields the catalog adds to a step take their
+/// defaults here too.
+fn history_step(label: &str, settings: Arc<lightcraft_develop::DevelopSettings>, start: bool) -> Option<lightcraft_catalog::HistoryStep> {
+    let blank = serde_json::json!({ "label": label, "settings": lightcraft_develop::DevelopSettings::default() });
+    let mut step: lightcraft_catalog::HistoryStep = serde_json::from_value(blank).ok()?;
+    step.settings = settings;
+    step.start = start;
+    Some(step)
 }
 
 fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<PhotoId> {
