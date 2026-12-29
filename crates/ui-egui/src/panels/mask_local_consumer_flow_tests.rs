@@ -49,6 +49,8 @@ impl Fixture {
         let target = app.session.active_mask.unwrap();
         app.run("mask.adjust", json!({"values":{"exposure":0.01,"contrast":3,"clarity":4}})).unwrap();
         app.run("panel.masking", json!({})).unwrap();
+        // the sliders sit in groups: a user opens them by their headers
+        super::open_all_mask_groups(&mut app);
         app.ui.tool.clear();
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
@@ -236,7 +238,7 @@ fn before(f: &Fixture) -> (DevelopSettings, Value, Value, Value) {
     (f.settings(), f.photos(), f.undo(), json!(f.app.session.catalog.photo(f.photos[1]).unwrap()))
 }
 #[test]
-fn local_parent_all_nineteen_rows_keep_specs_target_units_shift_five_and_exact_undo_redo() {
+fn local_parent_all_twenty_rows_keep_specs_target_units_shift_five_and_exact_undo_redo() {
     let mut specs = super::LOCAL.iter().filter(|spec| spec.id != "lens_blur").copied().collect::<Vec<_>>();
     specs.push(lightcraft_develop::ControlSpec {
         id: "amount",
@@ -260,7 +262,7 @@ fn local_parent_all_nineteen_rows_keep_specs_target_units_shift_five_and_exact_u
         decimals: 0,
         track: lightcraft_develop::Track::Plain,
     });
-    assert_eq!(specs.len(), 19);
+    assert_eq!(specs.len(), 20);
     for spec in specs {
         let mut f = Fixture::new();
         f.app.run("view.maskOverlay", json!({"show":true})).unwrap();

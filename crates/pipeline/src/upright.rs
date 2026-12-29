@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::sync::Mutex;
 
 use lightcraft_develop::{Crop, DevelopSettings, Geometry, Upright};
-use lightcraft_geom::{Homography, Point};
+use lightcraft_geom::{Homography, Orientation, Point};
 use lightcraft_raster::{Plane, Rgb32f};
 
 use crate::SourceInfo;
@@ -952,15 +952,36 @@ pub fn auto_transform(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, mode
     solve(mode, &analyze_source(src, info, s))
 }
 
+/// An automatic mode imported without a transform is solved from the
+/// render's input pixels. Its result can vary with source resolution.
+pub fn needs_resolution(s: &DevelopSettings) -> bool {
+    let g = &s.geometry;
+    !matches!(g.upright, Upright::Off | Upright::Guided) && g.upright_transform.is_none() && s.section_enabled("geometry")
+}
+
 /// Fill in a missing automatic Upright transform (settings from XMP/CLI that name a mode but carry no analysis).
 pub fn resolve<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings) -> Cow<'a, DevelopSettings> {
-    let g = &s.geometry;
-    if matches!(g.upright, Upright::Off | Upright::Guided) || g.upright_transform.is_some() || !s.section_enabled("geometry") {
+    if !needs_resolution(s) {
         return Cow::Borrowed(s);
     }
     let mut e = s.clone();
-    e.geometry.upright_transform = Some(auto_transform(src, info, s, g.upright));
+    e.geometry.upright_transform = Some(auto_transform(src, info, s, s.geometry.upright));
     Cow::Owned(e)
+}
+
+/// A stored Upright correction (`Geometry::upright_transform`) for the photo turned a further
+/// `turn` (Rotate Left / Right): the same correction of the same scene, in the turned frame. In
+/// centred coordinates, which are isotropic and keep their scale (the long edge stays the long
+/// edge), a flip is x → −x and a clockwise quarter turn (x, y) → (−y, x).
+pub fn turned(h: &Homography, turn: Orientation) -> Homography {
+    let (flip, quarter_turns) = turn.to_parts();
+    let mut m = if flip { Homography([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]) } else { Homography::IDENTITY };
+    for _ in 0..quarter_turns {
+        m = Homography([0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).mul(&m);
+    }
+    // m is a signed permutation: its inverse is its transpose
+    let back = Homography([m.0[0], m.0[3], 0.0, m.0[1], m.0[4], 0.0, 0.0, 0.0, 1.0]);
+    m.mul(h).mul(&back)
 }
 
 /// The Upright homography in effect for settings (stored automatic transform, or solved from guides).

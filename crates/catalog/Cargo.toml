@@ -9,6 +9,7 @@ description = "LightCraft library: photos, albums, ratings/flags, search/filter/
 workspace = true
 
 [dependencies]
+craft-i18n = { workspace = true }
 lightcraft-develop = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-raw = { workspace = true }
@@ -20,7 +21,19 @@ log = { workspace = true }
 chrono = { workspace = true }
 web-time = { workspace = true }
 
+[features]
+# `safe_file::without_hard_links`: test-only fault injection, turned on by the `[dev-dependencies]`
+# of the crates whose tests use it, so a shipped binary can't call it.
+fault-injection = []
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW, O_NONBLOCK, ELOOP and ENXIO for the library's own files (safe_file); MIT OR Apache-2.0
+libc = { workspace = true }
+# a plain fsync where macOS's full flush is refused (an SMB share; safe_file); MIT OR Apache-2.0
+rustix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
+lightcraft-wincolor = { workspace = true }
 winapi-util = { workspace = true }
 
 [dev-dependencies]

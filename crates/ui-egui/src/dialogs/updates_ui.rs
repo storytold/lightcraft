@@ -23,10 +23,20 @@ use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 #[cfg(not(target_arch = "wasm32"))]
 use craft_update::updater::{Action, Status, Updater};
 
+/// The update windows' words in the interface language, for craft-update's startup prompt and for
+/// the result dialog here. The English text is the catalog key, as for [`crate::i18n::tr`]; the
+/// `{app}`-style placeholders are filled after the lookup, so a translation may put them anywhere
+/// in its sentence.
+#[cfg(not(target_arch = "wasm32"))]
+fn translate(text: &str, args: &[(&str, &str)]) -> String {
+    craft_update::translate::fill(crate::i18n::tr(text), args)
+}
+
 pub(crate) struct Runtime {
     #[cfg(not(target_arch = "wasm32"))]
     updater: Updater,
-    /// The update dialogs: the updater's startup prompt and the check's result.
+    /// The update dialogs: the updater's startup prompt and the check's result. It runs on frames with no other
+    /// LightCraft modal open.
     #[cfg(not(target_arch = "wasm32"))]
     dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
@@ -44,11 +54,19 @@ pub(crate) struct Runtime {
     pub(crate) status_message: Option<String>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl Runtime {
+    /// Tests: show the startup prompt for `release`, as a startup check that found it would.
+    pub(crate) fn offer(&mut self, release: craft_update::Release) {
+        self.updater.offer(release);
+    }
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
+            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
             #[cfg(not(target_arch = "wasm32"))]
             dialogs: DialogHost::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -83,11 +101,18 @@ impl LightcraftApp {
     }
 }
 
+/// The SDK host cannot see LightCraft's separate modal stack. Leave it idle while a LightCraft
+/// dialog owns input rather than mounting two dialogs in the same stack position.
+#[cfg(not(target_arch = "wasm32"))]
+fn another_modal_open(app: &LightcraftApp) -> bool {
+    app.ui.dialog.is_some() || crate::panels::library_problem::blocks_dialog_input(app) || crate::panels::notices::blocks_input(app)
+}
+
 /// The update prompt and a modal result own the keyboard; the installed-version notice stays modeless.
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        !crate::channel::is_nightly() && (app.updates_rt.updater.prompt_open() || app.updates_rt.dialogs.shows_modal())
+        !crate::channel::is_nightly() && !another_modal_open(app) && (app.updates_rt.updater.prompt_open() || app.updates_rt.dialogs.shows_modal())
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -112,7 +137,7 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
         app.updates_rt.manual_window_open = true;
-        app.updates_rt.status_message = Some("Update check is not supported in the web browser.".into());
+        app.updates_rt.status_message = Some(crate::i18n::tr("Update check is not supported in the web browser.").into());
         Ok(Value::Null)
     }
 }
@@ -197,6 +222,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if crate::channel::is_nightly() {
+            return;
+        }
+        // The background updater still ticks while another dialog owns the UI. Wait until it
+        // clears before enqueuing an offer or consuming any input in the SDK host.
+        if another_modal_open(app) {
             return;
         }
         // An installation, and the close for a ready update, wait until nothing is unsaved.
@@ -292,19 +322,57 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn startup_prompt_shows_and_closes() {
+    fn startup_prompt_waits_for_the_app_dialog_to_close() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
         // A missing pins file means stable releases, whatever the launcher on this machine chose.
-        let no_pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
+        let no_pins = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
         app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
         offer_and_wait(&mut app.updates_rt.updater, release_99());
 
+        app.ui.dialog = Some(crate::state::Dialog::About);
+        let mut blocked = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!blocks_input(&app), "the active LightCraft dialog owns input");
+            show(&mut app, ui.ctx());
+        });
+        blocked.textures_delta.clear();
+        assert!(blocked.shapes.is_empty(), "the pending offer cannot mount over About");
+        assert!(app.updates_rt.updater.prompt_open(), "the offer is deferred, not discarded");
+
+        app.ui.dialog = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(blocks_input(&app));
             show(&mut app, ui.ctx());
         });
         output.textures_delta.clear();
         assert!(app.updates_rt.updater.prompt_open());
+        assert!(!output.shapes.is_empty(), "the pending offer opens after the app dialog closes");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn startup_prompt_keeps_cursor_visible_in_fullscreen_preview() {
+        let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("fullscreen-cursor-update", 1);
+        let mut app = lib.app();
+        app.ui.settings.gpu = false;
+        app.services.local_places = Some(Vec::new());
+        let no_pins = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("no-launcher-pins.json");
+        app.updates_rt.updater = Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_pins_path(no_pins);
+        let release = craft_update::Release {
+            tag: "v99.0.0".into(),
+            version: craft_update::parse_version("99.0.0"),
+            name: "LightCraft 99.0.0".into(),
+            html_url: "https://github.com/storytold/lightcraft/releases/tag/v99.0.0".into(),
+            ..Default::default()
+        };
+        offer_and_wait(&mut app.updates_rt.updater, release);
+        app.ui.fullscreen = true;
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        for _ in 0..210 {
+            h.step();
+        }
+        assert!(h.app.ui.fullscreen && h.app.updates_rt.updater.prompt_open());
+        assert_ne!(h.last_cursor, egui::CursorIcon::None, "startup update prompt keeps cursor visible while idle");
     }
 
     /// A release newer than any LightCraft build.
