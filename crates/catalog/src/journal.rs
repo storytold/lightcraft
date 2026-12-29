@@ -564,10 +564,19 @@ struct Pending {
     started: web_time::Instant,
     /// Time the caller spent starting it.
     start_ms: f64,
-    /// The files it kept before an upgrade (see [`Journal::keep_as_opened`]), and how the snapshot went.
-    worker: std::thread::JoinHandle<(Option<Vec<String>>, Result<SnapshotTiming>)>,
+    worker: std::thread::JoinHandle<SnapshotEnd>,
     /// It upgrades a library left in an older format.
     upgrades: bool,
+}
+
+/// What a background snapshot's worker hands back.
+struct SnapshotEnd {
+    /// The files it kept before an upgrade (see [`Journal::keep_as_opened`]).
+    kept: Option<Vec<String>>,
+    written: Result<SnapshotTiming>,
+    /// It failed, but the upgrade is on disk (see [`Journal::upgraded_despite_error`]). The worker looks, so that a drive
+    /// that has stopped answering doesn't hold the thread that polls.
+    upgraded: bool,
 }
 
 /// The log's replacement after a background snapshot, handed to the store ([`Store::write_atomic_later`]). Until its answer
@@ -1491,7 +1500,7 @@ impl Journal {
                 Some(snapshot) => format!("The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together."),
                 None => format!("The damaged log was kept as \"{damaged_log}\"."),
             };
-            match self.on_disk_version() {
+            match Self::on_disk_version(self.store.as_mut()) {
                 // Committed all the same (the log could not be emptied): the library is upgraded,
                 // and its way back stays. Its log's records are in the snapshot and are passed
                 // over when it is read. Not so a damaged log, which would be appended to after
@@ -1535,8 +1544,8 @@ impl Journal {
 
     /// The format of the snapshot in the store: `Some(None)` where there is none, `None` where
     /// it can't be read to say.
-    fn on_disk_version(&mut self) -> Option<Option<u32>> {
-        match self.store.read(SNAPSHOT) {
+    fn on_disk_version(store: &mut dyn Store) -> Option<Option<u32>> {
+        match store.read(SNAPSHOT) {
             Ok(None) => Some(None),
             Ok(Some(bytes)) => serde_json::from_slice::<SnapHeader>(&bytes).ok().map(|h| Some(h.version)),
             Err(_) => None,
@@ -1656,9 +1665,9 @@ impl Journal {
 
     /// A snapshot reported a failure: one that landed all the same (a share that dropped its answer) and is in this
     /// build's format did the upgrade, so the files kept for it are the way back now, to be told without waiting for
-    /// a later snapshot that succeeds.
+    /// a later snapshot that succeeds. (A background snapshot's worker looks itself: [`SnapshotEnd::upgraded`].)
     fn upgraded_despite_error(&mut self) {
-        if self.behind.is_some() && self.on_disk_version() == Some(Some(VERSION)) {
+        if self.behind.is_some() && Self::on_disk_version(self.store.as_mut()) == Some(Some(VERSION)) {
             self.upgraded_later();
         }
     }
@@ -1978,14 +1987,15 @@ impl Journal {
         // (once kept they stay as they are, see `keep_before_upgrade`)
         let keep = self.behind.filter(|_| self.kept_pending.is_none());
         let opened_at = self.behind_at;
+        let upgrades = self.behind.is_some();
         let work = move || {
-            let kept = match keep.map(|from| Self::keep_as_opened(writer.as_mut(), from, opened_at)) {
-                Some(Ok(kept)) => kept,
+            let (kept, written) = match keep.map(|from| Self::keep_as_opened(writer.as_mut(), from, opened_at)).transpose() {
+                Ok(kept) => (kept.flatten(), write_snapshot_owned(writer.as_mut(), seq, copy).map_err(io)),
                 // not upgraded without its way back
-                Some(Err(e)) => return (None, Err(e)),
-                None => None,
+                Err(e) => (None, Err(e)),
             };
-            (kept, write_snapshot_owned(writer.as_mut(), seq, copy).map_err(io))
+            let upgraded = upgrades && written.is_err() && Self::on_disk_version(writer.as_mut()) == Some(Some(VERSION));
+            SnapshotEnd { kept, written, upgraded }
         };
         let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(work);
         let worker = match spawned {
@@ -1995,7 +2005,7 @@ impl Journal {
                 return self.snapshot(catalog);
             }
         };
-        let (records, start_ms, upgrades) = (self.log_records, ms_since(t0), self.behind.is_some());
+        let (records, start_ms) = (self.log_records, ms_since(t0));
         self.pending = Some(Pending { seq, tail: Vec::new(), tail_records: 0, records, started: t0, start_ms, worker, upgrades });
         Ok(())
     }
@@ -2055,7 +2065,8 @@ impl Journal {
     fn apply_snapshot(&mut self) -> Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let t0 = web_time::Instant::now();
-        let (kept, written) = p.worker.join().unwrap_or_else(|_| (None, Err(CatalogError::Io("snapshot thread panicked".into()))));
+        let panicked = || SnapshotEnd { kept: None, written: Err(CatalogError::Io("snapshot thread panicked".into())), upgraded: false };
+        let SnapshotEnd { kept, written, upgraded } = p.worker.join().unwrap_or_else(|_| panicked());
         if kept.is_some() {
             self.kept_pending = kept;
         }
@@ -2063,7 +2074,9 @@ impl Journal {
             Ok(t) => t,
             Err(e) => {
                 // the log still holds every record: nothing lost, retry later
-                self.upgraded_despite_error();
+                if upgraded {
+                    self.upgraded_later();
+                }
                 self.stats.failed_snapshots += 1;
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 log::error!("catalog: background snapshot failed: {e}");
@@ -2241,7 +2254,7 @@ impl Drop for Journal {
     /// records in it are skipped as stale on the next load.
     fn drop(&mut self) {
         if let Some(p) = self.pending.take()
-            && let Ok((_, Err(e))) = p.worker.join()
+            && let Ok(SnapshotEnd { written: Err(e), .. }) = p.worker.join()
         {
             log::error!("catalog: background snapshot failed: {e}");
         }
