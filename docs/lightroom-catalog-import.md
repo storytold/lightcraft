@@ -81,7 +81,10 @@ image is skipped with the same reasons; it does not resolve to the record whose 
 into that record's photo.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing LightCraft
-edits are preserved by default; `updateExisting=true` explicitly replaces them. An edit is a change
+edits are preserved by default; `updateExisting=true` explicitly replaces them: the catalog's settings go on top of
+the photo's History as one step saying nobody here made them (none when the current step already is the catalog's with
+the same settings), with the person's steps below it to go back to; a row whose settings can't be read, or that has
+none, leaves the person's settings theirs. An edit is a change
 made in LightCraft, which History lists (a lens profile chosen by hand counts too). When an import, a
 browse or a catalog import puts settings on a photo, the library records that nobody edited them here
 (catalog format 37); History stays empty until the first edit, as before. An XMP sidecar LightCraft saves says beside its settings

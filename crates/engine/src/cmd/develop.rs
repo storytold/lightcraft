@@ -2208,12 +2208,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "history.clear")?;
             let d = s.develop_of(id).unwrap_or_default();
             // the settings it keeps are where History starts again, kept below the edits after it as the Import step is
-            // (#4203). Settings nobody here made have no History to clear, and stay nobody's (#3434)
-            let nobodys = s.catalog.photo(id).is_some_and(|p| p.settings_by() == lightcraft_catalog::SettingsBy::NoOne);
-            let history = if nobodys {
+            // (#4203). Settings nobody here made stay nobody's (#3434): with no History there is nothing to clear, and the
+            // step it leaves over a catalogue's step on top of a person's History says so itself
+            let (nobodys, steps) =
+                s.catalog.photo(id).map_or((false, false), |p| (p.settings_by() == lightcraft_catalog::SettingsBy::NoOne, !p.history.is_empty()));
+            let history = if nobodys && !steps {
                 Vec::new()
             } else {
-                vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true, by_no_one: false }]
+                vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true, by_no_one: nobodys }]
             };
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()

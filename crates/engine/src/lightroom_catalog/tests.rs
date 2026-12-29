@@ -6784,3 +6784,144 @@ fn inspect_says_who_made_the_current_settings() {
     assert!(s.catalog.photo(id).unwrap().settings_by_no_one, "the stored word stays");
     assert_eq!(said(&mut s), Value::Null, "a person made them");
 }
+
+/// A catalog of one photo `name` in `dir`'s `Photos` whose develop settings text is `text` (empty: none).
+fn catalog_settings_text(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables[2].2[0][2] = T(name.into());
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T(text.into()), I(1)]],
+    ));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    source
+}
+fn forced_import(s: &mut crate::Session, source: &Path) -> Value {
+    let mut job = crate::lightroom_job::LightroomJob::new(s, source.to_path_buf(), true).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let done = crate::lightroom_job::commit_prepared(s, prepared).unwrap();
+    done.finalization.finish().unwrap();
+    done.report
+}
+
+/// Review of #6885: a forced update writes one History step per photo to the library's log, not the photo's whole
+/// History (nor the whole record to flip its word): what it logs doesn't grow with the length of the person's History.
+/// Forcing the same settings again writes no step.
+#[test]
+fn a_forced_update_logs_one_step_whatever_the_history() {
+    let logged = |edits: usize| {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-log-{edits}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        let files = lightcraft_catalog::MemStore::new();
+        let mut s = arw_session();
+        let stores = crate::library::LibraryStores {
+            dir: "in-memory".into(),
+            catalog: Box::new(files.clone()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        s.open_library_in(stores, false).unwrap();
+        let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| p.content_hash = None);
+        for i in 0..edits {
+            let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+            d.light.exposure = 0.01 * (i + 1) as f64;
+            d.light.contrast = i as f64;
+            s.set_develop(id, d, "Exposure").unwrap();
+        }
+        let size = |s: &mut crate::Session| {
+            s.persist().unwrap();
+            s.flush_log().unwrap();
+            files.files.lock().unwrap().get(lightcraft_catalog::journal::LOG).map_or(0, Vec::len)
+        };
+        let before = size(&mut s);
+        let source = catalog_naming(&dir, "test.ARW", -0.5, None);
+        forced_import(&mut s, &source);
+        let once = size(&mut s);
+        let steps = s.catalog.photo(id).unwrap().history.len();
+        assert_eq!(s.catalog.photo(id).unwrap().settings_by(), lightcraft_catalog::SettingsBy::NoOne);
+        forced_import(&mut s, &source);
+        assert_eq!(s.catalog.photo(id).unwrap().history.len(), steps, "the same settings again add no step");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(once > before, "the log grew: {before} -> {once}");
+        once - before
+    };
+    let (short, long) = (logged(2), logged(60));
+    assert!(long < short + short / 4, "a forced update logged {short} bytes over 2 steps, {long} over 60");
+}
+
+/// Review of #6885: a forced update whose row gives the photo nothing of the catalogue's (settings text that can't be
+/// read, or none) leaves a person's settings the person's: no catalogue step, the sidecar still says edited, and a
+/// default import keeps them and counts them.
+#[test]
+fn a_forced_row_without_settings_leaves_the_persons() {
+    use lightcraft_catalog::SettingsBy::Person;
+    for (case, text) in [("unreadable", "s = { Exposure2012 = "), ("none", "")] {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-nothing-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        let mut s = arw_session();
+        let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| p.content_hash = None);
+        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+        d.light.exposure = 1.0;
+        s.set_develop(id, d, "Exposure").unwrap();
+        let steps = s.catalog.photo(id).unwrap().history.clone();
+        let r = forced_import(&mut s, &catalog_settings_text(&dir, "test.ARW", text));
+        let p = s.catalog.photo(id).unwrap().clone();
+        assert_eq!((p.develop.light.exposure, p.settings_by()), (1.0, Person), "{case}: {r}");
+        assert_eq!(p.history, steps, "{case}: no catalogue step: {r}");
+        let saved = s.save_sidecar(id).unwrap();
+        let sidecar = std::fs::read_to_string(saved.path).unwrap();
+        let marker = crate::sidecar::parse_sidecar(&sidecar, crate::crs::Target::RawAbsolute).unwrap().settings_edited;
+        assert_eq!(marker, Some(true), "{case}");
+        let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.7, None));
+        assert_eq!(s.catalog.photo(id).unwrap().develop.light.exposure, 1.0, "{case}: kept: {r}");
+        assert_eq!(r["preservedExistingEdits"], 1, "{case}: {r}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Review of #6885: a forced update over a person who went back to an earlier History step drops the steps after it,
+/// as an edit would, and undoing the import gives back the person's History, step and settings. Clear History after a
+/// forced update leaves the settings nobody's, so a default import still follows the catalogue.
+#[test]
+fn undoing_a_forced_update_gives_back_the_persons_history_step() {
+    use lightcraft_catalog::SettingsBy::{NoOne, Person};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-cursor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut s = arw_session();
+    let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| p.content_hash = None);
+    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    for exposure in [0.5, 1.0, 1.5] {
+        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+        d.light.exposure = exposure;
+        s.set_develop(id, d, "Exposure").unwrap();
+    }
+    let at = s.catalog.photo(id).unwrap().history.len() - 2;
+    s.execute("history.restore", &json!({"index": at})).unwrap();
+    let person = s.catalog.photo(id).unwrap().clone();
+    assert_eq!((person.develop.light.exposure, person.history_cursor, person.settings_by()), (1.0, Some(at), Person));
+    let r = forced_import(&mut s, &catalog_naming(&dir, "test.ARW", -0.5, None));
+    let p = s.catalog.photo(id).unwrap().clone();
+    assert!(p.develop.light.exposure < 0.0 && p.settings_by() == NoOne, "{r}");
+    assert_eq!(p.history.len(), at + 2, "the steps after the person's go, the catalogue's on top: {:?}", labels(&p));
+    assert_eq!(p.history[..=at], person.history[..=at]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let back = s.catalog.photo(id).unwrap();
+    assert_eq!((&back.history, back.history_cursor, &back.develop), (&person.history, person.history_cursor, &person.develop));
+    assert_eq!(back.settings_by(), Person);
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("history.clear", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().settings_by(), NoOne, "Clear History leaves them nobody's");
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.7, None));
+    assert!(s.catalog.photo(id).unwrap().develop.light.exposure > 0.0, "the catalogue's newer settings follow: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

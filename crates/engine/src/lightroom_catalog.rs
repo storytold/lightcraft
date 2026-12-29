@@ -1987,6 +1987,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
         let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
         kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
+        // whether this row gave the photo the catalog's settings (its untouched look, its packet's or its settings
+        // text's): a row whose settings can't be read, or that has none, leaves a library photo's settings whose they
+        // were (#3434)
+        let mut gave_settings = existing_id.is_none() || reset;
         // what the XMP and the develop settings couldn't carry over, each named once
         let mut notes: Vec<String> = Vec::new();
         let catalog_orientation = lightroom_orientation(text(&src.image, "orientation"));
@@ -2013,6 +2017,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
                 Ok((merged, xmp_notes)) => {
                     read_xmp = true;
+                    gave_settings |= merged.develop;
                     if !keep_develop {
                         notes.extend(xmp_notes);
                     }
@@ -2048,11 +2053,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 p.develop.orientation,
             ) {
                 Ok(MappedSettings { partial, unknown, .. }) if src.untouched => {
+                    gave_settings = true;
                     untouched_crop(&mut p, &partial, &now);
                     // only its crop applies: one held for an unknown frame would be lost silently
                     notes.extend(unknown.into_iter().filter(|n| n.starts_with("Crop (")));
                 }
                 Ok(MappedSettings { partial, unknown, preserve_crop }) => {
+                    gave_settings = true;
                     // Parsed develop text is authoritative for its mapped settings. Start those at
                     // camera defaults after applying XMP, which also carries metadata and spots.
                     let base = at_text_defaults(&p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
@@ -2074,7 +2081,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             kept = from_file_step;
         }
         profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
-        no_one_made_catalog_settings(&mut p, keep_develop);
+        let catalog_step = no_one_made_catalog_settings(&mut p, keep_develop || !gave_settings);
         kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
@@ -2126,7 +2133,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
-            ops.extend(history_ops(&before, &p));
+            ops.extend(catalog_step.map(|step| Op::PushHistory { id: p.id, step }));
             ops.extend(
                 (before.sidecar_read_profile != p.sidecar_read_profile)
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
@@ -2209,40 +2216,32 @@ impl StartState {
     }
 }
 
-/// The catalogue's settings, put on record `p`, were made by nobody here (#3434); settings the library keeps
-/// (`keep_develop`) stay as they are. A record with no History says so itself. On a record with History (the person asked
-/// to update one they edited), History's current step answers who made the settings ([`Photo::settings_by`]), so a step
-/// of the catalogue's goes on top, as an edit's would, and the person's steps stay below it to go back to: one already on
-/// top (an earlier row's, or an earlier import's) takes the new settings instead of adding another.
-fn no_one_made_catalog_settings(p: &mut Photo, keep_develop: bool) {
-    if keep_develop {
-        return;
+/// The catalogue's settings, put on record `p`, were made by nobody here (#3434); settings the row didn't give it, or
+/// the library keeps (`kept`), stay whose they were. A record with no History says so itself. On a record with History
+/// (the person asked to update one they edited), History's current step answers who made the settings
+/// ([`Photo::settings_by`]): this returns a step of the catalogue's to push on top, as an edit's would
+/// ([`Op::PushHistory`]), and puts it on `p`, the person's steps staying below it to go back to. None when the current
+/// step already is the catalogue's with these settings (an earlier row's, or an earlier import's).
+fn no_one_made_catalog_settings(p: &mut Photo, kept: bool) -> Option<lightcraft_catalog::HistoryStep> {
+    if kept {
+        return None;
     }
-    p.settings_by_no_one = true;
     if p.history.is_empty() {
-        return;
+        p.settings_by_no_one = true;
+        return None;
     }
-    // (as an edit made from an earlier step, it drops the steps after that one)
+    let current = p.history_cursor.and_then(|c| p.history.get(c)).or_else(|| p.history.last());
+    if current.is_some_and(|step| step.by_no_one && step.settings == p.develop) {
+        return None;
+    }
+    let step = lightcraft_catalog::HistoryStep { label: "Lightroom catalog".into(), settings: p.develop.clone(), start: false, by_no_one: true };
+    // (as Op::PushHistory: an edit made from an earlier step drops the steps after that one)
     if let Some(c) = p.history_cursor.take() {
         p.history.truncate(c.saturating_add(1));
     }
-    match p.history.last_mut() {
-        Some(top) if top.by_no_one => top.settings = p.develop.clone(),
-        _ => {
-            let label = "Lightroom catalog".into();
-            p.history.push(lightcraft_catalog::HistoryStep { label, settings: p.develop.clone(), start: false, by_no_one: true });
-            p.trim_history();
-        }
-    }
-}
-
-/// The ops that give library photo `before` the History of `p`, when the import changed it: a step of the catalogue's
-/// over a person's History ([`no_one_made_catalog_settings`]).
-fn history_ops(before: &Photo, p: &Photo) -> Vec<Op> {
-    if before.history == p.history && before.history_cursor == p.history_cursor {
-        return Vec::new();
-    }
-    vec![Op::SetHistory { id: p.id, history: p.history.clone() }, Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor }]
+    p.history.push(step.clone());
+    p.trim_history();
+    Some(step)
 }
 
 /// A packet that gives photo `p` a develop setting, over settings no person changed in LightCraft (its file's, its
