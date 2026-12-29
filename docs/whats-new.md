@@ -7,6 +7,19 @@
   settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
   the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
   the dialog says to open that photo.
+
+### Import review: photos beside the options
+- The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
+  scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
+- The window opens larger. In one too narrow for two columns the options are below the photos.
+
+### Two-finger swipes pan with a brush open
+- On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
+  the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
+  under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
+  whether a scroll is a swipe, so there it still resizes.
+- On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
+
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
@@ -488,6 +501,8 @@
 ### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
 - If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
   photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
+- The same goes for a folder's metadata read in the background: a photo read before such a change is left as it is
+  (issue #7271).
 
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
@@ -521,6 +536,11 @@
 - An Apple ProRAW photo taken upright got its **Camera Local Tone Mapping** in the wrong places since 0.22.0: one side
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
+
+### Choosing an aspect that crops nothing leaves other photos' crops alone
+- With Auto Sync on, choosing the **Original** crop aspect on an uncropped 6048 × 4024 photo no longer resets the crops
+  of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
+  rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
 ## 0.24.0 (2026-12-24)
 

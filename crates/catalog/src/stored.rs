@@ -694,12 +694,14 @@ struct StoredStep<'a> {
     settings: StoredSettings<'a>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a crate::HistoryControl>,
 }
 
 impl<'a> StoredStep<'a> {
     fn of(step: &'a HistoryStep) -> Self {
-        let HistoryStep { label, settings, start } = step;
-        StoredStep { label, settings: StoredSettings(settings), start: *start }
+        let HistoryStep { label, settings, start, control } = step;
+        StoredStep { label, settings: StoredSettings(settings), start: *start, control: control.as_ref() }
     }
 }
 
@@ -969,6 +971,8 @@ impl Serialize for StoredPhoto<'_> {
             history: Option<H>,
             #[serde(skip_serializing_if = "Option::is_none")]
             history_cursor: Option<usize>,
+            #[serde(skip_serializing_if = "<[u64]>::is_empty")]
+            history_exports: &'a [u64],
             #[serde(skip_serializing_if = "no")]
             deleted: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,6 +1037,7 @@ impl Serialize for StoredPhoto<'_> {
             versions,
             history,
             history_cursor,
+            history_exports,
             deleted,
             deleted_at,
             local,
@@ -1075,6 +1080,7 @@ impl Serialize for StoredPhoto<'_> {
             versions: (!versions.is_empty()).then_some(StoredList(versions.as_slice(), StoredVersion::of)),
             history: (!history.is_empty()).then_some(StoredList(history.as_slice(), StoredStep::of)),
             history_cursor: *history_cursor,
+            history_exports,
             deleted: *deleted,
             deleted_at: deleted_at.as_deref(),
             local: *local,
