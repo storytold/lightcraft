@@ -2152,7 +2152,7 @@ fn overlapping_mask_colours_match() {
     if !gpu() {
         return;
     }
-    let overlay = |id, rx, feather, color_hue| Mask {
+    let overlay = |id, rx, feather, color_hue, amount| Mask {
         id,
         components: vec![MaskComponent {
             name: None,
@@ -2160,7 +2160,7 @@ fn overlapping_mask_colours_match() {
             invert: false,
             shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx, ry: rx, angle: 0.0, feather, invert: false },
         }],
-        adjust: LocalAdjustments { color_hue, color_sat: 50.0, ..Default::default() },
+        adjust: LocalAdjustments { color_hue, color_sat: 50.0, amount, ..Default::default() },
         ..Default::default()
     };
     let src = Arc::new(Rgb32f::filled(400, 400, [0.1; 3]));
@@ -2168,7 +2168,7 @@ fn overlapping_mask_colours_match() {
     let req = RenderRequest::fit(400, 400);
     let mut s = DevelopSettings {
         process: Process::V41.version(),
-        masks: vec![overlay(1, 5.0, 0.0, 210.0), overlay(2, 0.3, 100.0, 9.0), overlay(3, 0.2, 60.0, 210.0)],
+        masks: vec![overlay(1, 5.0, 0.0, 210.0, 100.0), overlay(2, 0.3, 100.0, 9.0, 200.0), overlay(3, 0.2, 60.0, 210.0, 100.0)],
         ..Default::default()
     };
     check("legacy mask colour", &src, &info, &s, &req);

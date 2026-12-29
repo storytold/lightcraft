@@ -233,20 +233,22 @@ fn stacked_colour_overlays_stay_within_one_masks_strength() {
     }
 }
 
-// Given one colour overlay at Amount 200, it tints the photo more than at Amount 100: the cap on
-// stacked overlays leaves a single mask's own shift alone (review of #5645)
+// Given one colour overlay at Amount 200, it tints the photo more than at Amount 100, and as much as
+// on V41, which has no cap: the cap on stacked overlays leaves a single mask's own shift alone
+// (review of #5645)
 #[test]
 fn a_single_colour_overlay_keeps_its_amount_above_100() {
     let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
-    let blue_at = |amount: f64| {
+    let render_at = |process: Process, amount: f64| {
         let mut mask = colour_overlay(5.0, 0.0, 210.0, 100.0);
         mask.adjust.amount = amount;
-        let s = DevelopSettings { process: Process::V48.version(), masks: vec![mask], ..Default::default() };
-        let px = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50);
-        px[2] as i32 - px[0] as i32
+        let s = DevelopSettings { process: process.version(), masks: vec![mask], ..Default::default() };
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50)
     };
-    let (full, double) = (blue_at(100.0), blue_at(200.0));
-    assert!(double > full + 5, "Amount 200 tints more than Amount 100: {double} against {full}");
+    let blue = |px: [u8; 4]| px[2] as i32 - px[0] as i32;
+    let (full, double) = (render_at(Process::V48, 100.0), render_at(Process::V48, 200.0));
+    assert!(blue(double) > blue(full) + 5, "Amount 200 tints more than Amount 100: {double:?} against {full:?}");
+    assert_eq!(double, render_at(Process::V41, 200.0), "a single overlay keeps its whole shift");
 }
 
 #[test]
