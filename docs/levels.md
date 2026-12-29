@@ -81,6 +81,9 @@ Two details of Whites changed after that: it acts per channel, and black and whi
 charts and the 9 raws of the fit. The 26 raws had been looked at by then, so for Whites they are a cross-check of this
 version. For Blacks they remain an independent test.
 
+In review the measure of the reach changed as well: it lost its bins, became an average around the 85 % point, and is read from one
+small picture for previews and exports (#6879). Nothing was fitted again. The scores of Whites below are of this version.
+
 The error of the slider's effect: how far the change from 0 to the slider's value is from Lightroom's change, lightness RMS
 (OkLab × 100), mean over the 26 photos, lower is better. LightCraft rendered both processes, under the numbers they first
 claimed, 32 and 33, all photos on our own matrix-only profiles and with an exposure offset of +0.35 stops for the ILCE-7CR

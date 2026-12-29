@@ -726,7 +726,7 @@ fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
     crate::hs_range::shadows_relative(s, crate::proraw::active(s, info).is_some())
 }
 
-/// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light and about as much more
+/// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light and up to 5 MB more
 /// where Whites reads the tones).
 const FRAME_RANGES_KEPT: usize = 16;
 
