@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Hide Until Restart",
                 ["Photo"],
                 None,
-                "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; what is hidden is not saved, and it is no undo step. A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
+                "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; what is hidden is not saved, and it is no undo step (an edited photo the selection moves on from keeps an automatic version, as with `library.next`). A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
                 has_selection,
                 |s, p| {
                     let named = ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
