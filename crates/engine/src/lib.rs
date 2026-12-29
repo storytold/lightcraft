@@ -2863,7 +2863,10 @@ impl Session {
         if on_disk.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
-        rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
+        let mut landed = Vec::new();
+        let retried = rename::retry_sidecars(fs, &mut entry.retry_sidecars, &mut landed);
+        self.restore_packet_reads(&landed);
+        retried.map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         let op = &entry.op;
         let folder = entry.folder.as_ref();
         if let Some(f) = on_disk {
@@ -2898,6 +2901,7 @@ impl Session {
         ) {
             Ok(completed) => completed,
             Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
                 if e.stuck.is_empty() {
                     undo_folder();

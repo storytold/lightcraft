@@ -1577,6 +1577,14 @@ pub(crate) fn sidecar_moved(
     (&profile != planned.unwrap_or(&p.sidecar_read_profile)).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
+/// The op for `p` when the packet it had read, which a move of its file to `path` had left behind, is now at `sidecar`
+/// beside it. `None` when `p` points at another file by now, or has read another sidecar or been saved since.
+pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path) -> Option<Op> {
+    let (profile, None) = sidecar_read(p).filter(|_| file_path(p) == Some(path))? else { return None };
+    let ending = SidecarEnding::of(sidecar, path)?;
+    Some(Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, Some(&ending))) })
+}
+
 /// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
 /// sidecar beside that file which is not the one that was read, so what it says and the library has no value for counts
 /// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:

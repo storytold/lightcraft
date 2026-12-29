@@ -498,7 +498,7 @@ fn move_recorded(
         // the library says it is this file's (issue #4713).
         let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
         let copied = naming == SidecarNaming::Stem && !owned_stem && fs.stem_sibling(&sc).is_some();
-        SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new() }
+        SidecarMove { from: sc, to: dst, copied, owned_stem, companions: Vec::new(), reads: Vec::new() }
     });
     // what went wrong, and the sidecar move that failed (none when removing a copy failed)
     let mut failure: Option<(String, Option<SidecarMove>)> = None;
@@ -634,7 +634,7 @@ impl CompletedSidecars {
                 if !packets.iter().any(|p| p.path == from) {
                     packets.push(stem);
                 }
-                PacketOp::RemoveCopy(SidecarMove { from, to, copied: true, owned_stem: false, companions: Vec::new() })
+                PacketOp::RemoveCopy(SidecarMove { from, to, copied: true, owned_stem: false, companions: Vec::new(), reads: Vec::new() })
             }))
             .collect();
         Self { done, packets }

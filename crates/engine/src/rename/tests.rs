@@ -204,6 +204,7 @@ fn folder_moves_repair_retained_sidecars_before_changing_paths() {
                     copied,
                     owned_stem: false,
                     companions: vec![RetainedPacket { path: old_sidecar.clone(), version: Some(RealFs.packet_version(&old_sidecar).unwrap()) }],
+                    reads: Vec::new(),
                 };
                 match queue {
                     "undo" => s.undo.last_mut().unwrap().retry_sidecars.push(repair),
@@ -436,7 +437,7 @@ fn pending_sidecars_preserve_shared_copies_and_do_not_repeat_case_aliases() {
         assert!(error.pending_sidecars[0].copied);
         assert!(!error.pending_sidecars[1].copied);
         fs.fail.borrow_mut().clear();
-        retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+        retry_sidecars(&fs, &mut error.pending_sidecars, &mut Vec::new()).unwrap();
         assert!(error.pending_sidecars.is_empty());
         assert_eq!(
             fs.listing(),
@@ -493,7 +494,7 @@ fn shared_stem_owner_moves_its_sidecar_even_on_retry() {
     assert_eq!(error.pending_sidecars.len(), 1);
     assert!(!error.pending_sidecars[0].copied);
     fs.fail.borrow_mut().clear();
-    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    retry_sidecars(&fs, &mut error.pending_sidecars, &mut Vec::new()).unwrap();
     assert_eq!(
         fs.listing(),
         vec![
@@ -1769,10 +1770,10 @@ fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck(
     fs.files.borrow_mut()[a].1 = b"A edited later".to_vec();
     fs.files.borrow_mut()[b].1 = b"B edited later".to_vec();
     let before = fs.listing();
-    assert!(retry_sidecars(&fs, &mut error.pending_sidecars).is_err());
+    assert!(retry_sidecars(&fs, &mut error.pending_sidecars, &mut Vec::new()).is_err());
     assert_eq!(fs.listing(), before);
     fs.files.borrow_mut()[b].1 = b"B stem".to_vec();
-    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    retry_sidecars(&fs, &mut error.pending_sidecars, &mut Vec::new()).unwrap();
     assert!(error.pending_sidecars.is_empty());
     assert!(!fs.exists(Path::new("/p/b.jpg.xmp")));
     assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));

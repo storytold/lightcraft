@@ -3,7 +3,7 @@ use super::moves::{
     BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
     other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
 };
-use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
+use super::sidecar::{PacketRead, PacketVersion, SidecarMove, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
 use super::{
     CatalogError, CompletedMove, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source,
@@ -140,20 +140,47 @@ impl Session {
         for repair in self.pending_sidecar_repairs.iter().chain(self.undo.iter().chain(&self.redo).flat_map(|e| &e.retry_sidecars)) {
             repair.validate_repair(fs).map_err(EngineError::Other)?;
         }
-        retry_sidecars(fs, &mut self.pending_sidecar_repairs).map_err(EngineError::Other)?;
-        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars(fs, &mut entry.retry_sidecars).map_err(EngineError::Other)?;
+        self.retry_queued_sidecars(|pending, landed| retry_sidecars(fs, pending, landed))
+    }
+
+    /// Run `retry` on each queue of repairs until one fails, and record the packets it brought back to their photos.
+    fn retry_queued_sidecars(
+        &mut self,
+        mut retry: impl FnMut(&mut Vec<SidecarMove>, &mut Vec<SidecarMove>) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        let mut landed = Vec::new();
+        let history = self.undo.iter_mut().chain(self.redo.iter_mut()).map(|entry| &mut entry.retry_sidecars);
+        let result = std::iter::once(&mut self.pending_sidecar_repairs).chain(history).try_for_each(|pending| retry(pending, &mut landed));
+        self.restore_packet_reads(&landed);
+        result.map_err(EngineError::Other)
+    }
+
+    /// The packets of the completed repairs `landed` are beside their photos again: the photos that had read them have
+    /// still read them ([`PacketRead`]). Not a photo that points at another file by now, or has read another
+    /// sidecar or been saved since.
+    pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
+        for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
+            let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
+            let Some(op) = photo.and_then(|p| crate::sidecar::sidecar_returned(p, &read.path, &repair.to)) else { continue };
+            if let Err(e) = self.apply_system(op) {
+                log::warn!("{}: the sidecar counts as unread: {e}", repair.to.display());
+            }
         }
-        Ok(())
+    }
+
+    /// A stuck move takes the read record from a photo whose packet stayed behind ([`Self::follow_stuck`]): keep it with
+    /// the queued repair of that very packet, for when it follows.
+    pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
+        for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
+            for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
+                repair.reads.push(PacketRead { library: self.library_generation(), photo: read.photo.id, path: read.destination.to_owned() });
+            }
+        }
     }
 
     pub(crate) fn repair_sidecars_for_paths(&mut self, paths: &[PathBuf], fs: &dyn MoveFs) -> Result<()> {
         self.validate_sidecar_packets_for_paths(paths, fs)?;
-        retry_sidecars_for_paths(fs, &mut self.pending_sidecar_repairs, paths).map_err(EngineError::Other)?;
-        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            retry_sidecars_for_paths(fs, &mut entry.retry_sidecars, paths).map_err(EngineError::Other)?;
-        }
-        Ok(())
+        self.retry_queued_sidecars(|pending, landed| retry_sidecars_for_paths(fs, pending, paths, landed))
     }
 
     /// A healthy shared packet may be saved while another photo's repair is unavailable.
@@ -245,7 +272,8 @@ impl Session {
         let steps = self.commits();
         let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
             Ok(completed) => completed,
-            Err(e) => {
+            Err(mut e) => {
+                self.keep_packet_reads(&reads, &mut e);
                 let message = self.follow_stuck(&Op::Batch { ops }, e, true, reads).0;
                 self.keep_stem_shares(steps, shares);
                 return Err(EngineError::Other(message));

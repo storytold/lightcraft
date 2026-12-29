@@ -222,3 +222,62 @@ fn unowned_shared_stem_repair_does_not_block_healthy_jpeg_full_sidecar_save() {
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A rename or its undo leaves the sidecar that was read behind, and the repair of the next save or undo brings it along:
+/// it is still the one that was read, so a title cleared since is cleared in it. The photo another library has at that
+/// path, under the same id, has not read it.
+#[test]
+fn a_packet_that_a_repair_brings_back_is_still_the_one_that_was_read() {
+    for case in ["rename", "undo", "library"] {
+        let root = crate::tests_xmp::temp_dir(&format!("repair-keeps-read-{case}"));
+        let (a, b) = (root.join("a.jpg"), root.join("Trip.jpg"));
+        let packet = |title: Option<&str>, caption: Option<&str>| {
+            let own = |text: Option<&str>| text.map(str::to_string);
+            lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: own(title), caption: own(caption), ..Default::default() }, None)
+        };
+        crate::tests_xmp::write_jpeg_xmp(&a, &packet(None, Some("In the file")));
+        std::fs::write(a.with_extension("xmp"), packet(Some("Read"), None)).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(root.join("library-a"), false).unwrap();
+        s.execute("library.import", &json!({"paths": [a]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        assert_eq!(s.catalog.photo(id).unwrap().meta.title, "Read");
+        let ids = json!([id.0]);
+        let file = if case == "undo" {
+            s.execute("photo.rename", &json!({"ids": ids, "template": "Trip"})).unwrap();
+            assert!(s.undo_step_with(&PartialRename { sidecar: b.with_extension("xmp"), photo: a.clone() }).is_err());
+            &a
+        } else {
+            let fs = PartialRename { sidecar: a.with_extension("xmp"), photo: b.clone() };
+            let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
+            assert!(s.apply_rename_with(&fs, &plans).is_err());
+            &b
+        };
+        assert_eq!(queued(&s).len(), 1);
+        match case {
+            "undo" => drop(s.execute("edit.undo", &json!({})).unwrap()),
+            "library" => {
+                s.close_library().unwrap();
+                s.open_library(root.join("library-b"), false).unwrap();
+                s.execute("library.import", &json!({"paths": [file]})).unwrap();
+            }
+            _ => {}
+        }
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.source, Source::File { path: file.to_string_lossy().into_owned() }, "{case}");
+        // (the packet is back after the undo; until then, one found beside the file would be another one)
+        let read = matches!(sidecar_read(photo), Some((_, Some(_))));
+        assert_eq!(read, case == "undo", "{case}");
+        s.xmp.auto_write = true;
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        assert!(queued(&s).is_empty(), "{case}");
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(file.with_extension("xmp")).unwrap()).unwrap().metadata;
+        let title = (case == "library").then_some("Read");
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), title), "{case}");
+        s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.title, title.unwrap_or_default(), "{case}");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
