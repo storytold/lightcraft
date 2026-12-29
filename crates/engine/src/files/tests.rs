@@ -2861,7 +2861,7 @@ fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
     };
     std::fs::write(dir.join("p.dcp"), lightcraft_raw::dcp::write_dcp(&profile).unwrap()).unwrap();
     let mut s = crate::Session::new().with_fs();
-    s.open_library(&dir.join("lib"), false).unwrap();
+    s.open_library(dir.join("lib"), false).unwrap();
     let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
     let id = PhotoId(r["imported"][0].as_u64().unwrap());
     let r = s.execute("profile.import", &json!({"paths": [dir.join("p.dcp").to_string_lossy()]})).unwrap();
