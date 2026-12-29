@@ -731,6 +731,11 @@ fn image_result(file: &std::path::Path, max: Option<u32>, format: &str, save_to:
     let (w, h) = (meta["width"].as_u64().unwrap_or(0) as u32, meta["height"].as_u64().unwrap_or(0) as u32);
     let too_big = max.is_some_and(|m| w.max(h) > m);
     let (bytes, w, h) = if jpeg || too_big {
+        // decoded and encoded here even when a running app rendered it: on rayon's global pool,
+        // which such a session has not started yet
+        if let Err(e) = lightcraft_engine::threads::start_global_pool() {
+            return ToolResult::error(format!("cannot convert the rendered image: {e}"));
+        }
         let opts = match max {
             Some(m) => lightcraft_codecs::DecodeOptions::fit(m, m),
             None => lightcraft_codecs::DecodeOptions::default(),

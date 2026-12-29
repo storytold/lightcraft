@@ -2,6 +2,8 @@
 //! name of the thread that started it, so without this a thread dump of a stuck run shows the
 //! global pool's threads under the name of whichever render worker first used rayon.
 
+use std::sync::OnceLock;
+
 /// The name of the global pool's thread `i` (Linux keeps the first 15 bytes of a name).
 pub fn rayon_thread_name(i: usize) -> String {
     format!("lc-rayon-{i}")
@@ -18,24 +20,33 @@ pub enum GlobalPool {
 
 /// Rayon's global pool could not start its threads. rayon-core (1.13) marks the global pool as
 /// set up even then, with no pool, so every later use of rayon's global pool panics ("The global
-/// thread pool has not been initialized"): the app has to stop before it runs any rayon work.
+/// thread pool has not been initialized"): no rayon work may run after it.
 #[derive(Debug, thiserror::Error)]
 #[error("its worker threads could not start: {0}")]
 pub struct PoolStartFailed(#[source] rayon::ThreadPoolBuildError);
 
 /// Build rayon's global pool with its threads named [`rayon_thread_name`], at rayon's default
-/// size. The app binaries call this once at start-up, before anything uses rayon, and stop on an
-/// error (see [`PoolStartFailed`]); test binaries keep rayon's lazy, unnamed pool. A pool that
-/// already exists is left as it is ([`GlobalPool::AlreadyBuilt`], logged at debug level).
+/// size. Called once, before anything uses rayon, and no rayon work runs after an error (see
+/// [`PoolStartFailed`]): the desktop app calls it at start-up; code that may run more than once
+/// calls [`start_global_pool`]. Test binaries keep rayon's lazy, unnamed pool. A pool that already
+/// exists is left as it is ([`GlobalPool::AlreadyBuilt`], logged at debug level).
 pub fn name_global_pool() -> Result<GlobalPool, PoolStartFailed> {
     pool_outcome(rayon::ThreadPoolBuilder::new().thread_name(rayon_thread_name).build_global())
+}
+
+/// [`name_global_pool`] on the first call; later calls repeat its answer. A second
+/// [`name_global_pool`] after a failure would report the missing pool as already built, and the
+/// rayon work after it would panic.
+pub fn start_global_pool() -> Result<(), &'static PoolStartFailed> {
+    static STARTED: OnceLock<Result<GlobalPool, PoolStartFailed>> = OnceLock::new();
+    STARTED.get_or_init(name_global_pool).as_ref().map(|_| ())
 }
 
 /// What a `build_global` result means. rayon's error kinds are private: a failed thread start is
 /// the one that carries its I/O error as the `source`; the others (the global pool already
 /// exists, or the current thread is in a pool, which only `use_current_thread` builds check)
-/// carry none. A call after a failed build also reads as "already built", which is why the apps
-/// stop on the first error.
+/// carry none. A call after a failed build also reads as "already built", which is why the desktop
+/// app stops on the first error and [`start_global_pool`] remembers it.
 fn pool_outcome(built: Result<(), rayon::ThreadPoolBuildError>) -> Result<GlobalPool, PoolStartFailed> {
     use std::error::Error as _;
     match built {

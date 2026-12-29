@@ -206,6 +206,17 @@ fn main() -> ExitCode {
         }
     }
     let r = match args.first().map(String::as_str) {
+        Some("run") => run(&args[1..]),
+        Some("mcp") => mcp(&args[1..]),
+        Some("render") => render(&args[1..]),
+        Some("snapshot") => snapshot(&args[1..]),
+        Some("commands") => commands(&args[1..]),
+        Some("merge") => merge(&args[1..]),
+        Some("synth-merge") => synth_merge(&args[1..]),
+        Some("controls") => controls(&args[1..]),
+        Some("denoise-serve") => denoise_serve(&args[1..]),
+        Some("calibrate") => calibrate(&args[1..]),
+        Some("bench-cull") => bench_cull::run(&args[1..]),
         Some("--version" | "-V" | "version") => {
             println!("lightcraft-cli {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -214,12 +225,7 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
-        // before anything uses rayon, so its threads show as `lc-rayon-N` in a thread dump (#3071)
-        // A pool that can't start its threads leaves rayon unusable (every later use panics): stop.
-        Some(command) => match lightcraft_engine::threads::name_global_pool() {
-            Ok(_) => subcommand(command, &args[1..]),
-            Err(e) => Err(format!("could not start: {e}")),
-        },
+        Some(other) => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     };
     // No GPU work starts from here on, and what is still inside the driver (on Windows, a DX12
     // adapter lookup that outlived its deadline and went on on the CPU) gets a short, bounded
@@ -238,22 +244,11 @@ fn main() -> ExitCode {
     }
 }
 
-/// Run the subcommand `name` with the arguments after it.
-fn subcommand(name: &str, args: &[String]) -> Result<(), String> {
-    match name {
-        "run" => run(args),
-        "mcp" => mcp(args),
-        "render" => render(args),
-        "snapshot" => snapshot(args),
-        "commands" => commands(args),
-        "merge" => merge(args),
-        "synth-merge" => synth_merge(args),
-        "controls" => controls(args),
-        "denoise-serve" => denoise_serve(args),
-        "calibrate" => calibrate(args),
-        "bench-cull" => bench_cull::run(args),
-        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
-    }
+/// Start rayon's global pool, so its threads show as `lc-rayon-N` in a thread dump (#3071). Each
+/// subcommand calls this once its arguments are read and before anything uses rayon. Work a running
+/// app does (`--connect`) needs no pool here, so it goes on where the pool's threads can't start.
+fn start_pool() -> Result<(), String> {
+    lightcraft_engine::threads::start_global_pool().map_err(|e| format!("could not start: {e}"))
 }
 
 /// How long the CLI waits for GPU work still in the driver before it ends (the desktop app's
@@ -311,6 +306,7 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("calibrate needs folders or raw files".into());
     }
+    start_pool()?;
     let mut files = Vec::new();
     for input in &inputs {
         raw_files(Path::new(input), &mut files);
@@ -465,13 +461,20 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
         (None, Some(dir)) => {
             use lightcraft_mcp::live;
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
+            let mut config = live::LiveConfig::new(
+                dir,
+                Box::new(|| {
+                    start_pool()?;
+                    Ok(Headless::default())
+                }),
+            );
             config.when_closed = when_closed;
             config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
             Box::new(live::Live::new(config))
         }
         (None, None) => {
             let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
+            start_pool().inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -560,6 +563,7 @@ fn merge(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    start_pool()?;
     let mut s = file_session();
     let paths = expand_paths(&files);
     let r = s.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
@@ -599,6 +603,7 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let dir = dir.ok_or("synth-merge needs -o DIR")?;
+    start_pool()?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut written = Vec::new();
     match kind {
@@ -743,6 +748,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 })?)
             }
             None => {
+                start_pool()?;
                 let mut h = match &library {
                     Some(dir) => {
                         let mut h = Headless::default();
@@ -914,6 +920,7 @@ fn render(args: &[String]) -> Result<(), String> {
     if Path::new(&input).is_dir() {
         return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
     }
+    start_pool()?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -1015,6 +1022,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     }
     lightcraft_ui_egui::headless::viewport_pixels(size, scale).map_err(|e| format!("snapshot: bad --size/--scale: {e}"))?;
     let t0 = Instant::now();
+    start_pool()?;
     let mut session = if library.is_none() && files.is_empty() { Session::with_demo() } else { Session::new() }
         .with_fs()
         .with_default_denoise_models()
@@ -1156,6 +1164,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
 }
 
 fn commands(args: &[String]) -> Result<(), String> {
+    start_pool()?;
     let mut h = Headless::demo();
     let mut cmds = h.call("engine.commands", json!({}))?;
     // Listed by id so each family (`photo.*`, `mask.*`, …) reads together; the registry keeps its own order.
@@ -1183,6 +1192,7 @@ fn commands(args: &[String]) -> Result<(), String> {
 }
 
 fn controls(args: &[String]) -> Result<(), String> {
+    start_pool()?;
     let mut s = Session::new();
     let v = s.execute("develop.controls", &json!({})).map_err(|e| e.to_string())?;
     let mut out = std::io::stdout().lock();
@@ -1235,6 +1245,7 @@ fn denoise_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let token = std::env::var(&token_env).map_err(|_| format!("denoise-serve: set the shared token in ${token_env}"))?;
+    start_pool()?;
     let s = lightcraft_engine::denoise::serving(dir.as_deref().map(Path::new), model.as_deref(), run_on)?;
     let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("denoise-serve: {listen}: {e}"))?;
     eprintln!("lightcraft-cli denoise-serve: {} {} ({}) on {listen} via {}", s.model.id, s.model.version, s.model.sha256, s.device);
