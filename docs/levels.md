@@ -104,7 +104,7 @@ again with our own profile it comes out the same, so every score stands as it wa
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
 With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V42 → V43: Whites
-+100 at Exposure +1 8.29 → 1.88 and at Exposure −1 19.54 → 2.26 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
++100 at Exposure +1 8.29 → 1.43 and at Exposure −1 19.54 → 2.81 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
 three of five closer and the others worse by up to 1.0.
 
 ## Limits
@@ -117,14 +117,15 @@ three of five closer and the others worse by up to 1.0.
   measured. Where it takes hold the rest of the slider does nothing: from about +80 up in the darkest photos.
 - The limits per stop of Exposure are the loosest of a few tried on drawn pictures and on the five photos with Exposure that did
   not visibly darken a tone. Those photos were part of the fit, and no fresh ones were left to check them. 0.35 for the other base
-  curves comes from drawn pictures alone.
+  curves comes from drawn pictures alone. The price is that dark, flat photos stay a little too dark at Exposure below 0: the
+  error at Whites +100 and Exposure −1 grew by up to 1.4 on one of the five photos.
 - The bound of 3.5 was the best of four in the fit, on photos without other edits. A large area that is brighter than that by
   itself counts as one tone until Exposure or Highlights spreads its tones below the bound. Whites can then act much more gently
   from one step to the next.
 - The reach can lie in a gap between two groups of tones, such as a dark street and its lamps. It then depends on how many
   different tones the lamps have, and moves faster with Highlights than on other photos, but without a jump.
 - The small picture that the tones are read from is binned, also for an export. On one of the five photos with other sliders,
-  Whites +100 at Exposure −1 is 1.0 further from Lightroom than when it was read from the demosaiced photo. It is still much
+  Whites +100 at Exposure −1 was 1.0 further from Lightroom (before the limit per stop of Exposure) than when it was read from the demosaiced photo. It is still much
   closer than V42.
 - Offline smart previews are measured on their own pixels, and two kinds of thumbnails only come close to their exports
   ([hs-range.md](hs-range.md)). Whites can differ a little there.
