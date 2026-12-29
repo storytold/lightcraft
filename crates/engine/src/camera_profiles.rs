@@ -560,6 +560,82 @@ mod tests {
         session.media.forget(other);
     }
 
+    /// A camera profile saved while previews are built: the photos it catches are built with it, not counted as failed,
+    /// and those not begun are not read first only to be thrown away.
+    fn a_build_goes_on_with_a_profile_saved_meanwhile(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        save_newer: &(dyn Fn() + Sync),
+        caught: &std::sync::atomic::AtomicUsize,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use crate::activity::Lane::Previews;
+        use crate::cmd::previews::test_gate::{self, PreviewGate};
+        use crate::cmd::previews::{Built, PreviewBuild, build_photo, jobs_for};
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut ids = vec![raw];
+        for n in 1..6 {
+            let path = format!("/not connected/build-{n}.nef");
+            let photo = Photo { id: PhotoId(raw.0 + 100 + n), source: Source::File { path }, ..(**session.catalog.photo(raw).unwrap()).clone() };
+            ids.push(photo.id);
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let asked: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        for wait in [true, false] {
+            save_newer();
+            // the profile comes when the first photos are about to be read, and before any is built
+            let gate = std::sync::Arc::new(PreviewGate::default());
+            test_gate::install(gate.clone());
+            let save_then_go_on = || {
+                assert!(gate.wait_entered(1));
+                save_newer();
+                gate.release();
+            };
+            let params = serde_json::json!({"ids": asked, "edge": 256, "wait": wait});
+            let first = std::thread::scope(|scope| {
+                if wait {
+                    scope.spawn(save_then_go_on);
+                }
+                session.execute("library.buildPreviews", &params).unwrap();
+                session.preview_build.clone().unwrap()
+            });
+            if !wait {
+                save_then_go_on();
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                // (first: photos a build has set aside are only in line after this)
+                session.start_waiting();
+                if session.follow_ups.is_empty() && !session.activity.lane_busy(Previews) && !session.activity.lane_waiting(Previews) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the builds end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // a build that is waited for builds them itself; another leaves them to the one that follows it
+            assert_eq!((first.done.load(SeqCst), first.again()), if wait { (ids.len(), 0) } else { (0, ids.len()) });
+            let last = session.preview_build.clone().unwrap();
+            assert_eq!((last.done.load(SeqCst), last.again()), (ids.len(), 0), "wait: {wait}");
+            assert_eq!((first.failed.load(SeqCst), last.failed.load(SeqCst)), (0, 0), "wait: {wait}");
+            for job in ids.iter().flat_map(|id| jobs_for(session, *id, Some(256))) {
+                let (cache, key) = job.view_cache.as_ref().or(job.cache.as_ref()).unwrap();
+                assert!(cache.get_at(job.cache_generation, *key).is_some(), "wait: {wait}");
+            }
+        }
+        let jobs = jobs_for(session, raw, Some(256));
+        save_newer();
+        let before = reads.load(SeqCst);
+        let build = PreviewBuild { total: 1, raws: [raw.0].into(), ..Default::default() };
+        assert_eq!(build_photo(&build, raw.0, jobs, true, &Default::default()), Built::Outdated);
+        assert_eq!(reads.load(SeqCst), before, "the file isn't read for a picture that is not kept");
+        // one saved during the read: the picture is made, with the profile before
+        let jobs = jobs_for(session, raw, Some(256));
+        caught.store(1, SeqCst);
+        assert_eq!(build_photo(&build, raw.0, jobs, true, &Default::default()), Built::Outdated);
+        assert_eq!((reads.load(SeqCst), caught.load(SeqCst)), (before + 1, 0));
+    }
+
     /// Through the loads themselves: a new profile is saved while they read the file.
     fn a_profile_saved_during_a_read_is_not_mixed_in(
         session: &mut crate::Session,
@@ -656,6 +732,7 @@ mod tests {
             }
             assert_eq!(learned.still_hold(), from_proxy || !newer_since);
         }
+        a_build_goes_on_with_a_profile_saved_meanwhile(session, raw, &|| save_newer().unwrap(), &caught, &reads);
     }
 
     #[test]

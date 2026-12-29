@@ -1,6 +1,8 @@
 use super::defaults::{LookDefaults, apply_import_defaults_with};
 use super::files::copy_into;
-use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
+use super::job::{
+    CopyOutput, OnDemandHash, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp,
+};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -367,7 +369,7 @@ pub(crate) fn start_from_file(
     p.captured = captured;
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
-    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
+    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
@@ -778,7 +780,7 @@ fn restore_duplicate(
             }
         }
     }
-    ops.push(Op::SetDeleted { id: photo.id, deleted: false });
+    ops.push(Op::SetDeleted { id: photo.id, deleted: false, deleted_at: None });
     Ok(())
 }
 
@@ -810,8 +812,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    let mut hashes = super::scan::library_hashes(
+        &s.catalog,
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -880,7 +885,7 @@ fn restore_regenerated(
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
-    ops.push(Op::SetDeleted { id, deleted: false });
+    ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });
     Some(id)
 }
 
@@ -1086,11 +1091,12 @@ pub fn commit_batch(
     let preset_owns_url = s.import_sets_copyright_url(opts.metadata_preset.as_deref());
     let mut owned_urls: Vec<PhotoId> = Vec::new();
     let mut existing_by_hash = None;
-    let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
+    let mut finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
+    let confirmed_hashes = keep_on_demand_hashes(s, &prepared.hashes, &mut ops);
     for item in prepared.items {
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
@@ -1109,6 +1115,14 @@ pub fn commit_batch(
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+                if let Some(id) = existing
+                    && prepared.hashes.get(&id).is_some_and(|read| hash.as_deref() == Some(read.hash.as_str()))
+                    && !confirmed_hashes.contains(&id)
+                {
+                    finished.retain(|finished| finished != &path);
+                    report.failed.push((path, "the matching original changed before import; try again".into()));
+                    continue;
+                }
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
@@ -1152,6 +1166,7 @@ pub fn commit_batch(
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
@@ -1166,8 +1181,10 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                let header_probe_source = header_probe_source(opts, &path, &stored, &info);
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
+                p.header_probe_source = header_probe_source;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
@@ -1216,8 +1233,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, preset_kept);
                     p.edited = Some(now.clone());
-                    let step =
-                        lightcraft_catalog::HistoryStep { label: format!("Preset: {}", preset.name), settings: p.develop.clone(), start: false };
+                    let step = lightcraft_catalog::HistoryStep {
+                        label: format!("Preset: {}", preset.name),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    };
                     p.history.push(step);
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
@@ -1233,7 +1254,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, false);
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: p.develop.clone(), start: false });
+                    p.history.push(lightcraft_catalog::HistoryStep {
+                        label: "Import adjustments".into(),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    });
                 }
                 auto.warn_missed(id, "settings");
                 report.imported.push(id.0);
@@ -1292,6 +1318,72 @@ pub fn commit_batch(
         finish_moves(s, placed, log0, &mut report);
     }
     Ok(report)
+}
+
+/// Keep the provenance of a native, unhashed raw Add so future probes can compare the same file.
+fn header_probe_source(opts: &ImportOptions, path: &str, stored: &str, info: &ProbeInfo) -> Option<Box<lightcraft_catalog::HeaderProbeSource>> {
+    if !opts.headers_only
+        || opts.mode != super::ImportMode::Add
+        || opts.local
+        || path != stored
+        || info.kind != lightcraft_catalog::MediaKind::Raw
+        || !info.sparse_header
+        || info.content_hash.is_some()
+    {
+        return None;
+    }
+    Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: path.to_owned(), modified: info.file_modified_stamp? }))
+}
+
+/// Confirm each worker read before publishing it or treating the incoming file as a duplicate.
+fn keep_on_demand_hashes(s: &Session, hashes: &HashMap<PhotoId, OnDemandHash>, ops: &mut Vec<Op>) -> std::collections::HashSet<PhotoId> {
+    let mut confirmed = std::collections::HashSet::new();
+    for (&id, OnDemandHash { path, hash, stamp }) in hashes {
+        let Some(photo) = s.catalog.photo(id) else { continue };
+        if photo.local
+            || photo.deleted
+            || photo.copy_of.is_some()
+            || photo.file_size != stamp.len
+            || photo.content_hash.as_ref().is_some_and(|known| known != hash)
+            || !matches!(&photo.source, Source::File { path: current } if current == path)
+            || restore_stamp(path) != Some(*stamp)
+        {
+            continue;
+        }
+        confirmed.insert(id);
+        if photo.content_hash.is_some() {
+            continue;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = &s.media.smart_dir {
+            let before = crate::smart::PreviewPath::new(dir, photo);
+            if before.has_candidate() {
+                let updated = Photo { content_hash: Some(hash.clone()), ..Photo::clone(photo) };
+                let after = crate::smart::PreviewPath::new(dir, &updated);
+                // Keep the old key if publishing a usable copy failed. Deduplication still uses
+                // the verified hash, so an offline original can keep its existing preview.
+                match before.carry_to(&after) {
+                    Ok(true) => {}
+                    Ok(false) if after.load().is_ok() || before.load().is_err() => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        log::warn!("import: could not keep Smart Preview for photo {}: {error}", id.0);
+                        continue;
+                    }
+                }
+            }
+        }
+        ops.push(Op::SetContent {
+            id,
+            width: photo.width,
+            height: photo.height,
+            file_size: photo.file_size,
+            content_hash: Some(hash.clone()),
+            preview_only: photo.preview_only.clone(),
+            preview_checked: photo.content_stamp().to_owned(),
+        });
+    }
+    confirmed
 }
 
 /// What of a white balance one stage of an import names.
@@ -1697,7 +1789,7 @@ mod tests {
         let opts = ImportOptions::default();
         let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
         let id = PhotoId(report.imported[0]);
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
         std::fs::write(&original, b"a different file now occupies this path").unwrap();
 
@@ -1754,7 +1846,7 @@ mod tests {
         photo.deleted = true;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
-        s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        s.commit("Restore", Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
         let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
         let failures = std::thread::spawn(job).join().unwrap();

@@ -18,6 +18,19 @@ pub struct ScanInput {
     listed: ListedFolders,
 }
 
+/// The photo that `p` is a virtual copy of, while the library has it (not in Recently Deleted, nor only browsed in
+/// Local). A file that matches both is that photo's: the lookup by path passes over the copy (even one that was itself
+/// only browsed in Local), and the lookup by content names the original in the copy's place ([`content_owner`]).
+pub(super) fn library_original<'a>(library: &'a lightcraft_catalog::Catalog, p: &Photo) -> Option<&'a Photo> {
+    p.copy_of.and_then(|id| library.photo(id)).map(|o| &**o).filter(|o| !o.deleted && !o.local)
+}
+
+/// The photo a lookup by the content of `p` names: `p`, or its original when the library has that with the same
+/// content, so that an older photo with this content cannot win over the virtual copy's original.
+pub(super) fn content_owner(library: &lightcraft_catalog::Catalog, p: &Photo) -> PhotoId {
+    library_original(library, p).filter(|o| o.content_hash == p.content_hash).map_or(p.id, |o| o.id)
+}
+
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
 /// already). One pass over the library, and a record only for a file that was found: a folder of
 /// a hundred files in a library of millions costs a hundred records.
@@ -30,6 +43,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     for p in library.photos() {
         if let Source::File { path } = &p.source
             && found.contains(Path::new(path))
+            && library_original(library, p).is_none_or(|o| o.source != p.source)
         {
             let c = ImportCandidate {
                 path: path.clone(),
@@ -53,8 +67,10 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
 }
 
 /// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it). One pass over the library, and an entry only for a content that was asked about.
+/// have it, where a virtual copy counts as its original: [`content_owner`]). One pass over the
+/// library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
+    library: &lightcraft_catalog::Catalog,
     photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
     hashes: impl Iterator<Item = &'a str>,
 ) -> HashMap<String, PhotoId> {
@@ -72,7 +88,7 @@ pub(super) fn library_hashes<'a>(
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
-            by_hash.insert(h.clone(), p.id);
+            by_hash.insert(h.clone(), content_owner(library, p));
         }
     }
     by_hash
@@ -321,7 +337,8 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
             !cancel.load(Relaxed)
         }
         SortKey::FileSize => by_key(files, &|f| std::fs::metadata(f).ok().map(|m| m.len())),
-        SortKey::Random => !cancel.load(Relaxed),
+        // nothing on disk has been deleted from the library
+        SortKey::Random | SortKey::DeleteDate => !cancel.load(Relaxed),
     }
 }
 
@@ -427,8 +444,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         .filter_map(|info| info.content_hash.as_deref())
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
-    let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+    let mut seen_hash: HashMap<String, Option<u64>> = library_hashes(&input.library, input.library.photos().filter(|p| !p.local), probed_hashes)
+        .into_iter()
+        .map(|(h, id)| (h, Some(id.0)))
+        .collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)

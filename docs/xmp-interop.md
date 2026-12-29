@@ -10,7 +10,7 @@ other tools), and let LightCraft pick up edits made elsewhere.
 |---|---|
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
 | Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. `folder.saveMetadata {path, background?}` does the same for every library photo imported from a folder and the folders inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack; a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns; with `background: true` it only plans the work and `folder.metadataPump` (a frontend calls it every frame) does it a few milliseconds at a time, so the row shows its count and its ✕ stops it between photos (the sidecars already written stay, `cancelled: true`). |
-| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). When no sidecar exists, manual rereading takes the packet import takes from the original: the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG (a JPEG's from its header alone), else, except for a JPEG, one written from a rating the file's Exif states (issue #5700). As at import, only a raw's embedded packet gives develop settings: a rendered file's are already in its pixels and are not applied again. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. A virtual copy is not read, as it is not saved: its settings live only in the library, and the file is its master's, so it is reported in `failed` and the other photos are read. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
+| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). When no sidecar exists, manual rereading takes the packet import takes from the original: the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG (a JPEG's from its header alone), else, except for a JPEG, one written from a rating the file's Exif states (issue #5700). As at import, only a raw's embedded packet gives develop settings: a rendered file's are already in its pixels and are not applied again. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. A virtual copy is not read, as it is not saved: its settings live only in the library, and the file is its master's, so it is reported in `failed` and the other photos are read. In the app the files are read on a worker thread, with a row in the activity stack (`readMetadata`) that counts the photos and can stop; the call then answers `{background: true, count}` and the read is committed when the files are read, except for a photo edited, updated or whose file changed meanwhile, which is left as it is and reported in `failed` (`wait: true`, the CLI and MCP without a window read in place). `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). For a photo whose packet has a crop or saved Upright, the folder read takes the file's size and orientation from its headers. It reads and hashes the original, reloading a changed file as `photo.readMetadataFromFile` does, when either differs from the catalog's, or when LightCraft hasn't seen the orientation of the catalogued content since it started (the catalog doesn't record it); a file whose content changed at the same size and orientation may otherwise be left to `photo.readMetadataFromFile`. A background read reads each photo's files on one worker: its packet (a raw without a sidecar is read whole for its embedded one), the file's orientation where face regions need it, and the probe above. The photo is then merged from what the worker read, so no file is read twice, and `folder.metadataPump` waits for the worker no longer than its budget (a short budget may only start it: the caller pumps again). A photo whose file changes while the worker reads it is in `failed`. A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 During a slider drag, automatic writes and retries for that photo wait until the preview ends.
@@ -37,8 +37,9 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
+| Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
 
-`lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+`lc:` is `http://ns.lightcraft.app/lc/1.0/`, `lcKeep:` is `http://ns.lightcraft.app/lc-keep/1.0/`.
 
 The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
 film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
@@ -71,7 +72,7 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
-report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
+report. Warnings identify unsupported profile names, saved Upright geometry that can't be kept and will be recalculated, and other
 unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse, that is, any
 `crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat` — is reported
 separately as skipped metadata that cannot make the photo differ from Lightroom. Warnings do not change the source packet or become catalog edits. The toast at the end of the
@@ -104,6 +105,18 @@ truncated APP1 without an XMP signature. Separate reader cases in `sidecar::jpeg
 counted readers and injected limits for span/step boundaries, complete versus truncated APP1, early stopping,
 short reads and I/O errors.
 
+## Older LightCraft versions
+
+A LightCraft version older than a develop setting reads `lc:settings` without it, and its next save of that sidecar
+replaces everything in `lc:`. The catalog format keeps such a version out of a newer library, but not away from the
+sidecars. Masks' local Curves (catalog format 38) are therefore also written as `lcKeep:maskCurves`, in a namespace of
+its own: versions that merge into an existing sidecar (0.2.1 and newer) don't know it and leave it as it is. When this
+version reads the sidecar again, each curve goes back to the mask with the same id that still has one of the shapes it
+was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
+of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
+"Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
+the curve. The older version itself still shows and exports the photo without the curves.
+
 ## Saving into an existing sidecar
 
 A sidecar may already hold another application's data — e.g. its `crs:` develop settings and `xmpMM:History` — often
@@ -112,9 +125,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
 - LightCraft **owns** the properties in the table above: `xmp:Rating`, `xmp:Label`, `dc:title`, `dc:description`,
   `dc:rights`, `dc:creator`, `dc:subject`, `lr:hierarchicalSubject`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`,
   `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:City`/`State`/`Country`, `xmpRights:Marked`/`UsageTerms`/
-  `WebStatement` and everything in `lc:`. They are replaced on every save, and removed when LightCraft has no value
-  (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
-  from what the sidecar said.
+  `WebStatement`, everything in `lc:` and `lcKeep:maskCurves`. They are replaced on every save, and removed when
+  LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
+  so the library starts from what the sidecar said.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
@@ -151,6 +164,16 @@ name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check 
 have appeared since the original move. If the JPEG acquired `b.xmp` while the RAW was away, rename `b.xmp`
 to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
 `b.xmp` to a safe location outside the folder before retrying.
+
+Rename Photos and Move to Folder refuse a move if a different file would hide the photo’s XMP edits or
+prevent a sidecar from following it (issue #4718). This also protects a second sidecar that the current
+naming preference does not read. Choose a different name or folder to keep both files. If two selected
+photos need the same sidecar name, give them distinct names or move them to separate folders. Undo and Redo
+cannot choose another name or folder. If one is refused for this reason, move the file at the destination
+to a safe place outside the folder without replacing any file, then try Undo or Redo again.
+
+An identical packet can stay in place. Undo and Redo also leave both packets in place when reversing
+a copy of a stem sidecar that another photo still shares. A photo leaving in the same batch does not count.
 
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
@@ -266,8 +289,8 @@ application's renderer and is not mapped: the photo keeps LightCraft's own proce
 | `DefringePurple/GreenAmount/HueLo/HueHi` | `optics.defringe_*` | |
 | `ShadowTint`, `RedHue/Saturation`, `GreenHue/Saturation`, `BlueHue/Saturation` | `calibration.shadows_tint`, `calibration.red_hue/red_sat`, … | Calibration panel, 1:1 |
 | `PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y` | `geometry.vertical/horizontal/rotate/scale/aspect/offset_x/offset_y` | |
-| `PerspectiveUpright` | `geometry.upright` | 0 off, 1 auto, 2 level, 3 vertical, 4 full, 5 guided; saved `UprightTransform_*` matrices are not imported, so photo import reports that Lightroom geometry was not preserved and the selected mode will be recalculated |
-| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop; the output dimensions other tools write beside it (`CropHeight` / `CropWidth` in `CropUnit` units) are ignored while the crop is consumed - the edges carry the rect - and `CropUnit` / `CropUnits` are unit labels only |
+| `PerspectiveUpright` | `geometry.upright`, `geometry.upright_transform` | 0 off, 1 auto, 2 full, 3 level, 4 vertical, 5 guided; Lightroom's saved correction for the selected mode is kept as it is when it can be (see *Saved Upright geometry*), otherwise LightCraft works the mode out itself (Guided needs guides drawn in LightCraft: Lightroom's aren't read) and photo import says so |
+| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | Lightroom's edges are on the stored image (before its orientation) and its straighten angle turns the other way: both go into the frame the photo is shown in (through the file's orientation and the photo's Rotate Left / Right), as the Lightroom catalog import does; for a sidecar or a raw's embedded packet, the current file supplies the frame on import and Read Metadata from File, and Synchronize Folder reuses a probe only while the source size and modification time match; preview-only raws use the embedded preview decoder's orientation; when the frame cannot be known, fresh imports and existing photos keep their current crop and the report names the skipped crop; catalog XMP and develop rows use the catalog's orientation and stored dimensions followed by the photo's Rotate Left / Right, even without a usable develop row for XMP (a row without a stored size still places a crop that isn't straightened, as the size doesn't matter then; a straightened crop is kept out and the report says the size couldn't be read) (readable catalog develop text still supplies the crop, see [lightroom-catalog-import.md](lightroom-catalog-import.md)); `HasCrop="False"` → no crop; the output dimensions other tools write beside it (`CropHeight` / `CropWidth` in `CropUnit` units) are ignored while the crop is consumed - the edges carry the rect - and `CropUnit` / `CropUnits` are unit labels only |
 
 Values pass through our control specs, so anything outside our slider ranges gets clamped.
 Lightroom's deferred numeric value `-999999` is omitted before mapping or clamping, including in
@@ -277,7 +300,92 @@ Without `HasCrop`, sidecars follow the same rule as catalog import: any valid cr
 supplies a crop, a missing edge is the frame's own edge and a missing angle is zero. `0/0/1/1` at
 angle zero is the full image, and an explicit `HasCrop="False"` always clears the crop.
 
+Synchronize Folder probes sidecar geometry without hashing the source. Supported raw layouts read only
+header ranges; layouts whose dimensions depend on samples and other image formats retain a whole-file
+fallback. The session reuses a frame while the source size and modification time match.
+
+After an explicit synchronize reports a held crop, the same crop is not reported again in that session
+unless its coordinates or source change. Other metadata in the packet is still compared. Reopening the
+library reports a held crop again.
+
+Read Metadata from File refreshes changed source content and its cached pixels through the normal
+reload operations, as part of the same undo step. Virtual copies of the file are refreshed too, although a virtual
+copy itself is never read. Synchronize Folder does the same for the sidecars it reads whose geometry (a crop or a
+saved Upright) needs the file's frame; other sidecars are read without looking at the file's content.
+
 `crs:CameraProfile` is kept as the selected name in the photo's import warning and the active profile is left as it is: the name carries no rendering data and never selects an Adobe profile. Import reports such a profile as not applied (colours may differ from Lightroom), except Lightroom's default profiles (`Adobe Standard`, `Adobe Color`), which every sidecar names and which LightCraft's own starting look stands in for.
+
+### Saved Upright geometry
+
+Lightroom saves its Upright analysis with the edit: `UprightVersion`, `UprightTransformCount` (6) and one 3 × 3
+matrix per mode, `UprightTransform_0` to `_5`, numbered like `PerspectiveUpright` (0 Off and 5 Guided hold the
+identity: Guided is solved from the guides when they are drawn). LightCraft keeps the selected mode's matrix, so the
+photo is framed as in Lightroom instead of being analysed again, when
+
+- the mode is Auto, Full, Level or Vertical;
+- `UprightVersion` is `151388160` (the only version seen so far; any other is solved again);
+- `UprightTransformCount` includes the mode's matrix, and the matrix is nine finite numbers that make a sensible
+  correction (no part of the photo at or beyond the horizon, no mirror, no collapse);
+- the file's orientation can be read from the file, as it is now: on import, Read Metadata from File and
+  Synchronize Folder (Lightroom catalog import doesn't read saved Upright yet: see
+  [lightroom-catalog-import.md](lightroom-catalog-import.md));
+- the crop has no straighten angle (a straightened crop on top of a saved Upright isn't measured yet).
+
+The matrix's convention was measured on Lightroom's exports, not assumed (issue #205): a forward homography (photo
+before correction to photo after it, column vectors) in coordinates normalised to the stored image (x / width,
+y / height, origin top left, y down, before the EXIF orientation), applied before the crop, with Lightroom's scale
+to fill the frame already in it. LightCraft turns it with the file's orientation into its own frame
+(`geometry.upright_transform`, centred coordinates of the oriented image, the photo's own Rotate Left / Right
+included) and applies the crop on top, as Lightroom does. Rotate Left / Right later turns the kept correction with
+the photo, as it does LightCraft's own Upright.
+
+On three public NEF raws exported by Lightroom Classic 12 with Upright Auto (one shown in portrait, one cropped
+with Constrain Crop on), LightCraft's geometry with the kept matrix matches the exports to about half a pixel on
+average and under a pixel at worst, at full size; without it, the frames differ by 22 to 36 px on average.
+
+### An Upright correction is the photo's own
+
+A saved Upright matrix, Lightroom's or the one LightCraft's own Upright found, is the analysis of one image: the
+correction for that scene, in the frame that photo is shown in. So when settings move or change:
+
+- **Paste, Paste from Previous, Sync, Auto Sync** with the Geometry group:
+  - Between a photo and its virtual copies (the same file), the correction moves, turned to each one's Rotate
+    Left / Right.
+  - Between different files, everything in the Geometry group moves except the correction itself: the Upright
+    mode, the Transform sliders, Guided Upright's guides and Constrain Crop. A target whose mode stays the same
+    keeps its own correction; one whose mode changes solves its own. Lightroom community experts report the same
+    for Lightroom's Synchronize and Copy Settings with only Upright Mode checked, which recompute each photo;
+    Adobe's documentation doesn't say, and reports about Auto Sync conflict. Lightroom recomputes even a target
+    whose mode stays the same: LightCraft keeps that target's stored correction, which goes stale if the same Sync
+    changes its lens corrections (choose the Upright mode again then). Lightroom's separate option to copy the
+    computed Upright transforms (identical geometry across brackets) isn't offered.
+  - LightCraft used to copy its own solved correction verbatim to other files, applying one scene's correction to
+    another. That is no longer done.
+- **A crop paste** carries the Rotate Left / Right with it, and the target's own correction turns with it.
+- **Presets** keep the Upright mode, the Transform sliders and the rest of the Geometry group, never a correction. A
+  preset made before this, which still holds one, has it ignored in the same way, on Apply, as an import preset and
+  in the Presets panel's preview.
+- **Rotate Left / Right** turns the correction with the photo.
+- **Settings JSON** (`develop.merge`, MCP `set_develop`, the CLI):
+  - A change of rotation turns the correction the photo keeps, as Rotate does. That holds when the settings are
+    sent back whole: a copy read once and sent again after each change, read before a turn, or with its numbers
+    rounded (to 6 decimals or more) still states the photo's own correction, in whatever frame it was read.
+  - A change of Upright mode drops the correction, to be solved again.
+  - A different correction stated in the JSON is taken as given. One within 1e-5 per element of the photo's own,
+    which makes about the same picture (within 0.2 px at 6000 px), counts as the photo's own.
+  - "Sent back whole" means the JSON states `orientation`, as the whole settings always do. JSON that states a
+    correction without an orientation is an edit of it: while the Upright mode stays, the correction (or `null`, to
+    clear it) is taken as given, even if it mirrors the current one. With a new mode, only the current correction
+    in the current orientation counts as the photo's own.
+  - Settings JSON taken from one photo and sent to another file carries the first photo's correction. To copy edits
+    between photos, use Copy / Paste or Sync, which keep each photo's own.
+
+Not measured yet: the Transform sliders (Vertical, Horizontal, Rotate, Aspect, Scale, X / Y Offset) together with a
+saved Upright (LightCraft applies its own slider mapping on top, as with its own Upright), Level, Vertical and Full
+exports (their matrices have those modes' shapes, but no export of them with its raw was available), photos with
+Lightroom lens profile corrections, and a straightened crop on top of Upright (solved again, with the warning). Guided
+Upright's guides (`UprightFourSegments_*`) aren't read: import says so when the packet's mode is Guided (in other
+modes Lightroom doesn't use them).
 
 **Profiles named by presets (`Look`, issue #1001).** A preset keeps the profile it names (`crs:Look`: `Name`, `Group`,
 `UUID`, `Amount`; in `.lrtemplate` files the `Look` table) as `profile.look` in its settings. When the user has imported
