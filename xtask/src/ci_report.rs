@@ -224,17 +224,14 @@ pub const SOFTWARE_ADAPTER_SKIPS: &[(&str, &[&str])] = &[
     ("ctx::tests::running_out_of_device_memory_falls_back_without_stopping_the_gpu", &["its memory never ran out", "the renders found room anyway"]),
     // the window's device is never a software one: `adopt_window_device` declines it (the CPU
     // pipeline is faster), with or without the opt-in, and the test's `test_device` does the same
-    ("ctx::tests::the_limits_override_caps_an_adopted_device", &["no GPU adapter"]),
+    ("ctx::tests::the_limits_override_caps_an_adopted_device", &["software adapter"]),
     // crates/gpu/tests/display.rs: the window's device again
     ("display_renders_match_readback_renders", &["software adapter"]),
-    // crates/gpu/src/faces.rs: the face kernels' device refuses a software adapter, with or without
-    // the opt-in (`faces::make_device`), and this test's skip doesn't say why
-    ("faces::tests::a_failed_mapped_upload_can_return_through_error_scopes", &["no face GPU device"]),
 ];
 
 /// The end of the reason a model runner's device gives for refusing a software adapter
-/// (`make_device` in `crates/gpu/src/{nn,sam3}.rs`): "software adapter (llvmpipe …) skipped: the CPU
-/// is faster". Not the pipeline's refusal ("… the CPU pipeline is faster"), which the opt-in lifts.
+/// (`make_device` in `crates/gpu/src/{nn,faces,sam3}.rs`): "software adapter (llvmpipe …) skipped:
+/// the CPU is faster". Not the pipeline's refusal ("… the CPU pipeline is faster"), which the opt-in lifts.
 pub const RUNNER_REFUSES_SOFTWARE: &str = "skipped: the CPU is faster)";
 
 /// The modules (skip-log `test` name prefixes) whose GPU tests use a model runner's own device,
@@ -247,6 +244,8 @@ pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[&str] = &[
     // the denoise network (`nn::make_device`) and BM3D, which runs on its device
     "nn::",
     "bm3d::",
+    // the face kernels (`faces::make_device`)
+    "faces::",
     // the SAM 3 kernels (`sam3::make_device`), in sam3/ and its submodules (detr, neck, pixel, …);
     // the integration tests skip for want of the model first, unless LIGHTCRAFT_SAM3_DIR names it
     "sam3::",
@@ -962,6 +961,7 @@ mod tests {
         let refused = "no GPU runner here (software adapter (llvmpipe (LLVM 20.1.2, 256 bits)) skipped: the CPU is faster)";
         assert!(unexpected_gpu_skips(&line("gpu", "bm3d::tests::a_runner_is_reusable_and_shared_between_threads", refused)).is_empty());
         assert!(unexpected_gpu_skips(&line("gpu", "sam3::detr::tests::attention_matches", refused)).is_empty());
+        assert!(unexpected_gpu_skips(&line("gpu", "faces::tests::an_upload_fails", refused)).is_empty());
         assert!(unexpected_gpu_skips(&line("gpu", "sam3::neck::tests::a_fused_neck_matches", refused)).is_empty(), "a submodule of a listed one");
         for (test, reason) in [
             ("nn::tests::a_net_runs", "no GPU runner here (no GPU adapter)"),
@@ -1014,8 +1014,9 @@ mod tests {
     }
 
     /// Each listed test still exists and skips for want of a GPU, its reasons are still given (by the
-    /// test, or printed by the child process it runs), and each listed module still has GPU
-    /// skips, so a renamed or removed test, reason or module doesn't leave a stale entry behind.
+    /// test, by the helper whose error it skips with, or printed by the child process it runs), and
+    /// each listed module still has GPU skips, so a renamed or removed test, reason or module
+    /// doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
         // the runtime root: a test binary cross-built for Windows runs in another checkout
@@ -1044,7 +1045,15 @@ mod tests {
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
             // a test that runs in a process of its own gives the reason that child printed
             let child = body.split("run_child(\"").nth(1).and_then(|c| body_of(src, c.split('"').next()?)).unwrap_or_default();
-            let given = |r: &&str| body.contains(&format!("\"{r}\"")) || child.contains(&format!("println!(\"CHILD: skip: {r}\")"));
+            // a test that skips with its helper's error (`match helper() { … Err(why) => skip!(Gpu, "{why}")`)
+            // gives a reason that helper returns
+            let helper = body.split("match ").nth(1).filter(|_| body.contains("skip!(Gpu, \"{why}\")"));
+            let helper = helper.and_then(|m| body_of(src, m.split_once("() {")?.0)).unwrap_or_default();
+            let given = |r: &&str| {
+                body.contains(&format!("\"{r}\""))
+                    || helper.contains(&format!("return Err(\"{r}\""))
+                    || child.contains(&format!("println!(\"CHILD: skip: {r}\")"))
+            };
             assert!(!reasons.is_empty() && reasons.iter().all(given), "{test} no longer gives {reasons:?}");
         }
         for module in SOFTWARE_ADAPTER_SKIP_MODULES {
