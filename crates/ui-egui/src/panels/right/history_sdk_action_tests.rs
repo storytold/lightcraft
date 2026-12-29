@@ -150,12 +150,16 @@ impl Frames {
     }
 
     fn tab_to(&mut self, name: &str, mut draw: impl FnMut(&mut Ui)) {
-        // Tab enters the real one-stop menu group; arrows travel its actual members. Never request focus.
+        // Tab enters the real one-stop menu group; arrows travel its actual members. Never request focus. The arrows stop
+        // at the ends of the menu: ArrowDown until one leaves the focus on the same row, then ArrowUp, so a target above
+        // the start is reached too (about ten keys for a five-row menu, within the 16 allowed).
         let mut trace = Vec::new();
         // At least one real navigation key first: Enter or Space as the first key of a pointer-opened menu is withheld by
         // its row (it only runs the row the pointer lit, or closes the menu), so a target that already holds the focus
         // still needs the keyboard to have started before the key under test.
         let mut pressed = false;
+        let mut up = false;
+        let mut last: Option<(Option<egui::Id>, bool)> = None;
         for _ in 0..16 {
             let native = self.ctx.memory(|memory| memory.focused());
             let focused = craft::ui::runtime::focus::focused_rec(&self.ctx).map(|rec| rec.stop.id);
@@ -164,8 +168,19 @@ impl Frames {
                 return;
             }
             let menu_focus = self.hits.iter().find(|(key, hit)| key.contains("Menu:") && Some(hit.id) == focused);
+            // an ArrowDown that left the focus where it was has reached the end of the menu; the first key of a
+            // pointer-opened menu only starts the keyboard and never moves the focus, so it says nothing about the end
+            if last == Some((focused, true)) && trace.len() > 1 {
+                up = true;
+            }
             trace.push((focused, menu_focus.map(|(key, _)| key.clone())));
-            self.key(if menu_focus.is_some() { Key::ArrowDown } else { Key::Tab }, &mut draw);
+            let key = match (menu_focus.is_some(), up) {
+                (false, _) => Key::Tab,
+                (true, false) => Key::ArrowDown,
+                (true, true) => Key::ArrowUp,
+            };
+            last = Some((focused, key == Key::ArrowDown));
+            self.key(key, &mut draw);
             pressed = true;
         }
         panic!("Natural Tab/arrow travel never reached the actual popup owner {name}: {trace:?}; key frames: {:?}", self.key_trace);

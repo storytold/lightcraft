@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -21,8 +22,9 @@ pub struct SegMask {
     pub side: u32,
     /// The grid's bytes (quantized, deflated, base64), unless this is a reference into the
     /// snapshot's shared grid table (`grid` is set and `data` is empty).
+    /// Shared, so the masks that refer to one grid of a snapshot hold its bytes once, not a copy each (#5998).
     #[serde(default)]
-    pub data: String,
+    pub data: Arc<str>,
     /// The part of the image the grid covers, normalized `[x0, y0, x1, y1]` (`None` = all of
     /// it). A zoomed-in pass over one object covers just its surroundings, at a higher
     /// resolution than a pass over the whole photo.
@@ -43,7 +45,7 @@ impl SegMask {
     pub fn from_logits(side: usize, logits: &[f32]) -> SegMask {
         let q: Vec<u8> = logits.iter().take(side * side).map(|l| ((l * SCALE).round().clamp(-127.0, 127.0) as i8) as u8).collect();
         let z = miniz_oxide::deflate::compress_to_vec(&q, 8);
-        SegMask { side: side as u32, data: base64_encode(&z), rect: None, grid: None }
+        SegMask { side: side as u32, data: base64_encode(&z).into(), rect: None, grid: None }
     }
 
     /// From `side × side` logits over the part `rect` of the image.
@@ -100,7 +102,7 @@ impl Serialize for SegMask {
         // While a snapshot is being written with a shared grid table, a mask whose exact bytes
         // are in the table refers to it by index instead of repeating the blob (issue #2154).
         if !self.data.is_empty()
-            && let Some(id) = INTERNER.with(|i| i.borrow().as_ref().and_then(|m| m.get(&self.data).copied()))
+            && let Some(id) = INTERNER.with(|i| i.borrow().as_ref().and_then(|m| m.get(&*self.data).copied()))
         {
             let len = if self.rect.is_some() { 3 } else { 2 };
             let mut map = serializer.serialize_map(Some(len))?;
@@ -255,7 +257,7 @@ mod tests {
     /// a stray value (issue #2154).
     #[test]
     fn stray_grid_is_never_written_outside_the_interner() {
-        let empty = SegMask { side: 4, data: String::new(), rect: None, grid: None };
+        let empty = SegMask { side: 4, data: "".into(), rect: None, grid: None };
         let stray = SegMask { grid: Some(3), ..empty.clone() };
         assert_eq!(serde_json::to_string(&stray).unwrap(), "{\"side\":4,\"data\":\"\"}");
         assert_eq!(serde_json::to_string(&stray).unwrap(), serde_json::to_string(&empty).unwrap());
@@ -274,7 +276,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&with_rect).unwrap(), format!("{{\"side\":4,\"data\":\"{}\",\"rect\":[0.0,0.0,0.5,0.5]}}", m.data));
 
         let mut table = std::collections::HashMap::new();
-        table.insert(m.data.clone(), 3u32);
+        table.insert(m.data.to_string(), 3u32);
         let referenced = with_grid_interner(table, || serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(referenced, "{\"side\":4,\"grid\":3}", "pooled grid: an index, no data");
         // a grid the table doesn't hold, and an empty-data mask, stay inline
@@ -284,9 +286,9 @@ mod tests {
         // the interner is gone afterwards: serialization is inline again
         assert_eq!(serde_json::to_string(&m).unwrap(), plain);
         // nested calls are ignored: the outer writer keeps its table
-        let outer_table = std::collections::HashMap::from([(m.data.clone(), 0u32)]);
+        let outer_table = std::collections::HashMap::from([(m.data.to_string(), 0u32)]);
         let nested = with_grid_interner(outer_table, || {
-            let inner_table = std::collections::HashMap::from([(other.data.clone(), 1u32)]);
+            let inner_table = std::collections::HashMap::from([(other.data.to_string(), 1u32)]);
             (with_grid_interner(inner_table, || serde_json::to_string(&other).unwrap()), serde_json::to_string(&m).unwrap())
         })
         .unwrap();

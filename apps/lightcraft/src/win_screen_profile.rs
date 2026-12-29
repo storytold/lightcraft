@@ -10,23 +10,26 @@
 use lightcraft_wincolor::MonitorColor;
 
 /// The service the UI polls, for the window `cc` belongs to; `None` when its handle isn't a Win32 one.
-pub fn service(cc: &eframe::CreationContext<'_>) -> Option<lightcraft_ui_egui::ScreenProfileFn> {
+pub fn service(cc: &eframe::CreationContext<'_>) -> Option<lightcraft_ui_egui::ScreenProfile> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else { return None };
     let hwnd = handle.hwnd.get();
     let mut file = crate::profile_file::Cached::default();
     let mut last: Option<MonitorColor> = None;
-    Some(Box::new(move || {
+    Some(lightcraft_ui_egui::ScreenProfile::Poll(Box::new(move || {
         let answer = lightcraft_wincolor::monitor_color(hwnd);
         if last.as_ref() != Some(&answer) {
             log::info!("screen profile: {}", describe(&answer));
             last = Some(answer.clone());
         }
         match answer {
-            MonitorColor::Profile(path) => file.read(&path),
+            MonitorColor::Profile(path) => {
+                file.update(Some(&path));
+                file.bytes().cloned()
+            }
             MonitorColor::ManagedByWindows | MonitorColor::NoProfile | MonitorColor::Unknown => None,
         }
-    }))
+    })))
 }
 
 /// For the log: what the window's monitor answered.

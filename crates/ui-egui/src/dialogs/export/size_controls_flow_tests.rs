@@ -344,3 +344,17 @@ fn export_album_warning_does_not_move_the_rows_below() {
     let before = top_with("{albu");
     assert_eq!(top_with("{album}"), before);
 }
+
+/// Remove Location Info set for a rendered format still applies after a switch to Original or DNG
+/// (an original whose file holds a location is refused): the switch stays in view to turn off.
+#[test]
+fn export_remove_location_stays_in_view_for_originals() {
+    let mut r = Review::new();
+    for format in [lightcraft_engine::export::ExportFormat::Original, lightcraft_engine::export::ExportFormat::Dng] {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        (opts.format, opts.remove_location) = (format, true);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.rects.iter().any(|(name, _)| name == "check:exportRemoveLocation"), "{format:?}: the setting that applies is shown");
+    }
+}
