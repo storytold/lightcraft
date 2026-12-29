@@ -1535,11 +1535,11 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
                     ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
                 }
-                let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
+                app.begin_held_drag("Luminance Range");
                 ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
             }
             // (a drag's position is the framework's: egui drops its own drag when another button comes up)
-            if (resp.dragged() || resp.clicked())
+            if (resp.clicked() || (resp.dragged() && app.holds_drag()))
                 && let Some(pos) = if resp.dragged() { resp.drag_pos() } else { resp.interact_pointer_pos() }
             {
                 let v = (((pos.x - rect.left()) / w) as f64).clamp(0.0, 1.0);
@@ -1553,7 +1553,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     d.remove::<bool>(handle_id);
                     d.remove::<bool>(handle_id.with("begun"));
                 });
-                let _ = app.run("develop.endInteraction", json!({}));
+                app.end_held_drag();
             }
             // Smoothness: both falloffs at once
             let smooth = ControlSpec {

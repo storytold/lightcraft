@@ -63,6 +63,7 @@ mod grid_badges;
 mod grid_drag;
 mod grid_return;
 mod guided_guides;
+mod held_drag;
 mod histogram_drag;
 mod histogram_menu;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1918,10 +1918,11 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     if resp.drag_started()
         && let Some(q) = resp.interact_pointer_pos()
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
+        app.begin_held_drag("Targeted Adjustment");
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
     }
     if resp.dragged()
+        && app.holds_drag()
         && let Some(Gesture::Targeted { at, acc }) = &mut app.gesture
     {
         *acc -= resp.drag_delta().y * 0.5;
@@ -1938,7 +1939,7 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.end_held_drag();
     }
 }
 
