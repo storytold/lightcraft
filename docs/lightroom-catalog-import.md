@@ -199,6 +199,12 @@ presets give a Kelvin scale (`lightcraft_raw::kelvin_presets`: ILCA-99M2, ILCA-7
 and keeps the Kelvin value too (issue #730) — when its file was found and probed, since the camera is
 read from the file, not from the Lightroom catalog; a missing file is treated as a relative-scale raw
 until Reload reads it.
+
+When the catalog applies a Custom temperature and tint to a raw on the Kelvin scale,
+the import report counts the affected photos in `warnings`. LightCraft keeps both values,
+but the same numbers can produce different colours. Check the white balance against a
+reference export, especially if neutral areas look green or magenta. The warning covers
+applied edits, so these values do not appear in `unmapped`.
 Lightroom's `-999999` deferred-adjustment sentinel is omitted from both catalog and XMP mappings;
 it is reported for an edited photo, included in any saved archive, and never clamped into a real slider value. Deferred Adobe Auto Tone
 is not evaluated by the importer; LightCraft's Auto control remains available after migration.

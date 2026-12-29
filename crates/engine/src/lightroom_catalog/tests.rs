@@ -1582,6 +1582,78 @@ fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
     assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "{unknown:?}");
 }
 
+fn custom_wb_catalog() -> CatalogImport {
+    let mut data = sample();
+    data.photos.retain(|p| p.source_id == 1);
+    data.members.retain(|m| number(m, "image") == 1);
+    let src = &mut data.photos[0];
+    src.path = "/missing/test.NEF".into();
+    src.image.insert("fileFormat".into(), json!("NEF"));
+    src.settings = r#"s = { WhiteBalance = "Custom", Temperature = 5050, Tint = 32, Exposure2012 = 0.5 }"#.into();
+    data
+}
+
+#[test]
+fn a_kelvin_edit_keeps_its_values_and_warns_about_colour_once_per_photo() {
+    let mut s = crate::Session::new();
+    let mut data = custom_wb_catalog();
+    let id = library_photo(&mut s, &data.photos[0].path, |p| {
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.format = "NEF".into();
+        p.meta.camera = "Nikon D5100".into();
+    });
+    let mut twin = data.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "same-file".into();
+    twin.settings.clear();
+    data.photos.push(twin);
+    let report = apply(&mut s, data.clone(), true).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint, p.develop.light.exposure), (5050.0, 32.0, 0.5));
+    assert_eq!(p.develop.wb.mode, lightcraft_develop::WbMode::Custom);
+    assert!(report["unmapped"].as_object().unwrap().is_empty(), "{report}");
+    let warnings = warnings_naming(&report, "Custom white balance");
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert!(warnings[0].contains("1 raw photo") && warnings[0].contains("colour cast"), "{report}");
+
+    // A later edit replaces the first, even when both rows resolve to the same photo.
+    data.photos[1].settings = "s = { Exposure2012 = 1 }".into();
+    let replaced = apply(&mut s, data, true).unwrap();
+    assert!(warnings_naming(&replaced, "Custom white balance").is_empty(), "{replaced}");
+}
+
+#[test]
+fn the_kelvin_warning_follows_only_applied_catalog_edits() {
+    let mut data = custom_wb_catalog();
+    let src = &mut data.photos[0];
+    src.image.insert("fileFormat".into(), json!("DNG"));
+    src.path = "/missing/test.DNG".into();
+    src.xmp = STALE_XMP.replace("crs:Exposure2012", r#"crs:WhiteBalance="Custom" crs:Temperature="5050" crs:Tint="32" crs:Exposure2012"#);
+    src.settings.clear();
+    let mut s = crate::Session::new();
+    let report = apply(&mut s, data.clone(), false).unwrap();
+    assert_eq!(warnings_naming(&report, "Custom white balance").len(), 1, "{report}");
+    let preserved = apply(&mut s, data.clone(), false).unwrap();
+    assert_eq!(preserved["preservedExistingEdits"], 1);
+    assert!(warnings_naming(&preserved, "Custom white balance").is_empty(), "{preserved}");
+
+    for (format, untouched, settings) in [
+        ("DNG", true, ""),
+        ("DNG", false, r#"s = { WhiteBalance = "As Shot", Temperature = 5050, Tint = 32 }"#),
+        ("DNG", false, "s = { Exposure2012 = 1 }"),
+        ("NEF", false, ""),
+        ("JPEG", false, ""),
+    ] {
+        let mut row = data.clone();
+        row.photos[0].path = format!("/missing/test.{format}");
+        row.photos[0].image.insert("fileFormat".into(), json!(format));
+        row.photos[0].untouched = untouched;
+        row.photos[0].settings = settings.into();
+        let r = apply(&mut crate::Session::new(), row, false).unwrap();
+        assert!(warnings_naming(&r, "Custom white balance").is_empty(), "{format} {settings}: {r}");
+    }
+}
+
 #[test]
 fn catalog_crops_without_has_crop_are_imported() {
     // Lightroom Classic catalogs store crop edges and angle but never `HasCrop`

@@ -1833,8 +1833,16 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
 struct RowMerge<'a> {
     now: &'a str,
     kept: &'a mut bool,
+    custom_kelvin: bool,
     warnings: &'a mut Vec<String>,
     notes: &'a mut Vec<String>,
+}
+
+// Only a mapped absolute edit carries the Kelvin marker. Camera defaults and a virtual
+// copy's inherited settings can have the same values without a catalog edit.
+fn custom_kelvin(partial: &Value) -> bool {
+    let wb = &partial["wb"];
+    wb["scale"] == "kelvin" && wb["mode"] == "custom" && wb["temp"].is_number() && wb["tint"].is_number()
 }
 
 fn apply_row_xmp(
@@ -1845,7 +1853,7 @@ fn apply_row_xmp(
     offline: bool,
     merge: &mut RowMerge<'_>,
 ) -> bool {
-    let RowMerge { now, kept, warnings, notes } = merge;
+    let RowMerge { now, kept, warnings, notes, custom_kelvin: applied } = merge;
     let crop_frame = crop_frame(src);
     let orientation = crop_frame.map(|frame| frame.orientation).unwrap_or_default();
     let stored_aspect = stored_aspect(src);
@@ -1862,6 +1870,11 @@ fn apply_row_xmp(
     let key = (crate::crs::Target::for_photo(p), stored_frame);
     match sidecar.get(key, || CatalogPacket::parse(src, key)) {
         Ok(packet) => {
+            match &packet.data.develop {
+                Some(crate::sidecar::DevelopPatch::Partial(partial)) if partial.get("wb").is_some() => *applied = custom_kelvin(partial),
+                Some(crate::sidecar::DevelopPatch::Full(_)) => *applied = false,
+                _ => {}
+            }
             let (merged, xmp_notes) = merge_catalog_xmp(p, packet.data, shape, &s.lut_profiles, now);
             notes.extend(xmp_notes);
             **kept = crate::presets::still_kept(**kept, &before, &p.develop.profile, merged.kept_own_profile);
@@ -1875,7 +1888,7 @@ fn apply_row_xmp(
 }
 
 fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, settings: Parsed<Shape, MappedSettings>, merge: &mut RowMerge<'_>) {
-    let RowMerge { now, kept, warnings, notes } = merge;
+    let RowMerge { now, kept, warnings, notes, custom_kelvin: applied } = merge;
     let shape = Shape::of(p);
     match settings.get(shape, || shape.map_settings(src)) {
         Ok(MappedSettings { partial, unknown, .. }) if src.untouched => {
@@ -1883,6 +1896,7 @@ fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, set
             notes.extend(unknown.into_iter().filter(|n| n.starts_with("Crop (")));
         }
         Ok(MappedSettings { partial, unknown, preserve_crop }) => {
+            *applied = custom_kelvin(&partial);
             // Parsed develop text is authoritative for its mapped settings. Start those at
             // camera defaults after applying XMP, which also carries metadata and spots.
             let base = at_text_defaults(p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
@@ -2008,6 +2022,7 @@ struct RowResults {
     preserved: HashSet<PhotoId>,
     in_trash: HashSet<PhotoId>,
     kept_own_profile: HashMap<PhotoId, bool>,
+    custom_kelvin: HashMap<PhotoId, bool>,
     unmapped: BTreeMap<i64, Vec<String>>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
@@ -2103,6 +2118,7 @@ impl LightroomApply {
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
         let mut kept_own_profile = HashMap::new();
+        let mut kelvin_rows = HashMap::new();
         let mut in_trash = HashSet::new();
         let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
         let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
@@ -2149,6 +2165,7 @@ impl LightroomApply {
             // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
             // composes onto what the earlier rows gave it)
             let mut staged_record = false;
+            let mut restored = false;
             let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
                 offline = was_offline;
                 staged_record = true;
@@ -2180,6 +2197,7 @@ impl LightroomApply {
                                 }))
                     };
                     if restore {
+                        restored = true;
                         row.original.clone().restore(&mut p, &mut kept);
                     }
                 }
@@ -2263,7 +2281,12 @@ impl LightroomApply {
                 p.sidecar_read_profile.clone_from(&row.original.sidecar_read_profile);
             }
             let mut notes = Vec::new();
-            let mut merge = RowMerge { now: &now, kept: &mut kept, warnings: &mut warnings, notes: &mut notes };
+            // A later metadata-only row can keep an earlier edit, even across batches.
+            let custom_kelvin = repeated
+                && !src.untouched
+                && !restored
+                && kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().unwrap_or(false);
+            let mut merge = RowMerge { now: &now, kept: &mut kept, custom_kelvin, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
             apply_caption(&mut p, src);
@@ -2286,6 +2309,9 @@ impl LightroomApply {
             if !keep_develop {
                 if let Some(settings) = mapped.settings.take() {
                     apply_row_settings(s, &mut p, src, settings, &mut merge);
+                }
+                if repeated || merge.custom_kelvin {
+                    kelvin_rows.insert(p.id, merge.custom_kelvin);
                 }
                 note_unmapped(&mut unmapped, src.source_id, notes);
             }
@@ -2352,6 +2378,7 @@ impl LightroomApply {
         self.rows.preserved.extend(preserved);
         self.rows.in_trash.extend(in_trash);
         self.rows.kept_own_profile.extend(kept_own_profile);
+        self.rows.custom_kelvin.extend(kelvin_rows);
         self.rows.unmapped.extend(unmapped);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
@@ -2383,6 +2410,15 @@ impl LightroomApply {
             self.data.warnings.extend(warnings);
         }
         let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
+        let affected = self.rows.custom_kelvin.values().filter(|k| **k).count();
+        if affected > 0 {
+            // The import dialog shows only the first eight warnings.
+            let photos = if affected == 1 { "raw photo" } else { "raw photos" };
+            let warning = format!(
+                "Custom white balance: {affected} {photos} kept the catalog's temperature and tint. Colours may differ from Lightroom. Check for a colour cast."
+            );
+            self.data.warnings.insert(0, warning);
+        }
         let mut report = json!({
             "source": self.data.source,
             "photos": self.rows.ids.len(),
