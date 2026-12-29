@@ -744,7 +744,12 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
     });
     export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
-    choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
+    let conflicts = [(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip"), (K::Update, "Update")];
+    choices(ui, "If file exists", "exportConflict", &conflicts, &mut opts.conflict);
+    if opts.conflict == K::Update {
+        let note = "Replaces only files this library exported that are out of date. A file changed by another program is kept.";
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+    }
     export_apple_photos_rows(ui, t, opts);
 }
 

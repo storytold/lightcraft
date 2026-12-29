@@ -1,6 +1,6 @@
 use super::ExportOptions;
-use super::place::{Disk, Placer};
-use super::prepare::{Destination, Exported, PreparedExport};
+use super::place::{Disk, Made, Placer};
+use super::prepare::{Destination, PreparedExport};
 use crate::memory::{WorkGate, export_gate};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// apart, a composed and a decomposed `Café.jpg` on APFS). A
 /// path that is a catalogued original (or its sidecar) is refused whatever the policy.
 /// `progress(done, next file)` is called before each photo; returning false cancels the rest.
+/// With Update, a photo whose file is up to date isn't rendered.
 /// Returns one JSON object per photo: `{path, width, height, bytes, sidecars}`,
-/// `{skipped: path}` or (unless `stop_on_error`) `{photo, file, error}`.
+/// `{skipped: path}` (with Update also `reason`: `upToDate`, `changed` or `unknown`) or (unless `stop_on_error`) `{photo, file, error}`.
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
@@ -41,6 +42,8 @@ pub struct PublishedBatch {
     pub files: Result<Vec<serde_json::Value>, String>,
     /// Looks that were actually published, even when a later file failed or the batch was cancelled.
     pub history: Vec<super::HistoryExport>,
+    /// What was written, for [`crate::Session::record_written_exports`].
+    pub written: Vec<super::Written>,
 }
 
 /// Run a catalog export and return the successful publications for the owning session to record.
@@ -59,7 +62,20 @@ pub fn run_batch_with_history(
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     let files = run_batch_with(items, &mut placer, progress, lanes);
     let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
-    PublishedBatch { files, history }
+    PublishedBatch { files, history, written: placer.written }
+}
+
+/// How many photos of a batch were `written`, are `upToDate`, were `skipped` for another reason, and `failed`, from its
+/// results `files` ([`run_batch`]).
+pub fn counts(files: &[serde_json::Value]) -> serde_json::Value {
+    let count = |of: fn(&serde_json::Value) -> bool| files.iter().filter(|f| of(f)).count();
+    let up_to_date = count(|f| f["reason"] == "upToDate");
+    serde_json::json!({
+        "written": count(|f| f.get("path").is_some()),
+        "upToDate": up_to_date,
+        "skipped": count(|f| f.get("skipped").is_some()) - up_to_date,
+        "failed": count(|f| f.get("error").is_some()),
+    })
 }
 
 /// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however
@@ -98,13 +114,14 @@ pub(super) fn run_batch_with(
 }
 
 fn run_scheduled(
-    items: Vec<PreparedExport>,
+    mut items: Vec<PreparedExport>,
     placer: &mut Placer<'_>,
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
     staged: bool,
 ) -> Result<Vec<serde_json::Value>, String> {
     placer.to.validate_count(items.len())?;
+    placer.look(&mut items);
     if (lanes <= 1 || items.len() <= 1) && !staged {
         for (i, item) in items.into_iter().enumerate() {
             if !progress(i, &item.file_name) {
@@ -170,15 +187,21 @@ impl Drop for StopOnDrop<'_> {
 
 /// Run one photo's export holding its working memory from [`crate::memory::export_gate`]; a panic
 /// becomes that photo's error, not the batch's end.
-fn run_gated(item: PreparedExport, stages: Option<&Stages>) -> Result<Exported, String> {
+fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, String> {
     let what = format!("exporting {}", item.file_name);
     crate::guard::catch(&what, || {
+        // (before the original is read: one that changes meanwhile makes the next Update render it again)
+        let made_from = item.made_from();
+        if let Some(left) = item.found.take().and_then(|found| found.left(made_from)) {
+            return Ok(left);
+        }
         if let Some(stages) = stages {
             stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop))
         } else {
             let _memory = export_gate().acquire(item.weight);
             item.run()
         }
+        .map(|files| Made::Files(files, made_from))
     })?
 }
 
@@ -256,7 +279,7 @@ struct Lane {
     /// Photos handed to the placer so far.
     placed: usize,
     stop: bool,
-    done: std::collections::HashMap<usize, Result<Exported, String>>,
+    done: std::collections::HashMap<usize, Result<Made, String>>,
 }
 
 impl Lane {
@@ -277,7 +300,7 @@ impl Queue {
         self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn finish(&self, i: usize, r: Result<Exported, String>) {
+    fn finish(&self, i: usize, r: Result<Made, String>) {
         self.lock().done.insert(i, r);
         self.cv.notify_all();
     }
@@ -304,7 +327,7 @@ impl Queue {
     }
 
     /// Photo `i`'s result, waiting for it; run here when no lane has started it yet.
-    fn result(&self, i: usize) -> Result<Exported, String> {
+    fn result(&self, i: usize) -> Result<Made, String> {
         let mut l = self.lock();
         loop {
             if l.stop {

@@ -1,0 +1,280 @@
+//! What the library's exports wrote (issue #7309): each file's place, the hash of its content, and what it was made from.
+//! [`Conflict::Update`](super::Conflict::Update) replaces a file only when this record says that LightCraft wrote it for
+//! the same photo, and the file still has the content written then.
+//!
+//! The record is `exports.jsonl` in the library: one line per export, the last one of a path counts. Losing it costs
+//! nothing but that Update leaves the files it named alone. Without a library on disk it lasts as long as the session.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_preview::{Hash128, hash_bytes};
+use serde::{Deserialize, Serialize};
+
+/// The record's file in the library.
+pub const FILE: &str = "exports.jsonl";
+/// The most exports remembered; the oldest go first.
+const KEPT: usize = 100_000;
+/// A record longer than this is shortened to what still counts before more is added.
+const SHORTEN_AT: u64 = 48 << 20;
+/// The most of a record that is read.
+const MAX_READ: u64 = 256 << 20;
+
+/// What an export was made from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MadeFrom {
+    /// The library ([`crate::Session::library_generation`]).
+    pub library: u64,
+    /// A hash of everything the files depend on: the edit, the options, the metadata, the original.
+    pub hash: Hash128,
+}
+
+/// One export: a file and its sidecars.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Written {
+    /// The image, as [`key`] spells it.
+    path: String,
+    photo: PhotoId,
+    /// [`MadeFrom::hash`].
+    made_from: String,
+    /// Each file's name and the hash of its content, the image first.
+    files: Vec<(String, String)>,
+    /// [`MadeFrom::library`], until it is recorded.
+    #[serde(skip)]
+    library: u64,
+}
+
+fn hex(hash: Hash128) -> String {
+    hash.to_string()
+}
+
+fn name_of(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// One spelling for a file's path: its folder as the disk names it, so another way to write the folder finds it too.
+fn key(path: &str) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    let folder = path.parent().and_then(|dir| std::fs::canonicalize(dir).ok());
+    match (folder, path.file_name()) {
+        (Some(folder), Some(name)) => folder.join(name),
+        _ => path,
+    }
+    .to_string_lossy()
+    .into_owned()
+}
+
+impl Written {
+    /// The record of `files` (path and content, the image first), written for `photo`.
+    pub(super) fn new(photo: PhotoId, made_from: MadeFrom, files: &[(&str, &[u8])]) -> Option<Self> {
+        let (path, _) = files.first()?;
+        let files = files.iter().map(|(path, bytes)| (name_of(path), hex(hash_bytes(bytes)))).collect();
+        Some(Self { path: key(path), photo, made_from: hex(made_from.hash), files, library: made_from.library })
+    }
+
+    pub(super) fn is_of(&self, photo: PhotoId) -> bool {
+        self.photo == photo
+    }
+
+    pub(super) fn made_from(&self, made_from: MadeFrom) -> bool {
+        self.made_from == hex(made_from.hash)
+    }
+
+    /// Whether the file at `path` has the content written then.
+    fn holds(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        self.files
+            .iter()
+            .find(|(file, _)| name.as_deref() == Some(file.as_str()))
+            .is_some_and(|(_, hash)| crate::import_move::hash_file(path).is_ok_and(|now| hex(now) == *hash))
+    }
+
+    /// Whether nothing else has written any of `files` that are there.
+    pub(super) fn untouched(&self, files: &[String]) -> bool {
+        files.iter().map(Path::new).all(|path| std::fs::symlink_metadata(path).is_err() || self.holds(path))
+    }
+
+    /// Whether every file beside `main` is there as it was written.
+    pub(super) fn complete(&self, main: &str) -> bool {
+        let folder = Path::new(main).parent().unwrap_or(Path::new(""));
+        self.files.iter().all(|(name, _)| self.holds(&folder.join(name)))
+    }
+
+    /// Whether `files` (path and content) are what was written then.
+    pub(super) fn same_content(&self, files: &[(&str, &[u8])]) -> bool {
+        self.files.len() == files.len()
+            && self.files.iter().zip(files).all(|((name, hash), (path, bytes))| *name == name_of(path) && *hash == hex(hash_bytes(bytes)))
+    }
+}
+
+/// The exports known when a batch was prepared.
+#[derive(Clone, Debug, Default)]
+pub struct KnownExports(Arc<HashMap<String, Written>>);
+
+impl KnownExports {
+    pub(super) fn get(&self, path: &str) -> Option<&Written> {
+        self.0.get(&key(path))
+    }
+}
+
+/// The open library's record.
+#[derive(Debug, Default)]
+pub(crate) struct ExportRecord {
+    /// The library it is of ([`crate::Session::library_generation`]).
+    library: u64,
+    /// Read when Update first asks for it.
+    known: Option<KnownExports>,
+}
+
+/// The exports in the record at `file`, in the order they were made, and how many lines it has. A line that can't be
+/// read (cut off by a crash) is passed over.
+fn read(file: &Path) -> std::io::Result<(Vec<Written>, usize)> {
+    let opened = match std::fs::File::open(file) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e),
+    };
+    let mut reader = std::io::BufReader::new(opened.take(MAX_READ));
+    let (mut order, mut lines, mut line) = (HashMap::new(), 0usize, Vec::new());
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        lines += 1;
+        if let Ok(written) = serde_json::from_slice::<Written>(&line) {
+            order.insert(written.path.clone(), (lines, written));
+        }
+    }
+    let mut all: Vec<_> = order.into_values().collect();
+    all.sort_unstable_by_key(|(line, _)| *line);
+    let extra = all.len().saturating_sub(KEPT);
+    Ok((all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines))
+}
+
+fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for written in exports {
+        serde_json::to_writer(&mut out, written)?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// [`read`], and write the record again without what no longer counts when that is most of it.
+fn read_and_shorten(file: &Path) -> std::io::Result<Vec<Written>> {
+    let (all, lines) = read(file)?;
+    if lines > 2 * all.len() + 1000 {
+        lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&all)?)?;
+    }
+    Ok(all)
+}
+
+fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
+    if std::fs::metadata(file).is_ok_and(|m| m.len() > SHORTEN_AT) {
+        read_and_shorten(file)?;
+    }
+    let mut opened = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // (a line cut off by a crash ends here, so it spoils no other)
+    let mut lines = vec![b'\n'];
+    lines.extend(to_lines(exports)?);
+    opened.write_all(&lines)
+}
+
+impl crate::Session {
+    fn export_record(&mut self) -> &mut ExportRecord {
+        let library = self.library_generation();
+        if self.export_record.library != library {
+            self.export_record = ExportRecord { library, known: None };
+        }
+        &mut self.export_record
+    }
+
+    fn export_record_file(&self) -> Option<PathBuf> {
+        self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(FILE))
+    }
+
+    /// What the library's exports wrote so far.
+    pub(super) fn known_exports(&mut self) -> KnownExports {
+        let file = self.export_record_file();
+        self.export_record()
+            .known
+            .get_or_insert_with(|| {
+                let all = file.map_or_else(Vec::new, |file| {
+                    read_and_shorten(&file).unwrap_or_else(|e| {
+                        log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
+                        Vec::new()
+                    })
+                });
+                KnownExports(Arc::new(all.into_iter().map(|written| (written.path.clone(), written)).collect()))
+            })
+            .clone()
+    }
+
+    /// Exports that waited for another one look for their files among those it wrote, too.
+    pub fn refresh_known_exports(&mut self, items: &mut [super::PreparedExport]) {
+        let library = self.library_generation();
+        for item in items.iter_mut().filter(|item| item.known.is_some() && item.library() == library) {
+            item.known = Some(self.known_exports());
+        }
+    }
+
+    /// Remember the files an export wrote ([`super::PublishedBatch::written`]). Not being able to is no failure of the
+    /// export: a later Update then leaves these files alone, and says so.
+    pub fn record_written_exports(&mut self, mut exports: Vec<Written>) {
+        // (an export can end after its library was closed)
+        let library = self.library_generation();
+        exports.retain(|written| written.library == library);
+        if exports.is_empty() {
+            return;
+        }
+        let file = self.export_record_file();
+        if let Some(file) = &file
+            && let Err(e) = append(file, &exports)
+        {
+            log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
+        }
+        // (without a file the record is only here, so there is one from the first export on)
+        let record = self.export_record();
+        if file.is_none() {
+            record.known.get_or_insert_default();
+        }
+        if let Some(KnownExports(known)) = &mut record.known {
+            Arc::make_mut(known).extend(exports.into_iter().map(|written| (written.path.clone(), written)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(path: &str, made_from: u128) -> Written {
+        Written::new(PhotoId(1), MadeFrom { library: 0, hash: Hash128(made_from) }, &[(path, b"x")]).unwrap()
+    }
+
+    #[test]
+    fn the_last_export_of_a_path_counts_and_a_cut_line_spoils_no_other() {
+        let dir = std::env::temp_dir().join(format!("lc-export-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        let _ = std::fs::remove_file(&file);
+        append(&file, &[written("a.jpg", 1), written("b.jpg", 1)]).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"path\":\"c").unwrap();
+        append(&file, &[written("a.jpg", 2)]).unwrap();
+        let (all, lines) = read(&file).unwrap();
+        assert_eq!(all, [written("b.jpg", 1), written("a.jpg", 2)]);
+
+        // most of a long record no longer counting, it is written again without that
+        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
+        let shortened = read_and_shorten(&file).unwrap();
+        assert_eq!(shortened, [written("b.jpg", 1), written("a.jpg", 3)]);
+        assert!(read(&file).unwrap().1 < lines);
+        assert_eq!(read(&file).unwrap().0, shortened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

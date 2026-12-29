@@ -110,7 +110,7 @@ impl Headless {
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let PublishedBatch { files, history } = run_batch_with_history(
+        let PublishedBatch { files, history, written } = run_batch_with_history(
             items,
             &opts,
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
@@ -124,6 +124,7 @@ impl Headless {
         );
         // The files are written whatever happens to their History boundaries: a failed save is reported
         // beside the files (`notSaved`), not instead of them.
+        self.session.record_written_exports(written);
         let saved = self.session.record_history_exports(history).err();
         if let Some(error) = &saved {
             log::warn!("export: the History boundaries of the written files were not saved: {error}");
@@ -143,6 +144,7 @@ impl Headless {
         if let Some(photos) = after.run(&files, false) {
             out["applePhotos"] = photos;
         }
+        out["counts"] = lightcraft_engine::export::counts(&files);
         out["files"] = json!(files);
         if let Some(w) = warning {
             out["warning"] = json!(w);

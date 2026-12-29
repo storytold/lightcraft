@@ -41,6 +41,7 @@ struct ExportOutcome {
     photos: Option<Value>,
     cancelled: bool,
     history: Vec<HistoryExport>,
+    written: Vec<lightcraft_engine::export::Written>,
 }
 
 impl ExportTask {
@@ -156,6 +157,7 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
         let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
         let total = items.len();
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
+        app.session.refresh_known_exports(&mut items);
         match start_now(app, items, opts, to, None, warning.clone()) {
             Ok(_) => break,
             Err(e) => {
@@ -205,7 +207,7 @@ fn start_now(
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
+        let PublishedBatch { files, history, written } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -222,7 +224,7 @@ fn start_now(
             }
             after.run(files, c.load(Ordering::Relaxed))
         });
-        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history });
+        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history, written });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -270,7 +272,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
             });
         // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
         let history = if result.is_ok() { history } else { Vec::new() };
-        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history });
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history, written: Vec::new() });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -324,7 +326,8 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                 }
                 Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
             });
-        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new() });
+        let _ =
+            tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new(), written: Vec::new() });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -405,13 +408,29 @@ pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
     })
 }
 
+/// The part of [`export_summary`] on the files that were left as they are. Update says why it left one, Skip needn't.
+fn left_summary(files: &[Value]) -> String {
+    let count = |why: &[&str]| files.iter().filter(|f| f.get("skipped").is_some() && why.contains(&f["reason"].as_str().unwrap_or_default())).count();
+    let (up_to_date, kept, skipped) = (count(&["upToDate"]), count(&["changed", "unknown"]), count(&[""]));
+    let mut m = String::new();
+    if up_to_date > 0 {
+        m += &crate::i18n::tr_format!(" · {n} already up to date", n = up_to_date);
+    }
+    if kept > 0 {
+        m += &crate::i18n::tr_format!(" · {n} kept: not a file this library exported, or changed since", n = kept);
+    }
+    if skipped > 0 {
+        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
+    }
+    m
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
-    let skipped = files.iter().filter(|f| f.get("skipped").is_some()).count();
     let mut m = crate::i18n::tr_format!("Exported {ok} of {total} photo{}", if total == 1 { "" } else { "s" }, ok = ok, total = total);
     if let Some(sheet) = sheet {
         m = format!("Exported contact sheet: {} photos, {} pages", sheet["photos"], sheet["pages"]);
@@ -419,9 +438,7 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(pdf) = files.first().filter(|f| f["print"] == true) {
         m = format!("Printed to PDF: {} photos, {} pages", pdf["photos"], pdf["pages"]);
     }
-    if skipped > 0 {
-        m += &crate::i18n::tr_format!(" · {skipped} skipped (file exists)", skipped = skipped);
-    }
+    m += &left_summary(files);
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
@@ -453,7 +470,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     };
     match task.rx.try_recv() {
-        Ok(ExportOutcome { files, photos, cancelled, history }) => {
+        Ok(ExportOutcome { files, photos, cancelled, history, written }) => {
             let total = task.total;
             let warning = task.warning.clone();
             let limit_from = task.limit_from;
@@ -462,11 +479,13 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // it on screen longer
             let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
             let warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
+            app.session.record_written_exports(written);
             let save_error = app.session.record_history_exports(history).err();
             let mut msg = match files {
                 Ok(files) => {
                     let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);
-                    let mut last = json!({"files": files, "cancelled": cancelled, "applePhotos": photos});
+                    let counts = lightcraft_engine::export::counts(&files);
+                    let mut last = json!({"files": files, "counts": counts, "cancelled": cancelled, "applePhotos": photos});
                     if let Some(w) = &warning {
                         m += " · ";
                         m += crate::i18n::tr(w);
@@ -776,6 +795,16 @@ mod tests {
         assert_eq!(export_summary(&files, None, 1, false, None), "Exported 1 of 1 photo");
         assert_eq!(export_summary(&files, None, 1, false, Some(90)), "Exported 1 of 1 photo · JPEG quality 72 to fit the size limit");
         assert_eq!(export_summary(&files, None, 2, true, Some(90)), "Exported 1 of 2 photos · JPEG quality 72 to fit the size limit · cancelled");
+    }
+
+    /// Update leaves files for two reasons, and only one of them is for the person to look into.
+    #[test]
+    fn the_export_summary_tells_up_to_date_files_from_kept_ones() {
+        let left = |why: &str| json!({"skipped": "a.jpg", "reason": why});
+        let up_to_date = export_summary(&[left("upToDate"), left("upToDate")], None, 2, false, None);
+        assert!(up_to_date.contains("2 already up to date") && !up_to_date.contains("kept"), "{up_to_date}");
+        let kept = export_summary(&[left("changed"), left("unknown"), left("upToDate")], None, 3, false, None);
+        assert!(kept.contains("2 kept") && kept.contains("1 already up to date"), "{kept}");
     }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's

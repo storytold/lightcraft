@@ -986,7 +986,7 @@ fn explicit_export_paths_preserve_windows_and_relative_basename_groups() {
             subfolder: "ignored".into(),
             ..Default::default()
         };
-        for conflict in [Conflict::Skip, Conflict::Unique, Conflict::Overwrite] {
+        for conflict in [Conflict::Skip, Conflict::Update, Conflict::Unique, Conflict::Overwrite] {
             let mut written = Vec::new();
             let mut write = |p: &str, _: &[u8]| {
                 written.push(p.to_string());
@@ -1002,7 +1002,7 @@ fn explicit_export_paths_preserve_windows_and_relative_basename_groups() {
             )
             .unwrap();
             match conflict {
-                Conflict::Skip => {
+                Conflict::Skip | Conflict::Update => {
                     assert_eq!(files[0]["skipped"], target);
                     assert!(written.is_empty());
                 }

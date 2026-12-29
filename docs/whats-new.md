@@ -536,6 +536,15 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Export: overwrite only what changed
+
+**If file exists** in the Export dialog has a fourth choice, **Update** (#7309). Exporting a set again then renders and
+replaces only the photos whose edit, metadata or export options changed since. Files that are up to date are left alone,
+and so is any file that another program changed or that this library didn't export. The message at the end says how many
+were exported, up to date and kept. It works in export presets, and as `conflict: "update"` in the CLI and automation,
+whose results now count written, up to date, skipped and failed files. The library keeps the record this needs from the
+first export with this version, so files exported earlier are kept until they are exported once more.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

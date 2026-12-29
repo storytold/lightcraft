@@ -106,7 +106,8 @@ fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {
     let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
     let export = |s: &mut Session| {
         let items = prepare_batch(s, &[id], &options).unwrap();
-        let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+        let PublishedBatch { files, history, .. } =
+            run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
         files.unwrap();
         s.record_history_exports(history)
     };
@@ -136,7 +137,7 @@ fn an_export_saves_the_drag_it_committed_even_without_a_history_look() {
     store.set_failing(true);
     let items = prepare_batch(&mut s, &[id], &options).unwrap();
     assert!(s.interaction.is_none(), "preparing committed the drag");
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(history.is_empty(), "a drag of several controls reserves no look");
     assert!(matches!(s.record_history_exports(history), Err(EngineError::NotSaved(_))), "the committed drag is not saved yet");
@@ -160,7 +161,7 @@ fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change(
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
     store.set_failing(true);
     let items = prepare_batch(&mut s, &[id], &options).unwrap();
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(s.record_history_exports(history).is_err());
     store.set_failing(false);
@@ -170,7 +171,7 @@ fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change(
     store.set_failing(true);
     assert!(s.execute("photo.rate", &json!({"rating": 4})).is_err());
     let items = prepare_batch(&mut s, &[other], &options).unwrap();
-    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     files.unwrap();
     assert!(history.is_empty(), "an unedited photo reserves no look");
     s.record_history_exports(history).unwrap();

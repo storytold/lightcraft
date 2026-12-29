@@ -1,6 +1,8 @@
 use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
-use super::prepare::{Destination, Exported};
+use super::prepare::{Destination, Exported, PreparedExport};
+use super::record::{KnownExports, MadeFrom, Written};
+use lightcraft_catalog::PhotoId;
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
 /// replaced atomically ([`lightcraft_catalog::safe_file::write_atomic_nosync`]: a temp file
@@ -120,6 +122,12 @@ fn publish_group(publish: PublishNew, main: &str, sidecars: &[String], export: &
     publish(&outputs)
 }
 
+/// The paths `files` of an export, each with what goes there.
+fn contents<'a>(files: &'a [String], export: &'a Exported) -> Vec<(&'a str, &'a [u8])> {
+    let bytes = std::iter::once(export.bytes.as_slice()).chain(export.sidecars.iter().map(|(_, bytes)| bytes.as_slice()));
+    files.iter().map(String::as_str).zip(bytes).collect()
+}
+
 /// Native writers use the host's separators. Virtual disks also accept Windows paths on Unix.
 fn path_separator(disk: Disk<'_>) -> fn(char) -> bool {
     if disk.publish_new.is_some() { std::path::is_separator } else { |c| matches!(c, '/' | '\\') }
@@ -148,15 +156,94 @@ fn exact_target_refusal(requested: &str, guard: &crate::originals::OriginalGuard
     guard.check(path)
 }
 
+/// Why [`Conflict::Update`] leaves a file as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    /// The photo would come out the same.
+    UpToDate,
+    /// It isn't as an export wrote it.
+    Changed,
+    /// No export of this library is known to have written it.
+    Unknown,
+}
+
+impl Left {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::UpToDate => "upToDate",
+            Self::Changed => "changed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a photo's export came to.
+pub(super) enum Made {
+    /// The files to write, and what they were made from.
+    Files(Exported, MadeFrom),
+    /// Nothing was made: the file at this path is left as it is.
+    Left(String, Left),
+}
+
+/// What [`Conflict::Update`] finds in a photo's place before the photo is made.
+pub(super) enum Found {
+    /// An export of this photo, to be compared.
+    Export(String, Written),
+    /// A file no export is known to have written.
+    Unknown(String),
+}
+
+impl Found {
+    /// What is left alone without making the photo, from `made_from`.
+    pub(super) fn left(self, made_from: MadeFrom) -> Option<Made> {
+        match self {
+            Self::Unknown(path) => Some(Made::Left(path, Left::Unknown)),
+            Self::Export(path, written) => (written.made_from(made_from) && written.complete(&path)).then_some(Made::Left(path, Left::UpToDate)),
+        }
+    }
+}
+
+/// The names a batch has written to.
+#[derive(Default)]
+struct Names {
+    exact: std::collections::HashSet<String>,
+    /// [`Names::exact`] by [`fold_key`]: the batch's files a name in another case or Unicode
+    /// form may be.
+    folded: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Names {
+    fn add(&mut self, path: &str) {
+        self.folded.entry(fold_key(path)).or_default().push(path.to_owned());
+        self.exact.insert(path.to_owned());
+    }
+
+    /// Whether `path` is one of them, including aliases on disks that don't distinguish case or Unicode forms.
+    fn has(&self, disk: Disk<'_>, path: &str) -> bool {
+        self.exact.contains(path) || self.folded.get(&fold_key(path)).is_some_and(|ours| ours.iter().any(|f| (disk.same_file)(f, path)))
+    }
+}
+
+/// `requested`, then the same name with `-2`, `-3`, ….
+fn numbered(requested: &str, is_separator: fn(char) -> bool) -> impl Iterator<Item = String> + '_ {
+    let (folder, stem, ext) = split_file_name(requested, is_separator);
+    (1..1_000_000).map(move |n| match (n, ext) {
+        (1, _) => requested.to_owned(),
+        (n, None) => format!("{folder}{stem}-{n}"),
+        (n, Some(ext)) => format!("{folder}{stem}-{n}.{ext}"),
+    })
+}
+
 /// Where a batch's files go: each photo's path (destination folder, subfolder, conflict policy,
 /// sidecars, never an original) and its write, in batch order.
 pub(super) struct Placer<'a> {
     o: &'a ExportOptions,
     pub(super) to: &'a Destination,
-    taken: std::collections::HashSet<String>,
-    /// [`Placer::taken`] by [`fold_key`]: the batch's files a name in another case or Unicode
-    /// form may be.
-    taken_folded: std::collections::HashMap<String, Vec<String>>,
+    taken: Names,
+    /// The exports [`Conflict::Update`] may replace.
+    known: KnownExports,
+    /// What was written, for the library's record.
+    pub(super) written: Vec<Written>,
     pub(super) out: Vec<serde_json::Value>,
     /// How many photos were placed so far (their results arrive in the order of the batch's items).
     placed: usize,
@@ -295,8 +382,42 @@ impl<'a> Placer<'a> {
         disk: Disk<'a>,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+        let (taken, known, written) = Default::default();
+        Placer { o, to, taken, known, written, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+    }
+
+    /// Under [`Conflict::Update`], look what is in each photo's place before any is made: one whose file is up to date
+    /// needn't be, nor one whose file stays anyway. [`Placer::place`] decides again on what it finds then.
+    pub(super) fn look(&mut self, items: &mut [PreparedExport]) {
+        if self.o.conflict != Conflict::Update {
+            return;
+        }
+        self.known = items.first().and_then(|item| item.known.clone()).unwrap_or_default();
+        let is_separator = path_separator(self.disk);
+        let mut taken = Names::default();
+        for item in items {
+            let requested = match &self.to.exact {
+                Some(path) => path.clone(),
+                None => match self.folder_for(&item.file_name, item.source_dir.as_deref(), Some(&item.subfolder)) {
+                    Ok(dir) => join_path(&dir, &item.file_name),
+                    Err(_) => continue,
+                },
+            };
+            for file in numbered(&requested, is_separator) {
+                if taken.has(self.disk, &file) {
+                    continue;
+                }
+                if (self.disk.exists)(&file) {
+                    match self.known.get(&file) {
+                        Some(written) if !written.is_of(item.photo) => continue,
+                        Some(written) => item.found = Some(Found::Export(file.clone(), written.clone())),
+                        None => item.found = Some(Found::Unknown(file.clone())),
+                    }
+                }
+                taken.add(&file);
+                break;
+            }
+        }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -325,12 +446,12 @@ impl<'a> Placer<'a> {
     /// and record the outcome. `Err` only when it failed and `stop_on_error` is set.
     pub(super) fn place(
         &mut self,
-        photo: lightcraft_catalog::PhotoId,
+        photo: PhotoId,
         name: String,
         source_dir: Option<&str>,
         subfolder: Option<&str>,
         guard: &crate::originals::OriginalGuard,
-        e: Result<Exported, String>,
+        made: Result<Made, String>,
     ) -> Result<(), String> {
         use serde_json::json;
         use std::path::Path;
@@ -339,8 +460,13 @@ impl<'a> Placer<'a> {
         let exact = self.to.exact.as_deref();
         let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let conflict = self.o.conflict;
-        let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
-            Ok(v) => v,
+        let (dir, e, made_from) = match dir.and_then(|dir| made.map(|made| (dir, made))) {
+            Ok((dir, Made::Files(e, made_from))) => (dir, e, made_from),
+            Ok((_, Made::Left(path, why))) => {
+                self.taken.add(&path);
+                self.out.push(json!({"skipped": path, "reason": why.reason()}));
+                return Ok(());
+            }
             Err(err) if self.stop_on_error => return Err(err),
             Err(err) => {
                 self.out.push(json!({"photo": photo.0, "file": name, "error": err}));
@@ -353,32 +479,33 @@ impl<'a> Placer<'a> {
             std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x, is_separator))).collect::<Vec<_>>()
         };
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
-        let (folder, stem, ext) = split_file_name(&requested, is_separator);
         let mut file = requested.clone();
         let written = (|| {
             if exact.is_some() {
                 exact_target_refusal(&requested, guard, is_separator)?;
             }
-            for n in 1..1_000_000 {
-                if n > 1 {
-                    file = ext.map_or_else(|| format!("{folder}{stem}-{n}"), |x| format!("{folder}{stem}-{n}.{x}"));
-                }
+            for name in numbered(&requested, is_separator) {
+                file = name;
                 let files = group(&file);
                 if files[1..].iter().any(|p| p.eq_ignore_ascii_case(&file)) {
                     return Err(format!("{file}: the image and its sidecar need different file names"));
                 }
-                // A batch never overwrites or skips its own files, including aliases on disks
-                // that don't distinguish case or Unicode forms.
-                if files.iter().any(|p| {
-                    self.taken.contains(p) || self.taken_folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| (self.disk.same_file)(f, p)))
-                }) {
+                // A batch never overwrites or skips its own files.
+                if files.iter().any(|p| self.taken.has(self.disk, p)) {
                     continue;
                 }
                 let busy =
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
-                if !busy || conflict == Conflict::Overwrite {
+                let known = match self.known.get(&file) {
+                    _ if conflict != Conflict::Update || !busy => None,
+                    Some(written) if !written.is_of(photo) => continue,
+                    None => return Ok(Err(Left::Unknown)),
+                    known => known,
+                };
+                let replace = conflict == Conflict::Overwrite || known.is_some();
+                if !busy || replace {
                     let _lock = if self.disk.publish_new.is_some() {
-                        let exclusive = conflict == Conflict::Overwrite || !e.sidecars.is_empty();
+                        let exclusive = replace || !e.sidecars.is_empty();
                         prepare_folder(Path::new(&file), exclusive).map_err(|err| format!("{file}: {err}"))?
                     } else {
                         None
@@ -387,9 +514,19 @@ impl<'a> Placer<'a> {
                     for f in &files {
                         guard.check(Path::new(f))?;
                     }
-                    if let Some(publish) = self.disk.publish_new.filter(|_| conflict != Conflict::Overwrite) {
+                    if let Some(written) = known {
+                        if !written.untouched(&files) {
+                            return Ok(Err(Left::Changed));
+                        }
+                        // the same after all: the file keeps its date, and the record says what it is up to date with
+                        if written.complete(&file) && written.same_content(&contents(&files, &e)) {
+                            self.written.extend(Written::new(photo, made_from, &contents(&files, &e)));
+                            return Ok(Err(Left::UpToDate));
+                        }
+                    }
+                    if let Some(publish) = self.disk.publish_new.filter(|_| !replace) {
                         match publish_group(publish, &file, &files[1..], &e) {
-                            Ok(()) => return Ok(Some(files)),
+                            Ok(()) => return Ok(Ok(files)),
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                             Err(err) => return Err(format!("{file}: {err}")),
                         }
@@ -401,30 +538,36 @@ impl<'a> Placer<'a> {
                             // doesn't replace it. It is not published: sidecars come only with an original
                             // file, copied as it is, so the sidecar that failed held the look. No boundary.
                             for f in &files {
-                                self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                                self.taken.add(f);
                             }
-                            self.taken.extend(files);
                             return Err(err);
                         }
-                        return Ok(Some(files));
+                        return Ok(Ok(files));
                     }
                 }
                 // A competing writer can take the name between the probe and publication.
-                if conflict == Conflict::Skip {
-                    return Ok(None);
+                if matches!(conflict, Conflict::Skip | Conflict::Update) {
+                    return Ok(Err(Left::Unknown));
                 }
             }
             Err(format!("{requested}: no free file name"))
         })();
         match written {
-            Ok(None) => self.out.push(json!({"skipped": file})),
-            Ok(Some(files)) => {
+            Ok(Err(why)) => {
+                let mut entry = json!({"skipped": file});
+                if conflict == Conflict::Update {
+                    self.taken.add(&file);
+                    entry["reason"] = json!(why.reason());
+                }
+                self.out.push(entry);
+            }
+            Ok(Ok(files)) => {
                 let path = &file;
                 let sidecars = files[1..].to_vec();
                 for f in &files {
-                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                    self.taken.add(f);
                 }
-                self.taken.extend(files);
+                self.written.extend(Written::new(photo, made_from, &contents(&files, &e)));
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);

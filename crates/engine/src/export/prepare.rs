@@ -2,6 +2,8 @@ use super::batch::{PublishedBatch, run_batch_with_history};
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
+use super::place::Found;
+use super::record::{KnownExports, MadeFrom};
 use super::{ExportOptions, Metadata, OutputDepth};
 
 /// One exported file.
@@ -63,6 +65,14 @@ pub struct PreparedExport {
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
+    /// The library it is an export of ([`crate::Session::library_generation`]).
+    library: u64,
+    /// What the files depend on, but for the files read when they are made ([`Self::made_from`]).
+    recipe: lightcraft_preview::Hasher128,
+    /// With [`super::Conflict::Update`], the library's exports so far (shared by a batch).
+    pub(super) known: Option<KnownExports>,
+    /// What Update found in the photo's place.
+    pub(super) found: Option<Found>,
 }
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
@@ -429,7 +439,50 @@ fn prepare_guarded(
         (work, weight)
     };
     let history = session.prepare_history_export(id);
-    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight })
+    let recipe = recipe(session, id, o, &work);
+    let known = (o.conflict == super::Conflict::Update).then(|| session.known_exports());
+    let library = session.library_generation();
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, library, recipe, known, found: None })
+}
+
+/// Everything the files of an export of photo `id` with `o` depend on: when it is the same, an export would write the
+/// same again. A new version of LightCraft may write them differently, so it is part of it.
+fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, work: &Work) -> lightcraft_preview::Hasher128 {
+    let mut k = lightcraft_preview::Hasher128::new();
+    k.str(env!("CARGO_PKG_VERSION"));
+    // (a watermark's tags are filled in the render's own copy)
+    let opts = if let Work::Render(w) = work { &w.opts } else { o };
+    // where the files go and what they are called is not what is in them
+    let opts = ExportOptions {
+        naming: String::new(),
+        subfolder: String::new(),
+        photos_album: String::new(),
+        start_number: 0,
+        add_to_photos: false,
+        destination_mode: DestinationMode::default(),
+        conflict: super::Conflict::default(),
+        ..opts.clone()
+    };
+    k.str(&serde_json::to_string(&opts).unwrap_or_default());
+    match work {
+        Work::Render(w) => {
+            let r = &w.job.request;
+            k.u64(r.max_w as u64).u64(r.max_h as u64).str(&format!("{:?} {:?} {}", r.space, r.depth, r.alpha));
+            // (an offline original is rendered from its Smart Preview)
+            let proxy = match &w.job.source {
+                crate::media::SourceRef::Loaded(s) => s.from_proxy,
+                source => matches!(source, crate::media::SourceRef::Smart { .. }),
+            };
+            k.u64(proxy.into()).str(&format!("{:?}", w.meta));
+            if let Some(p) = session.catalog.photo(id) {
+                k.str(&session.kept_view_key(p).to_string());
+            }
+        }
+        Work::File { packet, remove_location, .. } => {
+            k.str(packet).u64((*remove_location).into());
+        }
+    }
+    k
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -520,6 +573,26 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    pub(super) fn library(&self) -> u64 {
+        self.library
+    }
+
+    /// What the files depend on, with the size and date of the files read to make them.
+    pub(super) fn made_from(&self) -> MadeFrom {
+        let mut k = self.recipe.clone();
+        let read = match &self.work {
+            Work::Render(w) => {
+                let original = if let lightcraft_catalog::Source::File { path } = &w.job.origin { Some(path) } else { None };
+                [original, w.opts.watermark.as_ref().map(|w| &w.image).filter(|image| !image.is_empty())]
+            }
+            Work::File { path, .. } => [Some(path), None],
+        };
+        for path in read.into_iter().flatten() {
+            k.str(path).str(&format!("{:?}", crate::sync::FileStamp::read(path)));
+        }
+        MadeFrom { library: self.library, hash: k.finish() }
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
@@ -844,7 +917,8 @@ pub fn export_batch(
     // (refused here too, before preparing commits an edit in progress)
     to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
-    let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    let PublishedBatch { files, history, written } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    session.record_written_exports(written);
     if let Err(e) = session.record_history_exports(history) {
         log::warn!("export: the History boundaries of the written files were not saved: {e}");
     }
