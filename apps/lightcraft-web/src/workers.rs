@@ -127,6 +127,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             None => None,
         };
         let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        set(&out, "keepView", &CORE.with(|c| c.borrow().keeps_view(&job)).into());
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
@@ -177,6 +178,8 @@ struct Busy {
     level: SourceLevel,
     key: u64,
     cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// Where a prefetch's render is kept as the photo's view preview.
+    view_cache: Option<(Arc<PreviewCache>, Hash128)>,
     /// A slideshow slide: the worker renders the photo, it is composed here when it comes back.
     slide: Option<Arc<lightcraft_engine::slide::SlideCompose>>,
 }
@@ -397,6 +400,13 @@ impl Workers {
                 }
             }
         }
+        if let Ok(r) = &rendered
+            && let Some((cache, key)) = &b.view_cache
+            && get(&data, "keepView").is_truthy()
+        {
+            // (nothing is kept if the cache was cleared since the job was made)
+            cache.put_at(b.cache_generation, *key, Arc::new(r.image.clone()));
+        }
         g.affinity.insert((b.photo, b.level), i);
         // A cleared worker may finish writing after the initial deletion. Its old namespace
         // is never reused, so removing this file cannot delete a replacement's cache entry.
@@ -549,6 +559,7 @@ impl RenderOffload for Workers {
             level: job.level,
             key: job.key,
             cache: job.cache,
+            view_cache: job.view_cache.filter(|_| matches!(slot, Slot::Prefetch(_))),
             slide: job.slide,
         });
         None

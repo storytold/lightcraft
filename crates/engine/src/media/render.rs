@@ -167,7 +167,7 @@ impl RenderJob {
 
     /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
     /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
-    pub(crate) fn reads_denoised(&self) -> bool {
+    pub fn reads_denoised(&self) -> bool {
         self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 

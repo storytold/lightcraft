@@ -61,6 +61,10 @@ pub struct WireJob {
     /// Thumbnail cache key (hex): read the cached file first if `thumb_cached`, store the result.
     pub thumb: Option<String>,
     pub thumb_cached: bool,
+    /// The job wants its render kept as the photo's view preview, and a worker can make it
+    /// ([`WorkerCore::keeps_view`] has the last word).
+    #[serde(default)]
+    pub view: bool,
     /// Reuse the worker's intermediate results for this view (the loupe), like the desktop's
     /// per-slot stage cache: slider drags then only redo what changed.
     pub stages: Option<String>,
@@ -193,6 +197,8 @@ impl WireJob {
             apply_crop: job.request.apply_crop,
             thumb: job.cache.as_ref().map(|(_, k)| k.to_string()),
             thumb_cached,
+            // (a worker has neither the denoised picture nor AI Defringe's correction)
+            view: job.view_cache.is_some() && job.request.quality == Quality::Full && !job.reads_denoised() && job.ai_defringe.is_none(),
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
@@ -341,6 +347,16 @@ impl WorkerCore {
             Source::File { path } => hash_of_path(path).map(str::to_string),
             Source::Demo { .. } => None,
         }
+    }
+
+    /// Whether the render just made for `job` may be kept as the photo's view preview: not one
+    /// without the built-in look its settings name (as in [`RenderJob::run`]).
+    pub fn keeps_view(&self, job: &WireJob) -> bool {
+        job.view
+            && self
+                .sources
+                .peek(&job.source_key())
+                .is_some_and(|src| lightcraft_engine::camera_looks::missing(&job.settings, &src.info_or(job.info()), src.from_proxy).is_none())
     }
 
     /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
@@ -732,6 +748,30 @@ mod tests {
         assert_eq!(a.histogram, b.histogram);
     }
 
+    /// Review of #7428: a neighbour prepared on a worker is kept as its view preview, unless the worker's picture is
+    /// not the one its key stands for.
+    #[test]
+    fn a_worker_says_whether_its_render_can_be_kept_as_the_view() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let keeps = |job: &RenderJob| {
+            let wire = WireJob::from_job(job, false, "Prefetch(0)");
+            let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+            let mut core = WorkerCore::default();
+            core.render(&wire, None).unwrap();
+            core.keeps_view(&wire)
+        };
+        let browsing = s.neighbour_job(id, 128, 128, true, false).unwrap();
+        assert!(keeps(&browsing));
+        assert!(!keeps(&s.neighbour_job(id, 128, 128, true, true).unwrap()), "prepared for editing: its view isn't wanted");
+        let mut draft = browsing.clone();
+        draft.request.quality = Quality::Draft;
+        assert!(!keeps(&draft));
+        let mut lookless = browsing.clone();
+        Arc::make_mut(&mut lookless.settings).profile.id = lightcraft_engine::camera_looks::all()[0].id.clone();
+        assert!(!keeps(&lookless), "a demo scene can't have a camera's look");
+    }
+
     #[test]
     fn worker_reads_originals_once() {
         let bytes = crate::store::png_bytes(64, 48);
@@ -760,6 +800,7 @@ mod tests {
             apply_crop: true,
             thumb: None,
             thumb_cached: false,
+            view: false,
             stages: Some("Main".into()),
             overlay: (0, 0.0),
             window: None,
