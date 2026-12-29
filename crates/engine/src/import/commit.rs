@@ -626,6 +626,7 @@ fn ready_duplicate(
     };
     PreparedItem::Duplicate {
         path: if relocate { ready.stored } else { ready.path },
+        slideshow_revision: ready.info.slideshow_revision,
         existing: Some(id),
         reason: "content",
         hash: ready.info.content_hash,
@@ -914,7 +915,15 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
         owner: id,
         owner_hash: s.catalog.photo(id).and_then(|photo| crate::cmd::missing::stored_hash(photo)).map(str::to_owned),
     });
-    PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
+    PreparedItem::Duplicate {
+        path: ready.path,
+        slideshow_revision: ready.info.slideshow_revision,
+        existing: Some(id),
+        reason: "content",
+        hash: Some(raw),
+        restore: RestoreTarget::Keep,
+        file: None,
+    }
 }
 
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
@@ -1049,6 +1058,22 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 struct AddCheck {
     revision: u64,
     sources: Vec<(usize, String, String)>,
+    missing: Vec<String>,
+}
+
+impl PreparedItem {
+    fn add_source(&self, lightroom: Option<u64>) -> Option<(&str, Option<&str>, u64)> {
+        match self {
+            Self::Ready(file) if file.path == file.stored => Some((&file.path, file.info.content_hash.as_deref(), file.info.slideshow_revision)),
+            Self::Duplicate { path, reason: "content", hash, slideshow_revision, .. } if lightroom.is_some() => {
+                Some((path, hash.as_deref(), *slideshow_revision))
+            }
+            // A failed probe has no hash to recheck. Lightroom can otherwise
+            // turn that failure into an offline record after a rollback.
+            Self::Failed(path, _) => Some((path, None, lightroom?)),
+            _ => None,
+        }
+    }
 }
 
 impl AddCheck {
@@ -1059,28 +1084,43 @@ impl AddCheck {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| {
-                let PreparedItem::Ready(file) = item else { return None };
-                if file.path != file.stored || file.info.slideshow_revision == revision {
+                let (path, hash, before) = item.add_source(prepared.lightroom_revision)?;
+                if before == revision {
                     return None;
                 }
-                Some((i, file.stored.clone(), file.info.content_hash.clone()?))
+                Some((i, path.to_owned(), hash?.to_owned()))
             })
             .collect();
-        (!sources.is_empty()).then_some(Self { revision, sources })
+        let missing = if prepared.lightroom_revision != Some(revision) { prepared.lightroom_missing.clone() } else { Vec::new() };
+        (!sources.is_empty() || !missing.is_empty()).then_some(Self { revision, sources, missing })
     }
 
     fn verify(mut self, cancel: &AtomicBool) -> Self {
         self.sources.retain(|(_, path, hash)| !cancel.load(std::sync::atomic::Ordering::Relaxed) && verify_content(path, Some(hash), None, cancel));
+        self.missing.retain(|path| !cancel.load(std::sync::atomic::Ordering::Relaxed) && matches!(Path::new(path).try_exists(), Ok(false)));
         self
     }
 
     fn apply(self, prepared: &mut Prepared) {
+        // Renew a missing-file decision only when every local name is still
+        // absent. A failed read of a previously present file needs a retry.
+        if !self.missing.is_empty()
+            && self.missing == prepared.lightroom_missing
+            && !prepared.items.iter().any(|item| matches!(item, PreparedItem::Failed(..)))
+        {
+            prepared.lightroom_revision = Some(self.revision);
+        }
         for (i, path, hash) in self.sources {
-            if let Some(PreparedItem::Ready(file)) = prepared.items.get_mut(i)
-                && file.stored == path
-                && file.info.content_hash.as_ref() == Some(&hash)
+            let Some(item) = prepared.items.get_mut(i) else { continue };
+            if let Some((source, Some(expected), _)) = item.add_source(prepared.lightroom_revision)
+                && source == path
+                && expected == hash
             {
-                file.info.slideshow_revision = self.revision;
+                match item {
+                    PreparedItem::Ready(file) => file.info.slideshow_revision = self.revision,
+                    PreparedItem::Duplicate { slideshow_revision, .. } => *slideshow_revision = self.revision,
+                    _ => {}
+                }
             }
         }
     }
@@ -1127,7 +1167,7 @@ impl<T> ImportQueue<T> {
         }
         let mut next = self.rx.try_recv()?;
         let Some(batch) = (self.batch)(&mut next) else { return Ok(next) };
-        batch.queued = true;
+        batch.checked_add = true;
         if let Some(check) = AddCheck::new(s, batch) {
             if cancel.load(Relaxed) {
                 self.cancelled_check = true;
@@ -1150,38 +1190,43 @@ impl<T> ImportQueue<T> {
 
 fn check_add_sources(s: &Session, prepared: &mut Prepared) -> crate::Result<Option<u64>> {
     let revision = s.slideshow_revision.try_read().ok().map(|n| *n);
+    if !prepared.lightroom_missing.is_empty() && prepared.lightroom_revision != revision {
+        return Err(crate::EngineError::Other("Slideshow export changed files during import. Try importing again.".into()));
+    }
     let mut checked = None;
     for item in &mut prepared.items {
-        let PreparedItem::Ready(file) = item else { continue };
-        if file.path != file.stored {
-            continue;
-        }
-        if let Some(now) = revision
-            && now == file.info.slideshow_revision
-        {
-            checked = Some(now);
+        let Some((path, _, before)) = item.add_source(prepared.lightroom_revision) else { continue };
+        if revision == Some(before) {
+            checked = revision;
         } else {
             let reason = "Could not verify the file during slideshow export. Try importing it again.";
-            if prepared.require_verified_add {
-                return Err(crate::EngineError::Other(format!("{}: {reason}", file.path)));
+            if prepared.lightroom_revision.is_some() {
+                return Err(crate::EngineError::Other(format!("{path}: {reason}")));
             }
-            *item = PreparedItem::Failed(file.path.clone(), reason.into());
+            *item = PreparedItem::Failed(path.to_owned(), reason.into());
         }
     }
     Ok(checked)
+}
+
+impl Prepared {
+    // Direct synchronous callers do both halves here. A queued batch never
+    // falls back to a file read, even if another slide changed meanwhile.
+    pub(crate) fn verify_add(&mut self, s: &Session) {
+        if !self.checked_add {
+            if let Some(check) = AddCheck::new(s, self) {
+                check.verify(&AtomicBool::new(false)).apply(self);
+            }
+            self.checked_add = true;
+        }
+    }
 }
 
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, mut prepared: Prepared) -> crate::Result<ImportReport> {
-    // Direct synchronous callers do both halves here. A queued batch never
-    // falls back to a file read, even if another slide changed meanwhile.
-    if !prepared.queued
-        && let Some(check) = AddCheck::new(s, &prepared)
-    {
-        check.verify(&AtomicBool::new(false)).apply(&mut prepared);
-    }
+    prepared.verify_add(s);
     let mut cleanup = ImportCleanup::default();
     let committed = commit_batch(s, opts, now, prepared, &mut cleanup);
     // (also after a failed commit: a Move's placed files are taken back)
@@ -1254,7 +1299,7 @@ pub fn commit_batch(
                 report.promoted.insert(id.0);
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
-            PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+            PreparedItem::Duplicate { path, existing, reason, hash, restore, file, .. } => {
                 if let Some(id) = existing
                     && prepared.hashes.get(&id).is_some_and(|read| hash.as_deref() == Some(read.hash.as_str()))
                     && !confirmed_hashes.contains(&id)

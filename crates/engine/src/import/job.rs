@@ -28,7 +28,7 @@ pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> c
 /// duplicates are found across batches); each batch is then [`commit_prepared`] on the session.
 pub struct ImportJob {
     pub opts: ImportOptions,
-    slideshow_revision: std::sync::Arc<std::sync::RwLock<u64>>,
+    pub(crate) slideshow_revision: std::sync::Arc<std::sync::RwLock<u64>>,
     /// The mode in effect (Copy / Move become Add in a library without its own folder).
     mode: ImportMode,
     lib_dir: Option<PathBuf>,
@@ -106,10 +106,12 @@ pub struct Prepared {
     /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
     /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
     pub cut_short: bool,
-    /// Delivered through ImportQueue. Only its worker may renew stale probes.
-    pub(super) queued: bool,
-    /// Lightroom turns failed files into offline catalog entries. An unverified slide must not become one.
-    pub(crate) require_verified_add: bool,
+    /// Once the queue has handled verification, never retry file reads on the owner thread.
+    pub(super) checked_add: bool,
+    /// Lightroom can create a record even from a failed probe. Remember when it started looking for originals.
+    pub(crate) lightroom_revision: Option<u64>,
+    /// Only local paths are eligible for a second lookup. Keep the original spelling.
+    pub(crate) lightroom_missing: Vec<String>,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
@@ -546,6 +548,8 @@ pub(super) enum PreparedItem {
     },
     Duplicate {
         path: String,
+        /// A Lightroom content match is itself an in-place addition.
+        slideshow_revision: u64,
         existing: Option<PhotoId>,
         reason: &'static str,
         hash: Option<String>,
@@ -819,6 +823,7 @@ impl Prepared {
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
+                    slideshow_revision: info.slideshow_revision,
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
@@ -1412,6 +1417,7 @@ impl ImportJob {
                 Some((id, _, _)) => {
                     out.items.push(PreparedItem::Duplicate {
                         path: f,
+                        slideshow_revision: 0,
                         existing: Some(id),
                         reason: "path",
                         hash: None,
@@ -1436,6 +1442,7 @@ impl ImportJob {
                 let format = self.local_files.get(&f).map(|(_, format)| format.clone());
                 return PreparedItem::Duplicate {
                     path: f,
+                    slideshow_revision: 0,
                     existing: *existing,
                     reason: "content",
                     hash,
@@ -1667,6 +1674,7 @@ impl ImportJob {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
+                    slideshow_revision: info.slideshow_revision,
                     existing,
                     reason: "content",
                     hash: Some(hash),
@@ -1834,6 +1842,7 @@ impl ImportJob {
                 Ok(check) if check.stamp.is_some() && check.content_matches == Some(true) => {
                     *item = PreparedItem::Duplicate {
                         path: std::mem::take(path),
+                        slideshow_revision: 0,
                         existing: Some(id),
                         reason: "content",
                         hash: Some(hash),
