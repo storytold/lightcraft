@@ -312,7 +312,10 @@ mod tests {
         s.light.exposure = 1.0;
         let set =
             Op::SetDevelop { id: PhotoId(1), settings: Arc::new(s.clone()), label: "Exposure".into(), edited: Some("2026-02-01T00:00:00".into()) };
-        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), start: false } };
+        let step = Op::PushHistory {
+            id: PhotoId(1),
+            step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), start: false, control: None },
+        };
         c.apply(Op::Batch { ops: vec![set, step] }).unwrap();
         assert!(c.unchanged_for(start, Aspects::ALL_BUT_DEVELOP));
         assert!(!c.unchanged_for(start, Aspects::ALL));
