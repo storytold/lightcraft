@@ -155,7 +155,7 @@ impl Fixture {
             }
             p.develop = Arc::new(d);
             p.edited = Some(CLOCK.into());
-            p.history = vec![HistoryStep { label: format!("Existing {index}"), settings: p.develop.clone(), start: false }];
+            p.history = vec![HistoryStep { label: format!("Existing {index}"), settings: p.develop.clone(), start: false, control: None }];
             p.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: p.develop.clone(), auto: false }];
             session.commit("Per-photo fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         }
