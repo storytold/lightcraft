@@ -4010,3 +4010,38 @@ fn previous_grid_texture_retries_an_external_download() {
     assert!(cache.get(current).is_some(), "the grid itself asks for the downloaded original");
     assert_ne!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
 }
+
+#[test]
+fn resizing_a_cached_raw_thumbnail_prefers_a_current_camera_preview() {
+    use lightcraft_raster::Rgba8;
+    let (mut app, _, ctx) = raw_quick_fixture();
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.session.media.online_only = |_| true;
+    app.renderer.poll(&ctx, &mut app.session);
+    let id = PhotoId(1);
+    let tile = |edge, colour| Arc::new(Rgba8 { width: edge, height: edge / 2, data: vec![colour; edge * (edge / 2)] });
+    let (cache, small) = app.session.grid_thumb_job(id, 128).unwrap().cache.unwrap();
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let previous = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let large = app.session.grid_thumb_job(id, 384).unwrap();
+    let camera = app.session.quick_thumb_job(&large).unwrap().embedded_cache.unwrap().1;
+    cache.put(small, tile(128, [10, 20, 200, 255]));
+    cache.put(previous, tile(256, [200, 20, 10, 255]));
+    cache.put(camera, tile(384, [10, 200, 20, 255]));
+    let finish = |app: &mut crate::LightcraftApp| {
+        assert_eq!(app.renderer.pool.run_inline(4), 1);
+        app.renderer.poll(&ctx, &mut app.session);
+        app.renderer.thumb(id).unwrap().first_pixel.unwrap()
+    };
+    crate::panels::grid::request_thumb(&mut app, id, 128, 10);
+    let first = finish(&mut app);
+    assert!(first.b() > first.r());
+    request(&mut app);
+    assert_eq!(app.renderer.thumb(id).unwrap().first_pixel, Some(first));
+    let resized = finish(&mut app);
+    assert!(resized.g() > resized.r() && resized.g() > resized.b(), "{resized:?}");
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Embedded));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(4), 0);
+}

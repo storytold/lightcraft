@@ -1254,6 +1254,14 @@ impl Renderer {
             self.pool.reprioritize(|s, p| if *s == slot { None } else { Some(p) });
             self.queue.retain(|q| q.slot != slot);
         }
+        // The old bucket is now a stand-in. Keep it visible during the lookup or
+        // on a cache miss, without mistaking it for a full render that won the race.
+        if self.textures.get(&slot).is_some_and(|t| t.key != key)
+            && let Some(old) = self.textures.remove(&slot)
+        {
+            self.textures.insert(Slot::ThumbQuick(photo.id), old);
+            self.forget_quick_note(photo.id);
+        }
         self.remember_thumb(photo, bucket, key, true, priority);
         self.embedded_thumbs.insert(photo.id, (Arc::downgrade(photo), bucket, key));
     }

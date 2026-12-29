@@ -3359,12 +3359,18 @@ fn a_white_reflection_limits_colour_spikes_only_in_neutral_highlights() {
 
 #[test]
 fn a_white_reflection_keeps_the_colour_of_a_separate_bright_patch() {
+    // Direct interpolation above 5/7, then the finish's chroma envelope below it.
+    check_reflection_patch([0.385, 0.34, 0.26], [0.88, 0.79, 0.64], 5.0 / 7.0..0.85);
+    check_reflection_patch([0.315, 0.25, 0.14], [0.90, 0.65, 0.30], 0.0..5.0 / 7.0);
+}
+
+fn check_reflection_patch(raw: [f32; 3], jpeg: [f32; 3], band: std::ops::Range<f32>) {
     use lightcraft_pipeline::{RenderRequest, SourceInfo, render};
 
     let (mut sensor, mut reference, mut clipped) = warm_scene(24, 0.40);
-    // A coloured patch in the first part of the taper, below the highlight check.
-    sensor.data[1] = [0.385, 0.34, 0.26];
-    reference.data[1] = [0.88, 0.79, 0.64];
+    sensor.data[1] = raw;
+    reference.data[1] = jpeg;
+    assert!(band.contains(&luminance_2020(jpeg)));
     sensor.data[2] = [1.0; 3];
     clipped[2] = true;
     reference.data[2] = [0.95; 3];
@@ -3386,14 +3392,19 @@ fn a_white_reflection_keeps_the_colour_of_a_separate_bright_patch() {
             table.as_ref().map_or(rgb, |t| t.apply(rgb))
         });
         let tone = super::colour::smoothed_tone(&look.tone);
-        let light = tone.apply(luminance_2020(scene.data[1]));
+        let light = ToneMap::camera_rolloff_hdr(&tone, 0.0, 0.0, 0.0, 1.0).apply(luminance_2020(scene.data[1]));
         let info = SourceInfo { raw: true, camera_tone: Some(tone), ..Default::default() };
         let pixel = render(&scene, &info, &Default::default(), &RenderRequest::fit(24, 24)).image.data[1];
-        assert!((5.0 / 7.0..0.85).contains(&light), "patch luminance {light}");
+        assert!(band.contains(&light), "patch luminance {light}");
         pixel[0].abs_diff(pixel[2])
     };
     let expected = patch(&uncapped);
     assert!(expected > 10);
+    let mut capped = uncapped.clone();
+    let mut curve = *capped.tone.chroma();
+    curve[6..].fill(0.0);
+    capped.tone = capped.tone.with_chroma(curve).unwrap();
+    assert!(patch(&capped) < expected, "the cap actually desaturates this patch");
     assert_eq!(patch(&mixed), expected);
 }
 

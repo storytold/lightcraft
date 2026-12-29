@@ -661,7 +661,7 @@ fn fit_pairs_on(
                     look.tone = tone;
                 }
                 if reflection {
-                    look.tone = reflection_chroma(look.tone, reference, highlights.jpeg_space);
+                    look.tone = reflection_chroma(look.tone, sensor, reference, highlights, colour);
                 }
                 let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
                 if !highlights_hold(&look.tone, highlights, colour) {
@@ -769,10 +769,16 @@ fn white_distance(y: [f64; 3], space: Option<NamedSpace>) -> f64 {
 }
 
 /// A neutral matrix can still amplify small channel differences around a glint.
-/// Interpolation towards the last two chroma nodes (6/7 and 1) starts
-/// just above 5/7. Check the entire affected range in the unfiltered JPEG,
-/// including colours below the 0.85 threshold for evidence of a reflection.
-fn reflection_chroma(tone: CameraTone, reference: &Rgb32f, jpeg_space: Option<NamedSpace>) -> CameraTone {
+/// Interpolation towards the last two chroma nodes starts just above 5/7.
+/// Keep the unfiltered JPEG check there, including clipped sensor samples.
+fn reflection_chroma(
+    tone: CameraTone,
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    highlights: &FitContext,
+    colour: impl Fn([f64; 3]) -> [f64; 3],
+) -> CameraTone {
+    let jpeg_space = highlights.jpeg_space;
     let limit = reference
         .data
         .iter()
@@ -787,7 +793,25 @@ fn reflection_chroma(tone: CameraTone, reference: &Rgb32f, jpeg_space: Option<Na
     for node in curve.iter_mut().rev().take(2) {
         *node = node.min(limit as f32);
     }
-    tone.with_chroma(curve).unwrap_or(tone)
+    let Some(capped) = tone.with_chroma(curve) else { return tone };
+    // Even below 5/7 the finish can propagate the cap back along a coloured
+    // ray. Keep the matrix retry, but skip its cap if it bleaches another colour.
+    let finish = |t: CameraTone| {
+        let used = if highlights.dro { super::look_fit::dro_off(&t) } else { t };
+        ToneMap::camera_rolloff_hdr(&super::colour::smoothed_tone(&used), 0.0, 0.0, 0.0, 1.0)
+    };
+    let (before, after) = (finish(tone), finish(capped));
+    let before = lightcraft_pipeline::finish::camera_chroma_sdr(&before);
+    let after = lightcraft_pipeline::finish::camera_chroma_sdr(&after);
+    for (x, y) in sensor.data.iter().zip(&reference.data) {
+        if x.iter().all(|v| v.is_finite()) && white_distance(y.map(f64::from), jpeg_space) >= 1.0 {
+            let scene = colour(x.map(f64::from)).map(|v| v.max(0.0) as f32);
+            if after(scene) < before(scene) {
+                return tone;
+            }
+        }
+    }
+    capped
 }
 
 /// A clipped sensor proxy can no longer tell us the colour of the light. Compare

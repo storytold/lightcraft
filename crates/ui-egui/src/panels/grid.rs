@@ -933,7 +933,7 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     }
 }
 
-/// Request a grid/filmstrip thumbnail at `priority`. An unedited raw without a thumbnail texture
+/// Request a grid/filmstrip thumbnail at `priority`. An unedited raw without a matching thumbnail texture
 /// gets its embedded camera preview, and the render of the raw behind it follows in the background
 /// — except where that render would only redraw what the embedded JPEG already shows (see
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
@@ -984,9 +984,11 @@ pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usi
     {
         app.renderer.thumb_jobs_built += 1;
     }
-    let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
-    // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
-    // below would develop the original: not for a request made without room for that)
+    // A smaller cached render cannot answer the new bucket. Only the quick job also
+    // checks for a current camera JPEG before trying earlier render versions.
+    let matched = app.renderer.textures.get(&Slot::Thumb(id)).is_some_and(|t| t.key == job.key);
+    let mut quick = if matched { None } else { app.session.quick_thumb_job(&job) };
+    // Never develop the original for a request made without room for that.
     if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
         return;
     }

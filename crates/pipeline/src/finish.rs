@@ -1797,6 +1797,20 @@ fn monotone_chroma(tone: &ToneMap, bound: &ChromaBound, ray: [f32; 3], o: f32, p
     ray.map(|r| o + r * (q / n))
 }
 
+/// Channel spread after the SDR camera tone and its monotone chroma bound.
+/// The camera fit can compare two curves along the same ray without rendering an image.
+pub fn camera_chroma_sdr(tone: &ToneMap) -> impl Fn([f32; 3]) -> f32 + '_ {
+    let bound = ChromaBound::new(tone);
+    move |scene| {
+        let y = luminance_2020(scene);
+        if y <= 1e-9 {
+            return 0.0;
+        }
+        let [r, g, b] = monotone_chroma(tone, &bound, scene.map(|v| v / y - 1.0), tone.apply(y), 1.0);
+        r.max(g).max(b) - r.min(g).min(b)
+    }
+}
+
 /// The greatest q at x, at most `fit`, under [`monotone_chroma`]'s rule; `p` is the
 /// peak, all in node units. Every t left of x bounds q by
 /// max(q(t) + rise*(x-t), x*k(t)), every t right of it by
