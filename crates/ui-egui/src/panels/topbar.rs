@@ -94,7 +94,7 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
             let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command);
             shortcut.map_or(label.to_owned(), |keys| format!("{label} ({})", crate::menubar::shortcut_text(keys, mac)))
         };
-        let (back_tip, forward_tip) = (tip(app, "Back", "view.historyBack"), tip(app, "Forward", "view.historyForward"));
+        let (back_tip, forward_tip) = (tip(app, "Back", back), tip(app, "Forward", "view.historyForward"));
         if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, can_go_back, &back_tip).clicked()
             && let Err(error) = app.run(back, json!({}))
         {

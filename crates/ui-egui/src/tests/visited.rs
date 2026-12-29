@@ -107,3 +107,128 @@ fn back_passes_over_a_deleted_album() {
     run(&mut h, "view.historyBack", json!({}));
     assert_eq!(h.app.session.source, trip);
 }
+
+/// Only leaving a photo for the place it was opened from counts as going back: from view to view, each is a new place.
+#[test]
+fn a_view_shown_again_by_its_command_is_visited_again() {
+    use crate::state::ViewMode;
+    let mut h = demo();
+    for view in ["view.photoGrid", "view.map", "view.people", "view.map"] {
+        run(&mut h, view, json!({}));
+    }
+    press(&mut h, "back");
+    assert_eq!(h.app.ui.view, ViewMode::People);
+    press(&mut h, "back");
+    assert_eq!(h.app.ui.view, ViewMode::Map);
+}
+
+#[test]
+fn back_leaves_nothing_selected_where_nothing_was() {
+    let mut h = demo();
+    let ((trip, trip_id), (_, home_id)) = (album(&mut h, "Trip", 0..5), album(&mut h, "Home", 5..9));
+    run(&mut h, "library.source", json!({"kind": "album", "id": trip_id}));
+    run(&mut h, "library.select", json!({"ids": []}));
+    run(&mut h, "library.source", json!({"kind": "album", "id": home_id}));
+    assert!(h.app.session.active().is_some());
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!((h.app.session.source, h.app.session.active()), (trip, None));
+}
+
+/// A brush still held on a photo doesn't go on painting on the place gone to.
+#[test]
+fn back_puts_a_held_brush_down() {
+    let mut h = demo();
+    run(&mut h, "view.detail", json!({}));
+    let point = lightcraft_geom::Point::new(0.5, 0.5);
+    h.app.gesture = Some(crate::panels::detail::Gesture::Brush { points: vec![point], pressure: vec![], live: None });
+    crate::visited::go(&mut h.app, false).unwrap();
+    assert!(h.app.gesture.is_none());
+}
+
+/// Two folders for the Local view, in a folder of their own.
+fn local(name: &str) -> (std::path::PathBuf, [String; 2]) {
+    let base = std::env::temp_dir().join(format!("lc-ui-visited-{name}-{}", std::process::id()));
+    let folder = |n: &str| {
+        std::fs::create_dir_all(base.join(n).join("sub")).unwrap();
+        lightcraft_engine::import::browse_spelling(&base.join(n)).unwrap().to_string_lossy().into_owned()
+    };
+    let folders = [folder("near"), folder("far")];
+    (base, folders)
+}
+
+fn browse(h: &mut Headless, path: &str) {
+    run(h, "library.browse", json!({"path": path}));
+    settle(h);
+}
+
+fn settle(h: &mut Headless) {
+    assert!(h.step_until(T, |h| h.app.scan.is_none() && h.app.import.is_none()), "the folder was read");
+    h.step();
+}
+
+fn shown(h: &Headless) -> Option<String> {
+    h.app.session.browse.as_ref().filter(|_| h.app.session.source == LibrarySource::Folder).map(|b| b.path.clone())
+}
+
+/// Only its reader finds out that a Local folder is deleted, after the step: it is passed over then, without an error.
+#[test]
+fn back_passes_over_a_deleted_local_folder() {
+    let mut h = demo();
+    let (base, [near, far]) = local("gone");
+    browse(&mut h, &near);
+    browse(&mut h, &far);
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    h.app.ui.toast = None;
+    std::fs::remove_dir_all(&far).unwrap();
+
+    press(&mut h, "back");
+    settle(&mut h);
+    assert_eq!(shown(&h).as_ref(), Some(&near));
+    press(&mut h, "forward");
+    settle(&mut h);
+    assert_eq!(h.app.session.source, LibrarySource::Picks, "the deleted folder isn't on the way forward either");
+    assert!(h.app.ui.toast.is_none(), "{:?}", h.app.ui.toast);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// With nothing before the deleted folder, the place left is on show again.
+#[test]
+fn back_to_only_a_deleted_local_folder_stays_where_it_was() {
+    let mut h = demo();
+    let (base, [near, _]) = local("only");
+    browse(&mut h, &near);
+    h.app.visited = Default::default();
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    std::fs::remove_dir_all(&near).unwrap();
+    press(&mut h, "back");
+    settle(&mut h);
+    assert_eq!(h.app.session.source, LibrarySource::Picks);
+    assert!(!h.app.visited.can_go(false) && !h.app.visited.can_go(true));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The reader can find another folder than the spelling says (`link/..` on Unix). Only the visit it reads for takes
+/// that name, not an earlier one to the folder spelled so.
+#[test]
+fn a_folder_found_under_another_name_leaves_earlier_visits_alone() {
+    let mut h = demo();
+    let (base, [near, far]) = local("renamed");
+    browse(&mut h, &near);
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    assert_eq!(shown(&h).as_ref(), Some(&near), "as spelled meanwhile");
+    // (as `poll_scan` does when the folder is resolved)
+    h.app.visited.found(&far);
+    h.app.session.browse.as_mut().unwrap().path = far.clone();
+    h.step();
+
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(h.app.session.source, LibrarySource::Picks);
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(shown(&h).as_ref(), Some(&near));
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
+    let _ = std::fs::remove_dir_all(&base);
+}

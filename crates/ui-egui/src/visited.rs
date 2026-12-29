@@ -38,6 +38,16 @@ impl Place {
         }
     }
 
+    /// How far this view leads into another: Escape goes from Compare to the photo, and from it to where it was opened.
+    fn depth(&self) -> u8 {
+        match self.view {
+            ViewMode::Compare | ViewMode::Survey | ViewMode::Reference => 3,
+            ViewMode::Detail => 2,
+            ViewMode::People if self.person.is_some() => 1,
+            _ => 0,
+        }
+    }
+
     fn same_source(&self, other: &Self) -> bool {
         (self.source, &self.folder, &self.browse) == (other.source, &other.folder, &other.browse)
     }
@@ -48,19 +58,26 @@ impl Place {
 struct Visit {
     place: Place,
     selection: Selection,
+    /// None of the photos on show was selected.
+    unselected: bool,
     /// The photos of Compare.
     compared: Option<(u64, u64)>,
+    /// A Local folder whose spelling its reader hasn't confirmed yet.
+    unread: bool,
 }
 
 impl Visit {
-    fn of(app: &LightcraftApp) -> Self {
-        let mut visit = Self { place: Place::of(app), selection: Selection::default(), compared: None };
+    fn of(app: &mut LightcraftApp) -> Self {
+        let place = Place::of(app);
+        let unread = place.browse.is_some() && app.scan.as_ref().is_some_and(crate::import::ScanTask::unresolved);
+        let mut visit = Self { place, selection: Selection::default(), unselected: false, compared: None, unread };
         visit.keep(app);
         visit
     }
 
     /// Note what is selected now.
-    fn keep(&mut self, app: &LightcraftApp) {
+    fn keep(&mut self, app: &mut LightcraftApp) {
+        self.unselected = app.session.selection.ids.is_empty() && !app.session.visible().is_empty();
         let now = &app.session.selection;
         if now.ids.len() > SELECTED {
             self.selection = now.active.map(Selection::single).unwrap_or_default();
@@ -79,6 +96,8 @@ pub(crate) struct Visited {
     now: Option<Visit>,
     back: Vec<Visit>,
     forward: Vec<Visit>,
+    /// Back (`false`) or Forward (`true`) opened the Local folder on show, and its reader hasn't found it yet.
+    opening: Option<bool>,
 }
 
 impl Visited {
@@ -90,13 +109,22 @@ impl Visited {
         if forward { &mut self.forward } else { &mut self.back }
     }
 
-    /// The Local folder `from` goes by the name `to`, as its reader found it on the disk.
-    pub fn respell(&mut self, from: &str, to: &str) {
+    /// A Local folder starts being read: what an earlier reader didn't answer stays as it is.
+    pub fn reading(&mut self) {
+        self.opening = None;
         for visit in self.back.iter_mut().chain(&mut self.forward).chain(&mut self.now) {
-            if let Some(browse) = visit.place.browse.as_mut().filter(|b| b.path == from) {
-                browse.path = to.to_owned();
+            visit.unread = false;
+        }
+    }
+
+    /// The reader found the Local folder, which is spelled `path`.
+    pub fn found(&mut self, path: &str) {
+        for visit in self.back.iter_mut().chain(&mut self.forward).chain(&mut self.now).filter(|visit| visit.unread) {
+            if let Some(browse) = visit.place.browse.as_mut() {
+                browse.path = path.to_owned();
             }
         }
+        self.reading();
     }
 
     /// The person `from` is called `to` now.
@@ -121,10 +149,12 @@ pub(crate) fn note(app: &mut LightcraftApp) {
     match visited.now.as_mut() {
         Some(now) if now.place == here => now.keep(app),
         _ => {
+            visited.opening = None;
             let left = visited.now.replace(Visit::of(app));
             // Escape from a photo to the grid it was opened from goes back, too: the way there isn't kept twice
-            let returned =
-                left.as_ref().is_some_and(|left| left.place.same_source(&here) && visited.back.last().is_some_and(|last| last.place == here));
+            let returned = left.as_ref().is_some_and(|left| {
+                left.place.same_source(&here) && left.place.depth() > here.depth() && visited.back.last().is_some_and(|last| last.place == here)
+            });
             if returned {
                 visited.back.pop();
                 visited.forward.extend(left);
@@ -142,9 +172,25 @@ pub(crate) fn note(app: &mut LightcraftApp) {
 
 /// Go one place back or forward. A place that is gone (a deleted album, a folder without photos) is passed over.
 pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String> {
-    // (a slider still held must not go on with another photo)
+    // (a slider or brush still held must not go on with another photo)
+    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })) {
+        app.gesture = None;
+        app.brush_live = None;
+    }
     app.try_end_drag()?;
     note(app);
+    step(app, forward, true)
+}
+
+/// The reader of the Local folder on show didn't find it. If Back or Forward opened it, go on to the next place, or
+/// return to the one left when there is none.
+pub(crate) fn pass_over(app: &mut LightcraftApp) -> bool {
+    note(app);
+    app.visited.opening.take().is_some_and(|forward| step(app, forward, false).is_ok() || step(app, !forward, false).is_ok())
+}
+
+/// Go to the next place `forward` or back; `keep` the one on show on the other side.
+fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, String> {
     while let Some(visit) = app.visited.side(forward).pop() {
         // (what lay between is gone)
         if visit.place == Place::of(app) {
@@ -163,7 +209,9 @@ pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String
             crate::panels::slideshow::end(app);
         }
         open_view(app, &visit);
-        let left = app.visited.now.replace(Visit::of(app));
+        let now = Visit::of(app);
+        app.visited.opening = now.unread.then_some(forward);
+        let left = app.visited.now.replace(now).filter(|_| keep);
         app.visited.side(!forward).extend(left);
         let (back, forward) = (app.visited.back.len(), app.visited.forward.len());
         return Ok(json!({"source": app.session.source, "view": app.ui.view, "back": back, "forward": forward}));
@@ -193,7 +241,7 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
     if !same || matches!(place.view, ViewMode::Compare | ViewMode::Survey) {
         let shown: std::collections::HashSet<_> = app.session.visible().iter().copied().collect();
         let ids: Vec<u64> = visit.selection.ids.iter().filter(|id| shown.contains(id)).map(|id| id.0).collect();
-        if !ids.is_empty() {
+        if !ids.is_empty() || visit.unselected {
             let active = visit.selection.active.filter(|id| shown.contains(id)).map(|id| id.0);
             app.run("library.select", json!({"ids": ids, "active": active.or(ids.last().copied())}))?;
         }

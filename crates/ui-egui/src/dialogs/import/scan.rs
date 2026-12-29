@@ -244,6 +244,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     }
     stop_scan(app);
     app.import = None;
+    app.visited.reading();
     app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
     app.session.source = lightcraft_engine::LibrarySource::Folder;
     // the photos the library already knows from this folder show at once: keep or pick the active one
@@ -361,15 +362,16 @@ fn held_resolve(given: &str) {
 pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     show_pending_review(app, ctx);
     collect_stopped(app, ctx);
-    let Some(task) = app.scan.as_ref() else { return };
+    let Some(task) = app.scan.as_mut() else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     // the worker resolved the browsed folder: the view takes its spelling (before its listing, sent after it)
-    if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok())
-        && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
-    {
-        app.visited.respell(&b.path, &root);
-        b.path = root;
-        app.session.keep_active_in_view();
+    if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok()) {
+        task.resolved = None;
+        app.visited.found(&root);
+        if let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root) {
+            b.path = root;
+            app.session.keep_active_in_view();
+        }
     }
     let Some(task) = app.scan.as_ref() else { return };
     let end = match task.rx.try_recv() {
@@ -402,7 +404,9 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         ScanEnd::Done(out) => out,
         ScanEnd::Stopped { probes, failed } => {
             app.session.import_probes.extend(probes);
-            if failed && !cancelled {
+            // (Back and Forward pass over a folder that is gone; the reader names it first when it is there)
+            let gone = task.resolved.as_ref().is_some_and(|r| r.try_recv().is_err());
+            if failed && !cancelled && !(gone && crate::visited::pass_over(app)) {
                 app.toast(ctx, crate::i18n::tr("Scan failed"));
             }
             return;
@@ -530,6 +534,11 @@ pub fn running(app: &LightcraftApp) -> bool {
 }
 
 impl ScanTask {
+    /// Browsing: whether the folder is still to be resolved.
+    pub(crate) fn unresolved(&self) -> bool {
+        self.resolved.is_some()
+    }
+
     /// `{done, total}` for `ui.inspect` (total is 0 while the folders are still being listed).
     pub fn status(&self) -> Value {
         json!({"done": self.progress.done.load(Ordering::Relaxed), "total": self.progress.total.load(Ordering::Relaxed)})
