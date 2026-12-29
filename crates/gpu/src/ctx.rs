@@ -27,10 +27,16 @@ const MODULES: &[Module] = &[
         ],
         entries: &["main"],
     },
+    Module { src: include_str!("wgsl/pack_u16.wgsl"), bindings: &[("marked", false, "u32"), ("dst", true, "u32")], entries: &["pack_u16"] },
     Module {
         src: include_str!("wgsl/blur.wgsl"),
         bindings: &[("src", false, "f32"), ("dst", true, "f32")],
         entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
+    },
+    Module {
+        src: include_str!("wgsl/lens_blur.wgsl"),
+        bindings: &[("src", true, "f32"), ("coc", false, "f32"), ("cells", true, "vec4<f32>"), ("blurred", true, "f32")],
+        entries: &["lens_gather", "lens_gather_group", "lens_disc", "lens_compose"],
     },
     Module {
         src: include_str!("wgsl/gauss.wgsl"),
@@ -38,8 +44,8 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
-        src: include_str!("wgsl/resize.wgsl"),
-        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32")],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],
     },
     Module {
@@ -53,10 +59,13 @@ const MODULES: &[Module] = &[
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
-            "wb_k",
             "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
+            "lum_pos_k",
+            "chroma_weigh_k",
+            "chroma_weight_k",
+            "chroma_unweigh_k",
             "nr_col",
             "subsample",
             "redeye_k",
@@ -86,14 +95,27 @@ const MODULES: &[Module] = &[
     },
     Module {
         src: include_str!("wgsl/spot.wgsl"),
-        bindings: &[("img", true, "f32"), ("pts", false, "f32"), ("al", true, "f32"), ("sp", true, "f32"), ("df", true, "f32"), ("wt", true, "f32")],
+        bindings: &[
+            ("img", true, "f32"),
+            ("pts", false, "f32"),
+            ("al", true, "f32"),
+            ("sp", true, "f32"),
+            ("df", true, "f32"),
+            ("wt", true, "f32"),
+            ("orig", false, "f32"),
+        ],
         entries: &["spot_prep", "spot_apply", "spot_score"],
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
     Module {
+        src: concat!(include_str!("wgsl/hist.wgsl"), include_str!("wgsl/profile_hist.wgsl")),
+        bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>"), ("srgb", false, "f32")],
+        entries: &["profile_histogram"],
+    },
+    Module {
         src: include_str!("wgsl/mask.wgsl"),
         bindings: &[("img", false, "f32"), ("log_l", false, "f32"), ("aux", false, "f32"), ("c", true, "f32"), ("alpha", true, "f32")],
-        entries: &["shape", "combine", "finalize"],
+        entries: &["shape", "shape_pressure", "combine", "finalize"],
     },
     Module {
         src: include_str!("wgsl/present.wgsl"),
@@ -101,9 +123,14 @@ const MODULES: &[Module] = &[
         entries: &["unwritten", "pad_rows"],
     },
     Module {
-        src: include_str!("wgsl/geom.wgsl"),
-        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32")],
-        entries: &["orient", "sample_affine", "sample_warp"],
+        src: include_str!("wgsl/correct_rows.wgsl"),
+        bindings: &[("px", false, "u32"), ("dst", true, "u32"), ("curves", false, "u32")],
+        entries: &["correct_rows"],
+    },
+    Module {
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
+        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32"), ("completed", true, "atomic<u32>")],
+        entries: &["orient", "sample_affine", "sample_warp", "wb_k"],
     },
 ];
 
@@ -200,11 +227,10 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
-            // workgroup memory, and they write every element they read before the barrier, so
-            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
-            // element, which made FXC take about 87 s over these kernels at every start of a
-            // release build.
+            // The kernels using workgroup memory write every workgroup element they
+            // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
+            // written out as one assignment per element, which made FXC take about 87 s over
+            // these kernels at every start of a release build.
             compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });
@@ -370,6 +396,10 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The render device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether wgpu reported the render device lost.
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).
@@ -430,6 +460,18 @@ fn constants() -> String {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
     }
+    {
+        use lightcraft_pipeline::hs_range as hr;
+        s += &format!(
+            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_SPAN_MAX: f32 = {:?};\n",
+            hr::H_AMP,
+            hr::H_SPAN,
+            hr::H_POW,
+            hr::H_REACH,
+            hr::H_AMP_MIN,
+            hr::H_SPAN_MAX
+        );
+    }
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
@@ -449,6 +491,21 @@ fn constants() -> String {
     use lightcraft_pipeline::masks::{AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lightcraft_pipeline::colorops::SHADOW_TINT);
+    {
+        use lightcraft_pipeline::haze;
+        for (name, value) in [
+            ("HZ_G_MAX", haze::G_MAX),
+            ("HZ_OMEGA", haze::OMEGA),
+            ("HZ_T_FLOOR", haze::T_FLOOR),
+            ("HZ_SKY_K", haze::SKY_K),
+            ("HZ_CHROMA_KEEP", haze::CHROMA_KEEP),
+            ("HZ_VEIL", haze::VEIL),
+            ("HZ_VEIL_LIMIT", haze::VEIL_LIMIT),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};
@@ -464,6 +521,8 @@ fn constants() -> String {
         TORI[0], TORI[1], TILE_PER_LONG as f32
     );
     s += &format!("const DEEP_WRITTEN: u32 = {}u;\n", crate::params::DEEP_WRITTEN);
+    s += &format!("const U16_PACK_PIXELS: u32 = {}u;\n", crate::render::U16_PACK_PIXELS);
+    s += &format!("const DEEP_U16: u32 = {}u;\n", crate::params::DEEP_U16);
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
@@ -486,16 +545,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        desc.backends = backends;
-        // DX12 shaders compile with FXC (issue #471)
-        desc.backend_options = crate::backend::backend_options();
-        // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
-        desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-        let instance = wgpu::Instance::new(desc);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
-        let adapter = crate::backend::pick_adapter(&instance, backends)?;
+        let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
         let info = adapter.get_info();
         if refuse_adapter(info.device_type, software_allowed()) {
             log::info!("gpu: only a software adapter ({}), using the CPU pipeline", info.name);
@@ -821,7 +872,7 @@ impl Gpu {
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], completed: Option<&Buf>) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
@@ -837,6 +888,13 @@ impl Gpu {
             return;
         }
         let params = self.init_buffer(bytemuck::cast_slice(if p.is_empty() { &[0u32] } else { p }), wgpu::BufferUsages::STORAGE);
+        // Finish checks the count on the device. No mid-render CPU readback or extra
+        // storage binding (finish already uses all ten on some adapters).
+        if let Some(count) = completed
+            && let Some(i) = crate::params::index("GRID_DONE")
+        {
+            enc.copy_buffer_to_buffer(count.raw(), 0, &params, i as u64 * 4, 4);
+        }
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let buf = b.map(|b| b.raw()).unwrap_or(&self.dummy);
@@ -853,8 +911,8 @@ impl Gpu {
     ///
     /// A failed readback (device lost, map error, timeout) or a `len` past the buffer's end fails
     /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
-    /// earlier failure in the same render nothing more is submitted. `T` is always a 32-bit type
-    /// at the call sites (the copy and the readback tail are defined in 32-bit words).
+    /// earlier failure in the same render nothing more is submitted. On success the returned
+    /// vector contains as many `T` values as fit in the requested words.
     pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {
@@ -1107,8 +1165,11 @@ pub(crate) enum FailKind {
     OutOfMemory,
     /// The image came back entirely black: redone on the CPU in case the GPU dropped work.
     Blank,
-    /// Device error or loss, readback failure, incomplete image: the GPU is not used again.
+    /// Device error or loss, readback failure: the GPU is not used again.
     Fatal,
+    /// The image came back with pixels the kernels never wrote (a driver that dropped work): handled
+    /// as [`FailKind::Fatal`], and remembered for the next launch.
+    Incomplete,
 }
 
 #[derive(Clone, Debug)]
@@ -1241,6 +1302,222 @@ mod tests {
         }
     }
 
+    /// The finish kernel holds a colour to a colour table's space (`lut_hold`: powers and two matrix products) only
+    /// for a table that clips to it in HDR, behind a branch of its own: never inside a `select` (which evaluates both
+    /// sides) or anywhere else every pixel with a table on would pay for it. Before, it sat in a `select`.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_in_a_branch_of_its_own() {
+        use wgpu::naga::{Block, Function, Handle, Statement};
+        // (the calls of `hold` the block makes outside a branch whose block calls nothing else)
+        fn unguarded(b: &Block, hold: Handle<Function>, out: &mut usize) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => *out += 1,
+                    Statement::If { accept, reject, .. } => {
+                        for side in [accept, reject] {
+                            let calls: Vec<_> =
+                                side.iter().filter_map(|s| if let Statement::Call { function, .. } = s { Some(*function) } else { None }).collect();
+                            if calls != [hold] {
+                                unguarded(side, hold, out);
+                            }
+                        }
+                    }
+                    Statement::Block(inner) => unguarded(inner, hold, out),
+                    Statement::Loop { body, continuing, .. } => {
+                        unguarded(body, hold, out);
+                        unguarded(continuing, hold, out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| unguarded(&c.body, hold, out)),
+                    _ => {}
+                }
+            }
+        }
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let module = wgpu::naga::front::wgsl::parse_str(&super::module_source(finish, &super::constants())).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut out = 0;
+        for (_, f) in module.functions.iter() {
+            unguarded(&f.body, hold, &mut out);
+        }
+        for e in &module.entry_points {
+            unguarded(&e.function.body, hold, &mut out);
+        }
+        assert_eq!(out, 0, "`lut_hold` runs outside a branch of its own");
+        assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
+    }
+
+    /// Whether expression `h` of function `f` (of `module`) is the clipping-HDR condition, read from the parsed
+    /// function, not its text (a comment or another function can't stand in for it): `hdr && pu(F_LUT_CLIP) != 0u`,
+    /// `hdr` being `peak > 1.0` and `peak` being `pf(F_PEAK)`, each a named `let` of `f`. The parser turns `&&` into a
+    /// local variable that only an `if (hdr)` stores to: the flag's test when it holds, `false` when it doesn't.
+    fn is_clipping_hdr(module: &wgpu::naga::Module, f: &wgpu::naga::Function, h: wgpu::naga::Handle<wgpu::naga::Expression>) -> bool {
+        use wgpu::naga::{BinaryOperator as Op, Block, Expression as E, Expression, Handle, Literal, LocalVariable, Statement};
+        // every store to local `v` in `b`: (the condition of the `if` it is directly in, whether in its accept side,
+        // the value), the condition `None` for a store outside any `if`
+        type Stores = Vec<(Option<Handle<Expression>>, bool, Handle<Expression>)>;
+        fn stores(f: &wgpu::naga::Function, b: &Block, v: Handle<LocalVariable>, at: (Option<Handle<Expression>>, bool), out: &mut Stores) {
+            for st in b.iter() {
+                match st {
+                    Statement::Store { pointer, value } if matches!(f.expressions[*pointer], E::LocalVariable(w) if w == v) => {
+                        out.push((at.0, at.1, *value))
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        stores(f, accept, v, (Some(*condition), true), out);
+                        stores(f, reject, v, (Some(*condition), false), out);
+                    }
+                    Statement::Block(inner) => stores(f, inner, v, (None, false), out),
+                    Statement::Loop { body, continuing, .. } => {
+                        stores(f, body, v, (None, false), out);
+                        stores(f, continuing, v, (None, false), out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| stores(f, &c.body, v, (None, false), out)),
+                    _ => {}
+                }
+            }
+        }
+        fn call_args(b: &Block, result: Handle<Expression>) -> Option<(Handle<wgpu::naga::Function>, &[Handle<Expression>])> {
+            b.iter().find_map(|st| match st {
+                Statement::Call { function, arguments, result: Some(r) } if *r == result => Some((*function, arguments.as_slice())),
+                Statement::If { accept, reject, .. } => call_args(accept, result).or_else(|| call_args(reject, result)),
+                Statement::Block(inner) => call_args(inner, result),
+                Statement::Loop { body, continuing, .. } => call_args(body, result).or_else(|| call_args(continuing, result)),
+                Statement::Switch { cases, .. } => cases.iter().find_map(|c| call_args(&c.body, result)),
+                _ => None,
+            })
+        }
+        let named = |h: Handle<Expression>, name: &str| f.named_expressions.get(&h).is_some_and(|n| n == name);
+        // `h` is a call of the function named `func` with the module constant named `arg` as its one argument
+        let call = |h: Handle<Expression>, func: &str, arg: &str| {
+            let E::CallResult(_) = f.expressions[h] else { return false };
+            call_args(&f.body, h).is_some_and(|(fun, args)| {
+                module.functions[fun].name.as_deref() == Some(func)
+                    && matches!(args, [a] if matches!(f.expressions[*a], E::Constant(c) if module.constants[c].name.as_deref() == Some(arg)))
+            })
+        };
+        let E::Load { pointer } = f.expressions[h] else { return false };
+        let E::LocalVariable(v) = f.expressions[pointer] else { return false };
+        let mut all = Vec::new();
+        stores(f, &f.body, v, (None, false), &mut all);
+        let [(Some(c0), true, test), (Some(c1), false, other)] = all[..] else { return false };
+        let E::Binary { op: Op::Greater, left: peak, right: one } = f.expressions[c0] else { return false };
+        let E::Binary { op: Op::NotEqual, left: flag, right: zero } = f.expressions[test] else { return false };
+        c0 == c1
+            && named(c0, "hdr")
+            && named(peak, "peak")
+            && call(peak, "pf", "F_PEAK")
+            && matches!(f.expressions[one], E::Literal(Literal::F32(v)) if v == 1.0)
+            && call(flag, "pu", "F_LUT_CLIP")
+            && matches!(f.expressions[zero], E::Literal(Literal::U32(0)))
+            && matches!(f.expressions[other], E::Literal(Literal::Bool(false)))
+            && f.local_variables[v].init.is_none()
+    }
+
+    /// The calls of `lut_hold` in finish module source `src`, and how many of them can run outside the clipping-HDR
+    /// condition: not inside the accept side of an `if (clips)`, `clips` being an entry point's named expression that
+    /// [`is_clipping_hdr`] (a call in any other function can't be traced to it, and with no such `clips` no branch
+    /// guards a call, so those count as outside).
+    fn holds_outside_clipping_hdr(src: &str) -> (usize, usize) {
+        use wgpu::naga::{Block, Expression, Function, Handle, Statement};
+        fn walk(b: &Block, hold: Handle<Function>, clips: Option<Handle<Expression>>, guarded: bool, n: &mut (usize, usize)) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => {
+                        n.1 += 1;
+                        if !guarded {
+                            n.0 += 1;
+                        }
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        walk(accept, hold, clips, guarded || Some(*condition) == clips, n);
+                        walk(reject, hold, clips, guarded, n);
+                    }
+                    Statement::Block(inner) => walk(inner, hold, clips, guarded, n),
+                    Statement::Loop { body, continuing, .. } => {
+                        walk(body, hold, clips, guarded, n);
+                        walk(continuing, hold, clips, guarded, n);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| walk(&c.body, hold, clips, guarded, n)),
+                    _ => {}
+                }
+            }
+        }
+        let module = wgpu::naga::front::wgsl::parse_str(src).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut n = (0, 0);
+        for (_, f) in module.functions.iter() {
+            walk(&f.body, hold, None, false, &mut n);
+        }
+        for e in &module.entry_points {
+            let clips = e
+                .function
+                .named_expressions
+                .iter()
+                .find(|(h, name)| name.as_str() == "clips" && is_clipping_hdr(&module, &e.function, **h))
+                .map(|(h, _)| *h);
+            walk(&e.function.body, hold, clips, false, &mut n);
+        }
+        n
+    }
+
+    /// Every `lut_hold` call in the finish kernel runs only under the clipping-HDR condition (`clips`): a hold under
+    /// another condition (the table being on, or HDR alone), even in a branch of its own, holds colours a table that
+    /// extends its space, or an SDR render, must keep. ([`the_check_of_the_hold_catches_a_misplaced_one`] shows what the
+    /// check catches.)
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_for_a_table_that_clips_in_hdr() {
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let src = super::module_source(finish, &super::constants());
+        let (outside, calls) = holds_outside_clipping_hdr(&src);
+        assert!(calls > 0, "the kernel holds a colour somewhere");
+        assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
+    }
+
+    /// What [`holds_outside_clipping_hdr`] catches, shown on a small kernel with the finish kernel's functions and
+    /// names, so the finish kernel's own text can be laid out in any way.
+    #[test]
+    fn the_check_of_the_hold_catches_a_misplaced_one() {
+        let outside = |hdr: &str, clips: &str, body: &str| {
+            let (outside, calls) = holds_outside_clipping_hdr(&format!(
+                "const F_PEAK: u32 = 0u;
+                const F_LUT: u32 = 1u;
+                const F_LUT_CLIP: u32 = 2u;
+                @group(0) @binding(0) var<storage, read_write> P: array<u32>;
+                fn pu(i: u32) -> u32 {{ return P[i]; }}
+                fn pf(i: u32) -> f32 {{ return bitcast<f32>(P[i]); }}
+                fn lut_hold(c: f32) -> f32 {{ return min(c, 1.0); }}
+                @compute @workgroup_size(1)
+                fn main() {{
+                    let peak = pf(F_PEAK);
+                    let hdr = {hdr};
+                    let clips = {clips};
+                    var e = pf(3u);
+                    {body}
+                    P[3] = bitcast<u32>(e);
+                }}"
+            ));
+            assert_eq!(calls, 1, "the sample holds once: {hdr} / {clips} / {body}");
+            outside
+        };
+        let (hdr, clips, body) = ("peak > 1.0", "hdr && pu(F_LUT_CLIP) != 0u", "if (clips) { e = lut_hold(e); }");
+        assert_eq!(outside(hdr, clips, body), 0, "the hold where it belongs");
+        assert_eq!(outside(hdr, clips, "if (clips) { if (e > 0.5) { e = lut_hold(e); } }"), 0, "a branch further in");
+        for body in [
+            "if (pu(F_LUT) != 0u) { e = lut_hold(e); }",
+            "if (hdr) { e = lut_hold(e); }",
+            "e = lut_hold(e); if (clips) { e = 0.0; }",
+            "if (clips) { e = 0.0; } else { e = lut_hold(e); }",
+        ] {
+            assert_eq!(outside(hdr, clips, body), 1, "a hold elsewhere is caught: {body}");
+        }
+        // `clips` must be the clipping-HDR condition as the kernel is parsed: a comment doesn't count
+        for clips in
+            ["pu(F_LUT) != 0u /* hdr && pu(F_LUT_CLIP) != 0u */", "true && pu(F_LUT_CLIP) != 0u", "hdr && pu(F_LUT) != 0u", "hdr && 1u != 0u"]
+        {
+            assert_eq!(outside(hdr, clips, body), 1, "another condition named `clips` is caught: {clips}");
+        }
+        assert_eq!(outside("peak > 0.0", clips, body), 1, "`hdr` true for SDR is caught");
+    }
+
     #[test]
     fn limits_override_parses() {
         assert_eq!(super::parse_limits("webgpu"), Some((128 << 20, 256 << 20)));
@@ -1265,12 +1542,16 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
 
         let _lock = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((device, queue, info)) = test_device() else {
-            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-            return;
+        let (device, queue, info) = match test_device() {
+            Ok(device) => device,
+            Err(why) => {
+                lightcraft_testkit::skip!(Gpu, "{why}");
+                return;
+            }
         };
         let full = device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size);
         if full <= 12 << 20 {
+            // a reason xtask's HARDWARE_SKIPS accepts in a `--hardware` run: keep the two in step
             lightcraft_testkit::skip!(Gpu, "the adapter's buffers are already ≤ 12 MiB");
             return;
         }
@@ -1293,25 +1574,27 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
     }
 
-    /// A device as eframe makes the window's (the adapter's own limits).
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
-        let backends = crate::backend::compute_backends()?;
+    /// A device as eframe makes the window's (the adapter's own limits), or why there is none.
+    fn test_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), String> {
+        let backends = crate::backend::compute_backends().ok_or("no GPU backend to use")?;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         desc.backend_options = crate::backend::backend_options();
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (_instance, adapter) = crate::backend::instance_and_adapter(desc, |instance| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("no GPU adapter ({e})"))?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            return None;
+            return Err("software adapter".to_owned());
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("test window"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
-        .ok()?;
-        Some((device, queue, info))
+        .map_err(|e| format!("no GPU device ({e})"))?;
+        Ok((device, queue, info))
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
@@ -1329,8 +1612,9 @@ mod tests {
     }
 
     /// Run `child` (an ignored test in this module) in its own process: it loses the device, which
-    /// no other test running beside it may see. Returns its stdout, or `None` without a GPU.
-    fn run_child(child: &str) -> Option<String> {
+    /// no other test running beside it may see. Returns its stdout, or why it couldn't run: "no GPU
+    /// device", or what the child printed after `CHILD: skip: ` when its device can't do it.
+    fn run_child(child: &str) -> Result<String, String> {
         let exe = std::env::current_exe().unwrap();
         // output goes to files: a pipe nobody reads while we wait could fill and stall the child
         let log = |stream: &str| std::env::temp_dir().join(format!("lc-gpu-{child}-{}.{stream}", std::process::id()));
@@ -1357,13 +1641,53 @@ mod tests {
         let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
         let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = (std::fs::remove_file(&out_path), std::fs::remove_file(&err_path));
-        if stdout.contains("CHILD: no GPU") {
-            return None;
-        }
+        child_outcome(child, if status.success() { Ok(()) } else { Err(format!("{status:?}")) }, stdout, &stderr)
+    }
+
+    /// What a child's run says: its stdout when it survived, or why it couldn't run here. A child
+    /// that didn't exit successfully failed, whatever skip it printed first: an out-of-memory
+    /// probe can print one and then abort during GPU cleanup.
+    fn child_outcome(child: &str, exit: Result<(), String>, stdout: String, stderr: &str) -> Result<String, String> {
         // an abort (SIGABRT, "panic in a destructor during cleanup") has no exit code
-        assert!(status.success(), "{child}: {status:?}\n{stdout}\n{stderr}");
+        if let Err(status) = exit {
+            panic!("{child}: {status}\n{stdout}\n{stderr}");
+        }
+        if let Some(why) = child_skip(&stdout) {
+            return Err(why.to_owned());
+        }
+        if stdout.contains("CHILD: no GPU") {
+            return Err("no GPU device".to_owned());
+        }
         assert!(stdout.contains("CHILD: survived"), "{child}: {stdout}");
-        Some(stdout)
+        Ok(stdout)
+    }
+
+    /// A child that printed a skip, or that it had no GPU, and then crashed is a failure, not a
+    /// skip; one that exited cleanly after either is a skip.
+    #[test]
+    fn a_child_that_crashes_after_a_skip_fails() {
+        for out in ["CHILD: skip: its memory never ran out\n", "CHILD: no GPU\n"] {
+            let crashed = std::panic::catch_unwind(|| child_outcome("c", Err("signal: 6 (SIGABRT)".to_owned()), out.to_owned(), ""));
+            assert!(crashed.is_err(), "{out}");
+            assert!(child_outcome("c", Ok(()), out.to_owned(), "").is_err(), "{out}");
+        }
+    }
+
+    /// What a child printed after `CHILD: skip: `, when it did. The marker may come after other text
+    /// on its line: with `--nocapture` at one test thread, libtest writes `test <name> ... ` first.
+    fn child_skip(stdout: &str) -> Option<&str> {
+        const MARKER: &str = "CHILD: skip: ";
+        stdout.lines().find_map(|l| l.find(MARKER).and_then(|at| l.get(at + MARKER.len()..)))
+    }
+
+    /// A child's skip reason is found after the test name libtest prints on the same line, and a
+    /// child that printed none has none.
+    #[test]
+    fn a_child_skip_is_found_after_libtests_test_line() {
+        let out = "\nrunning 1 test\ntest ctx::tests::really_lost_child ... CHILD: skip: not a Metal device\nok\n";
+        assert_eq!(child_skip(out), Some("not a Metal device"));
+        assert_eq!(child_skip("CHILD: skip: its memory never ran out\n"), Some("its memory never ran out"));
+        assert_eq!(child_skip("test ctx::tests::x ... CHILD: survived\nok\n"), None);
     }
 
     /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
@@ -1457,8 +1781,8 @@ mod tests {
     /// the pool polls again from a destructor, and that second panic aborted the app.
     #[test]
     fn a_poll_on_a_lost_device_neither_panics_nor_aborts() {
-        if run_child("lost_poll_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_poll_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1466,8 +1790,8 @@ mod tests {
     /// returns an error instead of panicking, stops the GPU, and doesn't poll the device again.
     #[test]
     fn a_view_readback_on_a_lost_device_fails_without_a_panic() {
-        if run_child("lost_readback_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("lost_readback_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1501,8 +1825,8 @@ mod tests {
     /// A Metal device really lost (its command buffers exhausted) is never polled again.
     #[test]
     fn a_really_lost_device_is_not_polled_again() {
-        if run_child("really_lost_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or one that can't be lost on purpose here");
+        if let Err(why) = run_child("really_lost_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1539,8 +1863,8 @@ mod tests {
     /// still released, which takes a poll.
     #[test]
     fn a_retired_but_live_device_is_still_polled() {
-        if run_child("retired_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
+        if let Err(why) = run_child("retired_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1563,8 +1887,8 @@ mod tests {
     /// mapping the second failed buffer, and the panic stopped GPU use for the session (issue #1764).
     #[test]
     fn running_out_of_device_memory_falls_back_without_stopping_the_gpu() {
-        if run_child("out_of_memory_child").is_none() {
-            lightcraft_testkit::skip!(Gpu, "no GPU device, or its memory never ran out");
+        if let Err(why) = run_child("out_of_memory_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
         }
     }
 
@@ -1600,7 +1924,8 @@ mod tests {
             }
         }
         if !full {
-            println!("CHILD: no GPU (its memory never ran out)");
+            // the `CHILD: skip: ` reasons are ones xtask's HARDWARE_SKIPS accepts: keep the two in step
+            println!("CHILD: skip: its memory never ran out");
             return;
         }
         // a render that needs more than is left: a larger one when the driver still finds room for the first
@@ -1620,7 +1945,7 @@ mod tests {
         assert_eq!(crate::unavailable_reason(), None, "the GPU stays in use");
         drop(held);
         if !ran_out {
-            println!("CHILD: no GPU (the renders found room anyway)");
+            println!("CHILD: skip: the renders found room anyway");
             return;
         }
         println!("CHILD: survived");
@@ -1668,10 +1993,14 @@ mod tests {
     #[test]
     #[ignore = "run in its own process by a_really_lost_device_is_not_polled_again"]
     fn really_lost_child() {
-        let Some(g) = crate::device().filter(|g| g.info.backend == wgpu::Backend::Metal) else {
+        let Some(g) = crate::device() else {
             println!("CHILD: no GPU");
             return;
         };
+        if g.info.backend != wgpu::Backend::Metal {
+            println!("CHILD: skip: not a Metal device"); // one of xtask's HARDWARE_SKIPS
+            return;
+        }
         // wgpu-hal's Metal backend treats a command buffer past its 4096 unsubmitted as a lost device
         let b = g.upload(&[1u32; 16]);
         let held: Vec<wgpu::CommandBuffer> = (0..4200)

@@ -4,11 +4,12 @@
 //! to the file's own correction. The photo's Lens field takes the profile's name, so the Optics panel, the Lens column
 //! and the Lens filter say which lens it is. One undo step.
 
-use lightcraft_catalog::{Op, PhotoId};
+use lightcraft_catalog::{Op, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::lens_profiles::LensOrder;
 use crate::{Result, Session};
 
 /// The photo `id` asks about, else the active one.
@@ -23,13 +24,17 @@ fn photo_of(s: &Session, p: &Value, c: &str) -> Result<PhotoId> {
 /// `lens.profiles`: the profiles the photo's camera can choose from, and the one it has.
 fn profiles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "lens.profiles";
+    let order = match p.get("order") {
+        None | Some(Value::Null) => LensOrder::Name,
+        Some(v) => v.as_str().and_then(LensOrder::parse).ok_or_else(|| bad(C, "`order` is \"name\" or \"maker\""))?,
+    };
     let id = photo_of(s, p, C)?;
     let ph = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
     let Some(db) = crate::lens_profiles::database() else {
         return Ok(json!({"profiles": [], "chosen": null, "database": false}));
     };
     let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Chosen).then(|| ph.meta.lens.clone());
-    Ok(json!({"profiles": crate::lens_profiles::choices(&db, &ph.meta.make, &ph.meta.camera), "chosen": chosen, "database": true}))
+    Ok(json!({"profiles": crate::lens_profiles::choices(&db, &ph.meta.make, &ph.meta.camera, order), "chosen": chosen, "database": true}))
 }
 
 /// The ops that give photo `id` (and its virtual copies) the profile `name` from `db`, for its file as `info` (a fresh
@@ -54,6 +59,7 @@ pub(crate) fn ops_for(
         camera: (&ph.meta.make, &ph.meta.camera),
         focal,
         focal_35mm: info.focal_length_35mm.filter(|f| f.is_finite() && *f > 0.0),
+        lens: &info.meta.lens,
         aperture,
         size: (f64::from(w.max(1)), f64::from(h.max(1))),
         orientation: o,
@@ -61,7 +67,7 @@ pub(crate) fn ops_for(
     let lens = crate::lens_profiles::chosen(db, name, &shot)?;
     let mut ops = Vec::new();
     // the photo and its virtual copies share the file and the lens (a copy relinked to a file of its own doesn't)
-    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source).map(|c| &**c)) {
+    for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c)) {
         ops.push(Op::SetEmbeddedLens { id: f.id, lens: Some(Box::new(lens)) });
         if f.meta.lens != name {
             let mut meta = f.meta.clone();
@@ -92,7 +98,7 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(gone) = targets.iter().find(|id| s.catalog.photo(**id).is_none()) {
         return Err(bad(C, format!("no such photo {}", gone.0)));
     }
-    let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings ▸ General ▸ Lens profiles)"))?;
+    let db = crate::lens_profiles::database().ok_or_else(|| bad(C, "there is no lens database (Settings → General → Lens profiles)"))?;
     choose_from(s, &db, name, &targets)
 }
 
@@ -103,10 +109,15 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     s.end_interaction()?;
     // a virtual copy is chosen for through its original, which shares its file: the original and all its copies get
     // the profile, each once (a copy relinked to a file of its own stands alone); a photo that can't have it is
-    // reported by the id the call named
+    // reported by the id the call named. A deleted copy gets nothing and stands for nobody.
+    let mut skipped = Vec::new();
     let mut originals: Vec<(PhotoId, PhotoId)> = Vec::new();
     for &id in targets {
         let Some(ph) = s.catalog.photo(id) else { continue };
+        if ph.deleted && ph.copy_of.is_some() {
+            skipped.push(json!({"id": id.0, "why": "it is in Recently Deleted"}));
+            continue;
+        }
         let original = match ph.copy_of.and_then(|o| s.catalog.photo(o)) {
             Some(o) if o.source == ph.source => o.id,
             _ => id,
@@ -117,9 +128,12 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
     }
     let mut ops = Vec::new();
     let mut chosen = Vec::new();
-    let mut skipped = Vec::new();
     for (id, named) in originals {
-        let path = match s.catalog.photo(id).map(|p| p.library_file()) {
+        // a Local photo (browsed, not in the library) is edited in place too, so its file counts; a deleted one doesn't
+        let path = match s.catalog.photo(id).map(|p| match &p.source {
+            Source::File { path } if !p.deleted => Some(path),
+            _ => None,
+        }) {
             Some(Some(path)) => path.to_string(),
             Some(None) => {
                 skipped.push(json!({"id": named.0, "why": "its file isn't available"}));
@@ -162,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Lens Profiles",
                 [],
                 None,
-                "{id?} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
+                "{id?, order?: \"name\" (default) | \"maker\": by lens maker, then shortest focal length, then name} → {profiles: the lens database's profiles the photo's camera can be given by hand (photo.chooseLensProfile), for its mount when the database knows it; chosen: the profile chosen for the photo, or null; database: false without a lens database}",
                 has_active,
                 profiles
             )

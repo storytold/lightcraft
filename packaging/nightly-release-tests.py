@@ -24,7 +24,7 @@ def security_bound_problem(maximum):
         return "the security bound stays A..E"
     return None
 
-NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64")
+NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64", "macos-x86_64")
 # The pinned shared registry enables Windows, Linux and macOS for LightCraft.
 SIGNER_SECRETS = {
     "AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
@@ -37,6 +37,7 @@ NIGHTLY_TRUST = {
                        "CN=Learning Machines Inc, O=Learning Machines Inc, L=Atlanta, S=Georgia, C=US"),
     "linux-x86_64": ("fingerprint", "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"),
     "macos-aarch64": ("apple_team_id", "DJ6XS33FX8"),
+    "macos-x86_64": ("apple_team_id", "DJ6XS33FX8"),
 }
 
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
@@ -142,6 +143,8 @@ def producer_platforms(source):
         raise ValueError("platforms must be distinct known nightly targets")
     if "windows-x86_64" not in platforms:
         raise ValueError("the Windows row stays in the producer")
+    if ("macos-aarch64" in platforms) != ("macos-x86_64" in platforms):
+        raise ValueError("the producer must build both macOS architectures together")
     return platforms
 
 
@@ -179,7 +182,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_malformed_or_narrowed_platform_lists_are_rejected(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
-        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\"]'"
+        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\",\"macos-x86_64\"]'"
         self.assertIn(current, source)
         for new in ("platforms: '[\"linux-x86_64\"]'",
                     "platforms: '[\"linux-x86_64\",\"macos-aarch64\"]'",
@@ -834,6 +837,53 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
         self.assertEqual(policy["release_branch"], SIGNER_BRANCH)
         self.assertEqual(policy["automatic_signer_actors"], ["github-actions[bot]"],
                          "automatic signer actor must stay limited to github-actions[bot]")
+
+
+class CachePruneWorkflowPolicy(unittest.TestCase):
+    def test_cache_prune_workflow_allowlist_permissions_and_pins(self):
+        source = (ROOT / ".github/workflows/cache-prune.yml").read_text(encoding="utf-8")
+        entries, refused = workflow_entries(source)
+        self.assertEqual(refused, [], f"unexpected unparsed workflow lines: {refused}")
+        self.assertIn("    workflows: [CI]", source.splitlines())
+        self.assertIn("    types: [completed]", source.splitlines())
+        self.assertIn("    branches: [main]", source.splitlines())
+        (_, guard), = job_conditions(source.split("\njobs:\n", 1)[1])
+        self.assertEqual(
+            " ".join(guard.split()),
+            "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository",
+            "cache-prune must stay restricted to same-repository pushes to main",
+        )
+        lines = source.splitlines()
+        blocks = []
+        for number, line in enumerate(lines):
+            match = re.match(r"^( *)permissions:(.*)$", line)
+            if match is None:
+                continue
+            indent, inline = len(match.group(1)), match.group(2).split("#", 1)[0].strip()
+            body = []
+            for follow in lines[number + 1:]:
+                stripped = follow.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if len(follow) - len(follow.lstrip(" ")) <= indent:
+                    break
+                body.append(stripped.split("#", 1)[0].strip())
+            blocks.append((indent, inline, body))
+        self.assertEqual(
+            blocks,
+            [(0, "", ["contents: read"]), (4, "", ["actions: write", "contents: read"])],
+            "cache-prune must keep exactly a workflow-level contents: read block and a job-level "
+            "actions: write plus contents: read block, with no other grant or one-line form",
+        )
+        uses = re.findall(r"(?m)^\s*uses:\s*(\S+)", source)
+        self.assertEqual(
+            uses,
+            [
+                "step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a",
+                "storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9",
+            ],
+            "cache-prune actions must remain pinned to reviewed full 40-char SHAs",
+        )
 
 
 if __name__ == "__main__":

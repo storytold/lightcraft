@@ -67,7 +67,7 @@ impl WindowConnection {
         if self.broken {
             return Err("the connection to LightCraft was lost".into());
         }
-        self.round_trip(method, params)
+        self.round_trip(crate::backend::desktop_method(method, &params), params)
     }
 
     fn round_trip(&mut self, method: &str, params: Value) -> Result<Value, String> {
