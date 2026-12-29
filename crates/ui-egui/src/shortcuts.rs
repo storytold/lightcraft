@@ -439,9 +439,10 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
 /// presses they were, each at its place among the pass's events, so they do what they do with nothing focused, in the
 /// order they were typed: the focus on a photo is a place for Tab and a screen reader, and the photo keys act on the
 /// active photo and the selection, which is the photo that has the focus (#5713). A screen reader's Click stays the
-/// photo's and selects it, as a click does, and never holds back a typed Enter or Space of the same pass; the menu keys
-/// stay the photo's and open its menu.
-fn return_photo_moves(ctx: &egui::Context) {
+/// photo's and selects it, as a click does, and never holds back a typed Enter or Space of the same pass: a Click on the
+/// grid's photo that came before the key is taken here and does what a click does before the key runs, since the key
+/// may leave the grid before it draws the cell; the menu keys stay the photo's and open its menu.
+fn return_photo_moves(app: &mut LightcraftApp, ctx: &egui::Context) {
     use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
     if craft::ui::runtime::measure::active(ctx) || !crate::panels::grid::photos_have_focus(ctx) {
         return;
@@ -457,9 +458,23 @@ fn return_photo_moves(ctx: &egui::Context) {
     }
     // Each activation by its own source: a typed Enter or Space comes from its key press and goes back, a screen
     // reader's Click from an event that is no key and stays the photo's, whatever else the pass holds.
+    let mut first_key = None;
     while let Some(place) = take_activation_where(&mut intents, keyed) {
         took = true;
+        first_key = first_key.into_iter().chain(place).min();
         places.extend(place);
+    }
+    // A Click on the grid's photo before a returned key: the key may open another view, so the grid would never draw
+    // the cell that acts on the Click. Taken, it acts once, as one click does however many the pass holds.
+    if let (Some(first_key), Some(photo)) = (first_key, crate::panels::grid::focused_grid_photo(ctx)) {
+        let before = |place: Option<usize>| place.is_some_and(|place| place < first_key);
+        let mut clicked = false;
+        while take_activation_where(&mut intents, before).is_some() {
+            clicked = true;
+        }
+        if clicked {
+            crate::panels::grid::click_photo(app, photo, ctx.input(|i| i.modifiers));
+        }
     }
     if !took {
         return;
@@ -989,7 +1004,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     crate::panels::grid::sync_photo_focus(app, ctx);
-    return_photo_moves(ctx);
+    return_photo_moves(app, ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
     // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
     // so the bindings below read them like any other key.

@@ -1185,7 +1185,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     if far {
         // (still the focused photo's target there, for a screen reader's Click: it names the photo, so it selects it)
         if let Some(resp) = &resp {
-            cell_interaction(app, ui, resp, id, &photo, None);
+            cell_interaction(app, ui, resp, id, None);
         }
         return;
     }
@@ -1215,7 +1215,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     };
     let badge = crate::thumb::overlay(app, ui, &overlay);
     if let Some(resp) = &resp {
-        cell_interaction(app, ui, resp, id, &photo, badge);
+        cell_interaction(app, ui, resp, id, badge);
     }
 }
 
@@ -1539,36 +1539,43 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
     }
 }
 
-fn cell_interaction(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    resp: &egui::Response,
-    id: PhotoId,
-    photo: &lightcraft_catalog::Photo,
-    badge: Option<egui::Response>,
-) {
+/// What a click on the grid's photo `id` does, with `modifiers` held: with the keyword painter on, it toggles the
+/// painter's keyword on the photo; otherwise it selects the photo, alone, with the range from the active photo (Shift)
+/// or in or out of the selection (the command key). A cell's click and a screen reader's Click the shortcuts take
+/// with a typed Enter or Space of the same pass (`shortcuts::return_photo_moves`) both act through it.
+pub(crate) fn click_photo(app: &mut LightcraftApp, id: PhotoId, modifiers: egui::Modifiers) {
     if let Some(k) = app.ui.keyword_painter.clone() {
-        // painting: a click toggles the keyword on this photo
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked() {
-            let has = photo.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k));
-            let key = if has { "removeKeywords" } else { "addKeywords" };
-            let _ = app.run("photo.setMeta", json!({"ids": [id.0], key: [k]}));
-        }
+        let has = app.session.catalog.photo(id).is_some_and(|photo| photo.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)));
+        let key = if has { "removeKeywords" } else { "addKeywords" };
+        let _ = app.run("photo.setMeta", json!({"ids": [id.0], key: [k]}));
         return;
     }
+    let mode = if modifiers.shift {
+        "range"
+    } else if modifiers.command {
+        "toggle"
+    } else {
+        "replace"
+    };
+    let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
+}
+
+/// The photo of the grid's Tab stop when that stop has the keyboard focus.
+pub(crate) fn focused_grid_photo(ctx: &egui::Context) -> Option<PhotoId> {
+    let stop = ctx.data(|d| d.get_temp::<PhotoStop>(grid_stop_key()))?;
+    (ctx.memory(|m| m.focused()) == Some(stop.widget)).then_some(stop.photo)
+}
+
+fn cell_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, badge: Option<egui::Response>) {
+    let painting = app.ui.keyword_painter.is_some();
+    if painting && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
     if resp.clicked() {
-        let m = ui.input(|i| i.modifiers);
-        let mode = if m.shift {
-            "range"
-        } else if m.command {
-            "toggle"
-        } else {
-            "replace"
-        };
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": mode}));
+        click_photo(app, id, ui.input(|i| i.modifiers));
+    }
+    if painting {
+        return;
     }
     if resp.double_clicked() {
         let _ = app.run("library.select", json!({"ids": [id.0]}));

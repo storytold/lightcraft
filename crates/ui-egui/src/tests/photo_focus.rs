@@ -813,36 +813,76 @@ fn a_screen_readers_click_on_the_focused_photo_selects_it_alone() {
     }
 }
 
-/// A screen reader's Click and a typed Enter or Space that reach the focused photo in one frame, in either order: the
-/// key does what it does after the Click alone (Enter opens the photo in Detail, Space in the Loupe). The Click's
-/// activation comes from no key press and the key's from its own, so the Click cannot hide the key.
+/// A screen reader's Click on the photo `node` as an event.
+fn click_on(node: egui::accesskit::NodeId) -> egui::Event {
+    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data: None,
+    })
+}
+
+/// A screen reader's Click and a typed Enter or Space that reach the focused photo in one frame, in either order, with
+/// the keyword painter off and on: each does what it does with the same two in separate frames, in the same order.
+/// A Click first selects the photo alone (or paints it) and the key then opens it (Enter in Detail, Space in the
+/// Loupe), so a rating typed there rates that one photo; a key first leaves the grid, and the Click after it finds no
+/// photo, as in separate frames. The Click's activation comes from no key press and the key's from its own, so the
+/// Click cannot hide the key, and the key cannot hide a Click before it.
 #[test]
 fn a_screen_readers_click_and_a_typed_key_in_one_frame_each_act() {
+    let keywords = |h: &Headless, id| h.app.session.catalog.photo(id).expect("the photo").meta.keywords.clone();
     for (key, _) in KEYS_LEFT_TO_THE_APP.into_iter().take(2) {
-        let (mut apart, order) = three_selected_and_focused_at_once();
-        ask(&mut apart, egui::accesskit::Action::Click, order[0]);
-        press(&mut apart, key, false);
-        for click_first in [true, false] {
-            let (mut h, order) = three_selected_and_focused_at_once();
-            let node = cell_node(&h, order[0]).expect("the stop is built");
-            let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
-                action: egui::accesskit::Action::Click,
-                target_tree: egui::accesskit::TreeId::ROOT,
-                target_node: node,
-                data: None,
-            });
-            if click_first {
-                h.events.push(click.clone());
+        for painter in [false, true] {
+            for click_first in [true, false] {
+                let what = format!("{key:?} painter {painter} click first {click_first}");
+                let setup = || {
+                    let (mut h, order) = three_selected_and_focused_at_once();
+                    if painter {
+                        h.app.ui.keyword_painter = Some("painted".into());
+                    }
+                    let node = cell_node(&h, order[0]).expect("the stop is built");
+                    (h, order, node)
+                };
+                let (mut apart, order, node) = setup();
+                if click_first {
+                    apart.events.push(click_on(node));
+                    still(&mut apart);
+                    press(&mut apart, key, false);
+                } else {
+                    press(&mut apart, key, false);
+                    apart.events.push(click_on(node));
+                    still(&mut apart);
+                }
+                let (mut h, _, node) = setup();
+                if click_first {
+                    h.events.push(click_on(node));
+                }
+                queue(&mut h, key, false);
+                if !click_first {
+                    h.events.push(click_on(node));
+                }
+                still(&mut h);
+                assert_ne!(apart.app.ui.view, crate::state::ViewMode::PhotoGrid, "{what}: the key alone leaves the grid");
+                assert_eq!(h.app.ui.view, apart.app.ui.view, "{what}: the key is not lost");
+                assert_eq!(h.app.session.active(), Some(order[0]), "{what}: on the focused photo");
+                assert_eq!(selected(&h), selected(&apart), "{what}: the selection is that of separate frames");
+                for id in &order[..3] {
+                    assert_eq!(keywords(&h, *id), keywords(&apart, *id), "{what}: the keywords are those of separate frames");
+                }
+                if click_first && !painter {
+                    assert_eq!(selected(&h), vec![order[0]], "{what}: the Click selected the photo alone");
+                    // a rating typed in the view the key opened rates the one photo the Click selected
+                    let before: Vec<u8> = order[..3].iter().map(|id| rating(&h, *id)).collect();
+                    press(&mut h, egui::Key::Num3, false);
+                    assert_eq!(rating(&h, order[0]), 3, "{what}: the rating rates the photo");
+                    let others: Vec<u8> = order[1..3].iter().map(|id| rating(&h, *id)).collect();
+                    assert_eq!(others, before[1..], "{what}: and no other photo");
+                }
+                if click_first && painter {
+                    assert!(keywords(&h, order[0]).iter().any(|k| k == "painted"), "{what}: the Click painted the photo");
+                }
             }
-            queue(&mut h, key, false);
-            if !click_first {
-                h.events.push(click);
-            }
-            still(&mut h);
-            let what = format!("{key:?} click first {click_first}");
-            assert_ne!(apart.app.ui.view, crate::state::ViewMode::PhotoGrid, "{what}: the key alone leaves the grid");
-            assert_eq!(h.app.ui.view, apart.app.ui.view, "{what}: the key is not lost");
-            assert_eq!(h.app.session.active(), Some(order[0]), "{what}: on the focused photo");
         }
     }
 }
