@@ -2353,7 +2353,10 @@ impl LightroomApply {
                 row.edited.clone_from(&p.edited);
             }
             let copy_master = self.copy_masters.contains(&src.source_id);
-            keep_copy_master(&mut copy_master_states, copy_master, src.source_id, &p, &kelvin_rows);
+            keep_copy_master(&mut copy_master_states, copy_master, src.source_id, &p, || {
+                // A kept row restores its develop state and does not write a new marker.
+                keep_develop.then_some(custom_kelvin).unwrap_or_else(|| kelvin_rows.get(&p.id).copied().flatten())
+            });
             let earlier = if copy_master || repeated { planned.insert(photo_id, p.clone()) } else { None };
             if let Some(stored) = s.catalog.photo(p.id).cloned() {
                 // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
@@ -2475,10 +2478,10 @@ fn keep_copy_master(
     copy_master: bool,
     source_id: i64,
     photo: &Photo,
-    kelvin_rows: &HashMap<PhotoId, Option<lightcraft_develop::WhiteBalance>>,
+    applied_kelvin: impl FnOnce() -> Option<lightcraft_develop::WhiteBalance>,
 ) {
     if copy_master {
-        let custom_kelvin = kelvin_rows.get(&photo.id).copied().flatten();
+        let custom_kelvin = applied_kelvin().filter(|wb| *wb == photo.develop.wb);
         snapshots.insert(source_id, CopyMaster { photo: photo.clone(), custom_kelvin });
     }
 }

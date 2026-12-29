@@ -1727,6 +1727,61 @@ fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
 }
 
 #[test]
+fn a_copy_uses_the_kelvin_provenance_of_a_kept_master() {
+    for edited_temp in [5050.0, 6200.0] {
+        let mut rows = custom_wb_catalog();
+        let master = &mut rows.photos[0];
+        master.path = "/missing/test.DNG".into();
+        master.image.insert("fileFormat".into(), json!("DNG"));
+        let mut alias = master.clone();
+        alias.source_id = 3;
+        alias.uuid = "metadata-only".into();
+        alias.image.insert("id_local".into(), json!(3));
+        alias.settings.clear();
+        alias.xmp.clear();
+        alias.untouched = false;
+        let mut copy = alias.clone();
+        copy.source_id = 2;
+        copy.uuid = "virtual-wb".into();
+        copy.image = row(json!({"id_local":2, "masterImage":3, "copyName":"Kept"}));
+        rows.photos.extend([alias, copy]);
+
+        let photos = std::mem::take(&mut rows.photos);
+        let mut import = LightroomApply::new(rows, &photos, false, ImportIndex::default());
+        let mut s = crate::Session::new();
+        for (i, src) in photos.into_iter().enumerate() {
+            let missing = HashSet::from([key(&src.path)]);
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+            import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            if i == 0 {
+                let id = import.rows.ids[&1];
+                let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+                assert_eq!((d.wb.temp, d.wb.tint), (5050.0, 32.0));
+                d.light.exposure = 1.5;
+                d.wb.temp = edited_temp;
+                s.commit(
+                    "Edit master",
+                    Op::SetDevelop { id, settings: Arc::new(d), label: "Edit master".into(), edited: Some("2026-01-01T00:00:00Z".into()) },
+                )
+                .unwrap();
+            }
+        }
+        let report = import.finish(&mut s, true, None, 0).unwrap();
+        assert_eq!(report["mapping"]["1"], report["mapping"]["3"], "{report}");
+        let copy = s.catalog.photo(import.rows.ids[&2]).unwrap();
+        assert_eq!((copy.develop.wb.temp, copy.develop.wb.tint), (edited_temp, 32.0), "{report}");
+        assert_eq!(copy.develop.light.exposure, 1.5, "{report}");
+        let warnings = warnings_naming(&report, "Custom white balance");
+        if edited_temp == 5050.0 {
+            assert!(warnings.iter().any(|w| w.contains("2 raw photos ")), "{report}");
+        } else {
+            assert!(warnings.is_empty(), "{report}");
+        }
+    }
+}
+
+#[test]
 fn restoring_identical_kelvin_values_from_the_file_drops_the_catalog_warning() {
     let mut s = crate::Session::new();
     let original = library_photo(&mut s, "/elsewhere/original.DNG", |p| {
