@@ -124,4 +124,10 @@ fn file_paths_are_indexed_case_and_separator_insensitively() {
     let b = add(&mut c, "d:/photos/img_1.jpg");
     assert_eq!(c.photos_at_path_any_case(&file_path_index_key("D:/Photos/img_1.JPG")), vec![a, b]);
     assert!(c.photos_at_path_any_case(&file_path_index_key("D:/Photos/other.jpg")).is_empty());
+
+    let c1 = add(&mut c, "/photos/./c.png");
+    let c2 = add(&mut c, "/photos//c.png");
+    assert_eq!(file_path_index_key("/photos/./c.png"), "/photos/c.png");
+    assert_eq!(file_path_index_key("/photos//c.png"), "/photos/c.png");
+    assert_eq!(c.photos_at_path_any_case(&file_path_index_key("/photos/c.png")), vec![c1, c2]);
 }

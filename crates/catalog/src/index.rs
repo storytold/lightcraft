@@ -395,14 +395,35 @@ fn rekey_vec(m: &mut HashMap<String, Vec<PhotoId>>, id: PhotoId, old: Option<Str
     }
 }
 
-/// The path-index key of a file path: separators unified to `/` and lower-cased.
+/// The path-index key of a file path: separators unified to `/`, redundant slashes and `.`
+/// components dropped (matching `Path` equality), and lower-cased.
 /// Callers compare exact paths themselves when the filesystem is case-sensitive.
 pub fn file_path_index_key(path: &str) -> String {
-    if !path.contains('\\') && path.is_ascii() && !path.bytes().any(|b| b.is_ascii_uppercase()) {
-        path.to_owned()
-    } else {
-        path.replace('\\', "/").to_lowercase()
+    if !path.contains('\\')
+        && !path.contains("//")
+        && !path.contains("/.")
+        && !path.starts_with("./")
+        && !path.ends_with('/')
+        && path.is_ascii()
+        && !path.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return path.to_owned();
     }
+    let unified = path.replace('\\', "/");
+    let prefix = if unified.starts_with('/') { "/" } else { "" };
+    let rest = &unified[prefix.len()..];
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if prefix.is_empty() && parts.is_empty() && !rest.is_empty() {
+        return ".".to_owned();
+    }
+    let joined = parts.join("/");
+    if prefix.is_empty() { joined.to_lowercase() } else { format!("{prefix}{joined}").to_lowercase() }
 }
 
 /// The name-index key of a file path: its file name, lower-cased (`None`: it has none).
