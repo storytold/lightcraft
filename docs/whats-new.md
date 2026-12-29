@@ -1416,6 +1416,16 @@
   landed (the filmstrip follows it too); if you had scrolled away from it, the grid starts at the top of the new
   arrangement. Rating or editing a photo under a sort it affects still never moves the scroll position.
 
+### Memory follows a container's limit
+- On Linux, LightCraft now sizes its caches from the memory limit of the container, Flatpak, systemd scope or CI
+  runner it runs in, when that is less than the computer's memory (issue #3072). It used to size them for the whole
+  computer, so it could use more than the limit allows and be stopped. Photo merges, and exports enlarged past a
+  photo's own size, also check against the limit whether they fit in memory.
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is a quarter of that memory, at most 1.5 GB, and
+  it no longer has a 256 MB minimum. So on Linux and macOS, a computer with less than 1 GB of memory gets a smaller
+  cache than before: 128 MB with 512 MB of memory, where it used to get 256 MB. On Windows the automatic size is
+  still 1.5 GB.
+
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
