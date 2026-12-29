@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, ClippingEnd, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
@@ -98,6 +98,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
+        /// of the drag moves nothing.
+        held: Option<retouch::HeldSpot>,
     },
     CropHandle {
         handle: u8,
@@ -1936,13 +1939,16 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
-/// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
-/// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
-/// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
-/// Smoothness, Feather, a range's edges) keep them.
+/// Whether a slider (or a point of a mask's Curve, [`MASK_CURVE_DRAG`]) is adjusting the photo right
+/// now. Then the mask overlay, its lines, handles and pins hide so the effect itself can be judged,
+/// even an overlay switched on with O; they come back as they were when the slider is let go. Sliders
+/// that shape the mask itself (Refine, Smoothness, Feather, a range's edges) keep them.
 pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
     app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c))
 }
+
+/// [`crate::state::UiState::dragging_control`] while a point of a mask's Curve is dragged.
+pub(crate) const MASK_CURVE_DRAG: &str = "maskCurve";
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
@@ -1984,10 +1990,10 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, or a Point Color sample of its own. (Its shape, Refine
-/// Edges included, is not a setting: it is what the overlay is for.)
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, or a
+/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
 pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.point_colors.is_empty()
+    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
@@ -2011,6 +2017,15 @@ fn ai_unfinished(m: &lightcraft_develop::Mask) -> bool {
 /// selection still being computed (`busy`), whose stand-in would look like the result.
 pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
     d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
+}
+
+/// A temporary range preview belongs only to the original sample and slider interaction.
+fn preview_point_color(app: &LightcraftApp) -> bool {
+    let Some((index, drag)) = &app.ui.point_color_drag else { return false };
+    app.ui.alt_held
+        && *index == app.ui.point_color
+        && super::edit::captured_slider_is_live(app, drag)
+        && app.session.interaction.as_ref().is_some_and(|edit| Some(edit.photo) == app.session.active())
 }
 
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
@@ -2059,11 +2074,11 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     let edit = app.ui.right == RightPanel::Edit;
     // (a B&W photo's mixer shows its B&W mix, not Point Color)
     if edit
-        && app.ui.point_color_visualize
         && app.ui.flyout_open("mixer")
         && app.ui.mixer_tab == "point"
         && !crate::is_bw(d)
         && app.ui.point_color < d.point_colors.len()
+        && (app.ui.point_color_visualize || preview_point_color(app))
     {
         return Overlay::PointColorRange(app.ui.point_color as u8);
     }
@@ -2071,8 +2086,9 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return Overlay::HdrRange;
     }
     // Clipping warnings (J): clipped highlights red, clipped shadows blue, on the photo itself
-    if app.ui.show_clipping {
-        return Overlay::ClipWarnings;
+    let warnings = app.ui.show_clipping;
+    if warnings.any() {
+        return Overlay::ClipWarnings { shadows: warnings.shows(ClippingEnd::Shadows), highlights: warnings.shows(ClippingEnd::Highlights) };
     }
     Overlay::None
 }

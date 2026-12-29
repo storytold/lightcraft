@@ -7,12 +7,14 @@
 
 mod crop;
 mod crop_drag;
+mod fill_zoom;
 mod geo;
 mod homography;
 mod real;
 
 pub use crop::{CropGeometry, crop_fit_angle, max_inscribed_scale};
 pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, crop_box, drag_crop};
+pub use fill_zoom::{fill_zoom, fill_zoom_in};
 pub use geo::LatLon;
 pub use homography::Homography;
 pub use real::{Interval, Real};

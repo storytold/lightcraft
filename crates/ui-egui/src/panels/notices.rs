@@ -327,6 +327,7 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     // a snapshot of everything in memory saves what the log couldn't take
     let mut closed = Ok(());
     if flushed.is_err() || app.session.unsaved().is_some() {
+        crate::lightroom_import::drain_index_before_close(app);
         closed = app.session.close_library();
         if let Err(e) = &closed {
             log::error!("quit: library not saved: {e}");
