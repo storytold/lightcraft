@@ -17,6 +17,7 @@ use crate::text::{TEXT_FONT as WATERMARK_FONT, cell_glyphs as watermark_cell_gly
 mod batch;
 mod encoding;
 mod options;
+mod original;
 mod params;
 mod place;
 mod prepare;
