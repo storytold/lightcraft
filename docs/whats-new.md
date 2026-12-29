@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### A folder made with New Folder on Disk… appears in Folders at once
+- Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
+  straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move
+  into it stay selected). Before, no row appeared until a photo was in the folder, so there was
+  nothing to move photos into. Move Selected Photos Here and dragging photos onto the row work on the
+  empty folder, and it stays one row as it gains photos. If every photo later leaves it, the row stays
+  (it is yours) until you choose Remove from Library on it, which takes the row away, and Undo brings it back; Undo
+  of the creation removes the folder and its row, Redo brings both back. Renaming or moving the folder in
+  LightCraft takes the row along. A folder you rename or delete outside LightCraft keeps its row, empty, like a folder
+  whose photos are missing.
+  The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
+  refuse it, as with every format change.
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
@@ -19,7 +32,8 @@
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
   camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
   file. Edits, history steps and versions are stored as what differs from the defaults.
-- Libraries are upgraded when first opened (catalog format 39) and can't be opened by earlier versions afterwards.
+- Compact records were introduced in catalog format 39. Libraries are upgraded when first opened and can't be opened
+  by earlier versions afterwards.
   Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and most changes are written
   in the full form until the upgrade can be. Changes that need a newer format than the library's (for example an
   infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
