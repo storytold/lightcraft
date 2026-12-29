@@ -1123,16 +1123,21 @@ fn a_library_left_behind_gets_whole_records_until_it_is_upgraded() {
             assert!(line.contains(whole.as_str()), "{from:?}: {line}");
         }
 
-        // a crash before the upgrade replays them
+        // a crash before the upgrade replays them (and upgrades, applying any orphaned-copy
+        // repair that the refused open deferred until the upgrade snapshot could be written, #6868)
         let crashed = MemStore::new();
         if let Some(snap) = files.get(SNAPSHOT) {
             crashed.set(SNAPSHOT, snap);
         }
         crashed.set(LOG, log.clone().into_bytes());
         let (_, mut reopened, report) = Journal::open(Box::new(crashed)).unwrap();
-        reopened.revision = catalog.revision;
+        let mut expected = catalog.clone();
+        if report.upgraded_from.is_some() {
+            expected.repair_orphaned_copies();
+        }
+        reopened.revision = expected.revision;
         assert_eq!(report.failed, 0, "{from:?}");
-        assert_eq!(reopened, catalog, "{from:?}");
+        assert_eq!(reopened, expected, "{from:?}");
 
         FULL.store(false, Ordering::SeqCst);
         journal.snapshot(&catalog).unwrap();
