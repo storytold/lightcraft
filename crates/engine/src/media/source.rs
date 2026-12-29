@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
 /// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
@@ -25,7 +26,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 106;
+pub const RENDER_CACHE_VERSION: u64 = 107;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -539,6 +540,10 @@ pub struct ProbeInfo {
     /// capture date of a file whose metadata has none, as Lightroom does (exports saved without
     /// metadata would otherwise all land under "Unknown Date").
     pub file_modified: Option<String>,
+    /// Modification time of a native filesystem probe, since the Unix epoch at filesystem precision.
+    pub file_modified_stamp: Option<std::time::Duration>,
+    /// The native probe successfully read only the raw headers and any required embedded preview.
+    pub sparse_header: bool,
     pub meta: lightcraft_catalog::Meta,
     /// The 35 mm equivalent focal length the file's Exif records (the library doesn't keep it): a full-frame body
     /// shooting a crop says so this way. A lens profile chosen by hand is read for that crop (issue #1049).

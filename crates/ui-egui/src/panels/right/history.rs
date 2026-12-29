@@ -258,6 +258,10 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 menu.request_close();
                             }
                             Divider::horizontal().show(ui);
+                            if history_menu_action(ui, ("history", id.0, i, "compress"), "Compress History", &mut targets) {
+                                action = Some(HistoryMenuAction::Compress);
+                                menu.request_close();
+                            }
                             if history_menu_action(ui, ("history", id.0, i, "clear"), "Clear History", &mut targets) {
                                 action = Some(HistoryMenuAction::Clear);
                                 menu.request_close();
@@ -274,6 +278,14 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                                 let _ = app.run("history.restore", json!({"index": i}));
                                 let _ = app.run("version.create", json!({"name": h.label}));
                             }
+                            Some(HistoryMenuAction::Compress) => match app.run("history.compress", json!({})) {
+                                Ok(result) => {
+                                    let message =
+                                        if result["removed"].as_u64() == Some(0) { "No History steps removed" } else { "History compressed" };
+                                    app.toast(ui.ctx(), crate::i18n::tr(message));
+                                }
+                                Err(error) => app.toast(ui.ctx(), error),
+                            },
                             Some(HistoryMenuAction::Clear) => {
                                 let _ = app.run("history.clear", json!({}));
                             }
@@ -296,6 +308,7 @@ enum VersionMenuAction {
 enum HistoryMenuAction {
     Before,
     CreateVersion,
+    Compress,
     Clear,
 }
 
