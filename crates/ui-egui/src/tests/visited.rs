@@ -138,6 +138,7 @@ fn back_leaves_nothing_selected_where_nothing_was() {
 #[test]
 fn back_puts_a_held_brush_down() {
     let mut h = demo();
+    run(&mut h, "view.photoGrid", json!({}));
     run(&mut h, "view.detail", json!({}));
     let point = lightcraft_geom::Point::new(0.5, 0.5);
     h.app.gesture = Some(crate::panels::detail::Gesture::Brush { points: vec![point], pressure: vec![], live: None });
