@@ -2477,6 +2477,10 @@ fn default_smart_previews_outside_read_roots_refresh_and_cache_markers() {
         assert!(smart_dir.join("look-version").is_file());
         assert!(smart_dir.join("source-version").is_file());
         assert!(refresh_stale_smart_previews(&mut s).is_none(), "second refresh sees cached markers");
+        assert_eq!(smart_status_job(&s, &json!({"id": 1})).unwrap()()["smartPreview"], json!(true), "status job reads default proxy");
+        s.smart_previews_dir = Some(smart_dir.clone());
+        assert_eq!(smart_status_job(&s, &json!({"id": 1})).unwrap()()["smartPreview"], json!(false), "custom folder stays confined");
+        s.smart_previews_dir = None;
         assert!(crate::smart::with_default_folder(Some(&smart_dir), || crate::smart::versions(&proxy_path).is_some()));
         #[cfg(unix)]
         {
@@ -2612,9 +2616,17 @@ pub fn smart_status_job(s: &Session, p: &Value) -> Result<impl FnOnce() -> Value
         _ => None,
     });
     let preview = s.media.smart_dir.as_ref().zip(photo).map(|(dir, p)| crate::smart::PreviewPath::new(dir, p));
+    #[cfg(not(target_arch = "wasm32"))]
+    let default_dir = s.media.smart_dir.as_deref().filter(|_| s.smart_previews_dir.is_none()).map(Path::to_path_buf);
     let exists = s.media.availability.probe();
     Ok(move || {
         let online = original.as_ref().is_none_or(|path| exists(path));
+        #[cfg(not(target_arch = "wasm32"))]
+        let smart = {
+            let exempt = default_dir.as_deref().filter(|dir| !is_link(dir));
+            preview.is_some_and(|path| crate::smart::with_default_folder(exempt, || path.load_with_path().is_ok()))
+        };
+        #[cfg(target_arch = "wasm32")]
         let smart = preview.is_some_and(|path| path.load_with_path().is_ok());
         json!({"smartPreview": smart, "originalOnline": online})
     })
