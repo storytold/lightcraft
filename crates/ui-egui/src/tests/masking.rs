@@ -5694,6 +5694,51 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
     h.settle(SETTLE);
 }
 
+/// A remembered ratio the crop command refuses (a hand-edited settings file) doesn't block a suggestion, on a photo
+/// already cropped with a lock or on an untouched one.
+#[test]
+fn a_bad_remembered_ratio_does_not_block_a_crop_suggestion() {
+    for (bad, cropped) in [(json!([0, -3]), false), (json!([1, 1, 1]), false), (json!([1, 1, 1]), true)] {
+        let mut h = detail("panel.crop");
+        h.settle(SETTLE);
+        if cropped {
+            exec(&mut h, "crop.aspect", json!({"aspect": [1, 1]}));
+        }
+        let before = develop(&h);
+        h.app.ui.crop_default_aspect = Some(bad.clone());
+        h.step();
+        let first = "button:cropSuggestion1";
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+        click(&mut h, first);
+        h.step();
+        let after = develop(&h).crop;
+        assert_ne!(after.geometry, before.crop.geometry, "{bad}, cropped {cropped}: the suggestion applies");
+        assert_eq!(after.aspect, before.crop.aspect, "{bad}, cropped {cropped}: and the lock stays as it was");
+        h.settle(SETTLE);
+    }
+}
+
+/// A remembered ratio of exactly the photo's own size is a fixed one, and a remembered Original is Original.
+#[test]
+fn crop_suggestions_tell_a_remembered_ratio_from_original() {
+    for own_size in [false, true] {
+        let mut h = detail("panel.crop");
+        h.settle(SETTLE);
+        let photo = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+        let (w, hh) = (f64::from(photo.width), f64::from(photo.height));
+        h.app.ui.crop_default_aspect = Some(if own_size { json!([w, hh]) } else { json!("original") });
+        h.step();
+        let first = "button:cropSuggestion1";
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+        click(&mut h, first);
+        h.step();
+        let (lw, lh) = develop(&h).crop.aspect.expect("the crop is locked");
+        assert!((f64::from(lw) / f64::from(lh) - w / hh).abs() < 1e-9, "{lw}:{lh}");
+        assert_eq!((lw, lh) == lightcraft_develop::Crop::original_aspect(w, hh), !own_size, "{lw}:{lh}");
+        h.settle(SETTLE);
+    }
+}
+
 #[test]
 fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
     let mut session = lightcraft_engine::Session::with_demo();

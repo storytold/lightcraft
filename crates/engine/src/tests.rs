@@ -1753,6 +1753,31 @@ fn a_ratio_of_a_photos_own_size_stays_that_ratio_on_another_shape() {
     }
 }
 
+/// The same through a crop suggestion on an untouched photo: numbers are a fixed ratio also when they are the photo's
+/// own size, and only `"original"` takes the shape of the photo it is pasted on.
+#[test]
+fn a_suggestions_initial_aspect_keeps_its_meaning_on_another_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    let size = |s: &Session, id| s.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+    let (w, h) = size(&s, a);
+    let (tw, th) = size(&s, tall);
+    for (initial, want) in [(json!([w, h]), f64::from(w) / f64::from(h)), (json!("original"), f64::from(tw) / f64::from(th))] {
+        s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+        let mut choice = s.execute("crop.suggest", &json!({"aspect": [w, h], "maxTrim": 0.65})).unwrap()["suggestions"][0].clone();
+        choice["initialAspect"] = initial.clone();
+        s.execute("crop.applySuggestion", &choice).unwrap();
+        s.execute("develop.copy", &json!({})).unwrap();
+        s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+        let (lw, lh) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+        assert!((f64::from(lw) / f64::from(lh) - want).abs() < 1e-9, "{initial}: locked to {lw}:{lh}");
+        assert!((crop_px(&s, tall).aspect() - want).abs() < 1e-6, "{initial}: {:?}", crop_px(&s, tall));
+        for id in [a, tall] {
+            s.execute("develop.reset", &json!({"ids": [id.0]})).unwrap();
+        }
+    }
+}
+
 /// The Crop group carries the orientation: the target's shape is the one it has after the paste. A
 /// crop from a landscape photo turned upright lands as it is on another landscape photo (turned
 /// upright by the same paste), not refitted to the target's old landscape shape.

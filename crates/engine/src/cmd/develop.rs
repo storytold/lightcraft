@@ -293,11 +293,14 @@ fn suggestion_lock(s: &Session, id: PhotoId, p: &Value, guard: &Value) -> Result
     if p.get("angle").is_some() || !p.get("rect").and_then(Value::as_array).is_some_and(|r| r.len() == 4 && r.iter().all(Value::is_number)) {
         return Err(bad(CMD, "pass the complete crop suggestion without changing its angle"));
     }
+    let (w, h) = crop_dims(s, id);
     match p.get("initialAspect") {
         None => Ok(None),
+        Some(Value::String(a)) if a == "original" => Ok(Some(lightcraft_develop::Crop::original_aspect(w, h))),
+        // as with `crop.aspect`, a ratio given in numbers is a fixed one, also when they are the photo's own size
         Some(v) => match numbers(Some(v)).as_deref() {
-            Some(&[w, h]) => aspect_tuple(CMD, w, h).map(Some),
-            _ => Err(bad(CMD, "initialAspect needs a width and height")),
+            Some(&[x, y]) => aspect_tuple(CMD, x, y).map(|a| Some(lightcraft_develop::Crop::fixed_aspect(a, w, h))),
+            _ => Err(bad(CMD, "initialAspect needs a width and height, or \"original\"")),
         },
     }
 }
@@ -1436,7 +1439,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Crop Suggestion",
             [],
             None,
-            "{rect, suggestionFor, kept?, initialAspect?: [width, height]} from crop.suggest. Applies to a single photo. An optional initial aspect locks a previously untouched crop.",
+            "{rect, suggestionFor, kept?, initialAspect?: [width, height]|\"original\"} from crop.suggest. Applies to a single photo. An optional initial aspect locks a previously untouched crop: to that ratio, or with \"original\" to the photo's own shape.",
             has_active,
             |s, p| {
                 if p.get("suggestionFor").is_none() {

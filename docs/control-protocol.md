@@ -518,7 +518,8 @@ Each entry in `suggestions` contains a normalized `rect`, the fraction `kept` an
 `suggestionFor` object with the photo ID and an opaque edit identifier. Pass the entire
 entry to `crop.applySuggestion`, the `applyCommand` in the response. An older backend
 will reject the command. Do not retry with `crop.set`, which older versions treat as
-a manual crop. The optional `initialAspect` pair locks the shape of an untouched crop.
+a manual crop. The optional `initialAspect` locks the shape of an untouched crop: a `[width, height]`
+pair to that ratio, also when it is the photo's own size, and `"original"` to the photo's own shape.
 
 The command refuses a changed session, photo, edit or set of face boxes. Request new
 suggestions after reopening the library or reconnecting to a new backend. If imported

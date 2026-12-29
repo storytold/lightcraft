@@ -931,24 +931,38 @@ impl LightcraftApp {
         if d.crop != lightcraft_develop::Crop::default() {
             return d.crop.aspect;
         }
+        if let Value::Array(a) = self.remembered_lock()? {
+            let number = |i: usize| Some((a.get(i)?.as_f64()? * 100.0).round() as u32);
+            return Some((number(0)?, number(1)?));
+        }
+        let p = self.session.catalog.photo(photo)?;
+        let (w, h) = (p.width.max(1).saturating_mul(100), p.height.max(1).saturating_mul(100));
+        Some(if d.orientation.swaps_axes() { (h, w) } else { (w, h) })
+    }
+
+    /// The remembered ratio as a command takes it: `"original"`, or a pair of numbers it accepts. `None` with the ratio
+    /// left free, and for a value the command refuses (a hand-edited settings file).
+    fn remembered_lock(&self) -> Option<Value> {
         // nothing chosen yet: locked to the photo's own shape, as Lightroom starts (#991); one
         // Lock toggle (remembered as "free") unlocks it for good
         let remembered = self.ui.crop_default_aspect.clone().unwrap_or_else(|| Value::String("original".into()));
-        match &remembered {
-            Value::String(s) if s == "original" => {
-                let p = self.session.catalog.photo(photo)?;
-                let (w, h) = (p.width.max(1).saturating_mul(100), p.height.max(1).saturating_mul(100));
-                Some(if d.orientation.swaps_axes() { (h, w) } else { (w, h) })
-            }
-            Value::Array(a) => {
-                let number = |i: usize| {
-                    let v = a.get(i)?.as_f64()? * 100.0;
-                    (v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v.round() as u32)
-                };
-                Some((number(0)?, number(1)?))
-            }
-            _ => None,
+        let valid = match &remembered {
+            Value::Array(a) => match a.iter().map(Value::as_f64).collect::<Option<Vec<_>>>().as_deref() {
+                Some(&[w, h]) => lightcraft_engine::cmd::crop_aspects::valid_ratio(w, h),
+                _ => false,
+            },
+            other => other == "original",
+        };
+        valid.then_some(remembered)
+    }
+
+    /// The remembered ratio an untouched crop gets, as a command takes it: a lock pair ([`Self::crop_tool_aspect`])
+    /// doesn't tell `"original"` from numbers that are the photo's own size. `None` on a crop already touched.
+    pub(crate) fn remembered_crop_lock(&self) -> Option<Value> {
+        if self.session.develop_of(self.session.active()?)?.crop != lightcraft_develop::Crop::default() {
+            return None;
         }
+        self.remembered_lock()
     }
 
     /// The box the crop tool shows on an untouched photo with a remembered ratio (issue #3029): fitted
