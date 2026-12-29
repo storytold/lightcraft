@@ -589,7 +589,8 @@ impl ExportOptions {
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| Some((allowed_photo(entry)?, entry["file"].as_str()?.to_string())))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>()
+                .into(),
         }
     }
 

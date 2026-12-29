@@ -261,7 +261,7 @@ pub struct ExportOptions {
     /// Which files those photos had when `allow_preview_only` was chosen, for the ones whose file the library has no hash
     /// of ([`allowed_files`]): another one that took its place since isn't the file allowed.
     #[serde(skip)]
-    pub preview_only_files: std::collections::HashMap<lightcraft_catalog::PhotoId, String>,
+    pub preview_only_files: std::sync::Arc<std::collections::HashMap<lightcraft_catalog::PhotoId, String>>,
 }
 
 #[cfg(test)]
