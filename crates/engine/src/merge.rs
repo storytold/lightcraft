@@ -144,6 +144,23 @@ pub struct Agreed {
     /// The panorama's size at its photos' own resolution (megapixels), as the forecast estimated it,
     /// if it said: what decoding them smaller still leaves is told from it.
     pub native: Option<f64>,
+    /// The forecast said memory makes the panorama smaller (`limit: "memory"`, which it always says with
+    /// `fitMemory`), so the user agreed to that and not to its full size ([`Agreed::least`]).
+    pub reduced: bool,
+}
+
+impl Agreed {
+    /// The smallest panorama of `kind` (megapixels) still taken for one of `expected`, the size agreed to or
+    /// the part of it that its canvas has. One agreed to as made smaller for memory may come out
+    /// [`AGREED_SLACK`] smaller still. For any other nobody was asked, so it keeps its full size
+    /// ([`FULL_SIZE`]) and the floor of a merge that was never agreed to ([`panorama_floor`]).
+    pub(crate) fn least(&self, kind: &MergeKind, expected: f64) -> f64 {
+        if self.reduced {
+            return expected * (1.0 - AGREED_SLACK);
+        }
+        let floor = panorama_floor(plan::asked(kind).min(MIN_PANORAMA_MEGAPIXELS), expected * 1e6);
+        (expected * FULL_SIZE).max(floor)
+    }
 }
 
 /// The memory a merge may use (bytes). An allowance based only on guessed RAM guides sizing,
@@ -336,7 +353,9 @@ impl MergeJob {
         };
         self.fit_memory |= forecast.get("fitMemory").and_then(Value::as_bool).unwrap_or(false);
         let native = forecast.get("nativeMegapixels").and_then(Value::as_f64);
-        self.agreed = Some(Agreed { megapixels, photo_edge, native });
+        // `fitMemory` needs no look of its own: a forecast with it always says `memory`
+        let reduced = forecast.get("limit").and_then(Value::as_str) == Some("memory");
+        self.agreed = Some(Agreed { megapixels, photo_edge, native, reduced });
         Ok(())
     }
 
@@ -679,6 +698,9 @@ pub(crate) fn shrunk(used: &[usize], areas: &[(f64, f64)]) -> f64 {
     if frames > 0.0 { (photos / frames).max(1.0) } else { 1.0 }
 }
 
+/// The share of its photos' resolution (of its pixels) from which a panorama counts as full size.
+const FULL_SIZE: f64 = 0.98;
+
 /// Why a panorama of `megapixels` came out smaller than its photos' resolution (`native`), if it
 /// did: `memory` when [`fit_with_floor`] held it below the size `asked` for, `asked`, or `size`.
 pub(crate) fn size_limit(asked: f64, fit: f64, native: f64, megapixels: f64) -> Option<&'static str> {
@@ -689,7 +711,7 @@ pub(crate) fn size_limit(asked: f64, fit: f64, native: f64, megapixels: f64) -> 
     } else {
         "size"
     };
-    (megapixels < native * 0.98).then_some(why)
+    (megapixels < native * FULL_SIZE).then_some(why)
 }
 
 /// Peak memory of a panorama per pixel of its output (bytes), measured as the peak resident size
@@ -860,8 +882,8 @@ pub(crate) fn check_decoded(
     check_floor(&floor_options(pano, least), frame_px, memory, own_mp)
 }
 
-/// How far under the size agreed to (a share of its pixels) a merge may still make its panorama:
-/// the free memory measured when it starts is never quite what the preview measured.
+/// How far under the smaller size agreed to (a share of its pixels) a merge may still make its panorama
+/// ([`Agreed::least`]): the free memory measured when it starts is never quite what the preview measured.
 pub(crate) const AGREED_SLACK: f64 = 0.1;
 
 /// Refuse a panorama that memory holds below the size its user agreed to ([`Agreed`]), in place of
@@ -869,7 +891,7 @@ pub(crate) const AGREED_SLACK: f64 = 0.1;
 /// photos decoded at most `edge`, and `fit` megapixels of it fit in `memory`. Only memory counts:
 /// photos overlapping more than in the preview make a smaller canvas whatever the memory, so the size
 /// agreed to is held to the one this canvas has with the photos decoded as the forecast had them.
-/// The refusal names the size that fits now.
+/// How far under that it may come out is [`Agreed::least`]. The refusal names the size that fits now.
 pub(crate) fn check_agreed(
     kind: &MergeKind,
     agreed: Agreed,
@@ -884,9 +906,10 @@ pub(crate) fn check_agreed(
         used.iter().filter_map(|&i| frames.get(i)).sum::<f64>()
     };
     let decoded = on_canvas(edge);
-    let at = |other| if decoded > 0.0 { canvas_mp * on_canvas(other) / decoded } else { canvas_mp };
+    // (the ratio first: at the same edge it is 1, and the canvas exactly its own size)
+    let at = |other| if decoded > 0.0 { canvas_mp * (on_canvas(other) / decoded) } else { canvas_mp };
     let expected = plan::asked(kind).min(agreed.megapixels).min(at(agreed.photo_edge));
-    if canvas_mp.min(fit) >= expected * (1.0 - AGREED_SLACK) {
+    if canvas_mp.min(fit) >= agreed.least(kind, expected) {
         return Ok(());
     }
     let stitch = photos.stitched(agreed.photo_edge).iter().sum();

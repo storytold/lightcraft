@@ -11,8 +11,8 @@
 //! again and the plan checked with it ([`holds`]).
 
 use super::{
-    AGREED_SLACK, Agreed, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE,
-    check_decoded, fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, shrunk, size_limit,
+    Agreed, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, check_decoded,
+    fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, shrunk, size_limit,
 };
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
@@ -388,7 +388,7 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 }
 
 /// The edge a merge held to a size `agreed` to decodes its photos at, `planned` ([`plan_memory`]) in
-/// today's `memory`: the forecast's own while it still makes that size, else `planned` when it does, else
+/// today's `memory`: the forecast's own while it still makes that size ([`Agreed::least`]), else `planned` when it does, else
 /// the largest that does ([`smaller_edge`]), else whichever of the first two makes more. The plan takes
 /// photos at full size as soon as they fit by the sizes the catalog has, which leaves the stitch less room
 /// than smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
@@ -397,7 +397,7 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
     let fits = |edge| memory_fit(need(kind, sizes, edge).1.unwrap_or(0.0), memory.bytes);
     let forecast = agreed.photo_edge;
-    let least = agreed.megapixels * (1.0 - AGREED_SLACK);
+    let least = agreed.least(kind, agreed.megapixels);
     let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
     if let Some(edge) = [forecast, planned].into_iter().find(|&edge| makes(edge, least)) {
         return edge;

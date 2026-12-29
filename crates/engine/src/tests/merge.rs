@@ -1493,7 +1493,12 @@ fn agreed_stitch_of(
     room: f64,
 ) -> Result<(), String> {
     use crate::merge::{Agreed, Photos, check_agreed, fit_in_memory};
-    let agreed = Agreed { megapixels: forecast.megapixels, photo_edge: forecast.photo_edge, native: Some(forecast.native) };
+    let agreed = Agreed {
+        megapixels: forecast.megapixels,
+        photo_edge: forecast.photo_edge,
+        native: Some(forecast.native),
+        reduced: forecast.limit == Some("memory"),
+    };
     let (mut job, _) = counted_job(kind.clone(), photos.iter().copied().map(Some).collect(), None, room);
     (job.fit_memory, job.agreed) = (forecast.fit_memory, Some(agreed));
     let edge = job.plan(known(room), &|_, _| true)?.0.edge;
@@ -1535,6 +1540,30 @@ fn a_panorama_memory_now_holds_below_the_size_agreed_to_is_refused() {
     assert!(e.contains(&format!("about {} MP now", (now.megapixels * 10.0).round() / 10.0)), "what fits now ({now:?}): {e}");
 }
 
+/// The slack a merge has under the size its forecast showed is for one the user agreed to have made smaller.
+/// Shown the full size nobody was asked, so memory that has dropped since refuses it a little under that, and
+/// under 40 MP however little smaller it is.
+#[test]
+fn a_panorama_shown_at_full_size_is_not_made_smaller_unasked() {
+    let photos = photos_24mp(3);
+    // memory whose stitch holds `mp` megapixels
+    let room = |mp: f64| mp * 68e6;
+    let stitch = |canvas, before, after| {
+        let f = forecast_of(&panorama(), &photos, 1, canvas, room(before)).unwrap().unwrap();
+        (f.limit, agreed_stitch(&photos, f, canvas, room(after)))
+    };
+    let refused = |(limit, r): (Option<&str>, Result<(), String>)| {
+        assert_eq!(limit, None, "shown at full size");
+        r.unwrap_err()
+    };
+    let e = refused(stitch(42.0, 42.5, 39.0));
+    assert!(e.contains("at about 42 MP, the size its preview showed: it would be about 39 MP now"), "{e}");
+    refused(stitch(60.0, 60.5, 56.0));
+    assert_eq!(stitch(60.0, 60.5, 59.5), (None, Ok(())), "full size all the same");
+    refused(stitch(40.3, 41.0, 39.8));
+    assert_eq!(stitch(60.0, 42.0, 39.0), (Some("memory"), Ok(())), "agreed to a smaller one");
+}
+
 /// A panorama agreed to from photos decoded smaller is made at that size with more memory as well,
 /// where decoding them at full size, now that they fit, would leave the stitch less room; and with
 /// less, as long as the photos decoded as its forecast had them still fit beside it.
@@ -1561,7 +1590,7 @@ fn a_panorama_agreed_to_is_made_from_smaller_photos_when_memory_shrinks_a_little
     assert_eq!(f.photo_edge, None, "{f:?}");
     let edge = |native, room| {
         let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room);
-        let agreed = crate::merge::Agreed { megapixels: f.megapixels, photo_edge: None, native };
+        let agreed = crate::merge::Agreed { megapixels: f.megapixels, photo_edge: None, native, reduced: f.limit == Some("memory") };
         (job.fit_memory, job.agreed) = (f.fit_memory, Some(agreed));
         job.plan(known(room), &|_, _| true).unwrap().0.edge
     };
@@ -1592,7 +1621,7 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
         job.fit_memory = true;
         let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
         unagreed_refused |= holds(&panorama(), &headers, room, edge(&job), None).is_err();
-        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native) });
+        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native), reduced: f.limit == Some("memory") });
         assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{percent} % of the memory");
     }
     assert!(unagreed_refused, "the headers never mattered");
@@ -1614,7 +1643,7 @@ fn a_panorama_agreed_to_keeps_a_plan_that_makes_its_size() {
     job.fit_memory = true;
     let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
     assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "the plan's own edge");
-    job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native) });
+    job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native), reduced: f.limit == Some("memory") });
     assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{f:?}");
 }
 

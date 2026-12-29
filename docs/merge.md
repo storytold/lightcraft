@@ -223,8 +223,10 @@ RGB space.
   aren't known.
 - The dialog's Merge waits for the forecast. When memory makes the panorama smaller, the dialog names the size and
   waits for *Merge at the smaller size* to be ticked. The merge is then held to the size the dialog showed, a full
-  size too: memory is measured again when it starts, and when that holds the panorama more than 10% below the size
-  shown, the merge is refused, naming the size that would fit now and asking to open the merge again. A panorama
+  size too: memory is measured again when it starts, and when that holds the panorama too far below the size shown,
+  the merge is refused, naming the size that would fit now and asking to open the merge again. Too far is more than 10%
+  for a size the forecast said memory makes smaller. For any other, which nobody was asked to accept smaller, it is
+  more than 2%, or anything under the 40 MP floor (under its own size, when that is less). A panorama
   smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
   passed the preview's `forecast`; without one it is held only to its floor.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
