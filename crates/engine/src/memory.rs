@@ -38,14 +38,13 @@ pub fn default_budget() -> usize {
 
 /// The automatic budget for `total` bytes the process may use: a quarter of it, at most 1.5 GiB
 /// (1.5 GiB when unknown). No floor: under a small cgroup limit (128 MiB) a floor above the quarter
-/// would let the caches alone outgrow the limit, and the kernel kills the process.
-fn budget_for(total: Option<usize>) -> usize {
-    let cap = 3usize << 29; // 1.5 GiB
-    match total {
-        // at least a byte: 0 means "not computed yet" to [`budget`]
-        Some(ram) => (ram / 4).clamp(1, cap),
-        None => cap,
-    }
+/// would let the caches alone outgrow the limit, and the kernel kills the process. The quarter is
+/// taken before the size is held to a `usize`: a 32-bit build on a computer with 8 GiB gets the cap.
+fn budget_for(total: Option<u64>) -> usize {
+    let cap = 3u64 << 29; // 1.5 GiB
+    // at least a byte: 0 means "not computed yet" to [`budget`]
+    let bytes = total.map_or(cap, |ram| (ram / 4).clamp(1, cap));
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 /// Memory the process may use (bytes), when the platform tells us: physical RAM, held on Linux to
@@ -53,10 +52,10 @@ fn budget_for(total: Option<usize>) -> usize {
 /// `MemoryMax`, a CI runner) and on Windows to the memory limit of its job object (a Windows
 /// container, a CI runner, a launcher that starts it in a job) when that is smaller
 /// (`lightcraft_sysmem::effective_total`, which makes the Windows calls).
-pub(crate) fn total_ram() -> Option<usize> {
+pub(crate) fn total_ram() -> Option<u64> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        lightcraft_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+        lightcraft_sysmem::effective_total()
     }
     #[cfg(target_os = "macos")]
     {
@@ -74,6 +73,12 @@ pub(crate) fn total_ram() -> Option<usize> {
     }
 }
 
+/// [`total_ram`], held to what this build can address: a 32-bit one can't use more than 4 GiB,
+/// whatever the computer has, so work sized to fit in memory goes by this.
+pub(crate) fn addressable_ram() -> Option<usize> {
+    total_ram().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+}
+
 /// Memory the system can give now without swapping (bytes), when the platform tells us: free and reclaimable memory
 /// on Linux, held to the room left under the process's cgroup limit when that is smaller; elsewhere the installed
 /// memory ([`total_ram`]; macOS compresses and purges memory, so "free" says little there). `None` when it is not
@@ -85,7 +90,7 @@ pub(crate) fn available_ram() -> Option<u64> {
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        total_ram().map(|b| b as u64)
+        total_ram()
     }
 }
 
@@ -514,12 +519,12 @@ mod tests {
         let ram = total_ram().unwrap();
         let info = std::fs::read_to_string("/proc/meminfo").unwrap();
         let physical = lightcraft_sysmem::limits::meminfo_bytes(&info, "MemTotal").unwrap();
-        assert!(ram as u64 <= physical);
+        assert!(ram <= physical);
         let Some(limit) = lightcraft_sysmem::limits::cgroup_memory().limit else {
             lightcraft_testkit::skip!(System, "no cgroup memory limit on this process (run it under `systemd-run --user --scope -p MemoryMax=2G`)");
             return;
         };
-        assert!(ram as u64 <= limit, "total_ram {ram} above the cgroup limit {limit}");
+        assert!(ram <= limit, "total_ram {ram} above the cgroup limit {limit}");
     }
 
     /// Windows knows the RAM (the budget used to be the 1.5 GiB cap whatever the machine had), held
@@ -530,15 +535,13 @@ mod tests {
         let ram = total_ram().unwrap();
         // the effective total: a job limit can rightly hold it below any floor (128 MiB → 32 MiB budget)
         assert!(ram > 0);
-        // saturated as `total_ram` does, so a 32-bit build with more than 4 GiB compares like for like
-        let expected = lightcraft_sysmem::effective_total().map(|b| b.min(usize::MAX as u64));
-        assert_eq!(Some(ram as u64), expected, "total_ram is sysmem's RAM-or-job-limit total");
-        assert_eq!(budget_for(Some(ram)), (ram / 4).min(3 << 29));
+        assert_eq!(Some(ram), lightcraft_sysmem::effective_total(), "total_ram is sysmem's RAM-or-job-limit total");
+        assert_eq!(budget_for(Some(ram)) as u64, (ram / 4).min(3 << 29));
         let Some(limit) = lightcraft_sysmem::job_limit() else {
             lightcraft_testkit::skip!(System, "this process's job object (if any) sets no memory limit");
             return;
         };
-        assert!(ram as u64 <= limit, "total_ram {ram} above the job memory limit {limit}");
+        assert!(ram <= limit, "total_ram {ram} above the job memory limit {limit}");
     }
 
     /// The Windows total is not passed off as free memory: the face cache would load up to all of it.
@@ -552,14 +555,13 @@ mod tests {
     #[test]
     fn the_budget_is_a_quarter_of_the_total_at_most_1_5_gib() {
         const MIB: usize = 1 << 20;
-        assert_eq!(budget_for(Some(128 * MIB)), 32 * MIB, "a 128 MiB cgroup limit");
-        assert_eq!(budget_for(Some(512 * MIB)), 128 * MIB);
-        // 4 GiB and up don't fit a 32-bit usize (wasm32)
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(budget_for(Some(4096 * MIB)), 1024 * MIB);
-            assert_eq!(budget_for(Some(64 * 1024 * MIB)), 1536 * MIB, "capped");
-        }
+        let budget_for_mib = |mib: u64| budget_for(Some(mib << 20));
+        assert_eq!(budget_for_mib(128), 32 * MIB, "a 128 MiB cgroup limit");
+        assert_eq!(budget_for_mib(512), 128 * MIB);
+        // 4 GiB and up don't fit a 32-bit usize, but their quarter does
+        assert_eq!(budget_for_mib(4096), 1024 * MIB);
+        assert_eq!(budget_for_mib(5120), 1280 * MIB, "a quarter of the whole 5 GiB, not of the 4 GiB a 32-bit build can address");
+        assert_eq!(budget_for_mib(64 * 1024), 1536 * MIB, "capped");
         assert_eq!(budget_for(None), 1536 * MIB, "unknown");
         assert_eq!(budget_for(Some(0)), 1, "never the 0 that means not computed");
     }
