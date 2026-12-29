@@ -892,8 +892,39 @@ impl crate::Session {
     fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, last_read: u64, shape: super::DecodedShape) {
         let Some(p) = self.catalog.photo(id) else { return };
         if source_key == Some(super::quick::source_identity(p, &p.develop)) && last_read == self.reload_tickets.last_read(p) {
+            let known = self.media.decoded_shape_differs(p);
             self.media.learn_shape(id, shape);
+            if !known {
+                self.tell_same_file(id, shape);
+            }
         }
+    }
+
+    /// Photo `id`'s original just decoded to `shape`. When that shows that its file is another than the catalog has, it is
+    /// so for every other photo of that file, a virtual copy say: their crops warn too, and no view of the earlier file is
+    /// shown for them, or kept by a render under way. (This looks through the whole catalog: only for a photo that wasn't
+    /// known to differ before.)
+    fn tell_same_file(&mut self, id: PhotoId, shape: super::DecodedShape) {
+        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p)) else { return };
+        let others: Vec<PhotoId> = self.catalog.photos().filter(|o| o.id != id && o.source == p.source).map(|o| o.id).collect();
+        for other in &others {
+            self.media.learn_shape(*other, shape);
+        }
+        for other in others {
+            self.drop_outdated_views(other);
+        }
+    }
+
+    /// [`super::MediaCache::insert_source`], after which the other photos of the file know what the decode showed
+    /// ([`Self::tell_same_file`]).
+    fn insert_source(&mut self, id: PhotoId, level: SourceLevel, src: super::source::DecodedSource) -> bool {
+        let known = self.catalog.photo(id).is_some_and(|p| self.media.decoded_shape_differs(p));
+        let shape = src.shape().filter(|_| !known);
+        let kept = self.media.insert_source(id, level, src);
+        if let Some(shape) = shape.filter(|_| kept) {
+            self.tell_same_file(id, shape);
+        }
+        kept
     }
 
     /// Learn the shapes that preview builds decoded since the last call, as [`Self::accept`] does a render's: a photo that
@@ -971,7 +1002,7 @@ impl crate::Session {
         if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(id).map(|s| &s.key) {
             return false;
         }
-        self.media.insert_source(id, level, src)
+        self.insert_source(id, level, src)
     }
 
     /// What photo `p` renders `src` against, as its decoder saw it.
@@ -1012,7 +1043,7 @@ impl crate::Session {
         let teaches = src.file_facts().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
         let taught = src.file_facts().cloned().filter(|_| learn);
         // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
-        let kept = (learn || !teaches) && self.media.insert_source(id, SourceLevel::Preview, src);
+        let kept = (learn || !teaches) && self.insert_source(id, SourceLevel::Preview, src);
         if kept && let Some(info) = taught {
             self.learn_as_shot_wb(id, &info);
         }
@@ -1251,7 +1282,7 @@ impl crate::Session {
         let facts = r.file_facts().cloned();
         // (refused when the profiles changed since the check: the caller asks for the photo's facts next, and would
         // pair these pixels with the header's)
-        if !self.media.insert_source(id, level, r) {
+        if !self.insert_source(id, level, r) {
             return Err(PROFILES_CHANGED.into());
         }
         if let Some(info) = facts {
@@ -1293,7 +1324,7 @@ impl crate::Session {
                         None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
                     // (what the cache refuses, the camera profiles changed since the check, teaches the catalog nothing)
-                    let kept = !stores || self.media.insert_source(id, level, r);
+                    let kept = !stores || self.insert_source(id, level, r);
                     if kept && let Some(info) = taught {
                         self.learn_as_shot_wb(id, &info);
                     }

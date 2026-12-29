@@ -1750,6 +1750,12 @@ impl Session {
         // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
         let mut forget_measurements = Vec::new();
         let mut reads_only = Vec::new();
+        // photos pointed at a file (also at the same one, by a new edit or an undo: it is looked at again), with the one they had
+        let mut relinked = Vec::new();
+        let relinks = |id: PhotoId, source: &lightcraft_catalog::Source| {
+            let p = self.catalog.photo(id).filter(|p| invalidate_reads || p.source != *source)?;
+            Some((id, cmd::reload::file_of(p)?))
+        };
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1793,15 +1799,20 @@ impl Session {
                         self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
                     }
                 }
-                Op::Relink { id, kind, .. } => {
+                Op::Relink { id, source, kind, .. } => {
                     invalidated.push((*id, true));
+                    relinked.extend(relinks(*id, source));
                     if let Some(kind) = kind
                         && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
                     {
                         replaced.push(*id);
                     }
                 }
-                Op::SetFile { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
+                Op::SetFile { id, source, .. } => {
+                    invalidated.push((*id, true));
+                    relinked.extend(relinks(*id, source));
+                }
+                Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
                 // Removing or restoring a photo does not change its file. Pending reads re-check
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } => invalidated.push((*id, false)),
@@ -1882,6 +1893,7 @@ impl Session {
         for id in forget_measurements {
             self.media.forget_unmeasurable(id);
         }
+        cmd::reload::relinked(self, relinked);
         for id in reads_only {
             self.reload_tickets.invalidate(id);
         }

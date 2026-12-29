@@ -641,7 +641,7 @@ pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&Pre
         }
         // (what was read may be a picture that was in the photo's place until a Reload: the photo isn't built)
         if shapes.read_again() {
-            log::warn!("building previews: photo {} was reloaded while it was built: build it again", r.photo.0);
+            log::warn!("building previews: photo {} was reloaded or relinked while it was built: build it again", r.photo.0);
             ok = false;
             break;
         }

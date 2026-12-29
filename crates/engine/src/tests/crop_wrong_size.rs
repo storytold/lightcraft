@@ -267,13 +267,14 @@ fn a_reload_of_the_file_put_back_takes_the_warning_back() {
 }
 
 /// What was read of the picture in the photo's place counts for nothing once the photo's own file was put back and
-/// reloaded, whether a render, the White Balance Selector or a build brings it, and whether the warning was there before:
-/// the catalog has the same file as then, so only the reload tells them apart.
+/// reloaded, or the photo relinked to a copy of it elsewhere, whether a render, the White Balance Selector or a build
+/// brings it, and whether the warning was there before: the catalog has the same content as then, so only the reload or
+/// relink tells them apart. A render under way meanwhile keeps nothing.
 #[test]
 fn a_decode_from_before_the_reload_does_not_bring_the_warning_back() {
     let dir = TestDir::new("crop-late-after-reload");
-    for warned in [true, false] {
-        let file = dir.join(format!("{warned}.png"));
+    for (warned, moved) in [(true, false), (false, false), (true, true), (false, true)] {
+        let file = dir.join(format!("{warned} {moved}.png"));
         let (mut s, id) = with_portrait(&file);
         let own = std::fs::read(&file).unwrap();
         std::fs::write(&file, png(1800, 1200)).unwrap();
@@ -285,20 +286,36 @@ fn a_decode_from_before_the_reload_does_not_bring_the_warning_back() {
             assert!(s.stored_shape_is_wrong(id));
         }
 
-        std::fs::write(&file, own).unwrap();
-        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        let paused = s.thumb_job(id, 64).unwrap();
+        let (cache, key) = paused.cache.clone().unwrap();
+        let paused = paused.run_staged(&mut |_| {
+            // (the file is read, its picture not yet made)
+            if moved {
+                let found = dir.join(format!("{warned} found.png"));
+                std::fs::write(&found, &own).unwrap();
+                s.execute("photo.relink", &json!({"id": id.0, "path": found.to_string_lossy()})).unwrap();
+            } else {
+                std::fs::write(&file, &own).unwrap();
+                s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+            }
+            Ok(false)
+        });
+        assert!(paused.rendered.is_ok() && cache.get(key).is_none(), "warned: {warned}, moved: {moved}");
         let view = s.loupe_job(id, 1200, 1200, true).unwrap();
-        assert_eq!(view.source_key, late.source_key, "the catalog has the same file");
+        assert_eq!(view.source_key, late.source_key, "the catalog has the same content");
         s.accept(&view.run());
         let still_right = |s: &mut Session, what: &str| {
-            assert!(!s.stored_shape_is_wrong(id), "{what}, warned: {warned}");
-            assert!(s.loupe_job(id, 1200, 1200, true).unwrap().cached_view().is_some(), "{what}, warned: {warned}");
+            let what = format!("{what}, warned: {warned}, moved: {moved}");
+            assert!(!s.stored_shape_is_wrong(id), "{what}");
+            assert!(s.loupe_job(id, 1200, 1200, true).unwrap().cached_view().is_some(), "{what}");
             let shown = s.render_now(id, 800, 800).unwrap().image;
-            assert!(shown.width < shown.height, "{what}, warned: {warned}: {} × {}", shown.width, shown.height);
+            assert!(shown.width < shown.height, "{what}: {} × {}", shown.width, shown.height);
         };
-        still_right(&mut s, "reloaded");
-        s.accept(&late);
-        still_right(&mut s, "a render");
+        still_right(&mut s, "reloaded or relinked");
+        for (r, what) in [(&late, "a render"), (&paused, "a render under way")] {
+            s.accept(r);
+            still_right(&mut s, what);
+        }
         s.wb_finish_load(selector).unwrap();
         still_right(&mut s, "the selector");
         s.media.built_shapes.lock().unwrap().push((id, late.source_key, late.last_read, shape));
@@ -513,7 +530,8 @@ fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {
 
 /// Two photos of the same picture, each in a file of its own, share the views kept of it. When the file of one turns out
 /// to be another by now, that photo no longer shows them, but the other one, offline, still does; an undo changes
-/// neither. Once the other's file was replaced too, nothing needs them and they go.
+/// neither. Once the other's file was replaced too, nothing needs them and they go. A virtual copy of the replaced photo
+/// is of the same file: it doesn't show the view kept of its own edit either.
 #[test]
 fn a_view_that_another_photo_shares_stays_for_that_photo() {
     let dir = TestDir::new("crop-shared-view");
@@ -536,7 +554,20 @@ fn a_view_that_another_photo_shares_stays_for_that_photo() {
             let own = s.loupe_job(replaced, 400, 400, apply_crop).unwrap();
             assert!(own.view_cache.as_ref().unwrap().1 == shared.last().unwrap().1 && own.cached_view().is_some(), "{found_by}");
         }
+        let virtual_copy = |s: &mut Session| {
+            s.selection = crate::Selection { ids: vec![replaced], active: Some(replaced) };
+            let r = s.execute("photo.virtualCopy", &json!({"ids": [replaced.0]})).unwrap();
+            lightcraft_catalog::PhotoId(r["ids"][0].as_u64().unwrap())
+        };
+        let copy = virtual_copy(&mut s);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let view = s.loupe_job(copy, 400, 400, true).unwrap();
+        let copied = view.view_cache.clone().unwrap();
+        assert!(view.run().rendered.is_ok() && copied.1 != shared[0].1, "{found_by}: a view of its own");
+        assert!(s.loupe_job(copy, 400, 400, true).unwrap().cached_view().is_some(), "{found_by}");
         let still_shown = |s: &mut Session, what: &str| {
+            assert!(s.loupe_job(copy, 400, 400, true).unwrap().cached_view().is_none(), "{found_by}, {what}: the copy");
+            assert!(s.stored_shape_is_wrong(copy), "{found_by}, {what}: the copy");
             for apply_crop in [true, false] {
                 assert!(s.loupe_job(replaced, 400, 400, apply_crop).unwrap().cached_view().is_none(), "{found_by}, {what}");
                 let shown = s.loupe_job(offline, 400, 400, apply_crop).unwrap().run().rendered.unwrap().image;
@@ -582,12 +613,14 @@ fn a_view_that_another_photo_shares_stays_for_that_photo() {
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         still_shown(&mut s, "undone");
+        let later = virtual_copy(&mut s);
+        assert!(s.stored_shape_is_wrong(later), "{found_by}: a copy made since");
 
         std::fs::write(&files[1], png(1800, 1200)).unwrap();
         s.media.forget(offline);
         // (the thumbnail made of the other photo's new file is kept for this one too, and says nothing about its file)
         find(&mut s, offline.0, if found_by == "thumbnail" { "loupe" } else { found_by });
-        assert!(shared.iter().all(|(cache, key)| cache.get(*key).is_none()), "{found_by}: both replaced");
+        assert!(shared.iter().chain([&copied]).all(|(cache, key)| cache.get(*key).is_none()), "{found_by}: both replaced");
     }
 }
 

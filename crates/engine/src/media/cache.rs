@@ -429,6 +429,13 @@ impl MediaCache {
         known.shapes.push((shape, lightcraft_preview::next_tick()));
     }
 
+    /// `copy` is a new virtual copy of photo `source`: what is known of their file goes for it too.
+    pub(crate) fn inherit_shapes(&mut self, copy: PhotoId, source: PhotoId) {
+        if let Some(known) = self.shapes.get(&source).cloned() {
+            self.shapes.insert(copy, known);
+        }
+    }
+
     /// No other photo needs what is kept of photo `id`'s earlier file: its render jobs under way remove that too.
     pub(super) fn drop_earlier(&self, id: PhotoId) {
         if let Some(known) = self.shapes.get(&id) {

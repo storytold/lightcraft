@@ -15,7 +15,7 @@ pub struct RenderJob {
     pub profiles: Option<u64>,
     /// Content identity for validating a decoded source returned after a reload.
     pub source_key: Option<Hash128>,
-    /// The read of the photo's file its facts were last taken from when the job was made
+    /// The read of the photo's file its facts were last taken from, or the relink to it, when the job was made
     /// ([`crate::cmd::reload::Tickets`]): what the job decodes counts only while that is still the last one.
     pub last_read: u64,
     pub photo: PhotoId,

@@ -122,17 +122,35 @@ pub struct Tickets {
 struct FileReads {
     /// The Reload or recheck that the file's photos last took their file information from.
     applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    /// When each photo was last pointed at its file (a relink, a rename, the undo of either), counted with the reads. Apart
+    /// from [`Self::applied`]: it supersedes no Reload of the photos that were at that file before.
+    linked: std::collections::BTreeMap<PhotoId, u64>,
     /// The preview cache keys that got a picture of another shape than the photo's since: it shows what was in the
     /// file's place, and may not answer for the photo once the file was read again.
     strangers: std::collections::BTreeMap<(PhotoId, String), Vec<Hash128>>,
 }
 
-/// Tells a render job whether its photo's file was read again since the job was made. What the job decoded may then be a
-/// picture that was in the photo's place meanwhile, also when the photo's facts, and so the job's keys, are as before.
+impl FileReads {
+    /// [`Tickets::last_read`] of photo `id`, whose file is `file`.
+    fn last(&self, id: PhotoId, file: &(PhotoId, String)) -> u64 {
+        let read = self.applied.get(file).copied().unwrap_or(0);
+        read.max(self.linked.get(&id).copied().unwrap_or(0))
+    }
+}
+
+/// How [`FileReads`] names the file of photo `p`; `None` for a demo photo.
+pub(crate) fn file_of(p: &Photo) -> Option<(PhotoId, String)> {
+    if let Source::File { path } = &p.source { Some((p.copy_of.unwrap_or(p.id), path.clone())) } else { None }
+}
+
+/// Tells a render job whether its photo's file was read again, or the photo pointed at another file, since the job was
+/// made. What the job decoded may then be a picture that was in the photo's place meanwhile, also when the photo's facts,
+/// and so the job's keys, are as before.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadWatch {
     files: std::sync::Arc<std::sync::Mutex<FileReads>>,
-    file: Option<(PhotoId, String)>,
+    /// The photo, and its file when the job was made.
+    photo: Option<(PhotoId, (PhotoId, String))>,
     read: u64,
 }
 
@@ -142,18 +160,24 @@ impl ReadWatch {
     }
 
     fn last(&self, files: &FileReads) -> u64 {
-        self.file.as_ref().and_then(|file| files.applied.get(file)).copied().unwrap_or(0)
+        self.photo.as_ref().map_or(0, |(id, file)| files.last(*id, file))
     }
 
     pub(crate) fn outdated(&self) -> bool {
         self.last(&self.files()) != self.read
     }
 
-    /// The job starts to read the file only now: the reads until now don't make it outdated. Returns the last of them.
+    /// The job starts to read the file only now: the reads until now don't make it outdated. A relink does, as the job
+    /// reads the file the photo had before. Returns the last read that counts for it.
     pub(crate) fn starts_now(&mut self) -> u64 {
-        let last = self.last(&self.files());
-        self.read = last;
-        last
+        let files = self.files();
+        let last = self.last(&files);
+        let relinked = self.photo.as_ref().and_then(|(id, _)| files.linked.get(id)).is_some_and(|linked| *linked > self.read);
+        drop(files);
+        if !relinked {
+            self.read = last;
+        }
+        self.read
     }
 
     /// The job kept its picture under `key`, one of another shape than the photo's when it is a `stranger`. `false`:
@@ -163,7 +187,7 @@ impl ReadWatch {
         if self.last(&files) != self.read {
             return false;
         }
-        if let Some(file) = self.file.as_ref().filter(|_| stranger) {
+        if let Some((_, file)) = self.photo.as_ref().filter(|_| stranger) {
             let strangers = files.strangers.entry(file.clone()).or_default();
             if !strangers.contains(&key) {
                 strangers.push(key);
@@ -180,10 +204,7 @@ impl Tickets {
 
     /// What tells a render job of photo `p` that its file was read again.
     pub(crate) fn watch(&self, p: &Photo) -> ReadWatch {
-        let file = if let Source::File { path } = &p.source { Some((p.copy_of.unwrap_or(p.id), path.clone())) } else { None };
-        let mut watch = ReadWatch { files: self.files.clone(), file, read: 0 };
-        watch.starts_now();
-        watch
+        ReadWatch { files: self.files.clone(), photo: file_of(p).map(|file| (p.id, file)), read: self.last_read(p) }
     }
 
     /// Planning order shared by Reload and automatic raw rechecks.
@@ -211,12 +232,27 @@ impl Tickets {
         self.invalidated.get(&id).is_none_or(|cutoff| *cutoff < ticket)
     }
 
-    /// The Reload or recheck that photo `p` last took its file information from, 0 before any. A decode started before it
-    /// may be of the file that was there then, also when the photo's facts stayed as they were: the file was put back.
+    /// The Reload or recheck that photo `p` last took its file information from, or the relink that gave it its file when
+    /// that came later; 0 before any. A decode started before it may be of the file that was there then, also when the
+    /// photo's facts stayed as they were: the file was put back, or the photo relinked to a copy of it.
     pub(crate) fn last_read(&self, p: &Photo) -> u64 {
-        let Source::File { path } = &p.source else { return 0 };
-        self.files().applied.get(&(p.copy_of.unwrap_or(p.id), path.clone())).copied().unwrap_or(0)
+        file_of(p).map_or(0, |file| self.files().last(p.id, &file))
     }
+}
+
+/// These photos were pointed at a file, each listed with the one it had: what was read of that one before no longer
+/// counts for the photo, and the pictures kept of what was in its place go.
+pub(crate) fn relinked(s: &mut Session, photos: Vec<(PhotoId, (PhotoId, String))>) {
+    for (id, had) in photos {
+        let now = s.reload_tickets.next();
+        let gone = {
+            let mut files = s.reload_tickets.files();
+            files.linked.insert(id, now);
+            files.strangers.remove(&had).unwrap_or_default()
+        };
+        s.reload_tickets.strangers.extend(gone);
+    }
+    drop_strangers(s);
 }
 
 /// Drop the kept pictures that [`finish_reads`] found to be of what was in a photo's place before.
