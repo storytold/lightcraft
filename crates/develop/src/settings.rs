@@ -1594,8 +1594,10 @@ pub enum MaskOp {
 /// sends back as it grows (`continue`) to take exactly its own preview away. Session memory only: never saved (the
 /// library, XMP, presets and the web wire skip it), gone on reload, and never compared: two strokes that differ only
 /// in it are equal. (A mask such a stroke made is the session's to know, not the mask's: see the engine's `LiveMade`.)
+/// The second number is the send that placed it (sends are numbered in order, from the same count as strokes): the
+/// mask's stroke with the greatest is the one most recently sent to it ([`Mask::last_live_stroke`]).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LiveMark(pub Option<u64>);
+pub struct LiveMark(pub Option<u64>, pub u64);
 
 impl PartialEq for LiveMark {
     fn eq(&self, _: &Self) -> bool {
@@ -1689,7 +1691,7 @@ impl Default for BrushStroke {
             pressure: Vec::new(),
             accumulate: false,
             joins_previous: false,
-            live: LiveMark(None),
+            live: LiveMark::default(),
         }
     }
 }
@@ -1806,7 +1808,7 @@ impl MaskComponent {
     /// Its strokes forget which `mask.brushStroke` placed them ([`LiveMark`]).
     pub fn forget_live(&mut self) {
         if let MaskShape::Brush { strokes } = &mut self.shape {
-            strokes.iter_mut().for_each(|st| st.live = LiveMark(None));
+            strokes.iter_mut().for_each(|st| st.live = LiveMark::default());
         }
     }
 }
@@ -2242,9 +2244,10 @@ impl Mask {
         strokes?.last()
     }
 
-    /// The `stroke` number of the last `mask.brushStroke` that placed a stroke here ([`LiveMark`]; numbers grow).
+    /// The `stroke` number of the `mask.brushStroke` most recently sent here, of those whose strokes it still holds
+    /// ([`LiveMark`]: by the send, not the stroke number: a stroke sent again keeps its number).
     pub fn last_live_stroke(&self) -> Option<u64> {
-        self.brush_strokes().filter_map(|st| st.live.0).max()
+        self.brush_strokes().filter_map(|st| Some((st.live.1, st.live.0?))).max().map(|(_, n)| n)
     }
 
     fn brush_strokes(&self) -> impl Iterator<Item = &BrushStroke> {

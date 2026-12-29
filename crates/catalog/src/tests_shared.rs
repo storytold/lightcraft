@@ -249,7 +249,7 @@ fn a_negative_zero_twin_is_never_what_others_share() {
 fn a_live_stroke_mark_is_never_shared() {
     use lightcraft_develop::{BrushStroke, LiveMark, Mask, MaskComponent, MaskOp, MaskShape};
     let twin = |mark: Option<u64>| {
-        let stroke = BrushStroke { live: LiveMark(mark), ..BrushStroke::default() };
+        let stroke = BrushStroke { live: LiveMark(mark, 0), ..BrushStroke::default() };
         let shape = MaskShape::Brush { strokes: vec![stroke] };
         edited(|s| {
             s.masks = vec![Mask {

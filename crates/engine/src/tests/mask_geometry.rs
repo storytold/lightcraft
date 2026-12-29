@@ -2169,3 +2169,38 @@ fn a_continue_with_no_preview_never_takes_another_stroke() {
     assert!(s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "continue": "yes"})).is_err());
     assert_eq!(active_dev(&s).masks, masks, "a refused continue changes nothing");
 }
+
+/// `continue: true` takes back the stroke most recently sent to the mask, however it was sent: a stroke continued by its
+/// number is then the latest, whatever its number. Undo of that send makes the send before it the latest again.
+#[test]
+fn continue_true_follows_the_latest_send_after_a_continue_by_number() {
+    // (where each stroke's points are now, by its number)
+    let ends = |s: &Session, m: u32, n: u64| -> Vec<Point> {
+        strokes_of(&mask_of(s, m)).into_iter().filter(|st| st.live.0 == Some(n)).flat_map(|st| st.points).collect()
+    };
+    for (renew_first, label) in [(true, "A continued by number"), (false, "B continued by number")] {
+        let mut s = Session::with_demo();
+        let a = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.05}));
+        let m = s.active_mask.unwrap();
+        let b = send_stroke(&mut s, json!({"id": m, "points": [[0.6, 0.6], [0.7, 0.6]], "size": 0.05}));
+        let (renewed, other) = if renew_first { (a, b) } else { (b, a) };
+        let grown = vec![Point::new(0.4, 0.8), Point::new(0.45, 0.8)];
+        assert_eq!(send_stroke(&mut s, json!({"id": m, "points": [[0.4, 0.8], [0.45, 0.8]], "size": 0.05, "continue": renewed})), renewed);
+        let other_before = ends(&s, m, other);
+        let latest = vec![Point::new(0.1, 0.9), Point::new(0.15, 0.9)];
+        assert_eq!(send_stroke(&mut s, json!({"id": m, "points": [[0.1, 0.9], [0.15, 0.9]], "size": 0.05, "continue": true})), renewed, "{label}");
+        assert_eq!(ends(&s, m, renewed), latest, "{label}: the latest send is the one taken back");
+        assert_eq!(ends(&s, m, other), other_before, "{label}: the other stroke stays");
+        // Undo of the last two sends: the latest send left is B's own (A's continue is undone)
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ends(&s, m, renewed), grown, "{label}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(
+            send_stroke(&mut s, json!({"id": m, "points": [[0.1, 0.9], [0.15, 0.9]], "size": 0.05, "continue": true})),
+            b,
+            "{label}: after Undo"
+        );
+        assert_eq!(ends(&s, m, b), latest, "{label}: after Undo");
+        assert_eq!(ends(&s, m, a), vec![Point::new(0.2, 0.2), Point::new(0.3, 0.2)], "{label}: after Undo");
+    }
+}

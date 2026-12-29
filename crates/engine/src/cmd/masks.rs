@@ -482,8 +482,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let given = optional_mask_id(p, "mask.brushStroke")?;
                 // the stroke being painted, sent again as it grew: what its last send placed is taken back, found by
                 // its number on the strokes (`LiveMark`), and the stroke goes where it goes now: a change of what routes
-                // it (⌥ for erase, the selected mask) moves it. `true` (no number): the last stroke sent to the mask
-                // this one goes to, as before numbers were given
+                // it (⌥ for erase, the selected mask) moves it. `true` (no number): the stroke most recently sent to the
+                // mask this one goes to, by number or not, as before numbers were given
                 let again = match p.get("continue").filter(|v| !v.is_null()) {
                     None | Some(Value::Bool(false)) => None,
                     Some(Value::Bool(true)) => {
@@ -494,14 +494,12 @@ pub fn specs() -> Vec<CommandSpec> {
                         bad("mask.brushStroke", format!("`continue` is true, false or the `stroke` an earlier call returned, not {v}"))
                     })?),
                 };
-                let id = match again {
-                    Some(n) => n,
-                    None => {
-                        s.live_stroke_serial = s.live_stroke_serial.saturating_add(1);
-                        s.live_stroke_serial
-                    }
-                };
-                let stroke = BrushStroke { live: LiveMark(Some(id)), ..stroke };
+                // every send is numbered (in order): a new stroke takes its send's number as its own, and what a send
+                // places carries both, so the mask's latest send is the one `true` continues (`Mask::last_live_stroke`)
+                s.live_stroke_serial = s.live_stroke_serial.saturating_add(1);
+                let send = s.live_stroke_serial;
+                let id = again.unwrap_or(send);
+                let stroke = BrushStroke { live: LiveMark(Some(id), send), ..stroke };
                 let mut connected = false;
                 let adjust = super::mask_effects::new_mask_adjust(s, "brush");
                 let photo = s.active();

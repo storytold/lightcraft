@@ -906,8 +906,9 @@ pub struct Session {
     starting_waiting: bool,
     /// Selected mask (Masking panel), by mask id.
     pub active_mask: Option<u32>,
-    /// The number the last new `mask.brushStroke` was given: it marks what that stroke places
-    /// (`lightcraft_develop::LiveMark`), so its `continue` takes exactly that back.
+    /// The number the last `mask.brushStroke` send was given (a new stroke takes it as its `stroke`): what a send places
+    /// carries its stroke's and its own (`lightcraft_develop::LiveMark`), so a `continue` takes exactly that stroke back
+    /// and `continue: true` finds the latest send to a mask.
     pub(crate) live_stroke_serial: u64,
     /// The masks live strokes made that are still theirs ([`LiveMade`]).
     pub(crate) live_made: Vec<LiveMade>,
