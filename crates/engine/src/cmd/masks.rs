@@ -1115,7 +1115,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op" => "Change Component Mode",
                     a => return Err(bad(c, format!("unknown action {a:?} (invert|duplicate|delete|rename|op)"))),
                 };
-                masks_edit(s, c, label, |masks, active| {
+                // (an interaction follows the component that comes or goes by its place: see `Session::component_edit`)
+                s.component_edit = match action.as_str() {
+                    // (`k` is not checked yet: the edit below refuses one that names no component)
+                    "duplicate" => Some((mid, k.saturating_add(1))),
+                    "delete" => Some((mid, k)),
+                    _ => None,
+                };
+                let out = masks_edit(s, c, label, |masks, active| {
                     let i = find(masks, mid, c)?;
                     let comps = &mut masks[i].components;
                     let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
@@ -1140,7 +1147,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     Ok(())
-                })
+                });
+                s.component_edit = None;
+                out
             }
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {

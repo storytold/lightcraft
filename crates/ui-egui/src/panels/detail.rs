@@ -2019,6 +2019,15 @@ pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
     d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
 }
 
+/// A temporary range preview belongs only to the original sample and slider interaction.
+fn preview_point_color(app: &LightcraftApp) -> bool {
+    let Some((index, drag)) = &app.ui.point_color_drag else { return false };
+    app.ui.alt_held
+        && *index == app.ui.point_color
+        && super::edit::captured_slider_is_live(app, drag)
+        && app.session.interaction.as_ref().is_some_and(|edit| Some(edit.photo) == app.session.active())
+}
+
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
@@ -2065,11 +2074,11 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     let edit = app.ui.right == RightPanel::Edit;
     // (a B&W photo's mixer shows its B&W mix, not Point Color)
     if edit
-        && app.ui.point_color_visualize
         && app.ui.flyout_open("mixer")
         && app.ui.mixer_tab == "point"
         && !crate::is_bw(d)
         && app.ui.point_color < d.point_colors.len()
+        && (app.ui.point_color_visualize || preview_point_color(app))
     {
         return Overlay::PointColorRange(app.ui.point_color as u8);
     }

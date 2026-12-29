@@ -22,6 +22,11 @@ const ACTIVE: &str = "lc-sdk-color-active";
 /// Closing Tools/Color, opening a modal or switching photos cancels this adapter's live edit,
 /// not a later edit owned by an unported control or by the existing Light adapter.
 pub(crate) fn frame_begin(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // The Point Color slider may be hidden when the pointer is released. Retire only its
+    // temporary preview, before this pass can start another drag. The slider owns the edit.
+    if app.ui.point_color_drag.is_some() && ctx.input(|i| i.pointer.primary_released()) {
+        app.ui.point_color_drag = None;
+    }
     let key = egui::Id::unique(ACTIVE);
     let active = ctx.data(|data| data.get_temp::<SdkSliderDrag>(key));
     let Some(active) = active else { return };
