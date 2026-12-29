@@ -231,4 +231,6 @@ fn the_keyboard_adds_moves_and_removes_a_point() {
     }
     assert!(points(&mut h).is_empty());
     assert_eq!(h.app.session.visible_cloned().len(), photos, "no photo was deleted");
+    assert!(h.app.ui.dialog.is_none(), "nor asked about");
+    assert!(h.view.ctx.memory(|m| m.focused()).is_some(), "the focus waits on the photo until Tab moves it on");
 }
