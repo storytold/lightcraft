@@ -415,6 +415,39 @@ fn a_decode_in_a_drag_changes_only_the_number_that_was_not_set() {
     }
 }
 
+/// The same in a drag that begins on Custom numbers: White Balance given one number takes the other from As Shot there
+/// too. The numbers the drag began with stay.
+#[test]
+fn a_decode_corrects_an_as_shot_number_taken_in_a_drag_from_custom() {
+    let wb_command = |p: Value| ("develop.wb", p);
+    let cases = [
+        (vec![wb_command(json!({"temp": 5500}))], (5500.0, RIGHT.1)),
+        (vec![wb_command(json!({"tint": 7}))], (RIGHT.0, 7.0)),
+        (vec![wb_command(json!({"temp": 5500})), ("develop.set", json!({"control": "wb.temp", "value": 5600}))], (5600.0, RIGHT.1)),
+        (vec![("develop.set", json!({"control": "wb.temp", "value": 5500}))], (5500.0, 42.0)),
+    ];
+    for (i, (edits, expected)) in cases.into_iter().enumerate() {
+        let (mut s, ids, _) = imported(&format!("from-custom{i}"), WRONG);
+        s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
+        for (id, tint) in [(ids[1], 11), (ids[0], 42)] {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.wb", &json!({"temp": 3000, "tint": tint})).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+        s.auto_sync = true;
+        s.execute("develop.beginInteraction", &json!({"label": "White Balance"})).unwrap();
+        for (command, params) in &edits {
+            s.execute(command, params).unwrap();
+        }
+        decoding(&mut s, &Arc::default());
+        s.source_now(ids[0], crate::media::SourceLevel::Thumb).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(wb(&s, ids[0]), expected, "{edits:?}");
+        let carried = (expected.0, if expected.1 == 42.0 { 11.0 } else { expected.1 });
+        assert_eq!(wb(&s, ids[1]), carried, "{edits:?}: Auto Sync carries what changed");
+    }
+}
+
 /// What a drag set doesn't count in the next one: after a cancelled drag of the same photo, nor after one of another.
 #[test]
 fn a_drag_starts_with_no_number_set() {
