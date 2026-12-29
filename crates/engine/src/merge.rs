@@ -582,8 +582,9 @@ fn frame_pixels(frames: &[Frame]) -> Vec<f64> {
 }
 
 /// A preview's `forecast`: what the full-size merge of its `photos` is expected to make in `memory`
-/// ([`forecast`]), its canvas taken from the preview's stitch (`r`, of frames of `frame_px` pixels)
-/// scaled to the photos' pixels. `{"megapixels", "nativeMegapixels", "limit", "photoEdge",
+/// ([`forecast`]), its canvas taken from the preview's stitch (`r`, of frames of `frame_px` pixels) as
+/// a stitch of the photos' pixels scales it ([`lightcraft_merge::PanoResult::native_megapixels_at`]).
+/// `{"megapixels", "nativeMegapixels", "limit", "photoEdge",
 /// "fitMemory"}` (`photoEdge`: the long edge its photos are decoded at, `null` for full size;
 /// `fitMemory`: the merge must be run with it to make that), or `{"refused"}` when not even
 /// [`MIN_SMALLER_MEGAPIXELS`] fits; `null` when it can't be told (the photos' sizes or the
@@ -592,12 +593,14 @@ fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &
     if photos.planned.is_empty() || !memory.known {
         return Value::Null;
     }
-    let own: Vec<Option<PhotoSize>> = photos.headers.iter().copied().map(Some).collect();
-    let native = r.native_megapixels * shrunk(&r.used, &photo_areas(&own, frame_px, photos.group));
+    let size = |edge| {
+        let scales: Vec<f64> = photos.stitched(edge).iter().zip(frame_px).map(|(photo, frame)| (photo / frame).sqrt()).collect();
+        r.native_megapixels_at(&scales)
+    };
     // the longest-edge limit, for a canvas of this shape
     let (long, short) = (r.image.width.max(r.image.height) as f64, r.image.width.min(r.image.height) as f64);
     let largest = lightcraft_merge::pano::MAX_EDGE * lightcraft_merge::pano::MAX_EDGE * short / long.max(1.0) / 1e6;
-    match forecast(kind, photos, &Laid { native, largest, used: &r.used }, memory) {
+    match forecast(kind, photos, &Laid { size: &size, largest, used: &r.used }, memory) {
         Ok(Some(f)) => {
             json!({"megapixels": f.megapixels, "nativeMegapixels": f.native, "limit": f.limit, "photoEdge": f.photo_edge, "fitMemory": f.fit_memory})
         }
@@ -914,7 +917,7 @@ pub(crate) fn check_agreed(
     }
     let stitch = photos.stitched(agreed.photo_edge).iter().sum();
     let need = plan::need(kind, photos.headers, agreed.photo_edge).0.max(stitch_bytes(stitch, expected));
-    let (now, remedy) = match forecast(kind, photos, &Laid { native: at(None), largest: f64::INFINITY, used }, memory) {
+    let (now, remedy) = match forecast(kind, photos, &Laid { size: &at, largest: f64::INFINITY, used }, memory) {
         Ok(Some(f)) => (format!("it would be about {} MP now", round_megapixels(f.megapixels)), "accept that size"),
         _ => ("it can't be made at any size now".to_owned(), "merge fewer or smaller photos"),
     };

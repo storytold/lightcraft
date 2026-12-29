@@ -382,6 +382,34 @@ fn the_lens_focal_length_sets_the_native_scale() {
     assert!((mp / res.native_megapixels - 1.0).abs() < 0.02, "canvas {mp} MP for {} MP native", res.native_megapixels);
 }
 
+/// A preview forecasts the full-size panorama from its own stitch. The stitch scales its canvas by its frames'
+/// focal lengths, not their pixels: with one frame twice as large as the others that is their median, which it
+/// doesn't move, or with EXIF the longest, which is its own.
+#[test]
+fn the_native_size_at_other_scales_is_the_one_a_stitch_of_those_frames_has() {
+    let e = env();
+    let opts = PanoOptions { projection: Projection::Spherical, ..Default::default() };
+    let scales = [1.0, 2.0, 1.0];
+    let stitched = |scales: &[f64], exif: bool| {
+        let frames = [-20.0, 0.0, 20.0].iter().zip(scales).map(|(&yaw, k)| {
+            let mut frame = shoot(&e, &rot(yaw, 0.0, 0.0), 700.0 * k, (800.0 * k) as usize, (600.0 * k) as usize, 1.0);
+            frame.metadata.focal_length_35mm = exif.then_some(700.0 / 800.0 * 36.0);
+            frame
+        });
+        let r = stitch(frames.collect(), &opts, &no_progress).unwrap();
+        assert_eq!(r.used.len(), 3, "all three frames must connect: {:?}", r.used);
+        r
+    };
+    for exif in [false, true] {
+        let (even, mixed) = (stitched(&[1.0; 3], exif), stitched(&scales, exif));
+        let expected = even.native_megapixels_at(&scales);
+        let made = (mixed.image.width * mixed.image.height) as f64 / 1e6;
+        assert!((expected / made - 1.0).abs() < 0.05, "EXIF: {exif}: {expected} MP expected, {made} MP made");
+        assert!((expected > 1.5 * even.native_megapixels) == exif, "{expected} MP from {} MP", even.native_megapixels);
+        assert_eq!(even.native_megapixels_at(&[]), even.native_megapixels, "its own frames");
+    }
+}
+
 /// Beyond seven frames only the likeliest overlapping pairs are matched in full; a two-row grid shot
 /// in serpentine order (so neighbours in shooting order are not always neighbours in the scene) must
 /// still register every frame with the right geometry.

@@ -82,6 +82,8 @@ pub struct PanoResult {
     pub pairs: Vec<camera::PairDiagnostic>,
     /// Cameras of the inputs (`None` = not used), in their full-resolution pixels, straightened.
     pub cameras: Vec<Option<Camera>>,
+    /// Each input's focal length by its EXIF, in its pixels (`None`: not given).
+    pub lens_focals: Vec<Option<f64>>,
     /// Per-input exposure gains applied.
     pub gains: Vec<f64>,
     /// Bundle adjustment RMS reprojection error (pixels) before/after.
@@ -99,6 +101,30 @@ pub struct PanoResult {
     pub metadata: lightcraft_meta::Metadata,
     pub raw: bool,
     pub baseline_exposure: f64,
+}
+
+impl PanoResult {
+    /// [`PanoResult::native_megapixels`] of the same shots with each input `scales[i]` times as large (1 for
+    /// one `scales` doesn't have): what a preview's stitch says of the full-size one.
+    pub fn native_megapixels_at(&self, scales: &[f64]) -> f64 {
+        let (now, then) = (native_focal(&self.cameras, &self.lens_focals, &[]), native_focal(&self.cameras, &self.lens_focals, scales));
+        if now > 0.0 { self.native_megapixels * (then / now).powi(2) } else { self.native_megapixels }
+    }
+}
+
+/// The focal length (pixels) a panorama has at its photos' own resolution, each of them `scales[i]` times as
+/// large (1 for one `scales` doesn't have): the median its cameras were fitted with, or its lenses' longest
+/// by EXIF when that is longer.
+///
+/// Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
+/// lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
+/// focal length, where EXIF gives it, sets the native scale instead: a canvas pixel at the centre
+/// of a frame is then one pixel of the photo, and nothing is upsampled past that.
+fn native_focal(cams: &[Option<Camera>], lens: &[Option<f64>], scales: &[f64]) -> f64 {
+    let scale = |i: usize| scales.get(i).copied().unwrap_or(1.0);
+    let used = || cams.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c.f)));
+    let longest = used().filter_map(|(i, _)| Some(lens.get(i).copied()?? * scale(i))).fold(0.0, f64::max);
+    median(used().map(|(i, f)| f * scale(i)).collect()).max(longest)
 }
 
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
@@ -293,12 +319,8 @@ pub fn stitch_with_registered(
     // output scale: native resolution, limited to max_megapixels and the longest edge
     let max_px = if opts.max_megapixels.is_nan() { MAX_MEGAPIXELS } else { opts.max_megapixels.clamp(MIN_MEGAPIXELS, MAX_MEGAPIXELS) } * 1e6;
     let surface = (bx1 - bx0) * (by1 - by0);
-    // Bundle adjustment fits the focal length freely, and a few wide frames can settle it below the
-    // lens's: the canvas, sized from it, then holds fewer pixels than the photos do. The lens's own
-    // focal length, where EXIF gives it, sets the native scale instead: a canvas pixel at the centre
-    // of a frame is then one pixel of the photo, and nothing is upsampled past that.
-    let lens = used.iter().filter_map(|&i| exif_focal(&frames[i])).fold(0.0, f64::max);
-    let native = if fmed > 0.0 { (lens / fmed).max(1.0) } else { 1.0 };
+    let lens_focals: Vec<Option<f64>> = frames.iter().map(exif_focal).collect();
+    let native = if fmed > 0.0 { native_focal(&cams, &lens_focals, &[]) / fmed } else { 1.0 };
     let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
     canvas(surface * own * own / 1e6, &used).map_err(MergeError::Refused)?;
     let s = (max_px / surface).sqrt().min(own);
@@ -472,6 +494,7 @@ pub fn stitch_with_registered(
         used,
         pairs,
         cameras: cams,
+        lens_focals,
         gains,
         rms_before,
         rms,

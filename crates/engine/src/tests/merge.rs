@@ -1390,7 +1390,16 @@ fn forecast_of(
 ) -> Result<Option<crate::merge::Forecast>, String> {
     use crate::merge::{Laid, Photos, forecast};
     let used: Vec<usize> = (0..photos.len() / group).collect();
-    forecast(kind, &Photos { planned: photos, headers: photos, group }, &Laid { native: canvas, largest: f64::INFINITY, used: &used }, known(room))
+    let photos = Photos { planned: photos, headers: photos, group };
+    let size = scaled(&photos, canvas);
+    forecast(kind, &photos, &Laid { size: &size, largest: f64::INFINITY, used: &used }, known(room))
+}
+
+/// The size of a canvas of `native` megapixels at the own resolution of `photos`, all of one size, with them
+/// decoded at most an edge.
+fn scaled<'a>(photos: &'a crate::merge::Photos, native: f64) -> impl Fn(Option<usize>) -> f64 + 'a {
+    let px = |edge| photos.stitched(edge).iter().sum::<f64>();
+    move |edge| native * (px(edge) / px(None))
 }
 
 /// Before a panorama is merged, its forecast says what the full-size merge makes, so the user is
@@ -1456,8 +1465,9 @@ fn a_forecast_held_to_the_longest_edge_is_not_put_down_to_memory() {
     use crate::merge::{Laid, Photos, forecast};
     let photos = photos_24mp(5);
     let at = |room| {
-        let laid = Laid { native: 100.0, largest: 60.0, used: &[0, 1, 2, 3, 4] };
-        forecast(&panorama(), &Photos { planned: &photos, headers: &photos, group: 1 }, &laid, known(room)).unwrap().unwrap()
+        let photos = Photos { planned: &photos, headers: &photos, group: 1 };
+        let laid = Laid { size: &scaled(&photos, 100.0), largest: 60.0, used: &[0, 1, 2, 3, 4] };
+        forecast(&panorama(), &photos, &laid, known(room)).unwrap().unwrap()
     };
     let (roomy, tight) = (at(1.0e10), at(4.4e9));
     assert_eq!((roomy.megapixels, roomy.limit), (60.0, Some("size")), "{roomy:?}");
@@ -1473,8 +1483,9 @@ fn a_forecast_checks_each_header_as_the_merge_does() {
     let (planned, headers) = ([large, small, large], [large, large, small]);
     let room = known(1.4e9);
     assert!(holds(&panorama(), &headers, room, None, None).is_ok() && holds(&panorama(), &[large; 3], room, None, None).is_err());
-    let laid = Laid { native: 40.0, largest: f64::INFINITY, used: &[0, 1, 2] };
-    assert!(forecast(&panorama(), &Photos { planned: &planned, headers: &headers, group: 1 }, &laid, room).is_err());
+    let photos = Photos { planned: &planned, headers: &headers, group: 1 };
+    let laid = Laid { size: &scaled(&photos, 40.0), largest: f64::INFINITY, used: &[0, 1, 2] };
+    assert!(forecast(&panorama(), &photos, &laid, room).is_err());
 }
 
 /// What the stitch of a full-size merge of `photos` says in `room` once its canvas (`canvas`
@@ -1611,8 +1622,9 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
     let headers: Vec<PhotoSize> =
         photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
     let before = 2.0e9;
-    let laid = Laid { native: 25.0, largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
-    let f = forecast(&panorama(), &Photos { planned: &photos, headers: &headers, group: 1 }, &laid, known(before)).unwrap().unwrap();
+    let sizes = Photos { planned: &photos, headers: &headers, group: 1 };
+    let laid = Laid { size: &scaled(&sizes, 25.0), largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
+    let f = forecast(&panorama(), &sizes, &laid, known(before)).unwrap().unwrap();
     assert!(f.photo_edge.is_some(), "{f:?}");
     let mut unagreed_refused = false;
     for percent in 100..130 {
@@ -1636,8 +1648,9 @@ fn a_panorama_agreed_to_keeps_a_plan_that_makes_its_size() {
     let photos = photos_24mp(5);
     let headers: Vec<PhotoSize> =
         photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
-    let laid = Laid { native: 60.0, largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
-    let f = forecast(&panorama(), &Photos { planned: &photos, headers: &headers, group: 1 }, &laid, known(2.1e9)).unwrap().unwrap();
+    let sizes = Photos { planned: &photos, headers: &headers, group: 1 };
+    let laid = Laid { size: &scaled(&sizes, 60.0), largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
+    let f = forecast(&panorama(), &sizes, &laid, known(2.1e9)).unwrap().unwrap();
     let room = known(2.0e9);
     let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room.bytes);
     job.fit_memory = true;
@@ -1676,6 +1689,33 @@ fn import_pano_pngs(s: &mut Session, tag: &str) -> (std::path::PathBuf, Vec<ligh
     }
     let ids = import(s, paths).into_iter().map(lightcraft_catalog::PhotoId).collect();
     (dir, ids)
+}
+
+/// Photos of several sizes: the forecast's canvas is the one their stitch lays out, which one photo of far
+/// more pixels than the others doesn't enlarge, though it adds to the pixels merged.
+#[test]
+fn a_forecast_of_photos_of_several_sizes_is_the_size_their_merge_has() {
+    let mut s = Session::new().with_fs();
+    let dir = temp_dir("pano-sizes");
+    let mut paths = Vec::new();
+    for (i, (yaw, scale)) in [(-20.0, 1), (0.0, 2), (20.0, 1)].into_iter().enumerate() {
+        let view = lightcraft_merge::synth::pano_views(1200 * scale, 900 * scale, 1050.0 * scale as f64, &[yaw]).unwrap().remove(0);
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&view.to_srgb8()), &lightcraft_codecs::EncodeMeta::default())
+            .unwrap();
+        let p = dir.join(format!("P_{i}.png"));
+        std::fs::write(&p, png).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let ids: Vec<_> = import(&mut s, paths).into_iter().map(lightcraft_catalog::PhotoId).collect();
+    let run = |preview| {
+        let mut job = s.plan_merge(panorama(), Default::default(), &ids, preview).unwrap();
+        job.memory = Some(known(1e12));
+        job.run(&|_, _| true).unwrap().info
+    };
+    let (preview, merged) = (run(true), run(false));
+    let (forecast, made) = (preview["forecast"]["nativeMegapixels"].as_f64().unwrap(), merged["nativeMegapixels"].as_f64().unwrap());
+    assert!((forecast / made - 1.0).abs() < 0.1, "forecast {forecast} MP, made {made} MP");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A preview's `forecast` tells, before the merge, what the merge then makes: with memory for

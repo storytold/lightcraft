@@ -12,7 +12,7 @@
 
 use super::{
     Agreed, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, check_decoded,
-    fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, shrunk, size_limit,
+    fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, size_limit,
 };
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
@@ -477,8 +477,8 @@ impl Photos<'_> {
 
 /// A panorama's canvas, known once its photos (or a preview's) are registered.
 pub(crate) struct Laid<'a> {
-    /// Its size at the photos' own resolution (megapixels).
-    pub(crate) native: f64,
+    /// Its size (megapixels) with the photos decoded at most this long edge (`None`: at their own resolution).
+    pub(crate) size: &'a dyn Fn(Option<usize>) -> f64,
     /// The largest size (megapixels) the longest edge a panorama may have allows it.
     pub(crate) largest: f64,
     /// The frames on it.
@@ -489,7 +489,7 @@ pub(crate) struct Laid<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Forecast {
     pub(crate) megapixels: f64,
-    /// [`Laid::native`] it was made from.
+    /// Its size at the photos' own resolution ([`Laid::size`]).
     pub(crate) native: f64,
     /// Why it is smaller than its photos' resolution (`memory`, `asked`, `size`: [`size_limit`]).
     pub(crate) limit: Option<&'static str>,
@@ -520,22 +520,21 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
             if edge.is_some() { photos.stitched(None).into_iter().zip(frames.iter().copied()).collect() } else { Vec::new() };
         let frame_px = frames.iter().sum();
         let fit = fit_in_memory(pano, frame_px, memory)?.max_megapixels;
-        let shrink = shrunk(laid.used, &areas);
-        let own = laid.native / shrink;
+        let (native, own) = ((laid.size)(None), (laid.size)(edge));
         let canvas = own.min(laid.largest);
         check_decoded(pano, frame_px, canvas, laid.used, &areas, memory, least)?;
         let megapixels = fit.min(canvas);
         // smaller frames are memory's doing too (as `pano_info` says it of the result)
-        let fit = if shrink > 1.0 { fit.min(own) } else { fit };
-        let limit = match size_limit(pano.max_megapixels, fit, laid.native, megapixels) {
+        let fit = if own < native { fit.min(own) } else { fit };
+        let limit = match size_limit(pano.max_megapixels, fit, native, megapixels) {
             // the longest edge alone makes it that small: more memory wouldn't make it larger
-            Some("memory") if size_limit(pano.max_megapixels, fit, laid.native.min(laid.largest), megapixels).is_none() => Some("size"),
+            Some("memory") if size_limit(pano.max_megapixels, fit, native.min(laid.largest), megapixels).is_none() => Some("size"),
             limit => limit,
         };
         // refused by default for its memory: said, and agreed to, however little smaller it is
         let fit_memory = least < MIN_PANORAMA_MEGAPIXELS;
         let limit = if fit_memory { Some("memory") } else { limit };
-        Ok(Forecast { megapixels, native: laid.native, limit, photo_edge: edge, fit_memory })
+        Ok(Forecast { megapixels, native, limit, photo_edge: edge, fit_memory })
     };
     at(MIN_PANORAMA_MEGAPIXELS).or_else(|_| at(MIN_SMALLER_MEGAPIXELS)).map(Some)
 }
