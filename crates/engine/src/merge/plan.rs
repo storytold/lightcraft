@@ -10,6 +10,8 @@
 //! frames and canvas). Just before each photo is decoded its header is read
 //! again and the plan checked with it ([`holds`]).
 
+use serde_json::{Value, json};
+
 use super::{
     Agreed, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, check_decoded,
     fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, size_limit,
@@ -397,12 +399,14 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
     let fits = |edge| memory_fit(need(kind, sizes, edge).1.unwrap_or(0.0), memory.bytes);
     let forecast = agreed.photo_edge;
-    let least = agreed.least(kind, asked(kind).min(agreed.size()));
+    let size = asked(kind).min(agreed.size());
+    // the floor no higher than the size shown, which the forecast found enough: with the memory it had, its edge stays
+    let least = agreed.least(kind, size, agreed.megapixels);
     let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
     if let Some(edge) = [forecast, planned].into_iter().find(|&edge| makes(edge, least)) {
         return edge;
     }
-    let smaller = smaller_edge(kind, sizes, agreed, least, |edge| makes(Some(edge), least));
+    let smaller = smaller_edge(kind, sizes, agreed, agreed.least_canvas(size), |edge| makes(Some(edge), least));
     smaller.or(if makes(forecast, least.min(fits(planned))) { forecast } else { planned })
 }
 
@@ -474,6 +478,14 @@ impl Photos<'_> {
         self.headers.chunks(self.group.max(1)).map(|set| set.iter().map(|s| s.decoded(edge)).fold(0.0, f64::max)).collect()
     }
 
+    /// Each frame's pixels at its photos' own resolution and decoded at most `edge`; empty at full size.
+    pub(crate) fn areas(&self, edge: Option<usize>) -> Vec<(f64, f64)> {
+        if edge.is_none() {
+            return Vec::new();
+        }
+        self.stitched(None).into_iter().zip(self.stitched(edge)).collect()
+    }
+
     /// How much longer each frame's edges are with the photos decoded at most `edge` than in frames of
     /// `frame_px` pixels.
     pub(crate) fn scales(&self, edge: Option<usize>, frame_px: &[f64]) -> Vec<f64> {
@@ -497,6 +509,8 @@ pub(crate) struct Forecast {
     pub(crate) megapixels: f64,
     /// Its size at the photos' own resolution ([`Laid::size`]).
     pub(crate) native: f64,
+    /// Its size with memory to spare: `native`, within the longest edge and the size asked for.
+    pub(crate) full: f64,
     /// Why it is smaller than its photos' resolution (`memory`, `asked`, `size`: [`size_limit`]).
     pub(crate) limit: Option<&'static str>,
     /// The long edge its photos are decoded at (`None`: full size).
@@ -504,6 +518,16 @@ pub(crate) struct Forecast {
     /// The merge makes it only when it may go under [`MIN_PANORAMA_MEGAPIXELS`]
     /// ([`super::MergeJob::fit_memory`]): it is refused otherwise.
     pub(crate) fit_memory: bool,
+}
+
+impl Forecast {
+    /// As a preview answers with it and a merge takes it back ([`super::MergeJob::agree`]).
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "megapixels": self.megapixels, "nativeMegapixels": self.native, "fullMegapixels": self.full,
+            "limit": self.limit, "photoEdge": self.photo_edge, "fitMemory": self.fit_memory,
+        })
+    }
 }
 
 /// What the full-size merge of a panorama (or HDR panorama) of `photos` makes in `memory`: as it is
@@ -522,8 +546,7 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
             holds(kind, &seen, memory, edge, None)?;
         }
         let frames = photos.stitched(edge);
-        let areas: Vec<(f64, f64)> =
-            if edge.is_some() { photos.stitched(None).into_iter().zip(frames.iter().copied()).collect() } else { Vec::new() };
+        let areas = photos.areas(edge);
         let frame_px = frames.iter().sum();
         let fit = fit_in_memory(pano, frame_px, memory)?.max_megapixels;
         let (native, own) = ((laid.size)(None), (laid.size)(edge));
@@ -540,7 +563,8 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
         // refused by default for its memory: said, and agreed to, however little smaller it is
         let fit_memory = least < MIN_PANORAMA_MEGAPIXELS;
         let limit = if fit_memory { Some("memory") } else { limit };
-        Ok(Forecast { megapixels, native, limit, photo_edge: edge, fit_memory })
+        let full = native.min(laid.largest).min(pano.max_megapixels);
+        Ok(Forecast { megapixels, native, full, limit, photo_edge: edge, fit_memory })
     };
     at(MIN_PANORAMA_MEGAPIXELS).or_else(|_| at(MIN_SMALLER_MEGAPIXELS)).map(Some)
 }

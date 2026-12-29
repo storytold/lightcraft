@@ -28,7 +28,7 @@ All algorithms are our own implementations from published papers (cited in the m
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
   - `merge.panorama {ids?, projection=auto|spherical|cylindrical|perspective, boundaryWarp=0..100, autoCrop=false, fillEdges=false, autoSettings=true, maxMegapixels=512 (also the most: a larger one, or 0 or less, is taken as 512; the output keeps the photos' own resolution up to it), fitMemory=false, forecast?, preview, previewPath?}`.
     A preview (`preview: true`) answers with `forecast`, what the full merge makes: `{megapixels, nativeMegapixels,
-    limit, photoEdge, fitMemory}` (`limit: "memory"` when memory makes it smaller than the photos' resolution; `fitMemory: true`
+    fullMegapixels, limit, photoEdge, fitMemory}` (`limit: "memory"` when memory makes it smaller than the photos' resolution; `fitMemory: true`
     when the merge makes that only with `fitMemory`), `{refused}` when not even 1 MP fits, or `null` when it can't be
     told (the photos' sizes or the computer's memory unknown). `fitMemory: true` agrees to a panorama made under its
     40 MP floor to fit memory, down to 1 MP; without it such a merge is refused. A merge passed its preview's
@@ -214,20 +214,23 @@ RGB space.
   refused. (One of photos decoded smaller can still come out under it, below; a preview's forecast says so.)
   `fitMemory: true` lowers the floor to 1 MP, as a preview's, and a merge whose memory can't hold even that is refused.
 - A panorama preview's `forecast` says what the full-size merge is expected to make: `megapixels`,
-  `nativeMegapixels`, `limit` (as in the result; always `"memory"` with `fitMemory`), `photoEdge` (the long edge its photos are decoded at, `null` for
-  full size) and `fitMemory` (the merge makes that only with it), or `refused` with the reason when it can't be made at
-  all. It takes the panorama's canvas from the preview's stitch, scaled to the photos' pixels, and runs the full
-  merge's own plan and checks against it, at the 40 MP floor and, only when that is refused, at 1 MP. So it announces a
-  smaller size, or a refusal, where the merge would make or refuse one. It is an estimate: full-size photos may overlap
-  a little differently, and the free memory changes. It is `null` when the photos' sizes or the computer's memory
-  aren't known.
+  `nativeMegapixels`, `fullMegapixels` (its size with memory to spare: `nativeMegapixels`, within the longest edge a
+  panorama may have and the `maxMegapixels` asked for), `limit` (as in the result, but `"size"` when memory takes no
+  more than 2% off the size the longest edge allows; always `"memory"` with `fitMemory`), `photoEdge` (the long edge
+  its photos are decoded at, `null` for full size) and `fitMemory` (the merge makes that only with it), or `refused`
+  with the reason when it can't be made at all. It takes the panorama's canvas from the preview's stitch, scaled to
+  the photos' pixels, and runs the full merge's own plan and checks against it, at the 40 MP floor and, only when
+  that is refused, at 1 MP. So it announces a smaller size, or a refusal, where the merge would make or refuse one.
+  It is an estimate: full-size photos may overlap a little differently, and the free memory changes. It is `null`
+  when the photos' sizes or the computer's memory aren't known.
 - The dialog's Merge waits for the forecast. When memory makes the panorama smaller, the dialog names the size and
   waits for *Merge at the smaller size* to be ticked. The merge is then held to the size the dialog showed, a full
   size too: memory is measured again when it starts, and when that holds the panorama too far below the size shown,
-  the merge is refused, naming the size that would fit now and asking to open the merge again. Too far is more than 10%
-  for a size the forecast said memory makes smaller, or anything under 1 MP when that size wasn't. For any other, which
-  nobody was asked to accept smaller, it is more than 2% under its full size, or anything under the 40 MP floor (under
-  its own size, when that is less). A panorama
+  the merge is refused, naming the size that would fit now and asking to open the merge again. Too far is more than
+  10% for a size the forecast said memory makes smaller (it may so come out under 40 MP), or memory for less than the
+  1 MP floor. For any other, which nobody was asked to accept smaller, it is more than 2% under its full size, or
+  memory for less than the 40 MP floor. Either floor is the panorama's own size when that is less: its canvas scaled
+  back by its photos' pixels, which for photos of several sizes can be less than `nativeMegapixels`. A panorama
   smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
   passed the preview's `forecast`; without one it is held only to its floor.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is

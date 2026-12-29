@@ -1507,6 +1507,13 @@ fn agreed_stitch_of(
     agreed_size(kind, &photos, forecast, &scaled(&photos, canvas), room).map(|_| ())
 }
 
+/// What a merge is held to when its user agreed to `forecast`, as the command takes it back.
+fn agreed_to(forecast: crate::merge::Forecast) -> crate::merge::Agreed {
+    let (mut job, _) = counted_job(panorama(), Vec::new(), None, 0.0);
+    job.agree(&forecast.json()).unwrap();
+    job.agreed.unwrap()
+}
+
 /// The megapixels a merge of `photos` makes in `room`, or its refusal, when the user agreed to `forecast` and
 /// the canvas has `size` with the photos decoded at most an edge.
 fn agreed_size(
@@ -1516,17 +1523,13 @@ fn agreed_size(
     size: &dyn Fn(Option<usize>) -> f64,
     room: f64,
 ) -> Result<f64, String> {
-    use crate::merge::{Agreed, Laid, check_agreed, fit_in_memory};
-    let agreed = Agreed {
-        megapixels: forecast.megapixels,
-        photo_edge: forecast.photo_edge,
-        native: Some(forecast.native),
-        reduced: forecast.limit == Some("memory"),
-    };
+    use crate::merge::{Laid, MergeKind, check_agreed, fit_in_memory};
+    let agreed = agreed_to(forecast);
+    let (MergeKind::Panorama { pano } | MergeKind::HdrPanorama { pano, .. }) = kind else { panic!("no panorama") };
     let (mut job, _) = counted_job(kind.clone(), photos.planned.iter().copied().map(Some).collect(), None, room);
     (job.fit_memory, job.agreed) = (forecast.fit_memory, Some(agreed));
     let edge = job.plan(known(room), &|_, _| true)?.0.edge;
-    let fit = fit_in_memory(&lightcraft_merge::PanoOptions::default(), photos.stitched(edge).iter().sum(), known(room))?.max_megapixels;
+    let fit = fit_in_memory(pano, photos.stitched(edge).iter().sum(), known(room))?.max_megapixels;
     let used: Vec<usize> = (0..photos.headers.len() / photos.group).collect();
     let laid = Laid { size, largest: f64::INFINITY, used: &used };
     check_agreed(kind, agreed, fit, edge, photos, &laid, known(room)).map(|()| size(edge).min(fit))
@@ -1588,7 +1591,84 @@ fn a_panorama_shown_at_full_size_is_not_made_smaller_unasked() {
     assert_eq!(stitch(60.0, 42.0, 39.0), (Some("memory"), Ok(())), "agreed to a smaller one");
 }
 
-/// The slack under a size agreed to doesn't take a panorama under the 1 MP that `fitMemory` alone keeps.
+/// Shown a little under the largest size its longest edge or the size asked for lets it have, a panorama is held
+/// to that size, not to a little under the one shown as well.
+#[test]
+fn a_panorama_shown_at_the_size_its_limit_allows_is_not_made_smaller_unasked() {
+    use crate::merge::{Laid, MergeKind, Photos, forecast};
+    let photos = photos_24mp(5);
+    let photos = Photos { planned: &photos, headers: &photos, group: 1 };
+    // memory whose stitch holds `mp` megapixels
+    let room = |mp: f64| mp * 68e6;
+    let largest = 100.0;
+    let size = |edge| scaled(&photos, 120.0)(edge).min(largest);
+    let asked = MergeKind::Panorama { pano: lightcraft_merge::PanoOptions { max_megapixels: 99.0, ..Default::default() } };
+    for (kind, full) in [(panorama(), 100.0), (asked, 99.0)] {
+        let laid = Laid { size: &scaled(&photos, 120.0), largest, used: &[0, 1, 2, 3, 4] };
+        let shown = 98.5;
+        let f = forecast(&kind, &photos, &laid, known(room(shown))).unwrap().unwrap();
+        assert!(f.limit == Some("size") && f.megapixels < full, "{f:?}");
+        let made = |mp| agreed_size(&kind, &photos, f, &size, room(mp));
+        assert!(made(shown).is_ok(), "{f:?}");
+        assert!(made(shown * 0.982).is_err(), "made more than a little under {full} MP: {f:?}");
+    }
+}
+
+/// A merge with the memory its preview had is never refused for the size that was shown, however little memory
+/// that is: refused, it would show the same size, and be refused, each time it is opened again. Neither is one
+/// whose full-size photos overlap a little more than the preview's.
+#[test]
+fn a_panorama_shown_by_a_preview_is_made_with_the_memory_it_had() {
+    use crate::merge::{Laid, MergeKind, Photos, forecast};
+    let asked = |mp| MergeKind::Panorama { pano: lightcraft_merge::PanoOptions { max_megapixels: mp, ..Default::default() } };
+    let mut smaller = 0;
+    for (count, kind, canvas, largest) in [
+        (5, panorama(), 60.0, f64::INFINITY),
+        (100, asked(25.0), 25.0, f64::INFINITY),
+        (40, panorama(), 30.0, f64::INFINITY),
+        (40, panorama(), 120.0, 100.0),
+        (40, asked(50.0), 120.0, 100.0),
+    ] {
+        let photos = photos_24mp(count);
+        let photos = Photos { planned: &photos, headers: &photos, group: 1 };
+        let used: Vec<usize> = (0..count).collect();
+        for step in 1..=400 {
+            let room = f64::from(step) * 1e8;
+            let laid = Laid { size: &scaled(&photos, canvas), largest, used: &used };
+            let Ok(Some(f)) = forecast(&kind, &photos, &laid, known(room)) else { continue };
+            smaller += u32::from(f.photo_edge.is_some() && f.limit != Some("memory"));
+            for overlap in [1.0, 0.97, 0.9] {
+                let size = |edge| scaled(&photos, canvas * overlap)(edge).min(largest);
+                let made = agreed_size(&kind, &photos, f, &size, room);
+                let least = 0.98 * f.megapixels.min(size(f.photo_edge));
+                assert!(made.as_ref().is_ok_and(|mp| *mp >= least), "{count} photos, {overlap} of {canvas} MP in {room} bytes: {f:?}: {made:?}");
+            }
+        }
+    }
+    assert!(smaller > 0, "none was shown at full size from photos decoded a little smaller");
+}
+
+/// The same of photos of two sizes, where the canvas shrinks with the larger ones and its floor with the pixels of
+/// all: the forecast takes memory for less than the 1 MP that a canvas of over 1 MP would need by itself.
+#[test]
+fn a_panorama_of_two_photo_sizes_shown_near_the_least_size_is_made_with_the_memory_it_had() {
+    use crate::merge::{Laid, PhotoSize, Photos, forecast};
+    let mut sizes = vec![PhotoSize::new(1000, 200, 100_000).unwrap(); 4];
+    sizes.extend([PhotoSize::new(2000, 400, 100_000).unwrap(); 5]);
+    let photos = Photos { planned: &sizes, headers: &sizes, group: 1 };
+    let used: Vec<usize> = (0..sizes.len()).collect();
+    for (canvas, room) in [(1.1, 65.5e6), (1.01, 68e6), (1.01, 70e6)] {
+        let size = |edge: Option<usize>| canvas * (edge.unwrap_or(2000).min(2000) as f64 / 2000.0).powi(2);
+        let laid = Laid { size: &size, largest: f64::INFINITY, used: &used };
+        let f = forecast(&panorama(), &photos, &laid, known(room)).unwrap().unwrap();
+        assert!(f.limit == Some("memory") && f.photo_edge.is_some(), "{f:?}");
+        let made = agreed_size(&panorama(), &photos, f, &size, room);
+        assert_eq!(made, Ok(f.megapixels), "{canvas} MP in {room} bytes: {f:?}");
+    }
+}
+
+/// The slack under a size agreed to doesn't take a panorama under the 1 MP that `fitMemory` alone keeps, nor one
+/// that has less than that by its overlap under its own size.
 #[test]
 fn a_panorama_agreed_to_near_the_least_size_is_not_made_under_it() {
     let photos = vec![crate::merge::PhotoSize::new(800, 600, 480_000).unwrap(); 3];
@@ -1597,6 +1677,17 @@ fn a_panorama_agreed_to_near_the_least_size_is_not_made_under_it() {
     assert_eq!(agreed_stitch(&photos, f, 1.2, 68.2e6), Ok(()));
     let e = agreed_stitch(&photos, f, 1.2, 65e6).unwrap_err();
     assert!(e.contains("it can't be made at any size now"), "{e}");
+    // memory that holds 0.956 MP of a canvas the full-size photos make 0.98 MP
+    assert_eq!(agreed_stitch(&photos, f, 0.98, 68.2e6), Ok(()));
+    assert!(agreed_stitch(&photos, f, 0.98, 65e6).is_err());
+    // shown under 1 MP, or a little over it, only because its photos are decoded smaller: memory for 1 MP all the same
+    let photos = vec![crate::merge::PhotoSize::new(4000, 200, 100_000).unwrap(); 6];
+    for (shown, canvas, less) in [(1.7, 1.7, 65.5e6), (1.85, 1.71, 66.5e6)] {
+        let f = forecast_of(&panorama(), &photos, 1, shown, 68.5e6).unwrap().unwrap();
+        assert!(f.fit_memory && f.photo_edge.is_some() && f.megapixels < 1.02, "{f:?}");
+        assert_eq!(agreed_stitch(&photos, f, canvas, 68.5e6), Ok(()), "{f:?}");
+        assert!(agreed_stitch(&photos, f, canvas, less).is_err(), "{f:?}");
+    }
 }
 
 /// One photo larger than the others sets the canvas's scale by its focal length, so decoding only that one smaller
@@ -1651,7 +1742,7 @@ fn a_panorama_agreed_to_is_made_from_smaller_photos_when_memory_shrinks_a_little
     assert_eq!(f.photo_edge, None, "{f:?}");
     let edge = |native, room| {
         let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room);
-        let agreed = crate::merge::Agreed { megapixels: f.megapixels, photo_edge: None, native, reduced: f.limit == Some("memory") };
+        let agreed = crate::merge::Agreed { native, ..agreed_to(f) };
         (job.fit_memory, job.agreed) = (f.fit_memory, Some(agreed));
         job.plan(known(room), &|_, _| true).unwrap().0.edge
     };
@@ -1667,7 +1758,7 @@ fn a_panorama_agreed_to_is_made_from_smaller_photos_when_memory_shrinks_a_little
 /// don't. A size agreed to is still made: its photos are decoded as the forecast had them.
 #[test]
 fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
-    use crate::merge::{Agreed, Laid, PhotoSize, Photos, forecast, holds};
+    use crate::merge::{Laid, PhotoSize, Photos, forecast, holds};
     let photos = photos_24mp(5);
     let headers: Vec<PhotoSize> =
         photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
@@ -1683,7 +1774,7 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
         job.fit_memory = true;
         let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
         unagreed_refused |= holds(&panorama(), &headers, room, edge(&job), None).is_err();
-        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native), reduced: f.limit == Some("memory") });
+        job.agreed = Some(agreed_to(f));
         assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{percent} % of the memory");
     }
     assert!(unagreed_refused, "the headers never mattered");
@@ -1694,7 +1785,7 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
 /// larger one that fits only by the catalog's sizes would be refused by the headers.
 #[test]
 fn a_panorama_agreed_to_keeps_a_plan_that_makes_its_size() {
-    use crate::merge::{Agreed, Laid, PhotoSize, Photos, forecast, holds};
+    use crate::merge::{Laid, PhotoSize, Photos, forecast, holds};
     let photos = photos_24mp(5);
     let headers: Vec<PhotoSize> =
         photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
@@ -1706,7 +1797,7 @@ fn a_panorama_agreed_to_keeps_a_plan_that_makes_its_size() {
     job.fit_memory = true;
     let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
     assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "the plan's own edge");
-    job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native), reduced: f.limit == Some("memory") });
+    job.agreed = Some(agreed_to(f));
     assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{f:?}");
 }
 
