@@ -27,6 +27,8 @@ pub struct Exported {
     /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
     /// the result can be slightly below the true highest. None without a limit.
     pub limit_quality: Option<u8>,
+    /// A Smart Preview supplied the pixels.
+    pub from_proxy: bool,
     /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
     pub transparency_warning: Option<&'static str>,
 }
@@ -162,6 +164,7 @@ impl RenderWork {
                 gpu_fallback,
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
+                from_proxy: used_proxy,
                 transparency_warning,
             })
         })
@@ -494,12 +497,7 @@ fn recipe(session: &crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportO
         Work::Render(w) => {
             let r = &w.job.request;
             k.u64(r.max_w as u64).u64(r.max_h as u64).str(&format!("{:?} {:?} {}", r.space, r.depth, r.alpha));
-            // (an offline original is rendered from its Smart Preview)
-            let proxy = match w.job.source.in_memory() {
-                Some(s) => s.from_proxy,
-                None => matches!(w.job.source, crate::media::SourceRef::Smart { .. }),
-            };
-            k.u64(proxy.into()).str(&format!("{:?}", w.meta));
+            k.str(&format!("{:?}", w.meta));
             if let Some(p) = session.catalog.photo(id) {
                 k.str(&session.kept_view_key(p).to_string());
             }
@@ -617,7 +615,7 @@ impl PreparedExport {
             k.str(path).str(&format!("{now:?}"));
             now
         };
-        match &mut self.work {
+        let proxy = match &mut self.work {
             Work::Render(w) => {
                 let original = if let lightcraft_catalog::Source::File { path } = &w.job.origin { read(path) } else { None };
                 w.follow_original(original.as_ref());
@@ -625,12 +623,18 @@ impl PreparedExport {
                 if let Some(logo) = w.opts.watermark.as_ref().map(|w| w.image.trim()).filter(|image| !image.is_empty()) {
                     read(logo);
                 }
+                // (an offline original is rendered from its Smart Preview, also when it is back since this was prepared)
+                match w.job.source.in_memory() {
+                    Some(s) => s.from_proxy,
+                    None => matches!(w.job.source, crate::media::SourceRef::Smart { .. }),
+                }
             }
             Work::File { path, .. } => {
                 read(path);
+                false
             }
-        }
-        MadeFrom { library: self.library, hash: k.finish() }
+        };
+        MadeFrom { library: self.library, hash: k.finish(), proxy }
     }
 
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
@@ -752,6 +756,7 @@ impl PreparedExport {
                         gpu_fallback: None,
                         location_removed: locations_unknown.map(str::to_string),
                         limit_quality: None,
+                        from_proxy: false,
                         transparency_warning: None,
                     });
                 };
@@ -783,6 +788,7 @@ impl PreparedExport {
                     gpu_fallback: None,
                     location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
+                    from_proxy: false,
                     transparency_warning: None,
                 })
             }

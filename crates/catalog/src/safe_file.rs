@@ -616,6 +616,20 @@ pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_nosync_with(path, &mut |w| w.write_all(data)).map(|_| ())
 }
 
+/// [`write_atomic_nosync`] over a file that must still be what the caller took it for: `unchanged` is asked each time
+/// right before the rename, the complete new file beside the old one by then. When it is false, the save stops with an
+/// error and the old file stays. (A check and the rename after it can't be one step: a save in between is not seen.)
+pub fn write_atomic_nosync_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    let unchanged = std::cell::RefCell::new(unchanged);
+    let ask = || (unchanged.borrow_mut())();
+    let mut fill = |w: &mut dyn Write| {
+        w.write_all(data)?;
+        w.flush()?;
+        if ask() { Ok(()) } else { Err(io::Error::other("changed by another program")) }
+    };
+    replace_waiting_while(path, false, false, &mut fill, &mut wait_before_retry, &mut || ask()).map(|_| ())
+}
+
 /// [`write_atomic_nosync`] with streamed content: `fill` writes it (an error aborts and leaves the
 /// old file). Returns the length written.
 pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -1603,6 +1617,46 @@ mod tests {
         };
         write_atomic_if_unchanged(&path, b"new", &mut unchanged).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The last look at the old file comes when the new one is complete, so nothing but the rename is left after it.
+    #[test]
+    fn a_file_is_asked_for_changes_once_the_new_one_is_complete() {
+        let dir = temp("nosync-if-unchanged");
+        let path = dir.join("shot.jpg");
+        fs::write(&path, b"old").unwrap();
+        let staged = || {
+            let others = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != path);
+            others.map(|p| fs::read(p).unwrap()).collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        let mut changed = || {
+            seen = staged();
+            false
+        };
+        assert!(write_atomic_nosync_if_unchanged(&path, b"new", &mut changed).is_err());
+        assert_eq!(seen, [b"new"]);
+        assert!(staged().is_empty(), "nothing is left behind");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        write_atomic_nosync_if_unchanged(&path, b"new", &mut || true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // a program that has the file open for a moment may save it then: it is asked again before the next try
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                asked == 1
+            };
+            assert!(write_atomic_nosync_if_unchanged(&path, b"newer", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

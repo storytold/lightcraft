@@ -159,10 +159,16 @@ fn update_takes_an_original_and_its_sidecar_as_one() {
 
     let sidecar = out.join("shot.xmp");
     let before = std::fs::read(&sidecar).unwrap();
+    // (an earlier date, so that a file written again shows)
+    let image = std::fs::File::options().write(true).open(out.join("shot.jpg")).unwrap();
+    image.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+    let dated = || std::fs::metadata(out.join("shot.jpg")).unwrap().modified().unwrap();
+    let date = dated();
     expose(&mut s, ids[0], 1.5);
     let (files, _) = export(&mut s, &ids, &out, original.clone());
     assert!(files[0]["path"].is_string(), "{files:?}");
     assert_ne!(std::fs::read(&sidecar).unwrap(), before);
+    assert_eq!(dated(), date, "the image is the same, so it stays");
 
     std::fs::write(&sidecar, b"another program's").unwrap();
     expose(&mut s, ids[0], 0.5);
@@ -192,7 +198,13 @@ fn update_numbers_a_photo_that_shares_its_sidecar_s_name() {
     let original = json!({"format": "original"});
     let first = import(&mut s, &files[0]);
     export(&mut s, &[first], &out, original.clone());
-    let both = [first, import(&mut s, &files[1])];
+    let second = import(&mut s, &files[1]);
+    // (also when only the second is exported: the sidecar's name is the first one's)
+    let (alone, _) = export(&mut s, &[second], &out, original.clone());
+    assert!(alone[0]["path"].as_str().is_some_and(|path| path.ends_with("shot-2.png")), "{alone:?}");
+    std::fs::remove_file(out.join("shot-2.png")).unwrap();
+    std::fs::remove_file(out.join("shot-2.xmp")).unwrap();
+    let both = [first, second];
     let (made, _) = export(&mut s, &both, &out, original.clone());
     assert_eq!(reasons(&made), [Some("upToDate"), None], "{made:?}");
     assert!(made[1]["path"].is_string() && !out.join("shot.png").exists(), "{made:?}");
@@ -242,6 +254,36 @@ fn an_export_does_not_use_pixels_of_an_older_file() {
     let before = std::fs::read(&path).unwrap();
 
     std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
+    let (files, _) = export(&mut s, &ids, &out, json!({}));
+    assert!(files[0]["path"].is_string(), "{files:?}");
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+}
+
+/// An original that comes back between the start of an export and its turn: the export may be of the Smart Preview then,
+/// and the next Update makes it from the original.
+#[test]
+fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
+    let dir = TestDir::new("export-update-smart");
+    let (mut s, ids, source) = one_photo(&dir);
+    s.media.smart_dir = Some(dir.join("smart"));
+    assert_eq!(s.execute("library.smartPreviews", &json!({"ids": [ids[0].0]})).unwrap()["built"], 1);
+    let out = dir.join("out");
+    let photo = s.catalog.photo(ids[0]).unwrap().clone();
+    for level in [SourceLevel::Preview, SourceLevel::Full] {
+        let shown = s.media.source_ref_uncached(&photo, level).load_source().unwrap();
+        s.media.insert_source(ids[0], level, shown);
+    }
+    std::fs::remove_file(&source).unwrap();
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update"}));
+    let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+    let items = prepare_batch(&mut s, &ids, &options).unwrap();
+    std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
+    let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
+    let path = batch.files.unwrap()[0]["path"].as_str().unwrap().to_owned();
+    s.record_written_exports(batch.written);
+    let before = std::fs::read(&path).unwrap();
+
     let (files, _) = export(&mut s, &ids, &out, json!({}));
     assert!(files[0]["path"].is_string(), "{files:?}");
     assert_ne!(std::fs::read(&path).unwrap(), before);

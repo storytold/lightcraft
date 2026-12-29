@@ -1,6 +1,7 @@
 use super::ExportOptions;
 use super::place::{Disk, Made, Placer};
 use super::prepare::{Destination, PreparedExport};
+use super::record::MadeFrom;
 use crate::memory::{WorkGate, export_gate};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -193,16 +194,21 @@ fn run_gated(mut item: PreparedExport, stages: Option<&Stages>) -> Result<Made, 
     crate::guard::catch(&what, || {
         // (before the original is read: one that changes meanwhile makes the next Update render it again)
         let made_from = item.made_from();
-        if let Some(left) = item.left_alone(made_from) {
-            return Ok(item.into_left(left));
-        }
+        let item = match item.left_alone(made_from) {
+            Ok(left) => return Ok(left),
+            Err(item) => *item,
+        };
         if let Some(stages) = stages {
             stages.run(export_gate(), item.weight, |before_develop| item.render_for_batch(before_develop))
         } else {
             let _memory = export_gate().acquire(item.weight);
             item.run()
         }
-        .map(|files| Made::Files(files, made_from))
+        // (an original that is there but can't be read is rendered from its Smart Preview too)
+        .map(|files| {
+            let made_from = MadeFrom { proxy: files.from_proxy, ..made_from };
+            Made::Files(files, made_from)
+        })
     })?
 }
 
@@ -379,9 +385,10 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    /// Update left a photo unmade for its up-to-date file, which is deleted before the photo's turn comes: it is made.
+    /// Update left a photo unmade for its up-to-date file, which another program saves or deletes before the photo's turn
+    /// comes: it is made, and placed by what is there then.
     #[test]
-    fn a_file_deleted_while_its_photo_waits_is_made_again() {
+    fn a_photo_whose_file_changes_while_it_waits_is_made_after_all() {
         let dir = crate::tests::TestDir::new("export-update-deleted");
         let mut s = crate::Session::with_demo();
         let ids = [s.visible()[0]];
@@ -392,12 +399,18 @@ mod tests {
         let batch = super::run_batch_with_history(items, &options, &to, &mut write, Disk::native(), false, &mut |_, _| true);
         s.record_written_exports(batch.written);
 
-        let mut items = prepare_batch(&mut s, &ids, &options).unwrap();
-        Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items);
-        let made = still_left(run_gated(items.remove(0), None), Disk::native(), None);
-        assert!(matches!(made, Ok(Made::Left(_))));
-        std::fs::remove_file(batch.files.unwrap()[0]["path"].as_str().unwrap()).unwrap();
-        assert!(matches!(still_left(made, Disk::native(), None), Ok(Made::Files(..))));
+        let file = batch.files.unwrap()[0]["path"].as_str().unwrap().to_owned();
+        let ours = std::fs::read(&file).unwrap();
+        let changes: [&dyn Fn() -> std::io::Result<()>; 2] = [&|| std::fs::write(&file, b"retouched elsewhere"), &|| std::fs::remove_file(&file)];
+        for change in changes {
+            std::fs::write(&file, &ours).unwrap();
+            let mut items = prepare_batch(&mut s, &ids, &options).unwrap();
+            Placer::new(&options, &to, &mut write, Disk::native(), false).look(&mut items);
+            let made = still_left(run_gated(items.remove(0), None), Disk::native(), None);
+            assert!(matches!(made, Ok(Made::Left(_))));
+            change().unwrap();
+            assert!(matches!(still_left(made, Disk::native(), None), Ok(Made::Files(..))));
+        }
     }
 
     /// Stages as when the GPU renders: no device is needed to test the order of the stages.

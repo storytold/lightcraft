@@ -30,6 +30,14 @@ pub(super) struct MadeFrom {
     pub library: u64,
     /// A hash of everything the files depend on: the edit, the options, the metadata, the original.
     pub hash: Hash128,
+    /// The pixels came from the photo's Smart Preview, so the original makes other files.
+    pub proxy: bool,
+}
+
+impl MadeFrom {
+    fn name(self) -> String {
+        format!("{}{}", hex(self.hash), if self.proxy { "-smart" } else { "" })
+    }
 }
 
 /// One export: a file and its sidecars.
@@ -39,7 +47,7 @@ pub struct Written {
     /// The image, as [`key`] spells it.
     path: String,
     photo: PhotoId,
-    /// [`MadeFrom::hash`].
+    /// [`MadeFrom::name`].
     made_from: String,
     /// Each file's name and the hash of its content, the image first.
     files: Vec<(String, String)>,
@@ -73,13 +81,13 @@ impl Written {
     pub(super) fn new(photo: PhotoId, made_from: MadeFrom, files: &[(&str, &[u8])]) -> Option<Self> {
         let (path, _) = files.first()?;
         let files = files.iter().map(|(path, bytes)| (name_of(path), hex(hash_bytes(bytes)))).collect();
-        Some(Self { path: key(path), photo, made_from: hex(made_from.hash), files, library: made_from.library })
+        Some(Self { path: key(path), photo, made_from: made_from.name(), files, library: made_from.library })
     }
 
     /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
     /// left them. It is of nothing the photo could be made from, so it is out of date.
     pub(super) fn unfinished(photo: PhotoId, library: u64, written: &[(&str, &[u8])], before: Option<&Self>) -> Option<Self> {
-        let mut now = Self::new(photo, MadeFrom { library, hash: Hash128(0) }, written)?;
+        let mut now = Self::new(photo, MadeFrom { library, hash: Hash128(0), proxy: false }, written)?;
         now.made_from.clear();
         let others = before.into_iter().flat_map(|before| &before.files).filter(|(name, _)| now.files.iter().all(|(new, _)| new != name));
         let others: Vec<_> = others.cloned().collect();
@@ -92,7 +100,13 @@ impl Written {
     }
 
     pub(super) fn made_from(&self, made_from: MadeFrom) -> bool {
-        self.made_from == hex(made_from.hash)
+        self.made_from == made_from.name()
+    }
+
+    /// Whether a file named as `path` is was written.
+    fn names(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        self.files.iter().any(|(file, _)| name.as_deref() == Some(file.as_str()))
     }
 
     /// Whether the file at `path` has the content written then.
@@ -102,6 +116,12 @@ impl Written {
             .iter()
             .find(|(file, _)| name.as_deref() == Some(file.as_str()))
             .is_some_and(|(_, hash)| crate::import_move::hash_file(path).is_ok_and(|now| hex(now) == *hash))
+    }
+
+    /// Whether the file at `path` was written with the content `bytes` and still has it.
+    pub(super) fn has(&self, path: &str, bytes: &[u8]) -> bool {
+        let (name, hash) = (name_of(path), hex(hash_bytes(bytes)));
+        self.files.iter().any(|(file, written)| *file == name && *written == hash) && self.holds(Path::new(path))
     }
 
     /// Whether nothing else has written any of `files` that are there.
@@ -145,6 +165,21 @@ impl KnownExports {
 
     pub(super) fn get(&self, path: &str) -> Option<&Written> {
         self.known.get(&key(path))
+    }
+
+    /// Whether `files` (the image, which is there or not, and its sidecars) have a name that an export of another photo
+    /// than `photo` took: the image's, or that of a sidecar where there is no image.
+    pub(super) fn of_another(&self, files: &[String], image_exists: bool, photo: PhotoId) -> bool {
+        let Some((image, sidecars)) = files.split_first() else { return false };
+        match self.get(image) {
+            Some(written) => !written.is_of(photo),
+            None if image_exists => false,
+            None => sidecars.iter().map(|sidecar| key(sidecar)).any(|sidecar| {
+                let sidecar = Path::new(&sidecar);
+                let with = |w: &Written| Path::new(&w.path).parent() == sidecar.parent() && w.names(sidecar);
+                self.known.values().any(|written| !written.is_of(photo) && with(written))
+            }),
+        }
     }
 
     /// Record `exports` in their library, on the export's own thread too. That is the library the batch was prepared in,
@@ -270,7 +305,7 @@ mod tests {
     use super::*;
 
     fn written(path: &str, made_from: u128) -> Written {
-        Written::new(PhotoId(1), MadeFrom { library: 0, hash: Hash128(made_from) }, &[(path, b"x")]).unwrap()
+        Written::new(PhotoId(1), MadeFrom { library: 0, hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
     }
 
     #[test]

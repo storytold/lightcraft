@@ -2,6 +2,7 @@ use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
 use super::prepare::{Destination, Exported, PreparedExport};
 use super::record::{KnownExports, MadeFrom, Written};
+use crate::sync::FileStamp;
 use lightcraft_catalog::PhotoId;
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
@@ -194,17 +195,27 @@ pub(super) enum Made {
 pub(super) struct LeftAlone {
     /// The image and its sidecars.
     files: Vec<String>,
+    /// What they were like when they were looked at.
+    stamps: Vec<Option<FileStamp>>,
     why: Left,
     /// To make it after all.
     pub(super) item: PreparedExport,
 }
 
 impl LeftAlone {
-    /// Whether the files the photo wasn't made for are still there when its turn comes: photos before it may take long.
+    /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date
+    /// unchanged: photos before it may take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
-        let mut files = self.files.iter();
-        if self.why == Left::UpToDate { files.all(|f| (disk.exists)(f)) } else { files.any(|f| (disk.exists)(f)) }
+        if self.why == Left::UpToDate {
+            self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
+        } else {
+            self.files.iter().any(|f| (disk.exists)(f))
+        }
     }
+}
+
+fn stamps(files: &[String]) -> Vec<Option<FileStamp>> {
+    files.iter().map(|f| FileStamp::read(f)).collect()
 }
 
 /// What [`Conflict::Update`] finds in a photo's place before the photo is made.
@@ -229,13 +240,14 @@ impl Found {
 
 impl PreparedExport {
     /// What Update found in the photo's place, when that is left alone without making the photo from `made_from`.
-    pub(super) fn left_alone(&mut self, made_from: MadeFrom) -> Option<(Vec<String>, Left)> {
-        let found = self.found.take()?;
-        found.verdict(made_from).map(|why| (found.files, why))
-    }
-
-    pub(super) fn into_left(self, (files, why): (Vec<String>, Left)) -> Made {
-        Made::Left(Box::new(LeftAlone { files, why, item: self }))
+    pub(super) fn left_alone(mut self, made_from: MadeFrom) -> Result<Made, Box<Self>> {
+        let Some(found) = self.found.take() else { return Err(Box::new(self)) };
+        // (before their content is read: a change after that shows)
+        let stamps = stamps(&found.files);
+        match found.verdict(made_from) {
+            Some(why) => Ok(Made::Left(Box::new(LeftAlone { files: found.files, stamps, why, item: self }))),
+            None => Err(Box::new(self)),
+        }
     }
 }
 
@@ -249,16 +261,18 @@ enum Put {
 }
 
 /// Write `files` (path and content, the image first) over those of the export `known`, each only while it is still as
-/// that export left it; over anything without one.
+/// that export left it; over anything without one. A file that comes out as it is keeps its date.
 fn put_group(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, files: &[(&str, &[u8])], known: Option<&Written>) -> Put {
+    let mut wrote = false;
     for (done, (path, bytes)) in files.iter().enumerate() {
         let put = match known {
             None => write(path, bytes).map(|()| true),
+            Some(known) if known.has(path, bytes) => continue,
             Some(known) => replace_untouched(path, bytes, known),
         };
         match put {
-            Ok(true) => {}
-            Ok(false) if done == 0 => return Put::Changed,
+            Ok(true) => wrote = true,
+            Ok(false) if !wrote => return Put::Changed,
             Ok(false) => return Put::Stopped(done, format!("{path}: changed by another program during the export")),
             Err(err) => return Put::Stopped(done, err),
         }
@@ -267,17 +281,16 @@ fn put_group(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, files: &[
 }
 
 /// Put `bytes` at `path`, unless the file there isn't as `known` says any more (`false`). It is looked at when the new file
-/// is ready to take its place. Only what another program saves between that and the rename, an instant later, isn't seen:
-/// file systems have no way to rename over a file only while it has a certain content.
+/// is ready to take its place, before each try of the rename. Only what another program saves between that and the rename,
+/// an instant later, isn't seen: file systems have no way to rename over a file only while it has a certain content.
 fn replace_untouched(path: &str, bytes: &[u8], known: &Written) -> Result<bool, String> {
     let mut untouched = true;
-    let put = lightcraft_catalog::safe_file::write_atomic_nosync_with(std::path::Path::new(path), &mut |file| {
-        file.write_all(bytes)?;
+    let put = lightcraft_catalog::safe_file::write_atomic_nosync_if_unchanged(std::path::Path::new(path), bytes, &mut || {
         untouched = known.untouched(&[path.to_owned()]);
-        if untouched { Ok(()) } else { Err(std::io::Error::other("changed by another program")) }
+        untouched
     });
     match put {
-        Ok(_) => Ok(true),
+        Ok(()) => Ok(true),
         Err(_) if !untouched => Ok(false),
         Err(e) => Err(format!("{path}: {e}")),
     }
@@ -503,10 +516,10 @@ impl<'a> Placer<'a> {
                     files.iter().for_each(|f| taken.add(f));
                     break;
                 }
-                let written = self.known.get(&file).cloned();
-                if written.as_ref().is_some_and(|written| !written.is_of(item.photo)) {
+                if self.known.of_another(&files, (self.disk.exists)(&file), item.photo) {
                     continue;
                 }
+                let written = self.known.get(&file).cloned();
                 taken.add_left(&files, if written.is_some() { Left::UpToDate } else { Left::Unknown });
                 item.found = Some(Found { files, written });
                 break;
@@ -590,7 +603,7 @@ impl<'a> Placer<'a> {
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
                 let known = match self.known.get(&file) {
                     _ if conflict != Conflict::Update || !busy => None,
-                    Some(written) if !written.is_of(photo) => continue,
+                    _ if self.known.of_another(&files, (self.disk.exists)(&file), photo) => continue,
                     None => return Ok(Err(Left::Unknown)),
                     known => known,
                 };
@@ -697,7 +710,8 @@ mod tests {
         let file = std::env::temp_dir().join(format!("lc-export-replace-{}", std::process::id()));
         let path = file.to_string_lossy();
         std::fs::write(&file, b"ours").unwrap();
-        let known = Written::new(PhotoId(1), MadeFrom { library: 0, hash: lightcraft_preview::Hash128(0) }, &[(&path, b"ours")]).unwrap();
+        let known =
+            Written::new(PhotoId(1), MadeFrom { library: 0, hash: lightcraft_preview::Hash128(0), proxy: false }, &[(&path, b"ours")]).unwrap();
         assert_eq!(replace_untouched(&path, b"new", &known), Ok(true));
         assert_eq!(replace_untouched(&path, b"newer", &known), Ok(false));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
