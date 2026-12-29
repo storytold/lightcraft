@@ -536,6 +536,7 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Filter the import review
 - The import review can show only some of the files it found: by file type, by colour label and by whether they are
   **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
   Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
