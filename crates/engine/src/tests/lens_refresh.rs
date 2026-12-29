@@ -186,6 +186,84 @@ fn failed_incomplete_or_stale_panorama_reads_leave_the_correction_retryable() {
 }
 
 #[test]
+fn a_late_metadata_update_drops_the_miss_but_keeps_the_verified_panorama() {
+    use crate::cmd::convert::superseded_read_ops;
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let mut p = raw(1, "", false);
+    p.format = "DNG".into();
+    p.content_hash = Some("same".into());
+    p.lens_checked = "merged-dng:replacement-pending:queued|old".into();
+    let id = p.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let mut probe = ProbeInfo { content_hash: Some("same".into()), ..Default::default() };
+    probe.meta.lens = "50mm F1.8".into();
+    let mut ops = Vec::new();
+    let mut changed = Vec::new();
+    superseded_read_ops(&s.catalog, &probe, &mut ops, &mut changed, &[id], |_| true, true);
+    s.catalog.apply(Op::Batch { ops }).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!(p.meta.lens, "50mm F1.8");
+    assert_eq!(p.lens_checked, "merged-dng:replacement-pending:queued");
+}
+
+#[test]
+fn relinked_panorama_copies_share_a_probe_only_for_their_own_file() {
+    use crate::cmd::lens_refresh::{NoProfile, apply, missing, no_profile_reason};
+
+    let mut s = Session::new();
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    for n in 1..=3 {
+        let mut p = with_lens(raw(n, "old lens", false), Some(lens(-0.01)), true);
+        p.format = "DNG".into();
+        if n != 1 {
+            p.copy_of = Some(PhotoId(1));
+            p.source = Source::File { path: "/photos/relinked.dng".into() };
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let jobs = missing(&s.catalog, &db, None, false);
+    assert_eq!(jobs.len(), 2);
+    let probes = jobs.into_iter().map(|item| {
+        let merged = item.path == "/photos/relinked.dng";
+        (item, Ok(crate::media::ProbeInfo { panorama: Some(merged), ..Default::default() }))
+    });
+    apply(&mut s, probes.collect()).unwrap();
+    assert!(lens_of(&s, PhotoId(1)).is_some());
+    for id in [PhotoId(2), PhotoId(3)] {
+        assert_eq!(no_profile_reason(s.catalog.photo(id).unwrap()), Some(NoProfile::MergedPanorama));
+    }
+    assert!(missing(&s.catalog, &db, None, false).is_empty());
+}
+
+#[test]
+fn a_full_explicit_panorama_read_finishes_only_the_matching_replacement() {
+    use crate::cmd::lens_refresh::{NoProfile, Plan, no_profile_reason};
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut p = raw(1, "50mm F1.8", false);
+    p.format = "DNG".into();
+    p.source = Source::File { path: "/photos/merged.dng".into() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let mut read = Plan::new(&mut s, &db, Some(&[id]), false).unwrap();
+    let stamp = read.next_batch().pop().unwrap().checked;
+    for pending in ["other", stamp.as_str()] {
+        s.catalog.apply(Op::SetLensChecked { id, checked: format!("replacement-pending:{pending}") }).unwrap();
+        let mut read = Plan::new(&mut s, &db, Some(&[id]), false).unwrap();
+        let item = read.next_batch().pop().unwrap();
+        assert!(!item.replacement);
+        read.apply(&mut s, vec![(item, Ok(ProbeInfo { panorama: Some(true), ..Default::default() }))]).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(no_profile_reason(p), Some(NoProfile::MergedPanorama));
+        assert_eq!(p.lens_checked.contains("replacement-pending:"), pending != stamp);
+    }
+}
+
+#[test]
 fn the_first_sweep_repairs_merged_dngs_once_and_remembers_single_frames_across_reopen() {
     use crate::cmd::lens_refresh::{NoProfile, Plan, missing, no_profile_reason};
     use crate::library::LibraryStores;

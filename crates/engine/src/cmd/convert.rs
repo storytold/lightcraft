@@ -531,7 +531,7 @@ fn relink_converted_source<'a>(
         }
     }
     // A lens lookup may obtain different facts from the converted file.
-    ops.extend(group.filter_map(clear_lens_miss));
+    ops.extend(group.filter_map(|p| clear_lens_miss(p, false)));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1173,7 +1173,7 @@ pub(crate) fn superseded_read_ops(
     let device = &without_film_gear(info, family.iter().map(|c| &c.meta).chain(root.map(|root| &root.meta)));
     let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && c.content_hash == info.content_hash).collect();
     let shared = shared_names(root, same_bytes.iter().filter(|c| chosen(c.id)).map(|c| &c.meta).collect());
-    let mut lookup = Vec::new();
+    let mut lookup_changed = false;
     for c in &same_bytes {
         let metadata = if chosen(c.id) {
             fill_missing_meta_for(c.id, c, device, false, take_names.then_some(NameRule::File), false)
@@ -1182,15 +1182,16 @@ pub(crate) fn superseded_read_ops(
             let names = take_names && take_source_names(&mut meta, &device.meta, lens_chosen(c), NameRule::Shared(&shared));
             names.then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
-        if lookup_meta_changed(c, &metadata) {
-            lookup.push(c.id);
-        }
+        lookup_changed |= lookup_meta_changed(c, &metadata);
         if !metadata.is_empty() {
             changed.push(c.id);
             ops.extend(metadata);
         }
     }
-    ops.extend(clear_lens_stamps(cat, lookup));
+    if lookup_changed {
+        // The winning reload already established the merge flag for these bytes.
+        ops.extend(file_family(cat, ph.id).into_iter().filter_map(|id| clear_lens_miss(cat.photo(id)?, true)));
+    }
     take_names && !shared.is_empty() && !same_bytes.is_empty()
 }
 
@@ -1361,11 +1362,11 @@ pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl Int
 /// Drop remembered misses for these exact photos, keeping pending database replacements.
 pub(crate) fn clear_lens_misses(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?, false)).collect()
 }
 
-fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
-    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+fn clear_lens_miss(p: &lightcraft_catalog::Photo, same_bytes: bool) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked, same_bytes)?;
     Some(Op::SetLensChecked { id: p.id, checked })
 }
 

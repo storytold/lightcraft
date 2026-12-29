@@ -67,9 +67,13 @@ fn lens_check_value(pending: Option<&str>, miss: &str) -> String {
     }
 }
 
-pub(crate) fn without_lens_miss(checked: &str) -> Option<String> {
-    let (pending, miss) = lens_checks(checked);
-    (!miss.is_empty() || panorama_check(checked).0.is_some()).then(|| lens_check_value(pending, ""))
+pub(crate) fn without_lens_miss(checked: &str, same_bytes: bool) -> Option<String> {
+    if checked.is_empty() {
+        return None;
+    }
+    let panorama = panorama_check(checked).0.filter(|_| same_bytes);
+    let next = reloaded_check(checked, panorama, true);
+    (next != checked).then_some(next)
 }
 
 /// Reload knows the file it is switching to. Keep any queued replacement, but
@@ -299,7 +303,20 @@ fn list_missing<'a>(
         .filter_map(|requested| {
             let original = requested.copy_of.and_then(|id| cat.photo(id)).map(|p| &**p);
             let mut verify_panorama = false;
-            let (p, path, replacement) = if automatic {
+            let (p, path, replacement) = if sweep
+                && requested.copy_of.is_some()
+                && unchecked_dng(requested)
+                && original.is_none_or(|p| lookup_file(p, true) != lookup_file(requested, true))
+            {
+                // A relinked copy has its own merge flag. Probe each distinct
+                // file once, even if several copies now point to it.
+                let path = lookup_file(requested, true)?;
+                if !seen_files.insert((requested.copy_of.unwrap_or(requested.id), path)) {
+                    return None;
+                }
+                verify_panorama = true;
+                (&**requested, path, false)
+            } else if automatic {
                 let p = original.unwrap_or(requested);
                 if !p.develops_raw() || !seen_originals.insert(p.id) {
                     return None;
@@ -496,7 +513,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             }
             let from_database = database_profile(p);
             if item.verify_panorama || (merged && !item.replacement) {
-                if in_scope && check_panorama(s, p, &info, item.automatic, &mut ops) {
+                if in_scope && check_panorama(s, p, &info, &item, &mut ops) {
                     changed.push(id);
                 }
                 continue;
@@ -556,16 +573,20 @@ fn matches_probe(p: &Photo, info: &ProbeInfo) -> bool {
     same_file(p, info)
 }
 
-/// Repair only an automatic database correction. Preserve the lookup queue,
-/// unrelated misses and the file's or user's own profile on each copy.
-fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, automatic: bool, ops: &mut Vec<Op>) -> bool {
+/// A verification sweep preserves pending work. A full explicit lookup
+/// can also settle a replacement for the database it actually read.
+fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, ops: &mut Vec<Op>) -> bool {
     let mut changed = false;
     if info.panorama == Some(true) && database_profile(p) {
-        let Some(removed) = apply_photo_lookup(s, p, info, automatic, false, ops) else { return false };
+        let Some(removed) = apply_photo_lookup(s, p, info, item.automatic, false, ops) else { return false };
         changed = removed;
     }
     let (old, stamps) = panorama_check(&p.lens_checked);
-    if old != info.panorama {
+    let (pending, miss) = lens_checks(&p.lens_checked);
+    if !item.automatic && info.panorama == Some(true) && pending == Some(item.checked.as_str()) {
+        let checked = import_check(info.panorama) + miss;
+        ops.push(Op::SetLensChecked { id: p.id, checked });
+    } else if old != info.panorama {
         let checked = import_check(info.panorama) + stamps;
         ops.push(Op::SetLensChecked { id: p.id, checked });
     }
