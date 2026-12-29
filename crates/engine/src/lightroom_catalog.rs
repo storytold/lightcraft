@@ -222,6 +222,41 @@ impl Reader {
         (!id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| id.to_string())
     }
 
+    /// Fill `out` with the as-shot white of each image in `wanted`, from the last of its history steps that
+    /// has one. Streamed: on a large catalog this table is over what [`Self::table`] holds in memory. Each
+    /// step of a wanted photo is charged to `budget` before it is inflated, as [`Self::table_within`] charges
+    /// the settings it archives; one past the budget stops the walk with an error, keeping what was read.
+    fn as_shot_whites(&self, wanted: &HashSet<i64>, cancel: &AtomicBool, out: &mut HashMap<i64, (f64, f64)>, budget: usize) -> Result<(), String> {
+        const TABLE: &str = "Adobe_libraryImageDevelopHistoryStep";
+        let Some(t) = self.tables.iter().find(|t| t.name == TABLE) else { return Ok(()) };
+        let columns = t.column_names.as_ref().ok_or_else(|| format!("cannot read {TABLE} columns"))?;
+        let at = |name: &str| columns.iter().position(|c| c == name).ok_or_else(|| format!("{TABLE}: no {name} column"));
+        let (image, text) = (at("image")?, at("text")?);
+        let mut left = budget;
+        self.db.for_each_record(t.rootpage, columns.len(), &mut |record| {
+            ensure_read_active(cancel)?;
+            if let Some(id) = record.values.get(image).and_then(sql_image_id)
+                && wanted.contains(&id)
+                && let Some(step) = record.values.get(text)
+            {
+                // charged before it is inflated, as in `table_within`: a step that then fails to decode costs
+                // too, and one past the budget is never inflated
+                let decoded = step_decoded_len(step);
+                if decoded > left {
+                    return Err(format!(
+                        "more than {} MiB of history steps for photos with a Custom white balance; kept the as-shot whites already read",
+                        budget >> 20
+                    ));
+                }
+                left -= decoded;
+                if let Some(white) = step_as_shot_white(step) {
+                    out.insert(id, white);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// The rows of table `name`, or none when the catalog hasn't that table or it can't be read (with a warning).
     fn optional_table(&self, name: &str, warnings: &mut Vec<String>) -> Vec<Row> {
         self.table_if_read(name, &[], warnings).unwrap_or_default()
@@ -349,6 +384,10 @@ pub struct CatalogPhoto {
     /// Whether `path` may be looked at (derived when the catalog is read; not archived).
     #[serde(skip)]
     pub original: Original,
+    /// Lightroom's as-shot `(Temperature, Tint)` for a Custom white balance, from its history:
+    /// what the Kelvin in `settings` is measured from ([`fill_custom_as_shot`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_shot_white: Option<(f64, f64)>,
 }
 
 /// Whether the original a catalog lists may be looked at. Its path is resolved with the catalog
@@ -571,6 +610,101 @@ fn decode_compressed(bytes: &[u8], what: &str) -> Result<String, String> {
         return Err(format!("{what} length mismatch"));
     }
     String::from_utf8(decoded).map_err(|e| format!("{what} not UTF-8: {e}"))
+}
+
+/// The photo id of a raw SQLite value, matching [`image_of`] (whole numbers only, rounded through
+/// `f64` past 2^53 just as `number(&image, "id_local")` does).
+fn sql_image_id(value: &SqlValue) -> Option<i64> {
+    match *value {
+        SqlValue::Integer(id) => Some((id as f64) as i64),
+        SqlValue::Real(f) if f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0 => Some(f as i64),
+        _ => None,
+    }
+}
+
+/// The `(Temperature, Tint)` of a history step whose white balance is As Shot. Lightroom writes them there as it
+/// read them from the file, and keeps them nowhere else once the photo has a Custom white balance. `None` for any
+/// other step, for the first steps of a photo, which say As Shot without the values, and for a step whose tint is
+/// Lightroom's deferred marker (`-999999`, as in `strip_lua_sentinels`): that is not a white, and such a step must
+/// not replace an earlier one that has one.
+fn step_as_shot_white(step: &SqlValue) -> Option<(f64, f64)> {
+    let decoded;
+    let text = match step {
+        SqlValue::Text(s) => s.as_str(),
+        SqlValue::Blob(b) => {
+            decoded = decode_compressed(b, "history step").ok()?;
+            decoded.as_str()
+        }
+        _ => return None,
+    };
+    let props = settings_with_white_balance(text, "As Shot")?;
+    let number = |k: &str| props.get(k)?.first()?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    Some((number("crs:Temperature").filter(|t| *t > 0.0)?, number("crs:Tint").filter(|t| *t != -999999.0)?))
+}
+
+/// The bytes a history step's settings take up decoded: its length as text, or the length a compressed one's
+/// header declares (nothing without a valid header, which [`decode_compressed`] rejects without inflating).
+fn step_decoded_len(step: &SqlValue) -> usize {
+    match step {
+        SqlValue::Text(s) => s.len(),
+        SqlValue::Blob(b) => compressed_len(b).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The parsed develop settings in `text` when their white balance is `mode`; `None` for another mode or text
+/// that does not parse. The substring test only skips parsing text that cannot match.
+fn settings_with_white_balance(text: &str, mode: &str) -> Option<crate::crs::Props> {
+    if !text.contains(mode) {
+        return None;
+    }
+    let root = crate::preset_import::parse_lua(text).ok()?;
+    let (props, _) = crate::preset_import::lua_settings_props(&root).ok()?;
+    (props.get("crs:WhiteBalance")?.first()?.as_str() == mode).then_some(props)
+}
+
+/// Fill `as_shot_white` for each edited, relative-WB raw photo with a Custom white balance (issue #510:
+/// without it a raw developed relative to its as-shot look can't take the Kelvin). A virtual copy without
+/// an As Shot step of its own inherits its master's, since both share the same raw file. Optional: what
+/// was read before a non-cancel failure is kept with a warning.
+fn fill_custom_as_shot(reader: &Reader, photos: &mut [CatalogPhoto], cancel: &AtomicBool, warnings: &mut Vec<String>) -> Result<(), String> {
+    let mut wanted = HashSet::new();
+    let mut needs = HashSet::new();
+    for p in photos.iter() {
+        if p.untouched || p.settings.is_empty() {
+            continue;
+        }
+        let format = text(&p.image, "fileFormat");
+        if !format.is_empty() && !lightcraft_catalog::relative_wb_format(format) {
+            continue;
+        }
+        if settings_with_white_balance(&p.settings, "Custom").is_some_and(|props| !props.contains_key("crs:AsShotTemperature")) {
+            needs.insert(p.source_id);
+            wanted.insert(p.source_id);
+            let master = number(&p.image, "masterImage");
+            if master != 0 {
+                wanted.insert(master);
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let mut found = HashMap::new();
+    if let Err(error) = reader.as_shot_whites(&wanted, cancel, &mut found, MAX_DECODED_SETTINGS) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(error);
+        }
+        warnings.push(format!("as-shot white balance from Lightroom history: {error}"));
+    }
+    for p in photos.iter_mut() {
+        if !needs.contains(&p.source_id) {
+            continue;
+        }
+        let master = number(&p.image, "masterImage");
+        p.as_shot_white = found.get(&p.source_id).copied().or_else(|| (master != 0).then(|| found.get(&master).copied()).flatten());
+    }
+    Ok(())
 }
 
 // SQLite file format §4: validate the live checksum chain in constant space, then overlay
@@ -890,10 +1024,12 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             snapshots: snapshots.remove(&id).unwrap_or_default(),
             caption: captions.remove(&id).unwrap_or_default(),
             original,
+            as_shot_white: None,
         });
     }
     drop_copies_of(&mut out, &orphans);
     refuse_non_media(&mut out);
+    fill_custom_as_shot(&reader, &mut out.photos, cancel, &mut out.warnings)?;
     ensure_read_active(cancel)?;
     reader.db.ensure_unchanged()?;
     let wal_after = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
@@ -983,6 +1119,7 @@ struct MappedSettings {
     preserve_crop: bool,
 }
 
+#[cfg(test)]
 fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
@@ -990,9 +1127,20 @@ fn mapped_settings(
     frame: Option<crate::sidecar::StoredFrame>,
     user: Orientation,
 ) -> Result<MappedSettings, String> {
+    mapped_settings_from(text, None, target, aspect, frame, user)
+}
+
+/// Map a catalog's develop settings; `as_shot` is the white their Kelvin is measured from, when known.
+fn mapped_settings_from(
+    text: &str,
+    as_shot: Option<(f64, f64)>,
+    target: crate::crs::Target,
+    aspect: f64,
+    frame: Option<crate::sidecar::StoredFrame>,
+    user: Orientation,
+) -> Result<MappedSettings, String> {
     use crate::crs::CROP_FIELDS;
     use crate::preset_import::Lua;
-
     let mut root = crate::preset_import::parse_lua(text)?;
     let field = |name: &str| match &root {
         Lua::Table(_, fields) => fields.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v),
@@ -1037,6 +1185,12 @@ fn mapped_settings(
     for v in values.values_mut() {
         alias_catalog_inverted(v);
         alias_legacy_brush(v);
+    }
+    if let Some((temperature, tint)) = as_shot
+        && !props.contains_key("crs:AsShotTemperature")
+    {
+        props.insert("crs:AsShotTemperature".into(), vec![temperature.to_string()]);
+        props.entry("crs:AsShotTint".into()).or_insert_with(|| vec![tint.to_string()]);
     }
     // Mask edges are fractions of the stored image, like the crop's, so radii go to long-edge units
     // with its aspect: `aspect` only stands in when the catalog gives no usable frame.
@@ -1738,7 +1892,7 @@ impl Shape {
         let shown = self.width.max(1) as f64 / self.height.max(1) as f64;
         let stored = stored_aspect(src);
         let aspect = if stored.is_finite() && stored > 0.0 { stored } else { shown };
-        mapped_settings(&src.settings, self.target, aspect, crop_frame(src), self.user)
+        mapped_settings_from(&src.settings, src.as_shot_white, self.target, aspect, crop_frame(src), self.user)
     }
 }
 

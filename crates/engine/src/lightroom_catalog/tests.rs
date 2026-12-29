@@ -22,6 +22,7 @@ fn sample() -> CatalogImport {
         snapshots: Vec::new(),
         original: Original::Local,
         caption: String::new(),
+        as_shot_white: None,
     };
     let mut copy = photo.clone();
     copy.source_id = 2;
@@ -1569,8 +1570,8 @@ fn compressed_xmp_is_bounded_and_settings_are_data_only() {
 
 #[test]
 fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
-    // Issue #510: a catalog keeps no as-shot white for Custom photos, so on a raw developed
-    // relative to its as-shot look the edit stays As Shot and is reported; a DNG keeps the Kelvin
+    // Issue #510: a Custom photo's settings keep no as-shot white, so with none from its history a
+    // raw developed relative to its as-shot look stays As Shot and is reported; a DNG keeps the Kelvin
     let settings =
         "s = { WhiteBalance = \"Custom\", Temperature = 3578, Tint = -5, CustomTemperature = 3578.95, CustomTint = -5, Exposure2012 = 0.5 }";
     let MappedSettings { partial, unknown, .. } =
@@ -1585,6 +1586,70 @@ fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
         (Some("custom"), Some(3578.0), Some(-5.0))
     );
     assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "{unknown:?}");
+}
+
+/// A history step as Lightroom stores it: the text's length, then the text deflated.
+fn compressed_step(text: &str) -> SqlValue {
+    let mut bytes = (text.len() as u32).to_be_bytes().to_vec();
+    bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6));
+    SqlValue::Blob(bytes)
+}
+
+#[test]
+fn a_custom_white_balance_is_shifted_from_the_as_shot_white_in_its_history() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-custom-wb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("custom.lrcat");
+    // written without the spaces Lightroom puts around `=`: the white balance is read, not matched as text
+    let custom = "s = { WhiteBalance=\"Custom\", Temperature = 11250, Tint = 103 }";
+    let mut tables: Vec<_> = photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(name, columns, row)| (name, columns, vec![row])).collect();
+    tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text", vec![vec![N, I(1), T(custom.into())]]));
+    tables.push((
+        "Adobe_libraryImageDevelopHistoryStep",
+        "id_local INTEGER PRIMARY KEY, image, text",
+        vec![
+            // the first steps say As Shot without its values
+            vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\" }")],
+            // the last As Shot step with values wins over an earlier one
+            vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")],
+            vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = 73 }")],
+            // a later deferred tint must not replace the valid white above
+            vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = -999999 }")],
+            vec![N, I(1), compressed_step(custom)],
+            // another photo's as-shot white is not this photo's
+            vec![N, I(2), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 3000, Tint = 0 }")],
+        ],
+    ));
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let mut s = crate::Session::new();
+    let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+    let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+    let wb = s.catalog.photo(id).unwrap().develop.wb;
+    let shift = (1e6 / 6350.0 - 1e6 / 11250.0) / 0.8;
+    assert!((wb.temp - crate::crs::mired_to_kelvin(shift)).abs() < 1.0, "{wb:?}");
+    assert!((wb.tint - 30.0).abs() < 1e-9, "{wb:?}");
+    assert_eq!(serde_json::to_value(wb).unwrap()["mode"], "custom");
+    assert!(imported["unmapped"].to_string().find("Temperature, Tint").is_none(), "{}", imported["unmapped"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_an_as_shot_step_with_its_values_gives_an_as_shot_white() {
+    let white = |step: &SqlValue| step_as_shot_white(step);
+    assert_eq!(white(&SqlValue::Text("s = { WhiteBalance = \"As Shot\", Temperature = 4050, Tint = 37 }".into())), Some((4050.0, 37.0)));
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 4050, Tint = -37 }")), Some((4050.0, -37.0)));
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\" }")), None);
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 0, Tint = 0 }")), None);
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"Custom\", Temperature = 4550, Tint = 37 }")), None);
+    // a deferred tint (-999999) is not a white: the step gives none
+    assert_eq!(white(&compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = -999999 }")), None);
+    // hostile or damaged steps are skipped: a bad length, a truncated stream, not Lua
+    assert_eq!(white(&SqlValue::Blob(vec![0xff, 0xff, 0xff, 0xff, 1, 2])), None);
+    assert_eq!(white(&SqlValue::Blob(vec![0, 0])), None);
+    assert_eq!(white(&SqlValue::Text("As Shot {{{".into())), None);
+    assert_eq!(white(&SqlValue::Null), None);
 }
 
 #[test]
@@ -5477,4 +5542,133 @@ fn unknown_catalog_frame_keeps_crop_and_main_mask_mapping() {
     assert_eq!(points, [0.8, 0.1, 0.4, 0.3], "main's normal-orientation fallback followed by the photo's rotation: {c}");
     let radii = [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9);
     assert_eq!(radii, [0.075, 0.1], "the catalog's stored aspect still determines mask radii: {radial}");
+}
+
+/// The streamed history walk inflates within one budget, as the archived settings do: each step of a Custom
+/// photo is charged its decoded length before it is inflated, one past the budget stops the walk with an
+/// error, and the whites already read are kept.
+#[test]
+fn the_streamed_history_walk_stops_at_its_budget() {
+    use crate::lightroom_fixture::{self as fixture, Field, Table};
+    let dir = fixture::dir("history-budget-streamed");
+    let catalog = dir.join("test.lrcat");
+    let big = "x".repeat(512 << 10);
+    let rows = vec![
+        fixture::history_step(
+            1,
+            1,
+            1.0,
+            "Step",
+            Field::Blob(fixture::compressed("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")),
+        ),
+        // charged and inflated, with no white in them
+        fixture::history_step(2, 1, 2.0, "Step", Field::Blob(fixture::compressed(&big))),
+        fixture::history_step(3, 1, 3.0, "Step", Field::Blob(fixture::compressed(&big))),
+        // past the budget: never inflated, so its white never replaces the one read above
+        fixture::history_step(
+            4,
+            1,
+            4.0,
+            "Step",
+            Field::Blob(fixture::compressed("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = 73 }")),
+        ),
+    ];
+    fixture::write(&catalog, &[Table { name: "Adobe_libraryImageDevelopHistoryStep", columns: fixture::HISTORY_COLUMNS, rows }]);
+    let db = Database::open_file_with_wal(FileSource::open(&catalog).unwrap(), &[]).unwrap();
+    let reader = Reader { tables: db.live_tables().unwrap(), db };
+    let mut out = HashMap::new();
+    let error = reader.as_shot_whites(&HashSet::from([1]), &AtomicBool::new(false), &mut out, 1 << 20).unwrap_err();
+    assert_eq!(out, HashMap::from([(1, (5000.0, 10.0))]), "the white read before the budget is kept");
+    assert_eq!(error, "more than 1 MiB of history steps for photos with a Custom white balance; kept the as-shot whites already read");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A virtual copy created after its master switched to Custom has no As Shot history step of its own and
+/// inherits its master's as-shot white. Untouched photos and non-relative formats (DNG/JPG) are not looked up.
+#[test]
+fn virtual_copy_inherits_masters_as_shot_white_and_non_relative_photos_skip_history() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-vc-wb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vc.lrcat");
+    let custom = "s = { WhiteBalance = \"Custom\", Temperature = 11250, Tint = 103 }";
+    let tables = vec![
+        (
+            "AgLibraryRootFolder",
+            "id_local INTEGER PRIMARY KEY, absolutePath, name",
+            vec![vec![I(1), T(dir.to_string_lossy().into()), T("Root".into())]],
+        ),
+        ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![I(1), I(1), T("".into())]]),
+        (
+            "AgLibraryFile",
+            "id_local INTEGER PRIMARY KEY, folder, idx_filename",
+            vec![vec![I(1), I(1), T("raw.ARW".into())], vec![I(2), I(1), T("photo.DNG".into())], vec![I(3), I(1), T("untouched.ARW".into())]],
+        ),
+        (
+            "Adobe_images",
+            "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, copyName, fileFormat, fileWidth, fileHeight, orientation, rating, pick, colorLabels, captureTime",
+            vec![
+                // 1: master RAW (edited, As Shot — only its virtual copy needs its as-shot white)
+                vec![I(1), T("m1".into()), I(1), N, N, T("RAW".into()), I(20), I(10), T("AB".into()), I(0), I(0), T("".into()), T("".into())],
+                // 2: virtual copy of 1 (Custom WB, no As Shot step of its own)
+                vec![
+                    I(2),
+                    T("vc2".into()),
+                    I(1),
+                    I(1),
+                    T("Warm".into()),
+                    T("RAW".into()),
+                    I(20),
+                    I(10),
+                    T("AB".into()),
+                    I(0),
+                    I(0),
+                    T("".into()),
+                    T("".into()),
+                ],
+                // 3: DNG with Custom WB (absolute Kelvin; must not be looked up in history)
+                vec![I(3), T("dng3".into()), I(2), N, N, T("DNG".into()), I(20), I(10), T("AB".into()), I(0), I(0), T("".into()), T("".into())],
+                // 4: untouched RAW with Custom WB (hasDevelopAdjustmentsEx = -1; must not be looked up)
+                vec![I(4), T("u4".into()), I(3), N, N, T("RAW".into()), I(20), I(10), T("AB".into()), I(0), I(0), T("".into()), T("".into())],
+            ],
+        ),
+        (
+            "Adobe_imageDevelopSettings",
+            "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+            vec![
+                vec![N, I(1), T("s = { WhiteBalance = \"As Shot\" }".into()), I(1)],
+                vec![N, I(2), T(custom.into()), I(1)],
+                vec![N, I(3), T(custom.into()), I(1)],
+                vec![N, I(4), T(custom.into()), I(-1)],
+            ],
+        ),
+        (
+            "Adobe_libraryImageDevelopHistoryStep",
+            "id_local INTEGER PRIMARY KEY, image, text",
+            vec![
+                vec![N, I(1), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 6350, Tint = 73 }")],
+                vec![N, I(2), compressed_step(custom)],
+                vec![N, I(3), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")],
+                vec![N, I(4), compressed_step("s = { WhiteBalance = \"As Shot\", Temperature = 5000, Tint = 10 }")],
+            ],
+        ),
+    ];
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let data = read(&path).unwrap();
+    let by_id: HashMap<i64, &CatalogPhoto> = data.photos.iter().map(|p| (p.source_id, p)).collect();
+    assert_eq!(by_id[&1].as_shot_white, None, "As Shot master doesn't need as_shot_white on itself");
+    assert_eq!(by_id[&2].as_shot_white, Some((6350.0, 73.0)), "virtual copy inherits its master's as-shot white");
+    assert_eq!(by_id[&3].as_shot_white, None, "DNG skips history lookup");
+    assert_eq!(by_id[&4].as_shot_white, None, "untouched photo skips history lookup");
+    assert!(!serde_json::to_value(by_id[&1]).unwrap().as_object().unwrap().contains_key("as_shot_white"), "None is omitted from archives");
+
+    let mut s = crate::Session::new();
+    let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+    let vc_id = PhotoId(imported["mapping"]["2"].as_u64().unwrap());
+    let wb = s.catalog.photo(vc_id).unwrap().develop.wb;
+    let shift = (1e6 / 6350.0 - 1e6 / 11250.0) / 0.8;
+    assert!((wb.temp - crate::crs::mired_to_kelvin(shift)).abs() < 1.0, "{wb:?}");
+    assert!((wb.tint - 30.0).abs() < 1e-9, "{wb:?}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
