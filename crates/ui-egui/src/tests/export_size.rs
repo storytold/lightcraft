@@ -84,33 +84,71 @@ fn only_a_change_to_the_exported_photos_starts_over() {
     assert!(h.app.export_size.shown().is_none(), "the rating is written into this file");
 }
 
-/// An original that comes back, as when a drive is plugged in again, gets its size without any change to the photo.
-#[test]
-fn a_reconnected_original_gets_its_size() {
-    let dir = std::env::temp_dir().join(format!("lc-export-size-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("original.jpg");
+/// The Export dialog on two photos whose originals are `one.jpg`, on disk, and `two.jpg`, not yet, in `dir`. Returns
+/// the dialog and the bytes of an original.
+fn two_originals(dir: &std::path::Path, online_only: fn(&std::path::Path) -> bool) -> (Headless, Vec<u8>) {
+    std::fs::create_dir_all(dir).unwrap();
     let mut session = lightcraft_engine::Session::with_demo().with_fs();
-    let id = session.active().unwrap();
-    let jpeg = lightcraft_engine::export::export_photo(&mut session, id, &Default::default(), 1).unwrap().bytes;
-    session
-        .catalog
-        .apply(lightcraft_catalog::Op::Relink {
-            id,
-            file_name: "original.jpg".into(),
-            source: lightcraft_catalog::Source::File { path: file.to_string_lossy().into_owned() },
-            format: None,
-            kind: None,
-        })
-        .unwrap();
+    session.media.online_only = online_only;
+    let ids: Vec<lightcraft_catalog::PhotoId> = session.visible().iter().copied().take(2).collect();
+    let jpeg = lightcraft_engine::export::export_photo(&mut session, ids[0], &Default::default(), 1).unwrap().bytes;
+    std::fs::write(dir.join("one.jpg"), &jpeg).unwrap();
+    for (id, name) in ids.iter().zip(["one.jpg", "two.jpg"]) {
+        session
+            .catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id: *id,
+                file_name: name.into(),
+                source: lightcraft_catalog::Source::File { path: dir.join(name).to_string_lossy().into_owned() },
+                format: None,
+                kind: None,
+            })
+            .unwrap();
+    }
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
     h.settle(T);
+    h.app.run("library.select", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
     h.app.run("dialog.export", json!({})).unwrap();
+    (h, jpeg)
+}
+
+/// An original that comes back, as when a drive is plugged in again, gets its size without any change to the photo,
+/// the second of a batch as much as the first.
+#[test]
+fn a_reconnected_original_gets_its_size() {
+    let dir = std::env::temp_dir().join(format!("lc-export-size-{}", std::process::id()));
+    let (mut h, jpeg) = two_originals(&dir, |_| false);
     assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "no file, no size");
-    std::fs::write(&file, jpeg).unwrap();
+    std::fs::write(dir.join("two.jpg"), jpeg).unwrap();
     assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An online-only original that is downloaded keeps its path and stays there, so only asking again finds out.
+#[test]
+fn a_downloaded_original_gets_its_size() {
+    let dir = std::env::temp_dir().join(format!("lc-export-cloud-{}", std::process::id()));
+    let (mut h, jpeg) = two_originals(&dir, |file| file.with_extension("cloud").is_file());
+    std::fs::write(dir.join("two.jpg"), jpeg).unwrap();
+    std::fs::write(dir.join("one.cloud"), []).unwrap();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "online only, no size");
+    std::fs::remove_file(dir.join("one.cloud")).unwrap();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A render can't be stopped once begun, so the next estimate waits for it rather than encode beside it.
+#[test]
+fn an_estimate_waits_for_the_stopped_one() {
+    let mut h = dialog();
+    bytes(&mut h);
+    let stopped = h.app.export_size.occupy();
+    set(&mut h, |o| o.quality = 20);
+    let beside = h.step_until(Duration::from_secs(3), |h| h.app.export_size.shown().is_some());
+    assert!(!beside, "rendered beside the stopped one");
+    drop(stopped);
+    bytes(&mut h);
 }
 
 /// A screen reader gets the reason the tooltip gives.

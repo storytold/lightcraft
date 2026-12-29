@@ -919,6 +919,42 @@ fn a_size_estimate_makes_no_denoised_picture() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// The dialog sets the estimate up on the UI thread, so a picture on disk is left for the worker to open.
+#[test]
+fn a_size_estimate_is_set_up_without_opening_the_picture() {
+    let mut x = setup("size-estimate-disk", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    // as if another session had made it
+    x.s.media.denoise.remove(id);
+    let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    assert!(x.s.media.denoise.spec(id).is_none(), "the picture was looked at while setting up");
+    let size = job.run(&Default::default(), |_| ()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A photo the export refuses has no file, so the others don't stand for it.
+#[test]
+fn a_batch_with_a_photo_the_export_refuses_has_no_size() {
+    let mut x = setup("size-refused", false);
+    let raw = photo(&x.s);
+    let jpeg = x.dir.join("originals").join("plain.jpg");
+    std::fs::write(&jpeg, export_photo(&mut x.s, raw, &ExportOptions::default(), 1).unwrap().bytes).unwrap();
+    x.s.execute("library.import", &json!({"paths": [jpeg.to_string_lossy()]})).unwrap();
+    let jpeg = x.s.catalog.photos().map(|p| p.id).find(|id| *id != raw).unwrap();
+    let o = ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
+    for ids in [[raw, jpeg], [jpeg, raw]] {
+        let size = crate::export::prepare_size_estimate(&mut x.s, &ids, &o).and_then(|job| job.run(&Default::default(), |_| ()));
+        assert!(size.is_err(), "{ids:?}: {size:?}");
+    }
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 /// Denoise leaves a raw that isn't a Bayer mosaic alone: its export is plain, so it has a size.
 #[test]
 fn a_file_denoise_does_not_apply_to_has_a_size() {

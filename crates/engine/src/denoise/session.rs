@@ -694,8 +694,18 @@ impl Session {
         }
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
         self.denoise_refresh_active(false);
-        self.denoise_check_photo(id);
+        if !self.denoise.held_only {
+            self.denoise_check_photo(id);
+        }
         self.denoise_for_settings(&p, settings, true)
+    }
+
+    /// Run `f`, which sets up a render nobody asked for, without opening a denoised picture on this thread.
+    pub(crate) fn denoise_held_only<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.denoise.held_only = true;
+        let r = f(self);
+        self.denoise.held_only = false;
+        r
     }
 
     /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.

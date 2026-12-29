@@ -303,7 +303,8 @@ pub fn prepare_export(
 /// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
 /// in the library (a denoised picture, an AI Defringe correction).
 pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
-    let mut export = session.aidefringe_held_only(|session| prepare_guarded(session, id, o, 1, Default::default(), None, None))?;
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
     if let Work::Render(r) = &mut export.work {
         std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
     }

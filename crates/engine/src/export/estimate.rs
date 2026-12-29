@@ -33,6 +33,11 @@ pub struct SizeEstimate {
 /// The most photos of a batch that are rendered for its estimate.
 const SAMPLES: usize = 8;
 
+/// The photos of `ids` that are rendered: what can change the estimate is theirs, besides every photo's size.
+pub fn sampled_photos(ids: &[PhotoId]) -> impl Iterator<Item = PhotoId> + '_ {
+    sample_indices(ids.len()).filter_map(|i| ids.get(i).copied())
+}
+
 /// Which of `photos` are rendered: up to [`SAMPLES`], spread from the first to the last, since neighbours tend to look
 /// alike.
 fn sample_indices(photos: usize) -> impl Iterator<Item = usize> {
@@ -90,7 +95,7 @@ pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions)
     for id in ids {
         session.catalog.photo(*id).map(|p| (pixels(p, o).to_bits(), p.file_size)).hash(&mut h);
     }
-    for p in sample_indices(ids.len()).filter_map(|i| ids.get(i)).filter_map(|id| session.catalog.photo(*id)) {
+    for p in sampled_photos(ids).filter_map(|id| session.catalog.photo(id)) {
         serde_json::to_string(&**p).ok().hash(&mut h);
         // (its keywords are written with their parents and synonyms, which the photo doesn't hold)
         format!("{:?}", export_metadata(p, &session.catalog, o)).hash(&mut h);
@@ -99,9 +104,8 @@ pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions)
 }
 
 /// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, when a photo is gone, or
-/// when the first photo's own export would be refused; another sampled photo whose export would be is left out.
-/// [`SizeJob::run`] refuses what only an export the user asked for
-/// may do: run AI Denoise or AI Defringe, or download an original.
+/// when a sampled photo's export would be refused. [`SizeJob::run`] refuses what only an export the user asked for may
+/// do: run AI Denoise or AI Defringe, or download an original.
 pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
     let photos = ids.iter().map(|id| session.catalog.photo(*id).map(|p| &**p)).collect::<Option<Vec<&Photo>>>().ok_or(NO_SUCH_PHOTO)?;
     if photos.is_empty() {
@@ -123,11 +127,10 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         job.known = photos.iter().map(|p| p.file_size).fold(0, u64::saturating_add);
         return Ok(job);
     }
-    // (the first is among them: its refusal is the estimate's)
     for (i, (id, pixels)) in picked.into_iter().enumerate() {
         match prepare_in_memory(session, id, o) {
             Ok(sample) => job.samples.push((sample, pixels)),
-            Err(e) if i == 0 => return Err(e),
+            Err(e) if i == 0 || !unmeasured(&e) => return Err(e),
             Err(_) => {}
         }
     }
@@ -138,6 +141,12 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
 pub const NO_MEMORY: &str = "there is not enough free memory to work it out";
 /// Why [`SizeJob::run`] did not render, however much memory is free: it is not worth another try.
 pub const TOO_LARGE: &str = "the photo is too large to work it out";
+
+/// Whether `e` is only the estimate's refusal: the export itself would write the file, so the rest can stand for it.
+/// Any other error is the export's own, and there is no file to count.
+fn unmeasured(e: &str) -> bool {
+    [NO_MEMORY, TOO_LARGE, ONLINE_ONLY, NOT_DENOISED, NOT_DEFRINGED].contains(&e)
+}
 
 /// A render of `weight` bytes fits the memory `available`, and if not, whether it could once more of the `total` is free.
 /// Where neither is known (Windows), it has to fit what exports running side by side may take (`shared`).
@@ -153,8 +162,9 @@ fn fits(weight: usize, available: Option<u64>, total: Option<usize>, shared: usi
 impl SizeJob {
     /// Export the samples in memory, one at a time, each holding its share of the export memory limit, and project the
     /// rest from those done so far. `progress` gets each projection but the last, which is the answer. `None` when
-    /// `cancel` was set before a render began (one under way finishes). An error when the first photo's render fails or
-    /// needs more memory than there is (nobody asked for this render); a later one that does is left out.
+    /// `cancel` was set before a render began (one under way finishes). An error when a render fails as the export's
+    /// would, or when nothing is measured yet and the estimate may not render (nobody asked for this render); a later
+    /// photo it may not render is left out.
     pub fn run(self, cancel: &AtomicBool, mut progress: impl FnMut(SizeEstimate)) -> Result<Option<SizeEstimate>, String> {
         let SizeJob { samples, known, pixels, photos, limit, online_only } = self;
         if samples.is_empty() {
@@ -169,7 +179,7 @@ impl SizeJob {
             match render(sample, cancel, online_only) {
                 Ok(Some(one)) => (bytes, measured, sampled) = (bytes.saturating_add(one), measured + of, sampled + 1),
                 Ok(None) => return Ok(None),
-                Err(e) if sampled == 0 => return Err(e),
+                Err(e) if sampled == 0 || !unmeasured(&e) => return Err(e),
                 Err(_) => continue,
             }
             let mut all = if sampled == photos { bytes } else { (bytes as f64 * pixels / measured) as u64 };
