@@ -529,7 +529,7 @@
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
 
-### A background command stops with the edit it belongs to
+### A background result is not applied after its edit has ended
 
 - **When you or an agent end an edit, background work asked for as part of it no longer lands afterwards.** Read
   Metadata from File, Reload from Disk, Auto Settings, Auto Fix, converting several negatives, measuring a roll and Find
