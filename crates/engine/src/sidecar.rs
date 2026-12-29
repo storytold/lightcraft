@@ -97,7 +97,7 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
 /// Which of the sidecars a photo can have beside its file one is: its name after the photo's stem, as it is spelled
 /// (`.xmp`, `.XMP` or `.CR3.xmp`). A folder can hold `IMG_1.XMP` and `IMG_1.xmp` side by side, as two files.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SidecarEnding(String);
+pub struct SidecarEnding(pub(crate) String);
 
 impl SidecarEnding {
     /// That of `sidecar`, one beside `original`.
@@ -1590,10 +1590,21 @@ pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path) -> Option<
 /// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:
 /// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`.
 pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
+    unread_unless(p, |ending, old| folders.same_sidecar(ending, old, path))
+}
+
+/// [`sidecar_unread_at`] without asking the disk, for the thread that draws: `compared` is the sidecar that a search on a
+/// worker found to be one file beside `p`'s file and beside `path`. Any other one counts as unread, unless its path stays.
+pub(crate) fn sidecar_unread_after_search(p: &Photo, path: &str, compared: Option<&SidecarEnding>) -> Option<Op> {
+    unread_unless(p, |ending, old| compared == Some(ending) || ending.beside(old).is_some_and(|at| ending.beside(path) == Some(at)))
+}
+
+/// The op that takes the sidecar from the read record of `p`, unless `same` (given it and the path of `p`'s file) says that
+/// it is the photo's at its new place too.
+fn unread_unless(p: &Photo, same: impl FnOnce(&SidecarEnding, &str) -> bool) -> Option<Op> {
     let (profile, ending) = sidecar_read(p)?;
     let ending = ending?;
-    let same = matches!(&p.source, lightcraft_catalog::Source::File { path: old }
-        if ending.beside(old).zip(ending.beside(path)).is_some_and(|(old, new)| folders.same_entry(&old, &new)));
+    let same = file_path(p).is_some_and(|old| same(&ending, old));
     (!same).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
 }
 
@@ -1602,11 +1613,24 @@ pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders
 #[derive(Default)]
 pub(crate) struct SameFolders(HashMap<(PathBuf, PathBuf), bool>);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread left it to the disk whether two sidecars are one (tests only).
+    pub(crate) static ENTRIES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl SameFolders {
+    /// Whether the sidecar with `ending` beside the file `old` is the one beside `new`.
+    pub(crate) fn same_sidecar(&mut self, ending: &SidecarEnding, old: &str, new: &str) -> bool {
+        ending.beside(old).zip(ending.beside(new)).is_some_and(|(old, new)| self.same_entry(&old, &new))
+    }
+
     fn same_entry(&mut self, a: &Path, b: &Path) -> bool {
         if a == b {
             return true;
         }
+        #[cfg(test)]
+        ENTRIES_COMPARED.set(ENTRIES_COMPARED.get() + 1);
         let (Some(folder_a), Some(folder_b)) = (a.parent(), b.parent()) else { return false };
         let same_folder = folder_a == folder_b
             || *self

@@ -1892,6 +1892,13 @@ fn a_photo_pointed_at_another_file_has_not_read_the_sidecar_there() {
     }
 }
 
+fn link_folder(real: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(real, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([link, real]).output().unwrap().status.success());
+}
+
 /// A photo pointed at its own file through a link to its folder still has the sidecar that was read: a title cleared
 /// since is cleared there.
 #[test]
@@ -1899,10 +1906,7 @@ fn a_photo_pointed_at_its_file_through_a_linked_folder_has_read_its_sidecar() {
     let dir = super::TestDir::new("read-through-link");
     let (real, link) = (dir.join("real"), dir.join("link"));
     std::fs::create_dir_all(&real).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    #[cfg(windows)]
-    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &real]).output().unwrap().status.success());
+    link_folder(&real, &link);
     let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
     super::xmp::write_jpeg_xmp(&real.join("photo.jpg"), &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
     std::fs::write(real.join("photo.xmp"), packet("Read")).unwrap();
@@ -1915,6 +1919,50 @@ fn a_photo_pointed_at_its_file_through_a_linked_folder_has_read_its_sidecar() {
     s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
     let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(real.join("photo.xmp")).unwrap()).unwrap().metadata;
     assert_eq!((saved.rating, saved.title), (Some(4), None), "cleared by the user");
+}
+
+/// Find Missing Photos relinks on the app's drawing thread, and a photo's old folder can be on a drive that doesn't answer:
+/// whether the sidecar that was read is beside the file it found is the search's to ask. One photo was renamed in its
+/// folder and is found through a link to it, beside that sidecar; the other is found beside another one.
+#[test]
+fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
+    use crate::cmd::missing::{find_candidates, plan_find_missing};
+    use crate::sidecar::ENTRIES_COMPARED;
+
+    let dir = super::TestDir::new("find-compares-sidecars");
+    let (real, link, away) = (dir.join("real"), dir.join("link"), dir.join("away"));
+    for d in [&real, &away] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    link_folder(&real, &link);
+    let packet = |text: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(text.into()), ..Default::default() }, None);
+    let photos = [real.join("one.jpg"), away.join("two.jpg")];
+    for (photo, title) in photos.iter().zip(["One", "Two"]) {
+        super::xmp::write_jpeg_xmp(photo, &packet(title));
+        std::fs::write(photo.with_extension("xmp"), packet("Read")).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": photos})).unwrap()["imported"].clone();
+    assert!(s.catalog.photos().count() == 2 && s.catalog.photos().all(|p| p.meta.title == "Read"));
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    std::fs::rename(&photos[0], real.join("one.jpeg")).unwrap();
+    std::fs::rename(&photos[1], real.join("two.jpg")).unwrap();
+    std::fs::write(real.join("two.xmp"), packet("Teton dawn")).unwrap();
+
+    let (snapshot, folder) = (find_candidates(&s), link.to_string_lossy().into_owned());
+    let plan = std::thread::spawn(move || plan_find_missing(&snapshot, &folder)).join().unwrap().unwrap();
+    let asked = ENTRIES_COMPARED.get();
+    let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(result["found"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(ENTRIES_COMPARED.get(), asked, "relinking asks the disk nothing about the old folders");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    let saved = |name: &str| {
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(real.join(name)).unwrap()).unwrap().metadata;
+        (saved.rating, saved.title)
+    };
+    assert_eq!(saved("one.xmp"), (Some(4), None), "cleared by the user");
+    assert_eq!(saved("two.xmp"), (Some(4), Some("Teton dawn".into())));
 }
 
 /// A copy leaves the sidecar that was read at the source: one already at the destination keeps what the library has no

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, convert, str_param};
 use crate::media::ProbeInfo;
+use crate::sidecar::SidecarEnding;
 use crate::{Result, Session};
 
 /// Every in-scope photo's file ([`Photo::library_file`]: the rule the sidebar count, the Missing
@@ -518,8 +519,11 @@ mod tests {
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
             captured: None,
         };
-        let plan =
-            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
+        let plan = plan_find_missing(
+            &FindSnapshot { library: 0, revision: 0, photos: vec![old, new], sidecars: HashMap::new() },
+            dir.0.join("moved").to_str().unwrap(),
+        )
+        .unwrap();
         let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
         assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
         assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
@@ -544,6 +548,8 @@ pub struct FindSnapshot {
     library: u64,
     revision: u64,
     photos: Vec<FindCandidate>,
+    /// The sidecar beside its file that each photo had read ([`crate::sidecar::sidecar_read`]).
+    sidecars: HashMap<PhotoId, SidecarEnding>,
 }
 
 impl FindSnapshot {
@@ -570,7 +576,8 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
             })
         })
         .collect();
-    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos }
+    let sidecars = s.catalog.photos().filter_map(|p| Some((p.id, crate::sidecar::sidecar_read(p)?.1?))).collect();
+    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, sidecars }
 }
 
 /// How a missing photo's file was recognised.
@@ -608,6 +615,8 @@ pub struct FoundFile {
     pub verified: bool,
     // Only a pending worker match needs the value it actually checked.
     verified_hash: Option<String>,
+    /// The sidecar the photo had read is beside `to` too: the search found it to be one file at both places.
+    same_sidecar: Option<SidecarEnding>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -638,10 +647,19 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
+    /// Note each found file that is beside the sidecar the photo had read (one folder under two paths). The photo's old
+    /// folder can be on a drive that takes long to answer or never does, so the search asks and [`commit_find`] doesn't.
+    fn compare_sidecars(&mut self, snapshot: &FindSnapshot) {
+        let mut folders = crate::sidecar::SameFolders::default();
+        for f in &mut self.found {
+            f.same_sidecar = snapshot.sidecars.get(&f.id).filter(|read| folders.same_sidecar(read, &f.from, &f.to)).cloned();
+        }
+    }
+
     /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}`, and
     /// `incomplete: true` when part of the folder couldn't be searched — the command's result.
-    /// Snapshot fields and verified hashes travel only from a worker to the commit, never in a
-    /// public command result.
+    /// Snapshot fields, verified hashes and compared sidecars travel only from a worker to the
+    /// commit, never in a public command result.
     pub fn to_json(&self) -> Value {
         let found: Vec<Value> = self
             .found
@@ -652,6 +670,11 @@ impl FindPlan {
                     && let Some(hash) = &f.verified_hash
                 {
                     hit["verifiedHash"] = json!(hash);
+                }
+                if self.snapshot_revision.is_some()
+                    && let Some(SidecarEnding(ending)) = &f.same_sidecar
+                {
+                    hit["sameSidecar"] = json!(ending);
                 }
                 hit
             })
@@ -689,6 +712,7 @@ impl FindPlan {
                     // (not said: not known to be the same file)
                     verified: f.get("verified").and_then(Value::as_bool).unwrap_or(false),
                     verified_hash: str_param(f, "verifiedHash").map(str::to_owned),
+                    same_sidecar: str_param(f, "sameSidecar").map(|ending| SidecarEnding(ending.to_owned())),
                 })
             })
             .collect();
@@ -869,8 +893,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
             by,
             verified,
             verified_hash: if verified { c.hash.clone() } else { None },
+            same_sidecar: None,
         });
     }
+    plan.compare_sidecars(snapshot);
     plan.missing = lost.len() - plan.found.len();
     plan.incomplete = unseen.get();
     Ok(plan)
@@ -1050,7 +1076,11 @@ pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash:
         hash: &file_hash,
     };
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
-    let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
+    let found = lightcraft_sysmem::quiet_drive_errors(|| {
+        let mut found = plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io);
+        found.compare_sidecars(snapshot);
+        found
+    });
     (plan.found, plan.missing, plan.ambiguous) = (found.found, found.missing, found.ambiguous);
     plan
 }
@@ -1119,7 +1149,15 @@ pub fn plan_other_drives_with(
             // (a hash read and confirmed is the content's proof: kept, like a folder search's, should the library
             // change before the relink)
             let verified_hash = if hashed { c.hash.clone() } else { None };
-            plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to, by: MatchBy::Drive, verified: hashed, verified_hash });
+            plan.found.push(FoundFile {
+                id: c.id,
+                from: c.path.clone(),
+                to,
+                by: MatchBy::Drive,
+                verified: hashed,
+                verified_hash,
+                same_sidecar: None,
+            });
         }
     }
     plan.missing = lost.len() - plan.found.len();
@@ -1227,10 +1265,11 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
         let mut ops: Vec<Op> = Vec::new();
-        let mut folders = crate::sidecar::SameFolders::default();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
-            ops.extend(s.catalog.photo(f.id).and_then(|ph| crate::sidecar::sidecar_unread_at(ph, &f.to, &mut folders)));
+            // (the app relinks on its drawing thread: only what the search compared, no look at the old folder)
+            let photo = s.catalog.photo(f.id);
+            ops.extend(photo.and_then(|ph| crate::sidecar::sidecar_unread_after_search(ph, &f.to, f.same_sidecar.as_ref())));
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
@@ -1535,6 +1574,7 @@ mod drive_tests {
                 by: MatchBy::Drive,
                 verified: false,
                 verified_hash: None,
+                same_sidecar: None,
             }],
             missing: 2,
             ambiguous: Vec::new(),
