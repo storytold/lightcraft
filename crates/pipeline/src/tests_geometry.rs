@@ -235,6 +235,17 @@ fn manual_vertical_keystone_widens_the_top() {
     assert!(lb.y - lt.y > rb.y - rt.y, "left side enlarged");
 }
 
+#[test]
+fn shear_leans_verticals_and_keeps_horizontals_level() {
+    let g = lightcraft_develop::Geometry { shear: 40.0, ..Default::default() };
+    let hm = crate::transform::manual(&g);
+    let (l, r) = (hm.apply(Point::new(-0.8, -0.5)), hm.apply(Point::new(0.8, -0.5)));
+    assert!((l.y - r.y).abs() < 1e-9, "a horizontal stays level: {l:?} {r:?}");
+    let (top, bottom) = (hm.apply(Point::new(0.3, -0.6)), hm.apply(Point::new(0.3, 0.6)));
+    assert!(top.x > bottom.x + 0.1, "the top leans right: {top:?} {bottom:?}");
+    assert!(hm.apply(Point::new(0.0, 0.0)).dist(Point::new(0.0, 0.0)) < 1e-9, "centre stays put");
+}
+
 /// Verifies manual geometry corrections straighten a keystoned grid test fixture.
 #[test]
 fn manual_transforms_straighten_known_keystone() {
@@ -1217,6 +1228,34 @@ fn solve_guided_levels_one_guide_of_each_family_only() {
     let h = solve_guided(&[horizon]);
     let (p, q) = (h.apply(horizon.a), h.apply(horizon.b));
     assert!((p.y - q.y).abs() < 1e-9, "one level guide fixes it: {p:?} {q:?}");
+}
+
+#[test]
+fn correction_strength_goes_from_none_to_the_whole_correction() {
+    use lightcraft_develop::{Geometry, Upright};
+    use lightcraft_geom::Homography;
+    let at = |g: &Geometry, strength: f64| crate::upright::homography(&Geometry { strength, ..g.clone() }, 1500.0, 1000.0);
+    let h = crate::transform::manual(&Geometry { vertical: -50.0, rotate: 3.0, ..Default::default() });
+    let automatic = Geometry { upright: Upright::Vertical, upright_transform: Some(h), ..Default::default() };
+    let guided = Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.9), Point::new(0.3, 0.1)), (Point::new(0.8, 0.9), Point::new(0.7, 0.1))],
+        ..Default::default()
+    };
+    assert_eq!(at(&automatic, 100.0), h);
+    let (p, origin) = (Point::new(-1.0, -0.66), Point::new(0.0, 0.0));
+    for g in [&automatic, &guided] {
+        assert_eq!(at(g, 100.0), crate::upright::homography(g, 1500.0, 1000.0));
+        assert_eq!(at(g, 0.0), Homography::IDENTITY);
+        let moved: Vec<f64> = [25.0, 50.0, 75.0, 100.0].iter().map(|&s| at(g, s).apply(p).dist(p)).collect();
+        assert!(moved.windows(2).all(|w| w[0] < w[1]), "more strength moves a corner further: {moved:?}");
+        assert!(at(g, 50.0).apply(origin).dist(origin) < 1e-9, "centre stays put");
+    }
+    // half of a levelling is a turn by half the angle
+    let turn = |rotate: f64| crate::transform::manual(&Geometry { rotate, ..Default::default() });
+    let level = Geometry { upright: Upright::Level, upright_transform: Some(turn(8.0)), ..Default::default() };
+    let (half, want) = (at(&level, 50.0), turn(4.0));
+    assert!(half.0.iter().zip(want.0.iter()).all(|(a, b)| (a - b).abs() < 1e-9), "{half:?} vs {want:?}");
 }
 
 /// Convert Negative converts the photo and leaves the blank canvas of a warp as it is: the canvas

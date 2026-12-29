@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Shear and a strength for Perspective Correction
+- Correction Strength, in the Crop panel under the Perspective Correction menu while a mode is on, sets how much of
+  an automatic or guided correction applies. 100 % is the whole correction, as before.
+- Shear, in Manual Adjustments, straightens verticals that still lean once the horizon is level. Both work from
+  automation: `develop.set` with `geometry.strength` and `geometry.shear` (#7295).
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).

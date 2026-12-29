@@ -1,5 +1,5 @@
-//! Perspective transforms: the manual Transform sliders (vertical/horizontal keystone, rotate, aspect, scale,
-//! offset) as one homography, composed with the Upright correction.
+//! Perspective transforms: the manual Transform sliders (vertical/horizontal keystone, rotate, shear, aspect,
+//! scale, offset) as one homography, composed with the Upright correction.
 //!
 //! All homographies here map *lens-corrected* centred coordinates to *transformed* centred coordinates, where
 //! centred coordinates are `(p − image centre) / (long edge / 2)`. Keystone corrections are modelled as a virtual
@@ -13,6 +13,8 @@ use lightcraft_geom::Homography;
 pub const DEFAULT_FOCAL: f64 = 1.5;
 /// Vertical/Horizontal ±100 → virtual camera rotation (radians).
 const KEYSTONE_MAX: f64 = 0.5;
+/// Shear ±100 → how far a vertical leans sideways per unit of height.
+const SHEAR_MAX: f64 = 0.5;
 
 pub type Mat3 = [[f64; 3]; 3];
 
@@ -62,8 +64,9 @@ pub fn recentre(h: &Homography) -> Homography {
 
 /// The manual Transform sliders as a homography (lens-corrected → transformed, centred coordinates).
 /// Signs (like Lightroom): Vertical − widens the top (fixes converging verticals shot from below), Horizontal −
-/// enlarges the left side, Rotate + turns the image clockwise, Aspect + stretches vertically, Scale > 100 zooms in,
-/// Offset X + moves the image right, Offset Y + moves it up.
+/// enlarges the left side, Rotate + turns the image clockwise, Shear + leans the top to the right (horizontal lines
+/// stay level), Aspect + stretches vertically, Scale > 100 zooms in, Offset X + moves the image right, Offset Y +
+/// moves it up.
 pub fn manual(g: &Geometry) -> Homography {
     let mut h = Homography::IDENTITY;
     if g.vertical != 0.0 || g.horizontal != 0.0 {
@@ -73,6 +76,10 @@ pub fn manual(g: &Geometry) -> Homography {
     if g.rotate != 0.0 {
         let (s, c) = g.rotate.to_radians().sin_cos();
         h = Homography([c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]).mul(&h);
+    }
+    if g.shear != 0.0 {
+        let k = g.shear / 100.0 * SHEAR_MAX;
+        h = Homography([1.0, -k, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).mul(&h);
     }
     if g.aspect != 0.0 {
         let k = (g.aspect / 200.0).exp2();

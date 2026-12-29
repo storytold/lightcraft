@@ -164,7 +164,7 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
 /// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 37] = [
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
@@ -200,6 +200,8 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["negative", "shadow_rolloff"], |s| serde_json::to_value(s.negative.shadow_rolloff).unwrap_or(Value::Null)),
     (&["infrared"], |s| Value::Bool(s.infrared)),
     (&["channel_mixer"], |s| serde_json::to_value(s.channel_mixer).unwrap_or(Value::Null)),
+    (&["geometry", "strength"], |s| serde_json::to_value(s.geometry.strength).unwrap_or(Value::Null)),
+    (&["geometry", "shear"], |s| serde_json::to_value(s.geometry.shear).unwrap_or(Value::Null)),
 ];
 
 /// Put `value` at `path` of `v` (through objects that are there).

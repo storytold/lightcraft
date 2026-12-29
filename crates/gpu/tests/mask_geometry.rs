@@ -88,6 +88,16 @@ fn geometries() -> Vec<(&'static str, Box<dyn Fn(&mut DevelopSettings)>)> {
                 s.geometry.rotate = 4.0;
             }),
         ),
+        ("shear", Box::new(|s: &mut DevelopSettings| s.geometry.shear = 30.0)),
+        (
+            "half a perspective correction",
+            Box::new(|s: &mut DevelopSettings| {
+                let shot = lightcraft_develop::Geometry { vertical: 40.0, rotate: 5.0, ..Default::default() };
+                s.geometry.upright = lightcraft_develop::Upright::Vertical;
+                s.geometry.upright_transform = Some(lightcraft_pipeline::transform::manual(&shot));
+                s.geometry.strength = 50.0;
+            }),
+        ),
         ("distortion", Box::new(|s: &mut DevelopSettings| s.optics.distortion = 40.0)),
         (
             // Rotate Right: the photo and its masks turn together (`photo.rotateRight`)

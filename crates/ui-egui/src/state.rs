@@ -895,7 +895,7 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
-    /// The Crop panel's Manual Adjustments (the seven Geometry sliders) are open. Saved with the other panel state
+    /// The Crop panel's Manual Adjustments (the eight Geometry sliders) are open. Saved with the other panel state
     /// (`cropManualOpen`); closed when a preferences file from before it has no such field.
     pub crop_manual_open: bool,
     /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the

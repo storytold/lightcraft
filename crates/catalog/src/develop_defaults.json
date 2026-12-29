@@ -225,7 +225,9 @@
     "scale": 100.0,
     "offset_x": 0.0,
     "offset_y": 0.0,
-    "constrain_crop": false
+    "constrain_crop": false,
+    "strength": 100.0,
+    "shear": 0.0
   },
   "crop": {
     "geometry": {

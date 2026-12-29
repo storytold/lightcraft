@@ -58,10 +58,11 @@ fn execute(h: &mut Headless, command: &str, params: serde_json::Value) {
     h.settle(SETTLE);
 }
 
-const MANUAL: [&str; 7] = [
+const MANUAL: [&str; 8] = [
     "slider:geometry.vertical",
     "slider:geometry.horizontal",
     "slider:geometry.rotate",
+    "slider:geometry.shear",
     "slider:geometry.aspect",
     "slider:geometry.scale",
     "slider:geometry.offsetX",
@@ -70,7 +71,7 @@ const MANUAL: [&str; 7] = [
 
 /// Every control of the panel in the state of the test below (a Spiral overlay, Guided perspective with a guide, the
 /// manual adjustments open).
-const EVERYTHING: [&str; 21] = [
+const EVERYTHING: [&str; 22] = [
     "button:cropReset",
     "dropdown:cropAspect",
     "cropSize",
@@ -91,6 +92,7 @@ const EVERYTHING: [&str; 21] = [
     "dropdown:upright",
     "button:uprightDraw",
     "button:uprightClear",
+    "slider:geometry.strength",
     "check:crop.constrain",
 ];
 
@@ -155,16 +157,16 @@ fn the_ratio_menu_and_its_buttons_share_a_row() {
     assert_eq!(rows(&h), before, "the crop's size changed, the layout did not");
 }
 
-/// Manual Adjustments starts shut; one click opens the seven sliders, the next hides them.
+/// Manual Adjustments starts shut; one click opens the sliders, the next hides them.
 #[test]
-fn the_manual_adjustments_fold_shows_and_hides_the_seven_sliders() {
+fn the_manual_adjustments_fold_shows_and_hides_the_sliders() {
     let mut h = panel(crate::state::RIGHT_WIDTH.default, Locale::En);
     assert!(has(&h, "section:cropManual"));
     assert!(MANUAL.iter().all(|name| !has(&h, name)), "shut at first");
     assert!(!h.app.ui.crop_manual_open);
     click(&mut h, "section:cropManual");
     assert!(h.app.ui.crop_manual_open, "one click opens it");
-    assert!(MANUAL.iter().all(|name| has(&h, name)), "all seven show");
+    assert!(MANUAL.iter().all(|name| has(&h, name)), "all of them show");
     click(&mut h, "section:cropManual");
     assert!(!h.app.ui.crop_manual_open, "one click shuts it");
     assert!(MANUAL.iter().all(|name| !has(&h, name)));
@@ -261,6 +263,18 @@ fn a_dot_says_a_manual_adjustment_is_changed() {
     assert!(has(&h, "cropManualChanged"), "open");
     execute(&mut h, "develop.set", json!({"control": "geometry.vertical", "value": 0.0}));
     assert!(!has(&h, "cropManualChanged"), "back at its default");
+}
+
+/// Correction Strength is there only while a Perspective Correction mode is on.
+#[test]
+fn the_correction_strength_shows_while_a_mode_is_on() {
+    let mut h = panel(crate::state::RIGHT_WIDTH.default, Locale::En);
+    let strength = "slider:geometry.strength";
+    assert!(!has(&h, strength), "off at first");
+    execute(&mut h, "geometry.upright", json!({"mode": "guided"}));
+    assert!(has(&h, strength));
+    execute(&mut h, "geometry.upright", json!({"mode": "off"}));
+    assert!(!has(&h, strength));
 }
 
 /// Each control keeps the name automation knows it by, in some state of the panel.
