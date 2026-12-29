@@ -469,6 +469,31 @@ fn segments_entries_on_disk() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file named `segments` does not stop the recovery of a damaged log on disk, which syncs the
+/// copy it keeps: the library opens, the copy holds the log's bytes and the file is untouched.
+#[test]
+fn a_damaged_log_is_recovered_beside_a_file_named_segments() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    // the first record damaged and a good one after it: damage, not a torn tail
+    let bad = log.replacen("\"op\":{\"op\":\"", "\"op\":{\"op\":\"x", 1);
+    assert_ne!(bad, log);
+    let damaged = format!("{bad}{}\n", encode_record(4, &Op::SetRating { id, rating: 5 }));
+
+    let dir = std::env::temp_dir().join(format!("lc-layout-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("segments"), b"not a folder").unwrap();
+    std::fs::write(dir.join(SNAPSHOT), snap_at(VERSION, &base, "")).unwrap();
+    std::fs::write(dir.join(LOG), damaged.as_bytes()).unwrap();
+    let (_, c, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+    assert_eq!(c.to_snapshot(), base.to_snapshot());
+    let name = r.damaged.expect("damage reported");
+    assert_eq!(std::fs::read(dir.join(name)).unwrap(), damaged.as_bytes());
+    assert_eq!(std::fs::read(dir.join("segments")).unwrap(), b"not a folder");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Controls for #3962: an ordinary library at a readable stamp still opens with its photos (a
 /// `segments` *file* or a key-like string inside the catalog is no folder or top-level key), and a
 /// stamp above [`VERSION`] is still refused for its version, even with an unknown key beside it.
