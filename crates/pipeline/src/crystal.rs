@@ -1,6 +1,6 @@
 //! Crystal-layer film grain, backed by `craft_develop::crystal`.
 
-use lightcraft_develop::Grain;
+use lightcraft_develop::{Grain, GrainStyle};
 
 pub use craft_develop::crystal::{CrystalLook, CrystalTile, FILLING, PITCH, REF_LONG, TILE_PER_LONG, TORI, lift, strength_levels};
 
@@ -19,11 +19,29 @@ impl std::ops::Deref for CrystalGrain {
 
 impl CrystalGrain {
     pub fn new(g: &Grain, px_per_long: f64) -> Option<CrystalGrain> {
-        craft_develop::crystal::CrystalGrain::new(&crate::bridge::to_craft_grain(g), px_per_long).map(CrystalGrain)
+        Self::prepare(g, px_per_long, false)
     }
 
     pub fn draft(g: &Grain, px_per_long: f64) -> Option<CrystalGrain> {
-        craft_develop::crystal::CrystalGrain::draft(&crate::bridge::to_craft_grain(g), px_per_long).map(CrystalGrain)
+        Self::prepare(g, px_per_long, true)
+    }
+
+    fn prepare(g: &Grain, px_per_long: f64, draft: bool) -> Option<CrystalGrain> {
+        let mut emulsion = crate::bridge::to_craft_grain(g);
+        if g.style == GrainStyle::Fine {
+            // Use the finer end of the width and width-spread curves, with both sliders still active.
+            emulsion.size = g.size.clamp(0.0, 100.0) * 0.5;
+            emulsion.roughness = g.roughness.clamp(0.0, 100.0) * 0.5;
+            // Give each photo a second pattern, including at minimum Size and Roughness. A draft
+            // can reuse its last tile for this seed while a slider is moving.
+            emulsion.seed ^= 1 << 31;
+        }
+        let grain = if draft {
+            craft_develop::crystal::CrystalGrain::draft(&emulsion, px_per_long)
+        } else {
+            craft_develop::crystal::CrystalGrain::new(&emulsion, px_per_long)
+        };
+        grain.map(CrystalGrain)
     }
 
     /// `apply` with the strength `k` times `scale` (local grain: the grain is built at Amount 100).

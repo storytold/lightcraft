@@ -3,7 +3,7 @@
 use lightcraft_color::luminance_2020;
 use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::linear_to_srgb;
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, PointCurves, Process, ToneCurve, VignetteStyle};
+use lightcraft_develop::{DevelopSettings, GrainStyle, LocalAdjustments, PointCurves, Process, ToneCurve, VignetteStyle};
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgba8;
 
@@ -286,13 +286,13 @@ fn split_headroom(c: f32, keep_headroom: bool) -> (f32, f32) {
 /// scaling it.
 const PAINT_LEVEL: f32 = 0.08;
 
-/// A render's film grain. The model follows the photo's process: changing it would change how
-/// existing photos look, so the crystal grain came with process V4.
+/// A render's film grain. Classic follows the photo's process. Fine uses smaller crystals with
+/// a narrower spread of widths, including on photos edited with older processes.
 #[derive(Clone, Debug)]
 pub enum GrainModel {
-    /// V1 to V3: value noise.
+    /// Classic on V1 to V6: value noise.
     Value(ValueGrain),
-    /// V4 and later: crystal layers ([`crate::crystal`]).
+    /// Fine, or Classic on V7 and later: crystal layers ([`crate::crystal`]).
     Crystal(crate::crystal::CrystalGrain),
 }
 
@@ -307,8 +307,8 @@ impl GrainModel {
     /// in it, so one built at 100 serves every per-pixel amount (local grain, [`FinishParams::grain_local`]).
     pub fn with_amount(s: &DevelopSettings, amount: f64, px_per_long: f64, draft: bool) -> Option<GrainModel> {
         let g = &lightcraft_develop::Grain { amount, ..s.grain };
-        match s.process.process() {
-            Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 => (g.amount > 0.0).then(|| {
+        match (g.style, s.process.process()) {
+            (GrainStyle::Classic, Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6) => (g.amount > 0.0).then(|| {
                 let cell = (0.0006 + (g.size / 100.0) as f32 * 0.0024) * px_per_long as f32;
                 GrainModel::Value(ValueGrain {
                     amt: (g.amount / 100.0) as f32 * 0.13,
@@ -317,48 +317,33 @@ impl GrainModel {
                     seed: g.seed,
                 })
             }),
-            Process::V7
-            | Process::V8
-            | Process::V10
-            | Process::V13
-            | Process::V14
-            | Process::V15
-            | Process::V16
-            | Process::V17
-            | Process::V18
-            | Process::V19
-            | Process::V22
-            | Process::V23
-            | Process::V24
-            | Process::V26
-            | Process::V28
-            | Process::V30
-            | Process::V31
-            | Process::V37
-            | Process::V41
-                if draft =>
-            {
-                crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
+            (GrainStyle::Fine, _)
+            | (
+                GrainStyle::Classic,
+                Process::V7
+                | Process::V8
+                | Process::V10
+                | Process::V13
+                | Process::V14
+                | Process::V15
+                | Process::V16
+                | Process::V17
+                | Process::V18
+                | Process::V19
+                | Process::V22
+                | Process::V23
+                | Process::V24
+                | Process::V26
+                | Process::V28
+                | Process::V30
+                | Process::V31
+                | Process::V37
+                | Process::V41,
+            ) => {
+                let grain =
+                    if draft { crate::crystal::CrystalGrain::draft(g, px_per_long) } else { crate::crystal::CrystalGrain::new(g, px_per_long) };
+                grain.map(GrainModel::Crystal)
             }
-            Process::V7
-            | Process::V8
-            | Process::V10
-            | Process::V13
-            | Process::V14
-            | Process::V15
-            | Process::V16
-            | Process::V17
-            | Process::V18
-            | Process::V19
-            | Process::V22
-            | Process::V23
-            | Process::V24
-            | Process::V26
-            | Process::V28
-            | Process::V30
-            | Process::V31
-            | Process::V37
-            | Process::V41 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -378,8 +363,8 @@ fn crystal_row(fp: &FinishParams, y: usize, w: usize) -> Vec<f32> {
     out
 }
 
-/// Film grain on display-encoded colour `e` at output pixel `(x, y)`, the model of the photo's
-/// process ([`GrainModel`]). `crystal_row`: that row's crystal grain ([`crystal_row`]; empty: the
+/// Film grain on display-encoded colour `e` at output pixel `(x, y)` ([`GrainModel`]).
+/// `crystal_row`: that row's crystal grain ([`crystal_row`]; empty: the
 /// pixel takes it alone). `scale`: the strength, 1 for the model's own Amount.
 #[inline]
 fn add_grain(fp: &FinishParams, crystal_row: &[f32], (x, y): (usize, usize), mut e: [f32; 3], scale: f32, hdr: bool) -> [f32; 3] {
@@ -387,7 +372,7 @@ fn add_grain(fp: &FinishParams, crystal_row: &[f32], (x, y): (usize, usize), mut
     match &fp.grain {
         Some(_) if scale <= 0.0 => {}
         Some(GrainModel::Value(g)) => {
-            // V1/V2 (frozen): exactly the arithmetic those processes always had
+            // Classic on V1 to V6 uses the original arithmetic.
             let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
             let (gx, gy) = ((n.x * fp.ow) as f32 / long as f32, (n.y * fp.oh) as f32 / long as f32);
             let sc = fp.px_per_long as f32 / g.cell;
@@ -568,7 +553,7 @@ pub struct FinishParams {
     /// before V22). A gain of 1 or less is a plain gain whatever the knee.
     pub expo_knee: f32,
     pub ev: f32,
-    /// Film grain: the model of the photo's process ([`GrainModel`]).
+    /// Film grain for the photo's style and process ([`GrainModel`]).
     pub grain: Option<GrainModel>,
     /// A visible mask carries local grain: `grain` is then built at Amount 100 and each pixel scales it by
     /// `clamp(grain_base + Σ αᵢ·grainᵢ, 0, 1)`. Otherwise `grain` has the photo's own Amount (scale 1).

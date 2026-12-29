@@ -128,7 +128,7 @@ fn small_render_is_the_downscaled_reference() {
 #[test]
 fn strength_matches_the_target_at_mid_grey() {
     for (a, s, r) in [(50.0, 25.0, 50.0), (25.0, 25.0, 50.0), (50.0, 0.0, 50.0), (50.0, 100.0, 50.0), (50.0, 25.0, 0.0)] {
-        let g = CrystalGrain::new(&Grain { amount: a, size: s, roughness: r, seed: 3 }, REF_LONG).expect("grain");
+        let g = CrystalGrain::new(&Grain { amount: a, size: s, roughness: r, seed: 3, ..Default::default() }, REF_LONG).expect("grain");
         let n = 500;
         let lum: Vec<f32> = (0..n * n)
             .map(|k| {
@@ -151,7 +151,7 @@ fn tones_keep_their_mean() {
         (50.0, 25.0, &[20.0, 128.0, 245.0, 255.0][..]),
     ];
     for (amount, size, levels) in cases {
-        let g = CrystalGrain::new(&Grain { amount, size, roughness: 50.0, seed: 3 }, REF_LONG).expect("grain");
+        let g = CrystalGrain::new(&Grain { amount, size, roughness: 50.0, seed: 3, ..Default::default() }, REF_LONG).expect("grain");
         for &level in levels {
             let n = 400;
             let mut sum = 0.0f64;
@@ -172,7 +172,7 @@ fn hostile_settings_render_finite_or_no_grain() {
     for &a in &bad {
         for &s in &bad {
             for &ppl in &[f64::NAN, 0.0, -5.0, 1.0, 24.0, 1e12, 6000.0] {
-                let g = Grain { amount: if a == 0.0 { 50.0 } else { a }, size: s, roughness: s, seed: u32::MAX };
+                let g = Grain { amount: if a == 0.0 { 50.0 } else { a }, size: s, roughness: s, seed: u32::MAX, ..Default::default() };
                 if let Some(c) = CrystalGrain::new(&g, ppl) {
                     for (x, y) in [(0.0, 0.0), (-3.5, 1e7), (f32::NAN, 0.2), (0.5, f32::INFINITY), (1.0, 0.6667)] {
                         let e = c.apply([0.5, 0.2, 0.9], x, y);
@@ -365,7 +365,7 @@ fn box_sum_is_the_integral_of_the_emulsion() {
 /// A render under the footprint limit gets grain, one at or past it none, whatever else it asks.
 #[test]
 fn only_a_render_past_the_footprint_limit_loses_its_grain() {
-    let g = Grain { amount: 50.0, size: 25.0, roughness: 50.0, seed: 3 };
+    let g = Grain { amount: 50.0, seed: 3, ..Default::default() };
     let limit = TILE_PER_LONG / MAX_FOOTPRINT as f64;
     assert_eq!(limit, 24.0);
     for none in [limit, limit - 1.0, 1.0, 0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -627,7 +627,7 @@ fn row_field_matches_per_pixel_field() {
 #[test]
 #[ignore]
 fn pixel_cost_report() {
-    let g = CrystalGrain::new(&Grain { amount: 50.0, size: 25.0, roughness: 50.0, seed: 1 }, REF_LONG).expect("grain");
+    let g = CrystalGrain::new(&Grain { amount: 50.0, seed: 1, ..Default::default() }, REF_LONG).expect("grain");
     let (w, h) = (4000usize, 600usize);
     let mut sink = 0.0f32;
     let t0 = std::time::Instant::now();

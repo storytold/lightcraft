@@ -56,14 +56,18 @@ impl DevelopSettings {
 
     /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
     /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
-    /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
-    /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
-    /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
-    /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
+    /// Blur (its bokeh shape included), Classic grain, and the channel mixer when it is the identity. A merge needs to
+    /// see a default value when copying it must clear the target's setting, and a partial `channel_mixer` would otherwise
+    /// zero the coefficients it doesn't name, a mix returning to the identity would not sync, and a preset applied at
+    /// an amount would not find its base value (issue #2158). The stored JSON leaves these defaults out so existing
+    /// settings keep their hashes.
     pub fn to_json_for_merge(&self) -> Value {
         let mut v = self.to_json();
         if let Some(detail) = v.get_mut("detail").and_then(Value::as_object_mut) {
             detail.insert("nr_outliers".into(), Value::Bool(self.detail.nr_outliers));
+        }
+        if let Some(grain) = v.get_mut("grain").and_then(Value::as_object_mut) {
+            grain.insert("style".into(), serde_json::json!(self.grain.style));
         }
         if let Some(enhance) = v.get_mut("enhance").and_then(Value::as_object_mut) {
             enhance.entry("denoise_on").or_insert(Value::Null);
@@ -301,6 +305,7 @@ impl DevelopSettings {
                 self.curve = d;
             }
             Section::Color => self.wb.mode = WbMode::AsShot,
+            Section::Grain => self.grain.style = GrainStyle::default(),
             Section::Optics => self.optics.ai_defringe_on = None,
             Section::Detail => {
                 self.enhance.denoise_on = None;
@@ -367,6 +372,7 @@ impl DevelopSettings {
             Section::PointColor => self.point_colors != base.point_colors,
             // the style only shows once the vignette has an amount
             Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
+            Section::Grain => self.grain.style != base.grain.style,
             Section::Detail => {
                 // the switch counts by what it does: an unset one follows the amount
                 self.enhance.denoise_enabled() != base.enhance.denoise_enabled()

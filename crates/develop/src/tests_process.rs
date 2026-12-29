@@ -175,6 +175,24 @@ fn the_process_is_not_an_edit_nor_part_of_copied_settings() {
 const LATEST_PLUS_ONE: u32 = ProcessVersion::LATEST.0 + 1;
 
 #[test]
+fn old_grain_keeps_its_settings_and_classic_can_be_copied_over_fine() {
+    let mut v = legacy();
+    let classic = DevelopSettings::from_json(&v).unwrap();
+    assert_eq!(classic.grain.style, GrainStyle::Classic);
+    assert_eq!(classic.to_json()["grain"], v["grain"], "the existing cache key's grain JSON is unchanged");
+    v["grain"]["style"] = json!("classic");
+    assert_eq!(DevelopSettings::from_json(&v).unwrap().hash64(), classic.hash64());
+
+    let fine = classic.merged(&json!({"grain": {"style": "fine"}})).unwrap();
+    assert_eq!(fine.grain, Grain { style: GrainStyle::Fine, ..classic.grain });
+    assert_eq!(fine.process, classic.process);
+    assert_ne!(fine.hash64(), classic.hash64(), "Fine has its own preview cache key");
+    assert_eq!(DevelopSettings::from_json(&fine.to_json()).unwrap().grain, fine.grain);
+    let patch = extract_groups(&classic, &[SettingsGroup::Grain]);
+    assert_eq!(fine.merged(&patch).unwrap().grain, classic.grain, "copying Classic resets a Fine grain");
+}
+
+#[test]
 fn local_grain_is_skipped_at_zero_and_old_masks_keep_their_json() {
     // masks saved before local grain load with none, and save again without the key: files and the
     // preview-cache key (`hash64`) of an existing photo with masks are unchanged

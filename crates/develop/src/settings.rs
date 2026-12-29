@@ -1166,6 +1166,20 @@ impl Default for Vignette {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GrainStyle {
+    #[default]
+    Classic,
+    Fine,
+}
+
+impl GrainStyle {
+    fn is_classic(&self) -> bool {
+        *self == Self::Classic
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Grain {
@@ -1174,11 +1188,14 @@ pub struct Grain {
     pub roughness: f64,
     /// Seed for the procedural grain (stable per photo).
     pub seed: u32,
+    /// Classic keeps the rendering and cache key of settings saved before the style existed.
+    #[serde(skip_serializing_if = "GrainStyle::is_classic")]
+    pub style: GrainStyle,
 }
 
 impl Default for Grain {
     fn default() -> Self {
-        Self { amount: 0.0, size: 25.0, roughness: 50.0, seed: 0 }
+        Self { amount: 0.0, size: 25.0, roughness: 50.0, seed: 0, style: GrainStyle::Classic }
     }
 }
 
