@@ -844,7 +844,8 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
-        if r.is_ok() && id == "mask.add" && params.get("kind").and_then(Value::as_str) == Some("wholePhoto") {
+        let whole_photo = matches!(id, "mask.add" | "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
+        if applied && whole_photo {
             // nothing in it is drawn or picked: a tool armed before would act on the next press on the photo
             self.ui.tool.clear();
         }
@@ -1756,11 +1757,13 @@ pub(crate) fn sam_download_ended(download: &lightcraft_engine::segment::Download
 }
 
 /// Commands that end a Brush stroke being painted before they run ([`LightcraftApp::run_typed`]): the ones that pick
-/// another mask or photo, and Undo / Redo, which change the strokes under it.
+/// another mask or photo or make a mask or a part of one, and Undo / Redo, which change the strokes under it.
 pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
     matches!(
         id,
         "mask.select"
+            | "mask.add"
+            | "mask.addComponent"
             | "library.select"
             | "library.next"
             | "library.previous"

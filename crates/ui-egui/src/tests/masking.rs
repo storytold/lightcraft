@@ -4594,6 +4594,25 @@ fn the_whole_photo_tile_makes_its_mask_at_once() {
     assert!(h.app.ui.tool.is_empty());
 }
 
+/// A Whole Photo made by a command puts the tool in use down too: as a part of the selected mask, and when it could not
+/// be saved. One that was refused leaves the tool alone.
+#[test]
+fn a_whole_photo_made_by_a_command_puts_the_tool_down() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    exec(&mut h, "tool.linear", json!({"op": "subtract", "draw": true}));
+    assert!(!h.app.ui.tool.is_empty(), "a gradient to draw");
+    exec(&mut h, "mask.addComponent", json!({"kind": "wholePhoto", "op": "add"}));
+    assert!(h.app.ui.tool.is_empty());
+    let whole = json!({"kind": "wholePhoto"});
+    let failed = |kind| Err(crate::CommandError { message: "no".into(), kind });
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.after_command("mask.add", &whole, &failed(lightcraft_engine::ErrorKind::Other));
+    assert_eq!(h.app.ui.tool, "brush", "refused: the brush stays");
+    h.app.after_command("mask.add", &whole, &failed(lightcraft_engine::ErrorKind::NotSaved));
+    assert!(h.app.ui.tool.is_empty(), "the mask is there, though it was not saved");
+}
+
 /// #2311: a click that doesn't drag makes no gradient, keeps the tool, and says again how to draw one, rather than
 /// doing nothing anyone can see.
 #[test]
@@ -4997,10 +5016,10 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
     assert!(!asks(&mut h, None, None), "nowhere near");
 }
 
-/// Picking another mask or another photo (also with the arrow keys), Undo, or a Brush request that makes a new mask
-/// while a live Brush stroke is held ends the stroke first: its next live update or its release can't replace the
-/// picked mask's strokes, the stroke before the undone one, or start a mask on the new photo, and the pointer
-/// still held paints nothing more until it is let go (CodeRabbit on #2920).
+/// Picking another mask or another photo (also with the arrow keys), Undo, a Whole Photo mask or part made by a
+/// command, or a Brush request that makes a new mask while a live Brush stroke is held ends the stroke first: its next
+/// live update or its release can't replace the picked mask's strokes, the stroke before the undone one, or start a
+/// mask on the new photo, and the pointer still held paints nothing more until it is let go (CodeRabbit on #2920).
 #[test]
 fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
     let stroke_count = |h: &Headless, id: u32| -> usize {
@@ -5011,7 +5030,7 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             .map(|m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
             .unwrap_or(0)
     };
-    for pick in ["mask", "photo", "next", "undo", "new"] {
+    for pick in ["mask", "photo", "next", "undo", "whole", "part", "new"] {
         let mut h = detail("panel.masking");
         h.settle(SETTLE);
         exec(&mut h, "tool.brush", json!({"new": true}));
@@ -5046,6 +5065,12 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             "undo" => {
                 exec(&mut h, "edit.undo", json!({}));
             }
+            "whole" => {
+                exec(&mut h, "mask.add", json!({"kind": "wholePhoto"}));
+            }
+            "part" => {
+                exec(&mut h, "mask.addComponent", json!({"kind": "wholePhoto", "op": "subtract"}));
+            }
             _ => {
                 exec(&mut h, "tool.brush", json!({"new": true}));
             }
@@ -5066,7 +5091,12 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
                 let second_after = develop(&h).masks.iter().find(|m| m.id == second).cloned();
                 assert_eq!(second_after, second_before, "the stroke before the undone one is kept as it was");
             }
-            "new" => {
+            "part" => {
+                assert_eq!(stroke_count(&h, second), second_now, "what was painted stays, nothing more");
+                exec(&mut h, "edit.undo", json!({}));
+                assert_eq!(stroke_count(&h, second), second_now, "one undo takes the new part alone");
+            }
+            "new" | "whole" => {
                 assert_ne!(third, Some(second), "a new mask");
                 assert_eq!(stroke_count(&h, second), second_now, "what was painted stays on its mask, nothing more");
                 assert_eq!(third.map_or(0, |m| stroke_count(&h, m)), 0, "nothing of the old stroke lands on the new mask");
