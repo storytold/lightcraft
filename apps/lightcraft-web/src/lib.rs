@@ -92,22 +92,31 @@ mod notices {
     }
 
     impl VisibleNotices {
+        pub fn is_showing(&self) -> bool {
+            self.shown.is_some()
+        }
+
         pub fn show(&mut self, pending: Notices, ui: &mut UiState, now: f64) {
+            if std::mem::take(&mut ui.toast_dismissed) {
+                *self = Self::default();
+            }
             let empty = pending.messages.is_empty() && pending.refused == 0;
-            if self.shown.is_none() && empty {
+            if !self.is_showing() && empty {
                 return;
             }
-            if ui.toast.is_none() {
-                // The renderer also clears the composed toast at the first expiry.
-                // Only an earlier dismissal closes all lines together.
-                if self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
-                    *self = Self::default();
-                }
-            } else if ui.toast != self.shown {
-                // The app can replace the toast on a later frame, even with no
-                // new refusals. Keep that action separately from our own text.
-                self.action = ui.toast.take();
-            } else if empty && self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
+            if ui.toast.is_some() && ui.toast != self.shown {
+                // An app toast can replace the composed text or append to it.
+                // Keep only the app's contribution when it appends.
+                self.action = ui.toast.take().and_then(|(text, end, label)| {
+                    let appended = self.shown.as_ref().and_then(|(shown, _, _)| text.strip_prefix(shown));
+                    let text = match appended {
+                        Some("") => return None,
+                        Some(suffix) if suffix.starts_with(' ') => suffix.trim_start().to_owned(),
+                        _ => text,
+                    };
+                    (!text.trim().is_empty()).then_some((text, end, label))
+                });
+            } else if ui.toast == self.shown && empty && self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
                 return;
             }
             if now > self.until {
@@ -200,8 +209,49 @@ mod notices {
             visible.show(Notices::default(), &mut ui, deadline + 2.1);
             assert_eq!(ui.toast.as_ref().unwrap().0, "Backup failed");
             ui.toast = None; // dismiss the warning while it is still live
+            ui.toast_dismissed = true;
             visible.show(Notices::default(), &mut ui, deadline + 2.2);
             assert!(ui.toast.is_none());
+        }
+
+        #[test]
+        fn an_appended_action_keeps_only_its_own_text_after_the_notices_expire() {
+            for suffix in [" Mask limit reached", " ", ""] {
+                let mut ui = UiState::default();
+                let mut visible = VisibleNotices::default();
+                let mut pending = Notices::default();
+                pending.messages.push("Storage refused a file".into());
+                pending.refuse("large.jpg");
+                visible.show(pending, &mut ui, 1.0);
+                let (shown, deadline, _) = ui.toast.clone().unwrap();
+                ui.toast = Some((format!("{shown}{suffix}"), deadline + 2.0, None));
+                visible.show(Notices::default(), &mut ui, 2.0);
+                let (text, until, _) = ui.toast.as_ref().unwrap();
+                assert_eq!(*until, deadline);
+                let action = suffix.trim();
+                let expected = if action.is_empty() { shown } else { format!("{shown}\n{action}") };
+                assert_eq!(text, &expected);
+
+                visible.show(Notices::default(), &mut ui, deadline + 1.0);
+                assert_eq!(ui.toast.as_ref().map(|(text, ..)| text.as_str()), (!action.is_empty()).then_some(action));
+            }
+        }
+
+        #[test]
+        fn a_dismissed_notice_stays_closed_after_its_earliest_deadline() {
+            let mut ui = UiState::default();
+            let mut visible = VisibleNotices::default();
+            let mut pending = Notices::default();
+            pending.refuse("large.jpg");
+            ui.toast = Some(("Added one".into(), 3.0, None));
+            visible.show(pending, &mut ui, 1.0);
+            let deadline = ui.toast.as_ref().unwrap().1;
+
+            ui.toast = None;
+            ui.toast_dismissed = true;
+            visible.show(Notices::default(), &mut ui, deadline + 0.1);
+            assert!(ui.toast.is_none());
+            assert!(!ui.toast_dismissed);
         }
 
         #[test]
@@ -236,6 +286,7 @@ mod notices {
             assert_eq!(ui.toast.as_ref().unwrap().0, format!("next.jpg: {}", memory_reason()));
 
             ui.toast = None;
+            ui.toast_dismissed = true;
             let mut pending = Notices::default();
             pending.refuse("after-dismissal.jpg");
             visible.show(pending, &mut ui, expired + 0.1);

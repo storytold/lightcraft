@@ -185,6 +185,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     toast_live_region(ctx, ends, text, rect);
     if !under && toast_dismissed(ctx, rect) {
+        app.ui.toast_dismissed = true;
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;

@@ -124,7 +124,7 @@ async fn store_file(
         && let Err(e) = b.write(&storage_key(&hash), &bytes).await
     {
         // a photo whose bytes aren't stored would be gone after a reload: don't add it
-        let error = format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.");
+        let error = lightcraft_ui_egui::i18n::original_storage_refused(&name, &e);
         if let Some(bridge) = host {
             report_refusal(&bridge, Outgoing::Failed(error.clone()));
         }
@@ -981,6 +981,10 @@ impl eframe::App for WebApp {
         let now = self.app.tick_now();
         self.notices.show(safety::take_notices(), &mut self.app.ui, now);
         self.app.ui(ui);
+        if self.app.ui.toast.is_none() && self.notices.is_showing() {
+            // Process a dismissal or recompose the notices that outlasted the rendered toast.
+            ctx.request_repaint();
+        }
         // The drain and library.import are synchronous in this pass. Never sweep
         // between them, or while queued/background imports still need the bytes.
         if self.backend.is_none() {
