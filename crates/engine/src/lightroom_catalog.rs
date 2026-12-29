@@ -2126,6 +2126,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
+            // (a step of the catalogue's over a person's History, [`no_one_made_catalog_settings`])
+            if before.history != p.history || before.history_cursor != p.history_cursor {
+                ops.extend([Op::SetHistory { id: p.id, history: p.history.clone() }, Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor }]);
+            }
             ops.extend(
                 (before.sidecar_read_profile != p.sidecar_read_profile)
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
@@ -2208,12 +2212,30 @@ impl StartState {
     }
 }
 
-/// The catalogue's settings, put on a record `p` with no History (nobody here edited it, or the person asked to update
-/// one that doesn't say who made its settings), were made by nobody here (#3434). Settings the library keeps
-/// (`keep_develop`) and a person's History stay as they are.
+/// The catalogue's settings, put on record `p`, were made by nobody here (#3434); settings the library keeps
+/// (`keep_develop`) stay as they are. A record with no History says so itself. On a record with History (the person asked
+/// to update one they edited), History's current step answers who made the settings ([`Photo::settings_by`]), so a step
+/// of the catalogue's goes on top, as an edit's would, and the person's steps stay below it to go back to: one already on
+/// top (an earlier row's, or an earlier import's) takes the new settings instead of adding another.
 fn no_one_made_catalog_settings(p: &mut Photo, keep_develop: bool) {
-    if !keep_develop && p.history.is_empty() {
-        p.settings_by_no_one = true;
+    if keep_develop {
+        return;
+    }
+    p.settings_by_no_one = true;
+    if p.history.is_empty() {
+        return;
+    }
+    // (as an edit made from an earlier step, it drops the steps after that one)
+    if let Some(c) = p.history_cursor.take() {
+        p.history.truncate(c.saturating_add(1));
+    }
+    match p.history.last_mut() {
+        Some(top) if top.by_no_one => top.settings = p.develop.clone(),
+        _ => {
+            let label = "Lightroom catalog".into();
+            p.history.push(lightcraft_catalog::HistoryStep { label, settings: p.develop.clone(), start: false, by_no_one: true });
+            p.trim_history();
+        }
     }
 }
 

@@ -474,7 +474,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false, by_no_one: false } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -669,7 +669,7 @@ fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     let shaped = Arc::new(settings.clone());
     settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
     let pinned = Arc::new(settings);
-    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start, by_no_one: false } };
     let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
     let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
     let ops = [
@@ -1141,7 +1141,7 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     let settings = Arc::new(DevelopSettings { infrared: true, ..DevelopSettings::default() });
-    let step = HistoryStep { label: "Infrared".into(), settings, start: false };
+    let step = HistoryStep { label: "Infrared".into(), settings, start: false, by_no_one: false };
     let op = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
@@ -1189,7 +1189,7 @@ fn mask_effects_wait_for_a_durable_upgrade() {
     let id = base.photos().next().unwrap().id;
     let before = files.get(LOG);
     for settings in mask_effect_settings() {
-        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false };
+        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false, by_no_one: false };
         for op in [
             Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None },
             Op::PushHistory { id, step: step.clone() },
@@ -1210,7 +1210,8 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     for settings in mask_effect_settings() {
-        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false } }] };
+        let op =
+            Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false, by_no_one: false } }] };
         let mut edited = base.clone();
         edited.apply(op.clone()).unwrap();
         for version in [30, 32] {
@@ -1634,7 +1635,7 @@ fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
     let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
     let seq = journal.seq();
     let id = catalog.photos().next().unwrap().id;
-    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true, by_no_one: false };
     let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     catalog.apply(marked.clone()).unwrap();
     journal.append(std::slice::from_ref(&marked)).unwrap();

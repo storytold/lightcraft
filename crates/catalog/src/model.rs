@@ -383,6 +383,11 @@ pub struct HistoryStep {
     /// an ordinary step, trimmed like the others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start: bool,
+    /// Whether nobody here made this step's settings: a catalogue import put them over a person's edits
+    /// (`updateExisting`), and the person's steps stay below it to go back to ([`Photo::settings_by`], #3434). Format
+    /// 37; left out when not set, and an earlier version, which drops it, reads the step as a person's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_no_one: bool,
 }
 
 /// Who made a photo's develop settings, as its record says ([`Photo::settings_by`], #3434).
@@ -498,7 +503,7 @@ pub struct Photo {
     /// The develop settings were not made by a person here: an import, a browse or a catalogue import gave them (the
     /// import look, the file's XMP, the catalogue's), and nobody has changed them since ([`Photo::settings_by`],
     /// #3434). Set by those writers and left out when not set. A person's change doesn't clear it: the History step
-    /// it adds outranks it. Format 37; a record an earlier version wrote, or rewrote, doesn't have it, and reads as
+    /// it adds outranks it, so it is not the answer to who made the settings: [`Photo::settings_by`] is. Format 37; a record an earlier version wrote, or rewrote, doesn't have it, and reads as
     /// not knowing who made its settings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settings_by_no_one: bool,
@@ -843,7 +848,9 @@ impl Photo {
     /// Who made the photo's develop settings, as the record says (#3434). Every change a person makes in LightCraft (a
     /// slider, Reset, a preset, Paste, Sync, a snapshot, a lens chosen, the import dialog's preset or adjustments, a
     /// command, Read Metadata from File, Clear History) adds a History step. So:
-    /// - a History step: [`SettingsBy::Person`];
+    /// - History's current step (at the cursor, else the latest): [`SettingsBy::NoOne`] for one a catalogue import
+    ///   added over a person's edits ([`HistoryStep::by_no_one`]), else [`SettingsBy::Person`]. History lists every
+    ///   change in order, so its current step says who made the current settings;
     /// - else [`Photo::settings_by_no_one`], which an import, a browse or a catalogue import sets on the record it gives
     ///   settings: [`SettingsBy::NoOne`]. It outranks the lens fact below: a record's lens is a fact of its file,
     ///   copied with it to another record of the same bytes, and says nothing about who made that record's settings;
@@ -857,8 +864,9 @@ impl Photo {
     /// LightCraft's own settings read back from a photo's XMP sidecar are a person's when the sidecar says so
     /// (`lc:edited`), with a step of their own.
     pub fn settings_by(&self) -> SettingsBy {
-        if !self.history.is_empty() {
-            SettingsBy::Person
+        let current = self.history_cursor.and_then(|c| self.history.get(c)).or_else(|| self.history.last());
+        if let Some(step) = current {
+            if step.by_no_one { SettingsBy::NoOne } else { SettingsBy::Person }
         } else if self.settings_by_no_one {
             SettingsBy::NoOne
         } else if self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen) {

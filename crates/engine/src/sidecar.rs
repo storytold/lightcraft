@@ -703,8 +703,8 @@ pub(crate) fn settings_by_after_read(p: &mut Photo, sc: &SidecarData, merged: Me
     match own {
         Some(Some(true)) => {
             p.history = vec![
-                HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true },
-                HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false },
+                HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true, by_no_one: false },
+                HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false, by_no_one: false },
             ];
             p.history_cursor = None;
         }

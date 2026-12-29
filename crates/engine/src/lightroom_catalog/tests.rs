@@ -1295,7 +1295,7 @@ fn a_catalog_import_cut_short_in_the_log(older: Older) {
 /// Marks `p` as a person's edit made in LightCraft: an edit time and the History step every such edit adds.
 fn edited_here(p: &mut Photo) {
     p.edited = Some("before".into());
-    p.history.push(lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: p.develop.clone(), start: false });
+    p.history.push(lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: p.develop.clone(), start: false, by_no_one: false });
 }
 /// A library photo at `path`, already committed.
 fn library_photo(s: &mut crate::Session, path: &str, edit: impl FnOnce(&mut Photo)) -> PhotoId {
@@ -1326,7 +1326,12 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
             d.light.shadows = 77.0;
             p.develop = std::sync::Arc::new(d);
             p.edited = Some("earlier".into());
-            p.history.push(lightcraft_catalog::HistoryStep { label: "Other photo's edit".into(), settings: p.develop.clone(), start: false });
+            p.history.push(lightcraft_catalog::HistoryStep {
+                label: "Other photo's edit".into(),
+                settings: p.develop.clone(),
+                start: false,
+                by_no_one: false,
+            });
             p.versions.push(lightcraft_catalog::Version {
                 name: "Other photo's version".into(),
                 created: "before".into(),
@@ -6401,6 +6406,7 @@ fn a_saved_sidecar_says_who_made_its_settings() {
                 label: "Edit".into(),
                 settings: s.catalog.photo(id).unwrap().develop.clone(),
                 start: false,
+                by_no_one: false,
             }],
         })
         .unwrap();
@@ -6694,4 +6700,78 @@ fn unknown_catalog_frame_keeps_crop_and_main_mask_mapping() {
     assert_eq!(points, [0.8, 0.1, 0.4, 0.3], "main's normal-orientation fallback followed by the photo's rotation: {c}");
     let radii = [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9);
     assert_eq!(radii, [0.075, 0.1], "the catalog's stored aspect still determines mask radii: {radial}");
+}
+
+/// Review of #6885: an `updateExisting` import that replaces a person's settings records that the catalogue made the
+/// current ones, with the person's History kept below to go back to: a later default import gives the photo the
+/// catalogue's newer settings and keeps nothing, and the saved sidecar says nobody made them. Undoing the update makes
+/// the settings the person's again, which a default import then keeps. Before, the person's History step outranked the
+/// catalogue's settings: the default import kept them as the person's and counted them, and the sidecar said edited.
+#[test]
+fn a_forced_update_says_the_catalogue_made_the_settings() {
+    use lightcraft_catalog::SettingsBy::{NoOne, Person};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-forced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut s = arw_session();
+    let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| p.content_hash = None);
+    let forced = |s: &mut crate::Session, exposure: f64| {
+        let mut job = crate::lightroom_job::LightroomJob::new(s, catalog_naming(&dir, "test.ARW", exposure, None), true).unwrap();
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let done = crate::lightroom_job::commit_prepared(s, prepared).unwrap();
+        done.finalization.finish().unwrap();
+        done.report
+    };
+    // what the photo's saved sidecar says of who made its settings
+    let marker = |s: &mut crate::Session| {
+        let saved = s.save_sidecar(id).unwrap();
+        let text = std::fs::read_to_string(saved.path).unwrap();
+        crate::sidecar::parse_sidecar(&text, crate::crs::Target::RawAbsolute).unwrap().settings_edited
+    };
+    let exposure = |s: &crate::Session| s.catalog.photo(id).unwrap().develop.light.exposure;
+    let by = |s: &crate::Session| s.catalog.photo(id).unwrap().settings_by();
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 1.0;
+    s.set_develop(id, d, "Exposure").unwrap();
+    assert_eq!((by(&s), marker(&mut s)), (Person, Some(true)));
+    let r = forced(&mut s, -0.5);
+    assert!(exposure(&s) < 0.0, "the catalogue's settings: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    let labels: Vec<String> = s.catalog.photo(id).unwrap().history.iter().map(|h| h.label.clone()).collect();
+    assert!(labels.iter().any(|l| l == "Exposure"), "the person's History stays: {labels:?}");
+    assert_eq!((by(&s), marker(&mut s)), (NoOne, Some(false)), "{labels:?}");
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.7, None));
+    assert!(exposure(&s) > 0.0 && exposure(&s) < 1.0, "the catalogue's newer settings follow: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    assert_eq!(by(&s), NoOne);
+    // the photo's later edit is the person's again
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 2.0;
+    s.set_develop(id, d, "Exposure").unwrap();
+    assert_eq!(by(&s), Person);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exposure(&s) < 0.0, "before the default import");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((exposure(&s), by(&s)), (1.0, Person), "undoing the update gives the person's settings back");
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.7, None));
+    assert_eq!(exposure(&s), 1.0, "the person's settings are kept: {r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of #6885: `photo.inspect` says nobody made a photo's settings as the record answers it: a person's later edit
+/// makes them the person's though the stored word stays.
+#[test]
+fn inspect_says_who_made_the_current_settings() {
+    let mut s = arw_session();
+    let id = library_photo(&mut s, "/nowhere/inspect.ARW", |p| p.settings_by_no_one = true);
+    let said = |s: &mut crate::Session| s.execute("photo.inspect", &json!({"id": id.0})).unwrap()["settings_by_no_one"].clone();
+    assert_eq!(said(&mut s), json!(true));
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 1.0;
+    s.set_develop(id, d, "Exposure").unwrap();
+    assert!(s.catalog.photo(id).unwrap().settings_by_no_one, "the stored word stays");
+    assert_eq!(said(&mut s), Value::Null, "a person made them");
 }

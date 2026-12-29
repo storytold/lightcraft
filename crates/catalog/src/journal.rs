@@ -244,7 +244,7 @@ pub const FORMATS: &[Format] = &[
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
-    format(37, "a photo says when nobody here made its develop settings (#3434)", FIELDS, "`Photo.settings_by_no_one`"),
+    format(37, "a photo says when nobody here made its develop settings (#3434)", FIELDS, "`Photo.settings_by_no_one`, `HistoryStep.by_no_one`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]

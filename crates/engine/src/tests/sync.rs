@@ -1395,7 +1395,7 @@ fn synchronize_lists_lightcrafts_own_sidecar_settings_of_a_new_file_once() {
     let mut saved = (**s.catalog.photos().find(|p| p.file_name == "a.png").unwrap()).clone();
     std::sync::Arc::make_mut(&mut saved.develop).light.exposure = 1.0;
     // (a person's edit, which the sidecar says)
-    saved.history.push(lightcraft_catalog::HistoryStep { label: "Exposure".into(), settings: saved.develop.clone(), start: false });
+    saved.history.push(lightcraft_catalog::HistoryStep { label: "Exposure".into(), settings: saved.develop.clone(), start: false, by_no_one: false });
     write_png(&dir.path("trip/c.png"), 3);
     let xmp = Path::new(&dir.path("trip/c.png")).with_extension("xmp");
     std::fs::write(&xmp, crate::sidecar::sidecar_packet(&saved, &s.catalog)).unwrap();

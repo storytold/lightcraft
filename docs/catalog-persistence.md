@@ -125,7 +125,8 @@ copies of the files beside the library, byte for byte:
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. A photo's
   word that nobody here made its develop settings (format 37) doesn't wait either: an older version drops it, and the
-  photo then reads as not knowing who made them, which a catalogue import keeps and counts. If an older
+  photo then reads as not knowing who made them, which a catalogue import keeps and counts; nor does the same word on
+  the History step a catalogue import adds over a person's edits, which an older version reads as the person's. If an older
   snapshot or a replayed log record already contains enabled infrared settings or any of those mask effects, or the
   snapshot states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells

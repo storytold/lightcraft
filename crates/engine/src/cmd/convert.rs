@@ -1395,7 +1395,12 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.history.clear();
         q.history_cursor = None;
         if ph.edited_here() {
-            q.history.push(lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false });
+            q.history.push(lightcraft_catalog::HistoryStep {
+                label: "Duplicate".into(),
+                settings: q.develop.clone(),
+                start: false,
+                by_no_one: false,
+            });
         }
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];

@@ -83,10 +83,10 @@ pub(crate) fn ops_for(
         // record's word that nobody made its settings outranks a chosen lens, a History step outranks the word (#3434).
         // A first edit also lists where it started.
         if f.history.is_empty() {
-            let start = HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: f.develop.clone(), start: true };
+            let start = HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: f.develop.clone(), start: true, by_no_one: false };
             ops.push(Op::PushHistory { id: f.id, step: start });
         }
-        ops.push(Op::PushHistory { id: f.id, step: HistoryStep { label: label.into(), settings, start: false } });
+        ops.push(Op::PushHistory { id: f.id, step: HistoryStep { label: label.into(), settings, start: false, by_no_one: false } });
     }
     Ok(ops)
 }

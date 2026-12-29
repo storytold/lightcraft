@@ -2213,7 +2213,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let history = if nobodys {
                 Vec::new()
             } else {
-                vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true }]
+                vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true, by_no_one: false }]
             };
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()

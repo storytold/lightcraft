@@ -161,8 +161,8 @@ fn full() -> Photo {
     p.edited = Some("2026-10-10T13:00:00".into());
     p.versions = vec![Version { name: "Warm".into(), created: "2026-10-10T12:30:00".into(), settings: look.clone(), auto: true }];
     p.history = vec![
-        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false },
-        HistoryStep { label: "Exposure".into(), settings: now, start: false },
+        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false, by_no_one: false },
+        HistoryStep { label: "Exposure".into(), settings: now, start: false, by_no_one: false },
     ];
     p.deleted = true;
     p.local = true;
@@ -184,7 +184,7 @@ fn later_ops() -> Vec<Op> {
     let warm = edited(|s| s.wb.temp += 500.0);
     vec![
         Op::SetDevelop { id: PhotoId(8), settings: warm.clone(), label: "Temperature".into(), edited: Some("2026-10-10T14:00:00".into()) },
-        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false } },
+        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false, by_no_one: false } },
         Op::SetMeta { id: PhotoId(8), meta: Box::new(Meta { title: "Harbour".into(), keywords: vec!["boats".into()], ..Default::default() }) },
         Op::SetRating { id: PhotoId(9), rating: 3 },
         Op::SetVersions {
