@@ -332,7 +332,7 @@ pub(crate) fn follow(app: &mut LightcraftApp, from: &str, to: &str) {
 /// The pointer is on the part of `rect` that is shown: inside it and inside the panel's visible
 /// (scrolled) area, so a drop never lands on a row or title hidden under the top bar.
 fn shown_under(ui: &egui::Ui, rect: Rect, pointer: Option<egui::Pos2>) -> bool {
-    crate::docking::drop_target(ui, rect, pointer)
+    crate::docking::panel_drop_target(ui, rect, pointer)
 }
 
 /// What the dragged keyword's label says this frame instead of its name (a row refusing it sets it).

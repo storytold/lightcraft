@@ -16,12 +16,19 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     check(ui, "settings.gpu", &mut app.ui.settings.gpu, "Use the GPU for rendering");
     // `available` would wait for a device still being created (issue #136)
     let status = if gpu::enabled() && !gpu::ready() {
-        // the device is created on another thread, which doesn't wake the UI when it's done;
-        // make sure that thread runs (cheap and idempotent: a start lost to an off/on switch
-        // can't leave "starting" for good)
-        gpu::warm_up();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-        "GPU: starting…".to_string()
+        match gpu::creation_refused() {
+            // another device's creation passed its time limit and is still in the driver: the GPU is
+            // not starting, and a warm-up now would only be turned away (looked at again every 250 ms)
+            Some(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),
+            None => {
+                // the device is created on another thread, which doesn't wake the UI when it's done;
+                // make sure that thread runs (cheap and idempotent: a start lost to an off/on switch
+                // can't leave "starting" for good)
+                gpu::warm_up();
+                "GPU: starting…".to_string()
+            }
+        }
     } else if !gpu::available() {
         match gpu::unavailable_reason() {
             Some(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),

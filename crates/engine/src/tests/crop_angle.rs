@@ -309,6 +309,29 @@ fn a_crop_shrunk_by_straightening_grows_back_towards_0() {
     assert!(close(g, CropGeometry::default()), "two separate drags: back to the full photo at 0°, got {g:?}");
 }
 
+/// Issue #7398: an aspect that leaves the active photo whole is no change of its crop, so with Auto Sync the other
+/// photos keep theirs, also at a size whose reciprocal rounds.
+#[test]
+fn an_aspect_that_crops_nothing_leaves_the_synced_photos_crops() {
+    for (w, h, aspect) in [(6048, 4024, "original"), (4024, 6048, "original"), (7728, 5152, "3x2"), (6000, 4000, "original")] {
+        let mut s = Session::new();
+        let ids = [1, 2].map(lightcraft_catalog::PhotoId);
+        for id in ids {
+            let source = lightcraft_catalog::Source::File { path: format!("/sizes/{}.jpg", id.0) };
+            let photo = lightcraft_catalog::Photo::new(id, source, "a.jpg", "JPEG", w, h, "2026-01-01T00:00:00");
+            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        s.selection = crate::Selection::single(ids[1]);
+        s.execute("crop.set", &json!({"rect": [0.05, 0.1, 0.45, 0.5]})).unwrap();
+        let drawn = geometry(&s);
+        s.selection = crate::Selection { ids: ids.to_vec(), active: Some(ids[0]) };
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": aspect})).unwrap();
+        assert!(!s.catalog.photo(ids[0]).unwrap().is_cropped(), "{w}x{h}: nothing was cut off");
+        assert_eq!(s.develop_of(ids[1]).unwrap().crop.geometry, drawn, "{w}x{h}");
+    }
+}
+
 /// Issue #5909: the crop rectangle is defined in the rotated frame, so Auto Sync carries it with the
 /// angle. An edit of only A's rectangle leaves B with A's rectangle and A's angle, not A's
 /// rectangle in B's own rotated frame.

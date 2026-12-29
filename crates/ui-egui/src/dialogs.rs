@@ -662,9 +662,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
-                // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
-                // It sizes its photo grid to the room the window's body has, not to the endless height of a scrolling
-                // body; the body itself still scrolls what goes on below (an opened recipe).
+                // it; a width of its own would run under the clip. It fills the room the window's body has with two panes
+                // that scroll on their own, so the body itself has nothing to scroll.
                 let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
                 let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
                 crate::import::note_body_room(ui, room);
@@ -675,9 +674,6 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             // (the import review and Print size their own lists to the dialog)
             fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
-            if import {
-                crate::import::note_dialog_bottom(ui);
-            }
             if real {
                 content_w = ui.min_rect().width();
                 content_h = ui.min_rect().height();

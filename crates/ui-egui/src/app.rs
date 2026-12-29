@@ -511,6 +511,7 @@ impl LightcraftApp {
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
+        self.end_stale_mask_curve_drag();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -625,7 +626,22 @@ impl LightcraftApp {
         }
     }
 
+    /// The engine's check of the `interaction` a call names, for a command of the engine that the app may carry out
+    /// itself: a call the engine would refuse starts nothing (issue #7190), and is told as any refusal is.
+    pub(crate) fn check_interaction(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
+        let checked = id != "develop.beginInteraction" && params.get("interaction").is_some() && lightcraft_engine::find_command(id).is_some();
+        if !checked {
+            return Ok(());
+        }
+        let refused = self.session.check_interaction_param(id, params).map(|()| Value::Null).map_err(CommandError::from);
+        if refused.is_err() {
+            self.after_command(id, params, &refused);
+        }
+        refused.map(drop)
+    }
+
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        self.check_interaction(id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -1116,23 +1132,32 @@ impl LightcraftApp {
             (Some((n, e)), false) => {
                 self.ui.unsaved_seen = true;
                 let t = self.tick_now();
-                self.ui.toast = Some((
-                    crate::i18n::tr_format!(
-                        "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
-                        if n == 1 { "" } else { "s" },
-                        n = n,
-                        e = e
-                    ),
-                    t + 6.0,
-                    None,
-                ));
+                let notice = crate::i18n::tr_format!(
+                    "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
+                    if n == 1 { "" } else { "s" },
+                    n = n,
+                    e = e
+                );
+                // a toast still up whose message must not be lost (a synchronize's, with what it left out) takes it in
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.as_mut()) {
+                    (Some((text, until, _)), Some((shown, rest))) if text == shown && *until > t => {
+                        *text = format!("{rest}\n\n{notice}");
+                        *until = until.max(t + 12.0);
+                        shown.clone_from(text);
+                    }
+                    _ => self.ui.toast = Some((notice, t + 6.0, None)),
+                }
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => {
+                        text.clone_from(&rest);
+                        // (and keeps it should the next save fail)
+                        self.ui.toast_once_saved = Some((rest.clone(), rest));
+                    }
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
