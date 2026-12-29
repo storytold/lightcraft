@@ -342,8 +342,8 @@ fn the_canvas_size_is_reported_before_the_stitch_and_a_refusal_ends_it() {
     let opts = PanoOptions { projection: Projection::Perspective, ..Default::default() };
     let sum = 3.0 * 800.0 * 600.0 / 1e6;
     let seen = std::sync::Mutex::new(Vec::new());
-    let res = stitch_with_registered(frames(), &opts, &no_progress, &|mp, used| {
-        seen.lock().unwrap().push((mp, used.to_vec()));
+    let res = stitch_with_registered(frames(), &opts, &no_progress, &|laid| {
+        seen.lock().unwrap().push((laid.megapixels, laid.used.to_vec()));
         Ok(())
     })
     .unwrap();

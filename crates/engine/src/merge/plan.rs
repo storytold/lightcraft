@@ -473,6 +473,12 @@ impl Photos<'_> {
     pub(crate) fn stitched(&self, edge: Option<usize>) -> Vec<f64> {
         self.headers.chunks(self.group.max(1)).map(|set| set.iter().map(|s| s.decoded(edge)).fold(0.0, f64::max)).collect()
     }
+
+    /// How much longer each frame's edges are with the photos decoded at most `edge` than in frames of
+    /// `frame_px` pixels.
+    pub(crate) fn scales(&self, edge: Option<usize>, frame_px: &[f64]) -> Vec<f64> {
+        self.stitched(edge).iter().zip(frame_px).map(|(photo, frame)| (photo / frame).sqrt()).collect()
+    }
 }
 
 /// A panorama's canvas, known once its photos (or a preview's) are registered.

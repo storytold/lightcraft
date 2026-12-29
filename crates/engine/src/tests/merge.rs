@@ -1503,22 +1503,33 @@ fn agreed_stitch_of(
     canvas: f64,
     room: f64,
 ) -> Result<(), String> {
-    use crate::merge::{Agreed, Photos, check_agreed, fit_in_memory};
+    let photos = crate::merge::Photos { planned: photos, headers: photos, group };
+    agreed_size(kind, &photos, forecast, &scaled(&photos, canvas), room).map(|_| ())
+}
+
+/// The megapixels a merge of `photos` makes in `room`, or its refusal, when the user agreed to `forecast` and
+/// the canvas has `size` with the photos decoded at most an edge.
+fn agreed_size(
+    kind: &crate::merge::MergeKind,
+    photos: &crate::merge::Photos,
+    forecast: crate::merge::Forecast,
+    size: &dyn Fn(Option<usize>) -> f64,
+    room: f64,
+) -> Result<f64, String> {
+    use crate::merge::{Agreed, Laid, check_agreed, fit_in_memory};
     let agreed = Agreed {
         megapixels: forecast.megapixels,
         photo_edge: forecast.photo_edge,
         native: Some(forecast.native),
         reduced: forecast.limit == Some("memory"),
     };
-    let (mut job, _) = counted_job(kind.clone(), photos.iter().copied().map(Some).collect(), None, room);
+    let (mut job, _) = counted_job(kind.clone(), photos.planned.iter().copied().map(Some).collect(), None, room);
     (job.fit_memory, job.agreed) = (forecast.fit_memory, Some(agreed));
     let edge = job.plan(known(room), &|_, _| true)?.0.edge;
-    let photos = Photos { planned: photos, headers: photos, group };
-    let px = |edge| photos.stitched(edge).iter().sum::<f64>();
-    let fit = fit_in_memory(&lightcraft_merge::PanoOptions::default(), px(edge), known(room))?;
-    let used: Vec<usize> = (0..photos.headers.len() / group).collect();
-    let laid = canvas * px(edge) / px(None);
-    check_agreed(kind, agreed, fit.max_megapixels, edge, &photos, (laid, &used), known(room))
+    let fit = fit_in_memory(&lightcraft_merge::PanoOptions::default(), photos.stitched(edge).iter().sum(), known(room))?.max_megapixels;
+    let used: Vec<usize> = (0..photos.headers.len() / photos.group).collect();
+    let laid = Laid { size, largest: f64::INFINITY, used: &used };
+    check_agreed(kind, agreed, fit, edge, photos, &laid, known(room)).map(|()| size(edge).min(fit))
 }
 
 /// A merge is held to the size its user agreed to, whatever that is: memory that has dropped since
@@ -1573,6 +1584,32 @@ fn a_panorama_shown_at_full_size_is_not_made_smaller_unasked() {
     assert_eq!(stitch(60.0, 60.5, 59.5), (None, Ok(())), "full size all the same");
     refused(stitch(40.3, 41.0, 39.8));
     assert_eq!(stitch(60.0, 42.0, 39.0), (Some("memory"), Ok(())), "agreed to a smaller one");
+}
+
+/// One photo larger than the others sets the canvas's scale by its focal length, so decoding only that one smaller
+/// takes far more off the canvas than off the photos' pixels together. The size agreed to is held to all of it.
+#[test]
+fn a_panorama_its_largest_photo_scales_is_not_made_smaller_unasked() {
+    use crate::merge::{Laid, PhotoSize, Photos, forecast};
+    let mut sizes = vec![PhotoSize::new(4000, 3000, 15_000_000).unwrap(); 12];
+    sizes.push(PhotoSize::new(6000, 4000, 30_000_000).unwrap());
+    let photos = Photos { planned: &sizes, headers: &sizes, group: 1 };
+    let used: Vec<usize> = (0..sizes.len()).collect();
+    let canvas = 60.0;
+    let size = |edge: Option<usize>| canvas * (edge.unwrap_or(6000).min(6000) as f64 / 6000.0).powi(2);
+    let shown = forecast(&panorama(), &photos, &Laid { size: &size, largest: f64::INFINITY, used: &used }, known(4.2e9)).unwrap().unwrap();
+    assert_eq!((shown.limit, shown.photo_edge), (None, None), "shown at full size: {shown:?}");
+    let made = |room| agreed_size(&panorama(), &photos, shown, &size, room);
+    assert_eq!(made(4.2e9), Ok(canvas));
+    let mut refused = 0;
+    for step in 1..=20 {
+        let room = 4.2e9 - f64::from(step) * 2e7;
+        match made(room) {
+            Ok(mp) => assert!(mp >= canvas * 0.97, "{mp} MP in {room} bytes, unasked"),
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 0, "memory never made it smaller");
 }
 
 /// A panorama agreed to from photos decoded smaller is made at that size with more memory as well,

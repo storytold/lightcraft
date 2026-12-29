@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
-use lightcraft_merge::pano::{MAX_MEGAPIXELS, MIN_MEGAPIXELS};
+use lightcraft_merge::pano::{Canvas, MAX_MEGAPIXELS, MIN_MEGAPIXELS};
 use lightcraft_merge::{Deghost, Frame, HdrOptions, PanoOptions, Projection};
 use lightcraft_pipeline::{Quality, RenderRequest, SourceInfo};
 use lightcraft_raster::{Rgb32f, Rgba8};
@@ -144,7 +144,7 @@ pub struct Agreed {
     /// The panorama's size at its photos' own resolution (megapixels), as the forecast estimated it,
     /// if it said: what decoding them smaller still leaves is told from it.
     pub native: Option<f64>,
-    /// The forecast said memory makes the panorama smaller (`limit: "memory"`, which it always says with
+    /// The forecast said memory limits the panorama (`limit: "memory"`, which it always says with
     /// `fitMemory`), so the user agreed to that and not to its full size ([`Agreed::least`]).
     pub reduced: bool,
 }
@@ -421,14 +421,19 @@ impl MergeJob {
             let b = (real.len() / frames.len().max(1)).max(1).min(groups.max(1));
             photo_areas(&real, &frames.iter().map(|f| (f.width() * f.height()) as f64).collect::<Vec<_>>(), b)
         };
-        // whether a panorama may be made, asked once its stitch has laid out the canvas (`mp` megapixels
-        // of the `used` frames): at the size agreed to, else at its floor
+        // whether a panorama may be made, asked once its stitch has laid out the canvas: at the size agreed
+        // to, else at its floor
         let agreed = self.agreed.filter(|_| self.preview.is_none() && memory.known);
         let headers = || seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let allowed = |pano: &PanoOptions, fit: &PanoOptions, frame_px: f64, group: usize, areas: &[(f64, f64)], mp: f64, used: &[usize]| {
-            let Some(agreed) = agreed else { return check_decoded(pano, frame_px, mp, used, areas, memory, self.least()) };
+        let allowed = |pano: &PanoOptions, fit: &PanoOptions, frame_px: f64, group: usize, areas: &[(f64, f64)], laid: &Canvas| {
+            let Some(agreed) = agreed else {
+                return check_decoded(pano, frame_px, laid.megapixels, laid.used, areas, memory, self.least());
+            };
             let photos = Photos { planned: &planned, headers: &headers(), group };
-            check_agreed(&self.kind, agreed, fit.max_megapixels, load.edge, &photos, (mp, used), memory)
+            let frames = photos.stitched(load.edge);
+            let size = |edge| laid.megapixels_at(&photos.scales(edge, &frames));
+            let laid = Laid { size: &size, largest: f64::INFINITY, used: laid.used };
+            check_agreed(&self.kind, agreed, fit.max_megapixels, load.edge, &photos, &laid, memory)
         };
         // the reference frame's lens corrections (HDR); panoramas carry none
         let mut lens = Vec::new();
@@ -455,7 +460,7 @@ impl MergeJob {
                 let frame_px = pixels(&frames);
                 let each = frame_pixels(&frames);
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.least()).map_err(|e| self.open_again(e))?;
-                let check = |mp, used: &[usize]| allowed(pano, &fit, frame_px, 1, &scale, mp, used);
+                let check = |laid: &Canvas| allowed(pano, &fit, frame_px, 1, &scale, laid);
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
                 if self.preview.is_some() {
@@ -511,7 +516,7 @@ impl MergeJob {
                 let frame_px = pixels(&merged);
                 let each = frame_pixels(&merged);
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.least()).map_err(|e| self.open_again(e))?;
-                let check = |mp, used: &[usize]| allowed(pano, &fit, frame_px, b, &scale, mp, used);
+                let check = |laid: &Canvas| allowed(pano, &fit, frame_px, b, &scale, laid);
                 let r = lightcraft_merge::pano::stitch_with_registered(merged, &fit, &p, &check).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale, memory);
                 info["bracket"] = json!(b);
@@ -593,10 +598,7 @@ fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &
     if photos.planned.is_empty() || !memory.known {
         return Value::Null;
     }
-    let size = |edge| {
-        let scales: Vec<f64> = photos.stitched(edge).iter().zip(frame_px).map(|(photo, frame)| (photo / frame).sqrt()).collect();
-        r.native_megapixels_at(&scales)
-    };
+    let size = |edge| r.native_megapixels_at(&photos.scales(edge, frame_px));
     // the longest-edge limit, for a canvas of this shape
     let (long, short) = (r.image.width.max(r.image.height) as f64, r.image.width.min(r.image.height) as f64);
     let largest = lightcraft_merge::pano::MAX_EDGE * lightcraft_merge::pano::MAX_EDGE * short / long.max(1.0) / 1e6;
@@ -890,34 +892,26 @@ pub(crate) fn check_decoded(
 pub(crate) const AGREED_SLACK: f64 = 0.1;
 
 /// Refuse a panorama that memory holds below the size its user agreed to ([`Agreed`]), in place of
-/// [`check_decoded`]'s floor. Its canvas (`canvas`: megapixels, and the frames on it) comes from
-/// photos decoded at most `edge`, and `fit` megapixels of it fit in `memory`. Only memory counts:
-/// photos overlapping more than in the preview make a smaller canvas whatever the memory, so the size
-/// agreed to is held to the one this canvas has with the photos decoded as the forecast had them.
-/// How far under that it may come out is [`Agreed::least`]. The refusal names the size that fits now.
+/// [`check_decoded`]'s floor. Its canvas (`laid`) comes from photos decoded at most `edge`, and `fit`
+/// megapixels of it fit in `memory`. Only memory counts: photos overlapping more than in the preview
+/// make a smaller canvas whatever the memory, so the size agreed to is held to the one this canvas has
+/// with the photos decoded as the forecast had them. How far under that it may come out is [`Agreed::least`]. The refusal names the size that fits now.
 pub(crate) fn check_agreed(
     kind: &MergeKind,
     agreed: Agreed,
     fit: f64,
     edge: Option<usize>,
     photos: &Photos,
-    (canvas_mp, used): (f64, &[usize]),
+    laid: &Laid,
     memory: Memory,
 ) -> std::result::Result<(), String> {
-    let on_canvas = |edge| {
-        let frames = photos.stitched(edge);
-        used.iter().filter_map(|&i| frames.get(i)).sum::<f64>()
-    };
-    let decoded = on_canvas(edge);
-    // (the ratio first: at the same edge it is 1, and the canvas exactly its own size)
-    let at = |other| if decoded > 0.0 { canvas_mp * (on_canvas(other) / decoded) } else { canvas_mp };
-    let expected = plan::asked(kind).min(agreed.megapixels).min(at(agreed.photo_edge));
-    if canvas_mp.min(fit) >= agreed.least(kind, expected) {
+    let expected = plan::asked(kind).min(agreed.megapixels).min((laid.size)(agreed.photo_edge));
+    if (laid.size)(edge).min(fit) >= agreed.least(kind, expected) {
         return Ok(());
     }
     let stitch = photos.stitched(agreed.photo_edge).iter().sum();
     let need = plan::need(kind, photos.headers, agreed.photo_edge).0.max(stitch_bytes(stitch, expected));
-    let (now, remedy) = match forecast(kind, photos, &Laid { size: &at, largest: f64::INFINITY, used }, memory) {
+    let (now, remedy) = match forecast(kind, photos, laid, memory) {
         Ok(Some(f)) => (format!("it would be about {} MP now", round_megapixels(f.megapixels)), "accept that size"),
         _ => ("it can't be made at any size now".to_owned(), "merge fewer or smaller photos"),
     };

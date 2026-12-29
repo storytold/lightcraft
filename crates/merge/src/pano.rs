@@ -107,9 +107,31 @@ impl PanoResult {
     /// [`PanoResult::native_megapixels`] of the same shots with each input `scales[i]` times as large (1 for
     /// one `scales` doesn't have): what a preview's stitch says of the full-size one.
     pub fn native_megapixels_at(&self, scales: &[f64]) -> f64 {
-        let (now, then) = (native_focal(&self.cameras, &self.lens_focals, &[]), native_focal(&self.cameras, &self.lens_focals, scales));
-        if now > 0.0 { self.native_megapixels * (then / now).powi(2) } else { self.native_megapixels }
+        megapixels_at(self.native_megapixels, &self.cameras, &self.lens_focals, scales)
     }
+}
+
+/// A panorama laid out from its registered frames, before any is projected ([`stitch_with_registered`]).
+pub struct Canvas<'a> {
+    /// Its size at the frames' own resolution, within the longest-edge limit and before any size limit (megapixels).
+    pub megapixels: f64,
+    /// The frames registered on it.
+    pub used: &'a [usize],
+    cameras: &'a [Option<Camera>],
+    lens_focals: &'a [Option<f64>],
+}
+
+impl Canvas<'_> {
+    /// [`Canvas::megapixels`] with each frame `scales[i]` times as large (1 for one `scales` doesn't have).
+    pub fn megapixels_at(&self, scales: &[f64]) -> f64 {
+        megapixels_at(self.megapixels, self.cameras, self.lens_focals, scales)
+    }
+}
+
+/// `megapixels` of a canvas of `cams` at their frames' own resolution, with each frame `scales[i]` times as large.
+fn megapixels_at(megapixels: f64, cams: &[Option<Camera>], lens: &[Option<f64>], scales: &[f64]) -> f64 {
+    let (now, then) = (native_focal(cams, lens, &[]), native_focal(cams, lens, scales));
+    if now > 0.0 { megapixels * (then / now).powi(2) } else { megapixels }
 }
 
 /// The focal length (pixels) a panorama has at its photos' own resolution, each of them `scales[i]` times as
@@ -283,15 +305,15 @@ pub fn stitch_with(
     progress: &Progress,
     canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
 ) -> Result<PanoResult> {
-    stitch_with_registered(frames, opts, progress, &|mp, _| canvas(mp))
+    stitch_with_registered(frames, opts, progress, &|laid| canvas(laid.megapixels))
 }
 
-/// [`stitch_with`], also reporting the indices of the frames registered on the canvas.
+/// [`stitch_with`], also reporting the frames registered on the canvas and its size with them scaled.
 pub fn stitch_with_registered(
     mut frames: Vec<Frame>,
     opts: &PanoOptions,
     progress: &Progress,
-    canvas: &dyn Fn(f64, &[usize]) -> std::result::Result<(), String>,
+    canvas: &dyn Fn(&Canvas) -> std::result::Result<(), String>,
 ) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
@@ -322,7 +344,8 @@ pub fn stitch_with_registered(
     let lens_focals: Vec<Option<f64>> = frames.iter().map(exif_focal).collect();
     let native = if fmed > 0.0 { native_focal(&cams, &lens_focals, &[]) / fmed } else { 1.0 };
     let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
-    canvas(surface * own * own / 1e6, &used).map_err(MergeError::Refused)?;
+    let laid = Canvas { megapixels: surface * own * own / 1e6, used: &used, cameras: &cams, lens_focals: &lens_focals };
+    canvas(&laid).map_err(MergeError::Refused)?;
     let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
