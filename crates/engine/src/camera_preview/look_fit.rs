@@ -179,10 +179,12 @@ pub(super) fn fit_look_with(
     let full = |colour: Option<(Mat3, Option<HsvTable>)>| {
         let given = colour.as_ref().map(|(matrix, _)| *matrix);
         let keeps = |look: &CameraLook| given == Some(look.matrix) || context.policy.keeps_colours(&look.matrix);
-        first(colour.clone()).filter(keeps).or_else(|| {
-            let sensor = unclipped.as_ref().unwrap_or(sensor);
-            search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
-        })
+        let look = first(colour.clone())?;
+        if keeps(&look) {
+            return Some(look);
+        }
+        let sensor = unclipped.as_ref().unwrap_or(sensor);
+        search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
     };
     let partial = || fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, measured);
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
