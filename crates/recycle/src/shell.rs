@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND, LPARAM, MAX_PATH, WPARAM};
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ID_INFO, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS,
+    MoveFileExW,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -27,6 +30,26 @@ use crate::Error;
 
 /// `GetDriveTypeW` for a disk that stays in the computer (or one like it, on a cable).
 const DRIVE_FIXED: u32 = 3;
+
+/// A file's number on its volume, and the volume's.
+pub type FileNumber = (u64, [u8; 16]);
+
+/// The number of the file (or link itself) at `path`. `None`: there is none, or the disk doesn't say.
+pub fn file_id(path: &Path) -> Option<FileNumber> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// The link itself, not what it leads to.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // (no access is asked for, so a file another program has open answers too)
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the open `file` owns the handle for the call, and the writable buffer has exactly the type and size asked
+    // for with `FileIdInfo`.
+    let asked =
+        unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size_of::<FILE_ID_INFO>() as u32) };
+    asked.ok()?;
+    let id = info.FileId.Identifier;
+    (id != [0; 16]).then_some((info.VolumeSerialNumber, id))
+}
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()

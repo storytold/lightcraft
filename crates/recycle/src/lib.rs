@@ -54,18 +54,34 @@ pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
         Some(bin) if size > bin.largest => return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display()))),
         _ => {}
     }
+    let before = shell::file_id(&verbatim(&name));
+    outcome(path, on_its_thread(&name), || still_there(&name, before))
+}
+
+/// Whether the file that was at `name` as `before` ([`shell::file_id`]) still is. `None`: something is there, or the
+/// folder can't be read just then, and it can't be told whether it is that file.
+fn still_there(name: &Path, before: Option<shell::FileNumber>) -> Option<bool> {
+    let name = verbatim(name);
+    if std::fs::symlink_metadata(&name).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Some(false);
+    }
+    // (another file can have its name by now: a sync program puts one back)
+    before.zip(shell::file_id(&name)).map(|(was, is)| was == is)
+}
+
+/// What became of the file at `path`, from what the shell said of it and whether it is `still_there`.
+fn outcome(path: &Path, said: Result<Option<PathBuf>, Error>, still_there: impl FnOnce() -> Option<bool>) -> Result<PathBuf, Error> {
     let failed = |why: &str| Err(Error::Failed(format!("{}: {why}", path.display())));
     let lost = |why: &str| Err(Error::Lost(format!("{}: {why}. Look for it in the Recycle Bin", path.display())));
-    // (a folder that can't be read just then says nothing about the file)
-    let gone = || std::fs::symlink_metadata(verbatim(&name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    match on_its_thread(&name) {
+    match said {
         // (that another file has its old name by now changes nothing)
         Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
-        Ok(_) if std::fs::symlink_metadata(verbatim(&name)).is_ok() => {
-            failed("Windows says the file is in the Recycle Bin, but it is still in its folder")
-        }
-        Ok(_) => lost("Windows took the file away without saying where it is"),
-        Err(Error::Failed(why)) if gone() => lost(&why),
+        Ok(_) => match still_there() {
+            Some(true) => failed("Windows says the file is in the Recycle Bin, but it is still in its folder"),
+            Some(false) => lost("Windows took the file away without saying where it is"),
+            None => lost("Windows says it took the file away, but not where to, and the file in its folder may be another one"),
+        },
+        Err(Error::Failed(why)) if still_there() == Some(false) => lost(&why),
         Err(Error::Failed(why)) => failed(&why),
         Err(e) => Err(e),
     }
@@ -167,4 +183,34 @@ fn verbatim(path: &Path) -> PathBuf {
     let mut long = OsString::from(start);
     long.push(OsString::from_wide(&rest));
     PathBuf::from(long)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shell answers without a place in the Recycle Bin. The file counts as still in its folder only while it is the
+    /// very same one: not when a sync program has put another file there by then, nor when nobody can tell.
+    #[test]
+    fn a_file_moved_without_a_place_is_lost_though_another_has_its_name() {
+        let dir = std::env::temp_dir().join(format!("lc-recycle-outcome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, other) = (dir.join("a.nef"), dir.join("b.nef"));
+        std::fs::write(&file, b"photo").unwrap();
+        std::fs::write(&other, b"photo").unwrap();
+        let before = shell::file_id(&file);
+        assert!(before.is_some(), "the disk of {} tells files apart", dir.display());
+        let answers = [Ok(None), Ok(Some(dir.join("nowhere"))), Err(Error::Failed("the shell's reason".into()))];
+        let lost = |before: Option<shell::FileNumber>| -> Vec<bool> {
+            answers.iter().map(|said| matches!(outcome(&file, said.clone(), || still_there(&file, before)), Err(Error::Lost(_)))).collect()
+        };
+        assert_eq!(lost(before), [false; 3], "it is still there");
+        assert_eq!(lost(None), [true, true, false], "it can't be told");
+        std::fs::rename(&other, &file).unwrap();
+        assert_eq!(lost(before), [true; 3], "another file has its name");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(lost(before), [true; 3], "nothing is there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
