@@ -3,6 +3,7 @@ use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::{describe, probe_bytes, raw_probe};
 use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ProbeInfo, ReducedLoader, fit};
 use crate::media::RawDecode;
+use lightcraft_catalog::file_number::file_number;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
 /// which is what every format [`lightcraft_raw::bounded_preview`] covers keeps its pointer in.
