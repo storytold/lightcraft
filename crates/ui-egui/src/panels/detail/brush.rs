@@ -1,4 +1,4 @@
-use super::geometry::CanvasMap;
+use super::geometry::{CanvasMap, swiped};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
 use super::{LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
@@ -15,8 +15,10 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// notch) and Shift+wheel feathers it (+5 a notch). Over a Remove spot it resizes and feathers that
 /// spot instead (selecting it), so a stroke just painted can still be adjusted; elsewhere it lets go
 /// of the selected spot, whose settings the brush otherwise follows.
-/// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
-/// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
+/// A smooth-scrolling mouse does the same (a line's worth of points a notch). A two-finger swipe (a trackpad's, or a
+/// Magic Mouse's) and the glide after it are not the wheel's: they pan the photo as with no brush open (issue #7215).
+/// Only macOS says which of them a scroll came from; elsewhere a swipe is taken for the wheel.
+/// Pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
     // (the off-screen frame of a screenshot has no pointer: that is no release, and no pointer gone off the spot)
     if app.drawing_offscreen {
@@ -56,8 +58,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
     let ours = |e: &egui::Event| match e {
+        egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum, .. } => None,
         egui::Event::MouseWheel { unit, delta, modifiers, .. } if delta.is_finite() => {
-            // macOS reports most mice in points (Magic Mouse, smooth-scrolling wheels), a notched wheel in lines
+            // macOS reports a smooth-scrolling wheel in points, a notched one in lines
             let notches = if *unit == egui::MouseWheelUnit::Point { *delta / line } else { *delta };
             if *modifiers == egui::Modifiers::NONE {
                 Some((notches.y, 0.0))
@@ -121,10 +124,13 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     // egui glides a wheel's scroll over the next frames: none of it may pan or zoom the photo
     if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-        if ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
+        // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
+        let swipe = swiped(ui);
+        // (not while a swipe is present: it can cancel this frame's share exactly, with more of the glide still to come)
+        if swipe.is_none() && ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
-        ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        ui.input_mut(|i| i.smooth_scroll_delta = swipe.unwrap_or_default());
     }
 }
 

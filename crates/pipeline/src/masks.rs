@@ -11,6 +11,7 @@ use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
 use std::sync::{Arc, Weak};
 
+use crate::finish::{LocalCurve, local_curve_luts};
 use crate::for_rows;
 use crate::geometry::Frame;
 
@@ -138,6 +139,14 @@ pub struct Evaluated {
     /// Shared with the [`AlphaCache`] that keeps it for the next render.
     pub alpha: Arc<Plane>,
     pub adjust: LocalAdjustments,
+    /// The mask's local Curve as tables ([`local_curve_luts`]); `None` while it is linear.
+    pub curve: Option<LocalCurve>,
+}
+
+impl Evaluated {
+    fn new(m: &Mask, alpha: Arc<Plane>) -> Self {
+        Evaluated { id: m.id, alpha, adjust: m.adjust, curve: local_curve_luts(&m.curve) }
+    }
 }
 
 #[inline]
@@ -195,9 +204,7 @@ fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
 /// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
-    evaluated(masks, frame, w, h)
-        .map(|m| Evaluated { id: m.id, alpha: Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)), adjust: m.adjust })
-        .collect()
+    evaluated(masks, frame, w, h).map(|m| Evaluated::new(m, Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes)))).collect()
 }
 
 /// What a render's masks are evaluated against besides their own definitions: [`alpha_key`] keys
@@ -431,7 +438,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _, curve: _ } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -471,7 +478,7 @@ pub(crate) fn evaluate_cached(
                 None => Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes.map(Arc::as_ref))),
             };
             used.push((key, alpha.clone()));
-            Evaluated { id: m.id, alpha, adjust: m.adjust }
+            Evaluated::new(m, alpha)
         })
         .collect();
     cache.keep(mattes, used);

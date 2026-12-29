@@ -465,6 +465,7 @@ impl LightcraftApp {
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
