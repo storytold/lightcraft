@@ -130,8 +130,8 @@ shares) an archive is published by claiming its name with an exclusive create an
 it, so it still never replaces an existing archive or one another writer claims the same way; a
 process that deletes or replaces the claimed placeholder before the rename is not guarded against.
 Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
-Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
-them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
+Classic 13 and later store compressed are decoded into it; settings that can't be decoded, or past 32 MiB of
+them in one table, are left out of it, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
 capped at 32 MiB (uncompressed and on disk). One past that is saved without the records of skipped images
 (`skipped` still lists each image id with its reason); one still too big, or with no skipped images, is saved
 without its history-step and snapshot settings too; and only one too big even then is not saved. A warning says
