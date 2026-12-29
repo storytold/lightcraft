@@ -655,7 +655,7 @@ pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&Pre
         let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
         // (one of the earlier file is not kept over the new one's: that is no failure)
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
-            && shapes.keep(fits, &cache, generation, key, || cache.put_at(generation, key, Arc::new(img.image.clone()))) == Some(false)
+            && shapes.keep(fits, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone()))) == Some(false)
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
@@ -674,7 +674,7 @@ pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&Pre
             if retired.as_deref() == Some(&true) {
                 return None;
             }
-            let kept = shapes.keep(true, &cache, generation, key, || cache.put_at(generation, key, Arc::new(img.image.clone())));
+            let kept = shapes.keep(true, &cache, generation, key, |since| cache.put_since(since, generation, key, Arc::new(img.image.clone())));
             if kept == Some(true) {
                 if let Some(b) = build {
                     b.sizes.record(photo, img.image.width.max(img.image.height), requested);

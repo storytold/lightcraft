@@ -498,6 +498,62 @@ fn a_build_keeps_nothing_it_read_before_a_reload() {
     }
 }
 
+/// A relink while a build's thumbnail of the picture in the photo's place is being written to the cache, past the look at
+/// whether the file was read again: that one is never there, and one kept under the same key meanwhile stays.
+#[test]
+fn a_relink_while_a_thumbnail_is_written_keeps_only_a_newer_one() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let dir = TestDir::new("crop-relink-in-write");
+    for (same_shape, newer) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("{same_shape}-{newer}");
+        let file = dir.join(format!("{what}.png"));
+        let own = plain_png(400, 600, true);
+        std::fs::write(&file, &own).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.forget(id);
+        let (writing, started) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        let (writing, wait) = (Mutex::new(writing), Mutex::new(wait));
+        // (the cache asks this as a write begins: the build's waits here until `go_on` is dropped)
+        let gate = move || {
+            if std::thread::current().name() == Some("lc-test-build") {
+                let _ = writing.lock().unwrap().send(());
+                let _ = wait.lock().unwrap().recv();
+            }
+            true
+        };
+        s.media.attach_disk_cache(&dir.join(format!("{what} cache")), 1 << 30, Some(Arc::new(gate)));
+
+        std::fs::write(&file, if same_shape { plain_png(400, 600, false) } else { plain_png(600, 400, false) }).unwrap();
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        let (cache, key) = jobs[0].cache.clone().unwrap();
+        let build = std::thread::Builder::new().name("lc-test-build".into());
+        let build = build.spawn(move || crate::cmd::previews::run_photo(jobs, true)).unwrap();
+        started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        let found = dir.join(format!("{what} found.png"));
+        std::fs::write(&found, &own).unwrap();
+        s.execute("photo.relink", &json!({"id": id.0, "path": found.to_string_lossy()})).unwrap();
+        assert!(cache.get(key).is_none(), "{what}");
+        if newer {
+            let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+            assert_eq!(jobs[0].cache.as_ref().unwrap().1, key, "{what}: the catalog has the same content");
+            assert!(crate::cmd::previews::run_photo(jobs, true), "{what}");
+        }
+        drop(go_on);
+        assert!(!build.join().unwrap(), "{what}: the photo isn't built");
+        for kept in [cache.get_memory(key), cache.disk().unwrap().get(key).map(Arc::new)] {
+            assert_eq!(kept.is_some(), newer, "{what}");
+            if let Some(kept) = kept {
+                let [red, _, blue, _] = kept.data[kept.data.len() / 2];
+                assert!(red < blue, "{what}: the picture that was in its place");
+            }
+        }
+        shows_its_own_file(&mut s, id, &what);
+    }
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {

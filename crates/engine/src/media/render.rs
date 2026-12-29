@@ -500,8 +500,8 @@ impl RenderJob {
 
     /// The photo's render (without slide composition).
     fn run_photo(mut self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
-        let keep_thumbnail = |cache: &PreviewCache, key, image| {
-            if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
+        let keep_thumbnail = |kept: bool| {
+            if !kept && require_thumbnail {
                 log::warn!("building previews: the grid thumbnail could not be kept");
                 Err("the grid thumbnail could not be kept".to_string())
             } else {
@@ -542,7 +542,7 @@ impl RenderJob {
                 if self.original_keys.cache == Some(key) {
                     return None;
                 }
-                keep_thumbnail(cache, key, img.clone())
+                keep_thumbnail(cache.put_at(self.cache_generation, key, img.clone()))
             } else {
                 Ok(())
             };
@@ -583,7 +583,7 @@ impl RenderJob {
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
             let saved = self.cache.as_ref().map_or(Ok(()), |(cache, key)| {
-                let put = || keep_thumbnail(cache, *key, Arc::new(image.clone()));
+                let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, *key, Arc::new(image.clone())));
                 self.shapes.keep(true, cache, self.cache_generation, *key, put).unwrap_or(Ok(()))
             });
             let histogram = Histogram::of_srgb8(&image);
@@ -815,7 +815,7 @@ impl RenderJob {
                     && can_keep
                 {
                     // (one of the earlier file is not kept over the new one's: that is no failure)
-                    let put = || keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()));
+                    let put = |since| keep_thumbnail(cache.put_since(since, self.cache_generation, *key, Arc::new(rendered.image.clone())));
                     self.shapes.keep(right_shape, cache, self.cache_generation, *key, put).unwrap_or(Ok(()))
                 } else {
                     Ok(())
@@ -828,7 +828,10 @@ impl RenderJob {
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
-                    let put = || cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
+                    let put = |since| {
+                        let view = srgb.unwrap_or_else(|| rendered.image.clone());
+                        cache.put_deferred_since(since, self.cache_generation, *key, Arc::new(view));
+                    };
                     self.shapes.keep(true, cache, self.cache_generation, *key, put);
                 }
                 // the display fit, after the caches have the full render

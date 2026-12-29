@@ -117,6 +117,9 @@ pub struct Tickets {
     invalidated: std::collections::BTreeMap<PhotoId, u64>,
 }
 
+/// A picture that a job is putting in the preview cache: the photo, its file and [`ReadWatch::read`] of the job, and the key.
+type Writing = (PhotoId, (PhotoId, String), u64, Hash128);
+
 /// What [`Tickets`] shares with the render jobs under way ([`ReadWatch`]), by a file's first photo and its path.
 #[derive(Debug, Default)]
 struct FileReads {
@@ -128,6 +131,8 @@ struct FileReads {
     /// The preview cache keys that got a picture of another shape than the photo's since: it shows what was in the
     /// file's place, and may not answer for the photo once the file was read again.
     strangers: std::collections::BTreeMap<(PhotoId, String), Vec<Hash128>>,
+    /// What is being written right now ([`ReadWatch::keeps`]).
+    writing: Vec<Writing>,
 }
 
 impl FileReads {
@@ -135,6 +140,18 @@ impl FileReads {
     fn last(&self, id: PhotoId, file: &(PhotoId, String)) -> u64 {
         let read = self.applied.get(file).copied().unwrap_or(0);
         read.max(self.linked.get(&id).copied().unwrap_or(0))
+    }
+
+    /// Take the keys to drop now that `file` was read again, or a photo that had it was pointed at another: its
+    /// [`Self::strangers`], and what is being written by jobs that this made outdated. (The cache refuses such a write once
+    /// its key is dropped, or drops what it wrote.)
+    fn take_outdated(&mut self, file: &(PhotoId, String)) -> Vec<Hash128> {
+        let mut gone = self.strangers.remove(file).unwrap_or_default();
+        let (outdated, writing): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.writing).into_iter().partition(|(id, file, read, _)| self.last(*id, file) != *read);
+        self.writing = writing;
+        gone.extend(outdated.into_iter().map(|(.., key)| key));
+        gone
     }
 }
 
@@ -180,13 +197,36 @@ impl ReadWatch {
         self.read
     }
 
-    /// The job kept its picture under `key`, one of another shape than the photo's when it is a `stranger`. `false`:
-    /// the file was read again, so the picture must go.
-    pub(crate) fn kept(&self, key: Hash128, stranger: bool) -> bool {
+    /// The job is about to put its picture in the cache under `key`, in a write announced there before
+    /// ([`lightcraft_preview::PreviewCache::announced`]); [`Self::kept`] follows. `false`: the file was read again, so it
+    /// must not. If that happens after this, whoever read the file drops the picture ([`FileReads::take_outdated`]); the
+    /// job can't, as a newer one may be there under the same key by then.
+    pub(crate) fn keeps(&self, key: Hash128) -> bool {
         let mut files = self.files();
         if self.last(&files) != self.read {
             return false;
         }
+        if let Some((id, file)) = &self.photo {
+            files.writing.push((*id, file.clone(), self.read, key));
+        }
+        true
+    }
+
+    /// The job put its picture under `key`, one of another shape than the photo's when it is a `stranger`. `false`: the
+    /// file was read again meanwhile, and the picture is dropped. Otherwise `still` runs before the file can be read
+    /// again, so before a newer picture can be there under the key.
+    pub(crate) fn kept(&self, key: Hash128, stranger: bool, still: impl FnOnce()) -> bool {
+        let mut files = self.files();
+        if self.last(&files) != self.read {
+            return false;
+        }
+        let own = |(id, file, read, written): &Writing| {
+            *written == key && *read == self.read && self.photo.as_ref().is_some_and(|(photo, at)| photo == id && at == file)
+        };
+        if let Some(at) = files.writing.iter().position(own) {
+            files.writing.swap_remove(at);
+        }
+        still();
         if let Some((_, file)) = self.photo.as_ref().filter(|_| stranger) {
             let strangers = files.strangers.entry(file.clone()).or_default();
             if !strangers.contains(&key) {
@@ -248,7 +288,7 @@ pub(crate) fn relinked(s: &mut Session, photos: Vec<(PhotoId, (PhotoId, String))
         let gone = {
             let mut files = s.reload_tickets.files();
             files.linked.insert(id, now);
-            files.strangers.remove(&had).unwrap_or_default()
+            files.take_outdated(&had)
         };
         s.reload_tickets.strangers.extend(gone);
     }
@@ -288,10 +328,9 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
         }
         let gone = {
             let mut files = tickets.files();
-            let gone = files.strangers.remove(&key).unwrap_or_default();
-            let latest = files.applied.entry(key).or_default();
+            let latest = files.applied.entry(key.clone()).or_default();
             *latest = (*latest).max(item.ticket);
-            gone
+            files.take_outdated(&key)
         };
         tickets.strangers.extend(gone);
         for id in item.metadata_targets {
@@ -552,8 +591,9 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         accepted.push(item);
     }
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
-    finish_reads(&mut s.reload_tickets, accepted, result)?;
+    let finished = finish_reads(&mut s.reload_tickets, accepted, result);
     drop_strangers(s);
+    finished?;
     // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
     for id in &out.checked {
         if s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p)) {

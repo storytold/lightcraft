@@ -111,6 +111,36 @@ fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
     }
 }
 
+/// Nor does a write that was announced before the removal and begins after it: what was kept under the key since then stays,
+/// also for a read while that write goes on.
+#[test]
+fn an_announced_write_does_not_replace_what_came_after_the_removal() {
+    for way in ["write", "deferred write", "memory"] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-announced-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (dropped, newer) = (Arc::new(gradient(8, 8, 0)), Arc::new(gradient(8, 8, 255)));
+        let on_disk = decode_jpeg(&encode_jpeg(&newer).unwrap()).unwrap();
+        let reading = Arc::downgrade(&cache);
+        let _ = cache.between.set(Box::new(move || {
+            let read = reading.upgrade().unwrap().disk().unwrap().get(key).unwrap();
+            assert_eq!(read.as_bytes(), on_disk.as_bytes(), "{way}");
+        }));
+        cache.announced(|since| {
+            cache.remove_at(0, key);
+            assert!(cache.put_at(0, key, newer.clone()));
+            match way {
+                "write" => assert!(!cache.put_since(since, 0, key, dropped.clone())),
+                "deferred write" => cache.put_deferred_since(since, 0, key, dropped.clone()),
+                _ => cache.put_memory_since(since, 0, key, dropped.clone()),
+            }
+        });
+        assert_eq!(cache.queued_bytes(), 0, "{way}");
+        assert_eq!(cache.get(key).unwrap().as_bytes(), newer.as_bytes(), "{way}");
+        cache.clear();
+    }
+}
+
 /// An image removed while its file is being written never gets there, so no read that starts after the removal finds it.
 #[test]
 fn a_write_overtaken_by_a_removal_is_never_there_to_read() {

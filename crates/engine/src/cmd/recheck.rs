@@ -151,8 +151,9 @@ pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo
         accepted.push(item);
     }
     let result = if ops.is_empty() { Ok(()) } else { s.apply_system(Op::Batch { ops }) };
-    super::reload::finish_reads(&mut s.reload_tickets, accepted, result)?;
+    let finished = super::reload::finish_reads(&mut s.reload_tickets, accepted, result);
     super::reload::drop_strangers(s);
+    finished?;
     out.cleared
         .retain(|id| s.catalog.photo(*id).is_some_and(|p| p.develops_raw() && !p.deleted && (!p.local || p.format.eq_ignore_ascii_case("orf"))));
     for id in &out.updated {

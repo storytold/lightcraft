@@ -107,6 +107,15 @@ impl PreviewCache {
         }
     }
 
+    /// Run `put`, whose writes ([`Self::put_since`] and the like) count as under way from now on, by the place it is given:
+    /// what [`Self::remove_at`] drops before one of them begins, it doesn't bring back either.
+    pub fn announced<T>(&self, put: impl FnOnce(u64) -> T) -> T {
+        let since = self.begin();
+        let done = put(since);
+        self.end();
+        done
+    }
+
     /// Whether `key` was dropped after the read or write at `place` started.
     fn removed_since(&self, place: u64, key: Hash128) -> bool {
         self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner).removed.get(&key).is_some_and(|&next| place < next)
@@ -214,15 +223,14 @@ impl PreviewCache {
 
     /// [`Self::put_memory`] for a job that captured `generation`: nothing is kept once the cache
     /// was cleared (or retired) after that, so a job started before Discard Preview Cache can't
-    /// put its picture back.
-    pub fn put_memory_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+    /// put its picture back; nor when the image was dropped since the write was [`Self::announced`].
+    pub fn put_memory_since(&self, since: u64, generation: u64, key: Hash128, img: Arc<Rgba8>) {
         // (the guard is held through the insertion: a clear can't come between the look and the insertion)
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
         }
-        let c = cost(&img);
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
+        self.keep_since(since, key, img);
         drop(current);
     }
 
@@ -235,15 +243,18 @@ impl PreviewCache {
     /// tell), when the image was dropped while it was written ([`Self::remove_at`]; nothing is kept either), or when
     /// the disk cache could not write the file (the image is kept in memory all the same).
     pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
+        self.announced(|since| self.put_since(since, generation, key, img))
+    }
+
+    /// [`Self::put_at`], for a write that was [`Self::announced`].
+    pub fn put_since(&self, since: u64, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return false;
         }
-        let place = self.begin();
         // (dropped after its file is in place, the file goes with it)
-        let written = self.disk.as_ref().is_none_or(|d| d.put_unless(key, &img, || self.removed_since(place, key)));
-        let kept = self.keep_since(place, key, img);
-        self.end();
+        let written = self.disk.as_ref().is_none_or(|d| d.put_unless(key, &img, || self.removed_since(since, key)));
+        let kept = self.keep_since(since, key, img);
         written && kept
     }
 
@@ -278,14 +289,20 @@ impl PreviewCache {
     }
 
     pub fn put_deferred_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
+        self.announced(|since| self.put_deferred_since(since, generation, key, img));
+    }
+
+    /// [`Self::put_deferred_at`], for a write that was [`Self::announced`].
+    pub fn put_deferred_since(self: &Arc<Self>, since: u64, generation: u64, key: Hash128, img: Arc<Rgba8>) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
         }
         let c = cost(&img);
-        // (before memory has the image: a removal that clears it there stops the write too)
-        let place = self.begin();
-        let kept = self.keep_since(place, key, img.clone());
+        // (under way until its file is written, also after the announced call, and before memory has the image: a removal
+        // that clears it there stops the write too)
+        self.begin();
+        let kept = self.keep_since(since, key, img.clone());
         drop(current);
         let Some(d) = self.disk.as_ref().filter(|_| kept) else {
             self.end();
@@ -293,7 +310,7 @@ impl PreviewCache {
         };
         #[cfg(target_arch = "wasm32")]
         {
-            d.put_unless(key, &img, || self.removed_since(place, key));
+            d.put_unless(key, &img, || self.removed_since(since, key));
             self.end();
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -313,7 +330,7 @@ impl PreviewCache {
                 return;
             };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c, place }).is_err() {
+            if tx.send(Write { generation, key, img, cost: c, place: since }).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 self.end();
                 *writer = None;

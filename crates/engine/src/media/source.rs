@@ -279,7 +279,8 @@ impl ShapeWatch {
         known.shapes.iter().any(another).then_some(known.droppable)
     }
 
-    /// Keep a job's picture in `cache` under `key` with `put`. `None`, and nothing is kept, when the file was read again
+    /// Keep a job's picture in `cache` under `key` with `put`, given the place its write was announced at
+    /// ([`super::PreviewCache::announced`]). `None`, and nothing is kept, when the file was read again
     /// ([`Self::read_again`]), or the picture has the stored shape (`fits`) but the file is known to be another: it shows
     /// the earlier one. Either may happen while the picture is written, so it is asked again after.
     pub(crate) fn keep<T>(
@@ -288,39 +289,34 @@ impl ShapeWatch {
         cache: &super::PreviewCache,
         generation: u64,
         key: super::Hash128,
-        put: impl FnOnce() -> T,
+        put: impl FnOnce(u64) -> T,
     ) -> Option<T> {
-        if self.read_again() || (fits && self.file_is_another()) {
-            return None;
-        }
-        let kept = put();
-        let current = self.read.kept(key, !fits);
-        let another = self.another().filter(|_| fits);
-        if !current || another == Some(true) {
-            cache.remove_at(generation, key);
-        }
-        (current && another.is_none()).then_some(kept)
+        cache.announced(|since| {
+            if (fits && self.file_is_another()) || !self.read.keeps(key) {
+                return None;
+            }
+            let kept = put(since);
+            let another = self.another().filter(|_| fits);
+            let current = self.read.kept(key, !fits, || {
+                if another == Some(true) {
+                    cache.remove_at(generation, key);
+                }
+            });
+            (current && another.is_none()).then_some(kept)
+        })
     }
 
-    /// Keep the camera's own preview `image` of the photo in `cache` under `key` with `put`, unless the file was read
-    /// again ([`Self::read_again`]) before or while it is written. A preview of another shape than the photo's may be
-    /// trimmed or of another file: it is kept, and goes when the file is read again.
-    pub(super) fn keep_camera_preview(
-        &self,
-        image: &super::Rgba8,
-        cache: &super::PreviewCache,
-        generation: u64,
-        key: super::Hash128,
-        put: impl FnOnce(),
-    ) {
-        if self.read_again() {
-            return;
-        }
-        put();
-        let shape = DecodedShape { width: image.width, height: image.height, embedded_preview: true };
-        if !self.read.kept(key, !shape.fits(self.stored, false)) {
-            cache.remove_at(generation, key);
-        }
+    /// Keep the camera's own preview `image` of the photo in `cache` under `key` with `put` ([`Self::keep`]), unless
+    /// the file was read again ([`Self::read_again`]) before or while it is written. A preview of another shape than the
+    /// photo's may be trimmed or of another file: it is kept, and goes when the file is read again.
+    pub(super) fn keep_camera_preview(&self, image: &super::Rgba8, cache: &super::PreviewCache, key: super::Hash128, put: impl FnOnce(u64)) {
+        cache.announced(|since| {
+            if self.read.keeps(key) {
+                put(since);
+                let shape = DecodedShape { width: image.width, height: image.height, embedded_preview: true };
+                self.read.kept(key, !shape.fits(self.stored, false), || ());
+            }
+        });
     }
 }
 

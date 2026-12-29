@@ -127,11 +127,11 @@ impl QuickJob {
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
                     if let (Some(image), Some((cache, k, generation))) = (&image, &self.embedded_cache) {
-                        self.shapes.keep_camera_preview(image, cache, *generation, *k, || {
+                        self.shapes.keep_camera_preview(image, cache, *k, |since| {
                             if self.embedded_on_disk {
-                                cache.put_deferred_at(*generation, *k, Arc::new(image.clone()));
+                                cache.put_deferred_since(since, *generation, *k, Arc::new(image.clone()));
                             } else {
-                                cache.put_memory_at(*generation, *k, Arc::new(image.clone()));
+                                cache.put_memory_since(since, *generation, *k, Arc::new(image.clone()));
                             }
                         });
                     }
