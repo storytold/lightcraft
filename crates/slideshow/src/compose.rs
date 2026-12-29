@@ -144,7 +144,7 @@ fn mix_px(dst: &mut [u8; 4], src: [u8; 3], t: f32) {
 /// Draw `src` scaled to `dest` (slide pixels), only where it meets `clip`, at `opacity`.
 /// Only the part of `src` that shows is resampled (a zoomed-to-fill panorama stays cheap).
 fn draw_image(out: &mut Rgba8, src: &Rgba8, dest: &Rect, clip: &Rect, opacity: f32) {
-    if src.width == 0 || src.height == 0 || src.data.len() != src.width * src.height || opacity <= 0.0 {
+    if src.width == 0 || src.height == 0 || Some(src.data.len()) != src.width.checked_mul(src.height) || opacity <= 0.0 {
         return;
     }
     let (w, h) = (out.width, out.height);

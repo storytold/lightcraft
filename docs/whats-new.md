@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Folder renames, duplicates and preset folders check what is really on disk
+- Renaming a folder to a name that differs only in letter case no longer replaces a different folder on a case-sensitive volume. Duplicating a photo never writes through a link that appeared at the new name. Importing presets from a folder reads a folder reached through several links once.
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
