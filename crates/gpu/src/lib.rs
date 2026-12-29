@@ -112,6 +112,16 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
+/// Why the GPU is not used again after a failure (real, or simulated on this thread), if it had one.
+fn stopped_reason() -> Option<String> {
+    let r = if BROKEN.load(Ordering::Relaxed) {
+        BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into())
+    } else {
+        broken_here()?
+    };
+    Some(format!("stopped after a GPU failure: {r}"))
+}
+
 /// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by LIGHTCRAFT_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
 /// While the render device is turned away because another device's creation passed its time limit
@@ -127,18 +137,16 @@ pub fn unavailable_reason() -> Option<String> {
     if shutting_down() {
         return Some("LightCraft is closing".into());
     }
-    if BROKEN.load(Ordering::Relaxed) {
-        let r = BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into());
-        return Some(format!("stopped after a GPU failure: {r}"));
-    }
-    if let Some(r) = broken_here() {
-        return Some(format!("stopped after a GPU failure: {r}"));
+    if let Some(why) = stopped_reason() {
+        return Some(why);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         match GPU.get() {
             Some(Err(e)) => Some(e.clone()),
-            Some(Ok(g)) => g.behind().then(|| "the GPU is still working on a render that timed out".into()),
+            Some(Ok(g)) if g.behind() => Some("the GPU is still working on a render that timed out".into()),
+            // asked again: `behind` may be what finds the device lost
+            Some(Ok(_)) => stopped_reason(),
             // no render device yet: still to be created, or turned away for now ([`creation_refused`])
             None => init::refused(),
         }
@@ -1033,7 +1041,8 @@ fn run(
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
-        if gpu.behind() {
+        // (`behind` may be what finds the device lost)
+        if gpu.behind() || !enabled() {
             return Err(Fallback::NotTried);
         }
         // marked on disk while the driver renders (until a first render succeeded, or one runs long)
