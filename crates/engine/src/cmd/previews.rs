@@ -1656,12 +1656,17 @@ fn check_proxy_write(folder: &FolderEpoch, candidates: &[PathBuf], before: &[Opt
 #[cfg(not(target_arch = "wasm32"))]
 fn write_smart(dir: &Path, path: &Path, bytes: &[u8], lens_key: u64) -> std::result::Result<(), String> {
     let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
+    let name = path.file_name().ok_or_else(|| format!("{}: not a file path", path.display()))?;
     // Only create the leaf shard: do not recreate a missing external drive.
-    if !parent.is_dir() {
+    if std::fs::symlink_metadata(parent).is_err() {
         std::fs::create_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
+    // The shard is held open and the file written inside it: a shard that is (or becomes) a link
+    // to another folder never redirects the proxy out of the preview folder.
+    let shard = lightcraft_catalog::safe_file::PinnedFolder::open_shard(dir, parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
-    lightcraft_catalog::safe_file::write_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    lightcraft_catalog::safe_file::write_atomic(&shard.entry(name), bytes)
+        .map_err(|e| format!("{}: {}", path.display(), shard.explain(e.to_string())))
 }
 
 /// [`write_smart`] for a proxy built from its original: the catalog also learns that original's as-shot white balance
@@ -1958,7 +1963,7 @@ fn smart_jobs(
         }
         let id = job.id;
         let result = if let Some(retention) = discard {
-            discard_smart(job, retention, folder, state, &mut n)
+            discard_smart(dir, job, retention, folder, state, &mut n)
         } else {
             build_smart(dir, job, folder, state, &mut n)
         };
@@ -1975,6 +1980,7 @@ fn smart_jobs(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn discard_smart(
+    dir: &Path,
     job: SmartJob,
     retention: &Mutex<DiscardRetention>,
     folder: &FolderEpoch,
@@ -2012,7 +2018,8 @@ fn discard_smart(
         if guard.counts.contains_key(&path) {
             continue;
         }
-        match std::fs::remove_file(&path) {
+        // removed inside the shard as a folder, never through a shard that is a link to another folder
+        match lightcraft_catalog::safe_file::remove_file_in_shard(dir, &path) {
             Ok(()) => {
                 n.removed += 1;
                 drop(guard);

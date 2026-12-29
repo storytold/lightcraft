@@ -57,6 +57,18 @@ pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.{EXT}"))
 }
 
+/// [`products_in`] for what is about to be deleted: nothing when the products folder is a link that leaves its library
+/// (a library handed over with the link in it would otherwise have its eviction or Clear delete matching files from
+/// the folder it points to). A link to a folder inside the library, or none, is as before.
+pub(super) fn products_to_remove(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    if let (Some(library), Ok(real)) = (dir.parent(), std::fs::canonicalize(dir))
+        && std::fs::canonicalize(library).is_ok_and(|l| !real.starts_with(l))
+    {
+        return Vec::new();
+    }
+    products_in(dir)
+}
+
 /// The `.lcdn` files in `dir`: path, size, last change.
 pub(super) fn products_in(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };

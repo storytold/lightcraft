@@ -226,8 +226,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut work = crate::contact_sheet::prepare(s, p).map_err(|e| bad("export.contactSheet", e))?;
                 let history = std::mem::take(&mut work.history);
                 let doc = work.run(&mut |_, _| true).map_err(|e| bad("export.contactSheet", e))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
+                {
+                    let check = |t: &std::path::Path, _: &std::path::Path| s.check_write_target(&t.to_string_lossy());
+                    crate::export::write_file_guarded(path, &doc.bytes, false, &check).map_err(|e| bad("export.contactSheet", e))?;
+                }
                 // The sheet is written: a boundary that can't be recorded or saved is told beside the reply, not instead
                 // of it. Here the save is the one after the command (`not_saved_in_result`), the record the rest.
                 s.not_saved_in_result = true;

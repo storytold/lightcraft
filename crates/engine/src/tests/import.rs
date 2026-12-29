@@ -2615,10 +2615,10 @@ fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
 
 #[cfg(unix)]
 #[test]
-fn manual_imports_keep_linked_destination_and_backup_folders() {
+fn manual_imports_keep_links_within_destination_and_backup_roots() {
     let root = temp_dir("manual-linked-folders");
     let (dest, backup) = (root.join("Photos"), root.join("Backup"));
-    let (album, mirror) = (root.join("Volume"), root.join("Mirror"));
+    let (album, mirror) = (dest.join("Volume"), backup.join("Mirror"));
     for (folder, target) in [(&dest, &album), (&backup, &mirror)] {
         std::fs::create_dir_all(folder).unwrap();
         std::fs::create_dir_all(target).unwrap();
@@ -2682,7 +2682,8 @@ fn auto_import_reports_and_retries_only_the_files_it_could_not_place() {
 fn auto_import_reuses_a_copy_in_a_linked_calendar_folder_after_catalog_rejection() {
     use lightcraft_catalog::{Op, Photo, Source};
     let root = temp_dir("auto-linked-calendar");
-    let (lib, watch, archive) = (root.join("Library"), root.join("Watch"), root.join("Archive"));
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let archive = lib.join("Originals/Archive");
     let meta = lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso("2025-11-07T12:34:56"), ..Default::default() };
     write_png_with_metadata(&watch.join("arrival.png"), 1, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
     let mut s = Session::new().with_fs();

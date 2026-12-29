@@ -183,6 +183,9 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut copy = None;
     let mut generated_dng = false;
     let mut raw_left = None;
+    if let Err(e) = crate::import_move::dir_stays_inside(&root, &dir) {
+        return PreparedItem::TransferFailed(path, e);
+    }
     let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
     let dng = dng == AsDng::Yes;
     let copied = matches!(how, How::Copy { .. });

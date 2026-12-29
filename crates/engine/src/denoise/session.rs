@@ -3,7 +3,9 @@ use super::builtin::{builtin_card, builtin_marker};
 #[cfg(doc)]
 use super::model::Model;
 use super::model::STACK;
-use super::products::{Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in};
+use super::products::{
+    Active, JobSpec, MakeError, Progress, eligible, hot_pixel_share, make_product, product_key, product_path, products_in, products_to_remove,
+};
 use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_models, read_settings};
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
@@ -508,7 +510,7 @@ impl Session {
     /// [`Self::denoise_evict`] for a limit of `limit` bytes.
     pub(crate) fn denoise_evict_to(&mut self, limit: u64, keep: Option<&Path>) {
         let Some(dir) = self.denoise_products_dir() else { return };
-        let mut files = products_in(&dir);
+        let mut files = products_to_remove(&dir);
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         if total <= limit {
             return;
@@ -557,7 +559,7 @@ impl Session {
         self.denoise_cancel(None, true);
         let (mut files, mut bytes) = (0, 0);
         if let Some(dir) = self.denoise_products_dir() {
-            for (path, size, _) in products_in(&dir) {
+            for (path, size, _) in products_to_remove(&dir) {
                 if std::fs::remove_file(&path).is_ok() {
                     files += 1;
                     bytes += size;

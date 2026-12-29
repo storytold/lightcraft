@@ -205,13 +205,16 @@ impl PreviewPath {
             return Ok(false);
         }
         let target = to.write_path();
-        if let Some(dir) = target.parent()
-            && !dir.is_dir()
-        {
+        let name = target.file_name().ok_or_else(|| std::io::Error::other("not a file path"))?;
+        let dir = target.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
+        if std::fs::symlink_metadata(dir).is_err() {
             std::fs::create_dir(dir)?;
         }
-        if std::fs::hard_link(&from, target).is_err() {
-            copy_proxy(&from, target)?;
+        // made inside the shard held open, which can't be a link to another folder
+        let shard = lightcraft_catalog::safe_file::PinnedFolder::open_shard(&to.dir, dir)?;
+        let target = shard.entry(name);
+        if std::fs::hard_link(&from, &target).is_err() {
+            copy_proxy(&from, &target)?;
         }
         Ok(true)
     }
@@ -998,24 +1001,34 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
             continue;
         }
         let r = match what {
-            Existing::Discard => remove_if_second_copy(&src, &[&mirror, &dst]),
+            Existing::Discard => remove_if_second_copy(from, &src, &[&mirror, &dst]),
             _ => {
                 let parent = dst.parent().unwrap_or(to);
                 // Create only the shard, never missing parent directories on an unplugged drive.
-                let prepare = if parent.is_dir() { Ok(()) } else { std::fs::create_dir(parent) };
+                let prepare = if std::fs::symlink_metadata(parent).is_ok() { Ok(()) } else { std::fs::create_dir(parent) };
+                // The shard at the new place is held open and every file is made inside it: a shard that is (or
+                // becomes) a link can't redirect a proxy out of the folder. The source's shard is opened the same way
+                // for each removal ([`remove_if_second_copy`]).
+                let pinned = prepare.and_then(|()| lightcraft_catalog::safe_file::PinnedFolder::open_shard(to, parent));
                 // whatever is at `dst` and not ours is an error from [`held`]: kept and reported
-                prepare.and_then(|()| held(&dst)).and_then(|there| match there {
-                    // named by content: a complete second copy already there is the same preview
-                    Held::Complete => remove_if_second_copy(&src, &[&dst]),
-                    // nothing there, or a damaged preview of ours read to the end: replaced
-                    // across drives: copied atomically (never a partial proxy at the new place)
-                    // a rename onto the same file (reached through a link) succeeds and leaves `src`
-                    Held::Free | Held::Damaged => match std::fs::rename(&src, &dst) {
-                        Ok(()) => occupied(std::fs::symlink_metadata(&src)).map(|left| !left),
-                        Err(_) => std::fs::read(&src)
-                            .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&dst, &b))
-                            .and_then(|()| remove_if_second_copy(&src, &[&dst])),
-                    },
+                pinned.and_then(|shard| {
+                    let dst = shard.entry(name.as_ref());
+                    // (errors name the folder as the user knows it, not the handle it is held by)
+                    let named = |e: std::io::Error| std::io::Error::new(e.kind(), shard.explain(e.to_string()));
+                    match held(&dst).map_err(named)? {
+                        // named by content: a complete second copy already there is the same preview
+                        Held::Complete => remove_if_second_copy(from, &src, &[&dst]).map_err(named),
+                        // nothing there, or a damaged preview of ours read to the end: replaced
+                        // across drives: copied atomically (never a partial proxy at the new place)
+                        // a rename onto the same file (reached through a link) succeeds and leaves `src`
+                        Held::Free | Held::Damaged => match std::fs::rename(&src, &dst) {
+                            Ok(()) => occupied(std::fs::symlink_metadata(&src)).map(|left| !left),
+                            Err(_) => std::fs::read(&src)
+                                .and_then(|b| lightcraft_catalog::safe_file::write_atomic(&dst, &b))
+                                .and_then(|()| remove_if_second_copy(from, &src, &[&dst]))
+                                .map_err(named),
+                        },
+                    }
                 })
             }
         };
@@ -1092,11 +1105,13 @@ fn recover(aside: &Path, name: &Path, aside_complete: bool) -> std::io::Result<(
 /// was `src`, which is put back and kept. Only a missing file proves that: any other open error puts
 /// `src` back and is reported. Putting back never replaces a newer file of that name ([`restore`]). A path with no file needs no proof, so a plain delete costs no
 /// extra step. A path that can't be checked, a rename that fails, or an earlier preview set aside under
-/// the same name keeps `src` and is reported. `src` is a smart preview of ours ([`held`], checked by
+/// the same name keeps `src` and is reported. `src` is in the preview folder `root`: it is renamed and removed
+/// inside its shard as a folder, never through a shard that is a link to another folder. `src` is a smart preview of ours ([`held`], checked by
 /// [`migrate`]), so recovery finds it if a crash leaves it renamed aside. A put-back that fails is
 /// reported with the error before it and names where the preview is. A crash between the rename aside
 /// and the put-back leaves the preview at its aside name until the folder is changed ([`ASIDE`]).
-fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> {
+fn remove_if_second_copy(root: &Path, src: &Path, others: &[&Path]) -> std::io::Result<bool> {
+    use lightcraft_catalog::safe_file::{remove_file_in_shard, rename_in_real_dir};
     let mut present = Vec::new();
     for o in others {
         if occupied(std::fs::metadata(o))? {
@@ -1104,7 +1119,7 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
         }
     }
     if present.is_empty() {
-        return std::fs::remove_file(src).map(|()| true);
+        return remove_file_in_shard(root, src).map(|()| true);
     }
     let mut aside = src.as_os_str().to_owned();
     aside.push(ASIDE);
@@ -1113,7 +1128,7 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
         let msg = format!("{} (a preview set aside earlier) is in the way", aside.display());
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg));
     }
-    std::fs::rename(src, &aside)?;
+    if src.parent() == Some(root) { std::fs::rename(src, &aside) } else { rename_in_real_dir(src, &aside) }?;
     // an open asks the server, where a cached file status could still show the old name; it never
     // waits on a FIFO, and anything but a regular file is an error, not taken for a missing file
     let mut unreadable = None;
@@ -1132,7 +1147,7 @@ fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> 
     if let Some(e) = unreadable {
         return put_back(&aside, src, Some(e)).map(|()| false);
     }
-    match std::fs::remove_file(&aside) {
+    match remove_file_in_shard(root, &aside) {
         Ok(()) => Ok(true),
         Err(e) => put_back(&aside, src, Some(e)).map(|()| false),
     }

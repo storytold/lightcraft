@@ -1166,9 +1166,10 @@ fn move_never_replaces_a_destination_that_fails_while_read() {
     let there = [MAGIC, b"damaged"].concat();
     std::fs::write(&src, &ours).unwrap();
     std::fs::write(&dst, &there).unwrap();
-    // only the destination (in `b`) fails: the old preview is read as usual
+    // only the destination fails: the old preview (in `a`) is read as usual. (The destination is read through its
+    // shard held open, whose path does not name `b`.)
     READ_FAULT.with(|hook| {
-        hook.set(Some(|path: &Path| if path.components().any(|c| c.as_os_str() == "b") { Err(std::io::Error::other("read failed")) } else { Ok(()) }))
+        hook.set(Some(|path: &Path| if path.components().any(|c| c.as_os_str() == "a") { Ok(()) } else { Err(std::io::Error::other("read failed")) }))
     });
     let (done, failed) = migrate(&a, &b, Existing::Move);
     READ_FAULT.with(|hook| hook.set(None));

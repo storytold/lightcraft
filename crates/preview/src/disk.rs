@@ -206,7 +206,7 @@ impl DiskCache {
         };
         // (taken over; if that can't be done, or the gate keeps the folder closed, it is read where
         // it is, and tried again next time)
-        match self.writable().then(|| std::fs::rename(&old, &p)) {
+        match self.writable().then(|| rename_in_shard(&old, &p)) {
             Some(Ok(())) => Some((p, entry)),
             _ => Some((old, entry)),
         }
@@ -242,7 +242,7 @@ impl DiskCache {
             None => {
                 if self.writable() {
                     log::warn!("preview cache: dropping unreadable {}", p.display());
-                    let _ = std::fs::remove_file(&p);
+                    let _ = remove_in_shard(&p);
                 }
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 None
@@ -405,13 +405,13 @@ impl DiskCache {
             match std::fs::symlink_metadata(&new) {
                 // there under both names: one and the same thumbnail
                 Ok(m) if m.is_file() => {
-                    if std::fs::remove_file(path).is_ok() {
+                    if remove_in_shard(path).is_ok() {
                         removed = removed.saturating_add(*len);
                     }
                 }
                 // something that is no file has the name: not the cache's to move aside
                 Ok(_) => blocked = true,
-                Err(_) => match std::fs::rename(path, &new) {
+                Err(_) => match rename_in_shard(path, &new) {
                     Ok(()) => taken += 1,
                     Err(_) => blocked = true,
                 },
@@ -486,7 +486,7 @@ impl DiskCache {
             if total <= target || !self.may_go_on(done) {
                 break;
             }
-            if std::fs::remove_file(&p).is_ok() {
+            if remove_in_shard(&p).is_ok() {
                 total = total.saturating_sub(len);
                 gone.extend(key_of(&p));
             }
@@ -524,13 +524,59 @@ impl DiskCache {
                 *self.total.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return;
             }
-            let _ = std::fs::remove_file(p);
+            let _ = remove_in_shard(&p);
         }
         *self.total.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     }
 }
 
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
+/// Remove `p` through a handle on its shard folder opened without following a link at the shard's name: a shard replaced
+/// by a link after the cache was listed (or checked) can't send the removal to another folder.
+fn remove_in_shard(p: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = open_shard(p)?;
+        Ok(rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty())?)
+    }
+    #[cfg(not(unix))]
+    {
+        if !p.parent().is_some_and(is_real_dir) {
+            return Err(std::io::Error::other("the shard is a link"));
+        }
+        std::fs::remove_file(p)
+    }
+}
+
+/// Rename `a` to `b` (one shard folder), as [`remove_in_shard`] removes.
+fn rename_in_shard(a: &Path, b: &Path) -> std::io::Result<()> {
+    if a.parent() != b.parent() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "both names must be in one folder"));
+    }
+    #[cfg(unix)]
+    {
+        let (dir, name) = open_shard(a)?;
+        let to = b.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+        Ok(rustix::fs::renameat(&dir, name, &dir, to)?)
+    }
+    #[cfg(not(unix))]
+    {
+        if !a.parent().is_some_and(is_real_dir) {
+            return Err(std::io::Error::other("the shard is a link"));
+        }
+        std::fs::rename(a, b)
+    }
+}
+
+#[cfg(unix)]
+fn open_shard(p: &Path) -> std::io::Result<(rustix::fd::OwnedFd, &std::ffi::OsStr)> {
+    use rustix::fs::{Mode, OFlags};
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file in a folder");
+    let (folder, name) = (p.parent().ok_or_else(invalid)?, p.file_name().ok_or_else(invalid)?);
+    let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    Ok((dir, name))
+}
+
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
@@ -646,4 +692,29 @@ pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
         _ => return None,
     };
     Some(Rgba8 { width: w, height: h, data })
+}
+
+#[cfg(all(test, unix))]
+mod shard_tests {
+    use super::*;
+
+    #[test]
+    fn a_shard_replaced_by_a_link_is_not_removed_or_renamed_through() {
+        let root = std::env::temp_dir().join(format!("lc-shard-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (shard, outside) = (root.join("ab"), root.join("outside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.jpg"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, &shard).unwrap();
+        assert!(remove_in_shard(&shard.join("x.jpg")).is_err());
+        assert!(rename_in_shard(&shard.join("x.jpg"), &shard.join("y.jpg")).is_err());
+        assert_eq!(std::fs::read(outside.join("x.jpg")).unwrap(), b"keep");
+        std::fs::remove_file(&shard).unwrap();
+        std::fs::create_dir(&shard).unwrap();
+        std::fs::write(shard.join("x.jpg"), b"x").unwrap();
+        rename_in_shard(&shard.join("x.jpg"), &shard.join("y.jpg")).unwrap();
+        remove_in_shard(&shard.join("y.jpg")).unwrap();
+        assert!(!shard.join("y.jpg").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
