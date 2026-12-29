@@ -63,24 +63,10 @@ fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate:
     };
     Ok(match crate::lightroom_archive::store_best_effort(dir, data) {
         Ok(Kept::All(stored)) => saved(data, stored),
-        Ok(Kept::WithoutSkipped(stored)) => {
+        Ok(Kept::Without(stored, left_out)) => {
             let path = saved(data, stored);
-            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived without the records of skipped images"));
-            path
-        }
-        Ok(Kept::WithoutSettings(stored)) => {
-            let path = saved(data, stored);
-            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived without history-step and snapshot settings"));
-            path
-        }
-        Ok(Kept::WithoutSkippedAndSettings(stored)) => {
-            let path = saved(data, stored);
-            data.warnings.insert(
-                0,
-                format!(
-                    "Lightroom source archive exceeded {limit} MiB; archived without the records of skipped images and without history-step and snapshot settings"
-                ),
-            );
+            let parts = left_out_text(left_out, data.skipped.len());
+            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived {parts}"));
             path
         }
         Ok(Kept::Nothing) => {
@@ -92,6 +78,24 @@ fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate:
             None
         }
     })
+}
+
+/// What a smaller archive went without, of an import that skipped `skipped` images.
+fn left_out_text(left_out: crate::lightroom_archive::LeftOut, skipped: usize) -> String {
+    let mut parts = Vec::new();
+    if left_out.skipped_records {
+        parts.push("without the records of skipped images".to_owned());
+    }
+    if left_out.skipped_unlisted > 0 {
+        parts.push(match skipped.saturating_sub(left_out.skipped_unlisted) {
+            0 => format!("with none of the {skipped} skipped images listed"),
+            listed => format!("with only {listed} of {skipped} skipped images listed"),
+        });
+    }
+    if left_out.settings {
+        parts.push("without history-step and snapshot settings".to_owned());
+    }
+    parts.join(" and ")
 }
 
 /// Check that `lightroom-index.json` can be written in `dir` (creating the folder, as the archive
@@ -1647,6 +1651,23 @@ mod tests {
         assert_eq!(import.imported(), 0);
         s.redo_step().unwrap();
         assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    }
+
+    /// An archive that lists only some of the skipped images says so; the import's own list, which the result shows, is whole.
+    #[test]
+    fn a_shortened_list_of_skipped_images_is_warned_about() {
+        let archive_dir = std::env::temp_dir().join(format!("lightcraft-lr-skipped-list-{}", std::process::id()));
+        let mut data = empty_data();
+        let mut bulky = photo(1, "/missing/bulky.jpg", &[]);
+        bulky.settings = "x".repeat(crate::lightroom_archive::MAX_ARCHIVE_BYTES as usize - 100 * 1024);
+        data.photos = vec![bulky];
+        let missing = |image| lightroom_catalog::SkippedImage { image, reason: lightroom_catalog::SkipReason::MissingFile };
+        data.skipped = (100_000..130_000).map(missing).collect();
+        assert!(stage_archive(Some(&archive_dir), &mut data).unwrap().is_some());
+        let warning = &data.warnings[0];
+        assert!(warning.contains(" of 30000 skipped images listed") && !warning.contains("without"), "{warning}");
+        assert_eq!(data.skipped.len(), 30_000);
+        std::fs::remove_dir_all(archive_dir).unwrap();
     }
 
     #[test]

@@ -132,10 +132,12 @@ process that deletes or replaces the claimed placeholder before the rename is no
 Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
 Classic 13 and later store compressed are decoded into it; settings that can't be decoded, or past 32 MiB of
 them in one table, are left out of it, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
-capped at 32 MiB (uncompressed and on disk). One past that is saved without the records of skipped images
-(`skipped` still lists each image id with its reason); one still too big, or with no skipped images, is saved
-without its history-step and snapshot settings too; and only one too big even then is not saved. A warning says
-which of these happened. At most eight archives and 128 MiB total are
+capped at 32 MiB (uncompressed and on disk). One past that is saved without the records of skipped images. If it is
+still too big, `skipped` lists only the first 1,000 of those images, each with its id and reason, or none if there
+is no room for those either, and `skipped_unlisted` says how many more there were (the import result still lists
+them all). Only then do the
+history-step and snapshot settings go too, again first with every skipped image listed, and only an archive too
+big even then is not saved. A warning says which of these happened. At most eight archives and 128 MiB total are
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
 archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
 removed), the report still names the archive and a separate warning names what was left behind.
