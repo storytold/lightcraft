@@ -114,7 +114,7 @@ type SidecarOp = Option<(Option<FileStamp>, Op, PathBuf, Vec<crate::import::Impo
 
 /// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
 pub(crate) const CHANGED_WHILE_READ: &str =
-    "the photo changed while the folder was being read (an edit, or an update made in the background): read it again";
+    "the photo changed while the folder was being read (an edit, an update made in the background, or another sidecar became its own): read it again";
 
 /// Whether the catalog says the same of the photo's file in `a` and `b` (a reload in between changes this).
 pub(crate) fn same_file_facts(a: &Photo, b: &Photo) -> bool {
@@ -135,11 +135,16 @@ fn fetch_on_worker(
         .name("lc-folder-read".into())
         .spawn(move || {
             let stamp = FileStamp::read(&path);
-            let read = acquire_packet(&photo, lookup, lookup.region_frame);
-            let probe = match &read {
-                Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
-                _ => OriginalProbe::default(),
-            };
+            // (a panic is this photo's error, which the job goes on after)
+            let (read, probe) = crate::guard::catch("reading the photo's metadata", || {
+                let read = acquire_packet(&photo, lookup, lookup.region_frame);
+                let probe = match &read {
+                    Ok(Some(read)) => OriginalProbe::for_packet(read, probes.0.as_ref(), probes.1.as_ref(), known),
+                    _ => OriginalProbe::default(),
+                };
+                (read, probe)
+            })
+            .unwrap_or_else(|e| (Err(e), OriginalProbe::default()));
             // (nobody is left to tell when the job was stopped or dropped meanwhile)
             let _ = send.send(Fetched { stamp, read, probe });
         })
@@ -170,6 +175,8 @@ struct Read {
     photo: Arc<Photo>,
     /// The file's stamp from before the read, checked again at [`FolderMetadataJob::finish`] (#7186).
     stamp: Option<FileStamp>,
+    /// Where its sidecar was looked for.
+    lookup: SidecarLookup,
     op: Op,
     from: String,
     /// What reading its sidecar had to say; reported only when the read is committed.
@@ -379,6 +386,7 @@ impl FolderMetadataJob {
                                 id,
                                 photo,
                                 stamp,
+                                lookup,
                                 op,
                                 from: from.display().to_string(),
                                 warnings,
@@ -411,8 +419,10 @@ impl FolderMetadataJob {
                     self.probing = Some(probing);
                     return Poll::Pending;
                 }
-                // (the worker died: do the read here, as a plain one does)
-                Err(TryRecvError::Disconnected) => None,
+                // (another worker would most likely end the same way, again and again)
+                Err(TryRecvError::Disconnected) => {
+                    return Poll::Ready(Err(EngineError::Other("reading the photo's files stopped before it was done".into())));
+                }
                 Ok(fetched) => {
                     // what was read no longer says what the file or the catalog holds
                     let stale = photo.is_none_or(|now| {
@@ -478,7 +488,8 @@ impl FolderMetadataJob {
     }
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
-    /// edited, deleted or moved since its file was read (it goes to `failed`). The result is
+    /// edited, deleted or moved since its file was read, or whose own sidecar is another one now (the naming preference
+    /// changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
     /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
@@ -489,12 +500,15 @@ impl FolderMetadataJob {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
                 let mut kept = Vec::new();
-                for r in std::mem::take(&mut self.reads) {
-                    let valid = s.catalog.photo(r.id).is_some_and(|now| {
-                        unchanged_for_read(now, &r.photo)
-                            && same_file_facts(now, &r.photo)
-                            && matches!(&now.source, Source::File { path } if FileStamp::read(path) == r.stamp)
-                    });
+                let reads = std::mem::take(&mut self.reads);
+                let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+                for (r, lookup) in reads.into_iter().zip(lookups) {
+                    let valid = r.lookup == lookup
+                        && s.catalog.photo(r.id).is_some_and(|now| {
+                            unchanged_for_read(now, &r.photo)
+                                && same_file_facts(now, &r.photo)
+                                && matches!(&now.source, Source::File { path } if FileStamp::read(path) == r.stamp)
+                        });
                     if valid {
                         ops.push(r.op);
                         if r.kept_own_profile {

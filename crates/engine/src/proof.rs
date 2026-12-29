@@ -16,7 +16,6 @@ pub struct ProofProfile {
 
 /// Load the profile at `path` for proofing with `intent`, simulating paper and ink or not.
 pub fn load(path: &str, intent: ProofIntent, paper_ink: bool) -> Result<ProofProfile, String> {
-    let path = path.trim();
     let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
     if meta.len() > MAX_PROFILE_BYTES as u64 {
         return Err(format!("{path}: too large for an ICC profile"));
@@ -58,5 +57,16 @@ mod tests {
         assert!(load("/nonexistent/printer.icc", ProofIntent::Relative, false).is_err());
         assert_eq!(ProofIntent::parse("Relative"), Some(ProofIntent::Relative));
         assert_eq!(ProofIntent::parse("saturation"), None);
+    }
+
+    /// A file name can end in a space of some kind: two profiles whose names differ only by it stay apart.
+    #[test]
+    fn a_profile_is_loaded_from_exactly_the_path_given() {
+        let dir = crate::tests::TestDir::new("proof-exact-path");
+        let load = |name: &str| load(&dir.join(name).to_string_lossy(), ProofIntent::Relative, false);
+        std::fs::write(dir.join("a.icc"), lightcraft_codecs::icc::write_named(NamedSpace::DisplayP3)).unwrap();
+        assert!(load("a.icc\u{a0}").is_err(), "the other file is not used for a missing one");
+        std::fs::write(dir.join("a.icc\u{a0}"), lightcraft_codecs::icc::write_named(NamedSpace::AdobeRgb)).unwrap();
+        assert_ne!(load("a.icc").unwrap().id, load("a.icc\u{a0}").unwrap().id);
     }
 }

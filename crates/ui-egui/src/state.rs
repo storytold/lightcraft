@@ -264,6 +264,50 @@ impl Default for VectorscopeSettings {
     }
 }
 
+/// One end of the histogram, for its clipping warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClippingEnd {
+    Shadows,
+    Highlights,
+}
+
+/// Which clipping warnings are shown ([`UiState::show_clipping`]): both or neither (`true`, `false`), or those of one
+/// end alone (`"shadows"`, `"highlights"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClippingWarnings {
+    Both(bool),
+    One(ClippingEnd),
+}
+
+impl ClippingWarnings {
+    pub fn shows(self, end: ClippingEnd) -> bool {
+        match self {
+            Self::Both(on) => on,
+            Self::One(shown) => shown == end,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self != Self::Both(false)
+    }
+
+    /// With the warnings of `end` switched on or off, the other end's left as they are.
+    pub fn toggled(self, end: ClippingEnd) -> Self {
+        let other = match end {
+            ClippingEnd::Shadows => ClippingEnd::Highlights,
+            ClippingEnd::Highlights => ClippingEnd::Shadows,
+        };
+        match (self.shows(end), self.shows(other)) {
+            (true, true) => Self::One(other),
+            (true, false) => Self::Both(false),
+            (false, true) => Self::Both(true),
+            (false, false) => Self::One(end),
+        }
+    }
+}
+
 /// Which values the waveform plots ([`WaveformSettings::channels`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,8 +445,8 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
-    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
-    /// saved: that replaces it then, in place of "Library saved".
+    /// A toast that tells of more than a failing save, and what of it still holds once the library is saved: that
+    /// replaces it then, in place of "Library saved". A save that starts failing while it is up is added to it.
     #[serde(skip)]
     pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
@@ -497,7 +541,7 @@ pub struct UiState {
     /// photo. For this session only: [`UiState::sanitized`] turns them off when settings load, as
     /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
     /// opened painted after the update (#3888). The control channel still reads and sets them.
-    pub show_clipping: bool,
+    pub show_clipping: ClippingWarnings,
     /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
     pub composition_grid: bool,
     pub histogram: bool,
@@ -673,6 +717,12 @@ pub struct UiState {
     /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
     pub dragging_interaction: Option<SliderInteraction>,
+    /// The global sample and live slider that can preview its range. Mask sliders share the same control ids.
+    #[serde(skip)]
+    pub point_color_drag: Option<(usize, SliderInteraction)>,
+    /// The point being dragged in a mask's Curve, and whose it is.
+    #[serde(skip)]
+    pub mask_curve_drag: Option<crate::panels::edit::MaskCurveDrag>,
     /// Alt (Option on macOS) is held this frame: a dragged Edit slider can show a temporary preview.
     #[serde(skip)]
     pub alt_held: bool,
@@ -731,6 +781,8 @@ pub struct UiState {
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
+    /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
+    pub mask_curve_channel: String,
     /// The colour band shown in the Color Mixer's Color mode (one of `MIXER_BANDS`).
     pub mixer_mode: String,
     /// The Color Mixer's tab: "mixer" | "point" (Point Color). Remembered.
@@ -851,8 +903,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`) and its Point Color (`maskPointColor`); the others are folded. Only Light is
-    /// open at first.
+    /// `maskEffectsGroup`, `maskDetail`), its Curve (`maskCurve`) and its Point Color (`maskPointColor`); the others are
+    /// folded. Only Light is open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -1161,7 +1213,7 @@ impl Default for UiState {
             open_sections: vec!["light".into()],
             open_flyouts: vec![],
             single_panel: false,
-            show_clipping: false,
+            show_clipping: ClippingWarnings::Both(false),
             composition_grid: false,
             histogram: true,
             histogram_mode: HistogramMode::Rgb,
@@ -1217,6 +1269,8 @@ impl Default for UiState {
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
+            point_color_drag: None,
+            mask_curve_drag: None,
             alt_held: false,
             crop_angle_from: None,
             external_edits: Vec::new(),
@@ -1243,6 +1297,7 @@ impl Default for UiState {
             dragging_album: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
+            mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
             mixer_tab: "mixer".into(),
             mixer_adjust: "hsl".into(),
@@ -1561,7 +1616,7 @@ impl UiState {
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
         self.fullscreen = false;
-        self.show_clipping = false;
+        self.show_clipping = ClippingWarnings::Both(false);
         self.composition_grid = false;
         // (a hand-edited settings file may name a space the scopes don't offer)
         if !SCOPE_SPACES.contains(&self.scope_space) {
@@ -1709,7 +1764,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::UiState;
+    use super::{ClippingEnd, ClippingWarnings, UiState};
 
     /// Issue #3888: a settings file saved with the clipping warnings on (as one from before #3638,
     /// when J only drew a frame) opens with them off; the other saved view settings still load.
@@ -1719,8 +1774,20 @@ mod tests {
         for histogram in [true, false] {
             let saved = json!({"showClipping": true, "histogram": histogram});
             let ui = serde_json::from_value::<UiState>(saved).expect("deserialize").sanitized();
-            assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
+            assert!(!ui.show_clipping.any(), "a saved showClipping must not turn the warnings on");
             assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
+        }
+    }
+
+    /// Builds from before the warnings could be shown for one end read `showClipping` as a bool, and set the whole
+    /// settings file aside for anything else.
+    #[test]
+    fn settings_saved_with_one_clipping_warning_on_still_load_in_older_builds() {
+        for end in [ClippingEnd::Shadows, ClippingEnd::Highlights] {
+            let ui = UiState { show_clipping: ClippingWarnings::One(end), thumb_size: 210.0, ..Default::default() };
+            let saved: serde_json::Value = serde_json::from_slice(&crate::docking::encode_prefs(&ui).unwrap()).unwrap();
+            assert!(saved["showClipping"].is_boolean(), "{end:?}: {}", saved["showClipping"]);
+            assert_eq!(saved["thumbSize"], json!(210.0), "the other settings are saved as they are");
         }
     }
 
@@ -1743,12 +1810,16 @@ mod tests {
         assert_eq!(shown(&mut h), json!(false));
         let r = h.request("ui.set", json!({"showClipping": true}), t);
         assert_eq!(r["result"]["showClipping"], json!(true), "{r}");
-        assert!(h.app.ui.show_clipping);
+        assert!(h.app.ui.show_clipping.any());
         assert_eq!(shown(&mut h), json!(true));
         h.request("ui.set", json!({"histogram": true}), t);
-        assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
+        assert!(h.app.ui.show_clipping.any(), "a ui.set of another field keeps the warnings on");
         h.request("ui.set", json!({"showClipping": false}), t);
-        assert!(!h.app.ui.show_clipping);
+        assert!(!h.app.ui.show_clipping.any());
+        // one end alone
+        h.request("ui.set", json!({"showClipping": "highlights"}), t);
+        assert_eq!(shown(&mut h), json!("highlights"));
+        assert_eq!([ClippingEnd::Shadows, ClippingEnd::Highlights].map(|end| h.app.ui.show_clipping.shows(end)), [false, true]);
     }
 }
 
