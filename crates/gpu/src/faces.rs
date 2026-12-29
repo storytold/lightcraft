@@ -54,6 +54,8 @@ struct Ops {
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
+/// Makes the callers of [`DEV`] take turns creating it.
+static DEV_TURN: Mutex<()> = Mutex::new(());
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_WHY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -94,14 +96,16 @@ fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or("the app is closing")?),
     };
-    DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
+    // (a creation refused because another one given up on is still in the driver is returned as it
+    // is and not remembered: `init::once`)
+    crate::init::once(&DEV, &DEV_TURN, create_device)?.as_ref().map_err(|e| e.clone())
 }
 
-fn create_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-    crate::backend::with_init_marker(backends, || {
-        std::panic::catch_unwind(|| make_device(backends)).unwrap_or_else(|_| Err("device creation panicked".into()))
-    })
+/// The device, or why a creation was refused (not tried: nothing to remember).
+fn create_device() -> Result<Result<Dev, String>, String> {
+    let Some(backends) = crate::backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+    // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
+    crate::init::try_create(backends, move || make_device(backends))
 }
 
 fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {

@@ -960,6 +960,9 @@ impl Existing {
 /// mount), and then the file found at the destination is the preview itself (issue #6896).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
+    if let Err(err) = crate::file_access::check_read(from) {
+        return (0, vec![format!("{}: {err}", from.display())]);
+    }
     let (mut previews, aside) = scan(from);
     // previews set aside that can't go back: handled first, as one is in the way of its name's proof
     let mut stuck = Vec::new();

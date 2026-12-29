@@ -26,7 +26,11 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     let p = Path::new(path);
     let dir = p.parent().unwrap_or(Path::new(""));
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
-    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return Vec::new() };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    if crate::file_access::check_read(dir).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut found: Vec<(u64, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
@@ -609,6 +613,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         ..Default::default()
     };
     check_beside_originals(s, &ids, C)?;
+    // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
+    // other photos of the selection, and a copy made before would hold the look they no longer have.
+    s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
     let mut copies = Vec::new();
     // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
     // so they are the result, with the photos that got none (#6116)
@@ -678,7 +685,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             });
         // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
         let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
-        if !is_render {
+        if !is_render && crate::file_access::check_write(&out).is_ok() {
             let _ = std::fs::remove_file(&out);
         }
         // else only a copy this command could have made (next to the original, named `<name>-Edit…`): same bytes alone
@@ -1443,6 +1450,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();
+        q.history_exports.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {

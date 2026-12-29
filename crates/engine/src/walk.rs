@@ -43,8 +43,11 @@ pub struct Walked {
     pub entries: usize,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
-    /// entry inside a listed folder that couldn't be examined.
+    /// entry inside a listed folder that couldn't be examined ([`Walked::unexamined`]).
     pub unreadable: usize,
+    /// Entries of listed folders that were left out because they couldn't be examined: the listing broke off
+    /// or skipped one, or its kind or a link's folder couldn't be read. Not one that was deleted meanwhile.
+    pub unexamined: usize,
     /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
     /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
     pub inaccessible: usize,
@@ -338,6 +341,9 @@ pub(crate) type Listing = (Vec<(std::ffi::OsString, EntryKind)>, bool, Option<st
 /// The names in folder `dir` alone, with no question to the disk about any of them: no folder is entered, and a link is
 /// named without a look at where it leads. `None` when it can't be listed, or `cancel` was set meanwhile.
 pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<Listing> {
+    if crate::file_access::check_read(dir).is_err() {
+        return None;
+    }
     let modified = settled_time(dir);
     let mut names = Vec::new();
     let mut complete = true;
@@ -361,6 +367,28 @@ pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) ->
         names.push((entry.file_name(), kind));
     }
     Some((names, complete, modified))
+}
+
+/// Classify a directory entry's type and optional file size for a folder listing.
+fn entry_kind(ft: &std::io::Result<std::fs::FileType>, size: Option<u64>) -> EntryKind {
+    match ft {
+        Ok(t) if t.is_symlink() => EntryKind::Other,
+        Ok(t) if t.is_dir() => EntryKind::Folder,
+        Ok(t) if t.is_file() => EntryKind::File(size),
+        _ => EntryKind::Other,
+    }
+}
+
+/// Record a non-directory entry from the walk stack when permitted by the active read roots.
+fn visit_file(path: PathBuf, keep: &mut impl FnMut(&Path) -> bool, out: &mut Walked) {
+    if crate::file_access::check_read(&path).is_err() {
+        return;
+    }
+    if keep(&path) {
+        out.files.push(path);
+    } else {
+        out.skipped = out.skipped.saturating_add(1);
+    }
 }
 
 /// Walk a folder tree while applying the supplied inclusion and traversal rules.
@@ -389,14 +417,7 @@ fn walk(
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, true)];
     while let Some((path, depth, is_dir)) = stack.pop() {
         if !is_dir {
-            if crate::file_access::check_read(&path).is_err() {
-                continue;
-            }
-            if keep(&path) {
-                out.files.push(path);
-            } else {
-                out.skipped = out.skipped.saturating_add(1);
-            }
+            visit_file(path, &mut keep, &mut out);
             continue;
         }
         if crate::file_access::check_read(&path).is_err() {
@@ -420,6 +441,7 @@ fn walk(
         let mut complete = true;
         for e in rd {
             let Ok(e) = e else {
+                out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
                 continue;
             };
@@ -450,18 +472,18 @@ fn walk(
             }
             let ft = e.file_type();
             if let Some(listed) = listed.as_mut() {
-                let kind = match &ft {
-                    Ok(t) if t.is_symlink() => EntryKind::Other,
-                    Ok(t) if t.is_dir() => EntryKind::Folder,
-                    Ok(t) if t.is_file() => EntryKind::File(size),
-                    _ => EntryKind::Other,
-                };
-                listed.push((e.file_name(), kind));
+                listed.push((e.file_name(), entry_kind(&ft, size)));
             }
             if is_hidden {
                 continue;
             }
-            let Ok(ft) = ft else { continue };
+            let ft = match ft {
+                Ok(ft) => ft,
+                Err(e) => {
+                    out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                    continue;
+                }
+            };
             let dir = if ft.is_symlink() {
                 // (a link out of the automation roots is passed over, whatever it leads to)
                 if crate::file_access::check_read(&p).is_err() || library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
@@ -475,7 +497,13 @@ fn walk(
                         if !enter(&p) {
                             continue;
                         }
-                        let Ok(c) = std::fs::canonicalize(&p) else { continue };
+                        let c = match std::fs::canonicalize(&p) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                out.unexamined = out.unexamined.saturating_add(usize::from(e.kind() != std::io::ErrorKind::NotFound));
+                                continue;
+                            }
+                        };
                         if !linked.insert(c) {
                             continue;
                         }

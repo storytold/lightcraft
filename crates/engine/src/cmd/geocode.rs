@@ -86,6 +86,7 @@ pub(crate) struct FillJob {
     task: crate::activity::TaskGuard,
 }
 
+/// Start filling place names for photos from the chosen GeoNames dataset.
 fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.fillLocations";
     // a cancelled (or outdated) job is over: drop it, so a new one can start without the pump having run

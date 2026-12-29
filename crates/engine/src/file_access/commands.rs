@@ -89,6 +89,12 @@ const PATHS: &[(&str, &[(&str, Access)])] = &[
 
 const REFUSED: &[(&str, &str)] = &[
     ("export.addToPhotos", "hands files to another application"),
+    ("immich.albums", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
+    ("immich.browse", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
+    ("immich.import", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
+    ("immich.servers", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
+    ("immich.test", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
+    ("immich.verify", "reads/writes Immich server settings or downloads from an external photo server outside the automation roots"),
     ("library.devices", "lists the volumes mounted on this computer"),
     ("library.fetchCamera", "reads from a connected camera outside the automation roots"),
     ("library.findMissingOnOtherDrives", "searches other mounted drives outside the automation roots"),
@@ -252,16 +258,11 @@ const NO_PATHS: &[&str] = &[
     "grading.pasteWheel",
     "grading.resetWheel",
     "history.clear",
+    "history.compress",
     "history.list",
     "history.next",
     "history.previous",
     "history.restore",
-    "immich.albums",
-    "immich.browse",
-    "immich.import",
-    "immich.servers",
-    "immich.test",
-    "immich.verify",
     "journal.list",
     "keyword.create",
     "keyword.delete",
@@ -819,11 +820,19 @@ mod tests {
     /// it opens is the app's own (the library folder, the settings and model folders, the caches)
     /// or a path `PATHS` has already checked. A new file that opens files elsewhere needs a check, not a line here.
     const OWN_FOLDERS: &[&str] = &[
+        // app settings folder; no command writes it
+        "agent_settings.rs",
+        // temp camera staging; `library.fetchCamera` is in `REFUSED`
+        "camera_import.rs",
         "camera_profiles.rs",
         "cmd/denoise.rs",
         "cmd/face_detect.rs",
         "cmd/face_models.rs",
         "cmd/geocode.rs",
+        // per-user `immich.json` settings and temp staging; all `immich.*` commands are in `REFUSED`
+        "cmd/immich.rs",
+        // library-owned Smart Preview recovery journal guarded by `OpenedFolder`
+        "cmd/previews/recovery.rs",
         "config.rs",
         "denoise/builtin.rs",
         "denoise/gpu.rs",
@@ -842,7 +851,6 @@ mod tests {
         // the map tile cache, in the app's own cache folder
         "map/cache.rs",
         "model_download.rs",
-        "preset_import.rs",
         "slide_template.rs",
     ];
 
@@ -908,10 +916,16 @@ mod tests {
         CHECKS.iter().any(|api| code.contains(api))
     }
 
+    /// Strip trailing test modules (`#[cfg(test)]` or `#[cfg(all(test, ...))]`).
+    fn before_tests(code: &str) -> &str {
+        let end = [code.find("\n#[cfg(test)]"), code.find("\n#[cfg(all(test,")].into_iter().flatten().min().unwrap_or(code.len());
+        &code[..end]
+    }
+
     /// Functions in `code`, each as `(name, body)`. One check in a file does not cover another function.
     /// `#[test]` functions and a `#[cfg(test)]` module are left out.
     fn functions(code: &str) -> Vec<(String, String)> {
-        let code = code.split("\n#[cfg(test)]").next().unwrap_or(code);
+        let code = before_tests(code);
         let mut marks: Vec<(usize, String)> = Vec::new();
         let mut at = 0usize;
         let mut prev = "";
@@ -964,7 +978,7 @@ mod tests {
         for file in files {
             // (a Windows checkout may have CRLF line ends)
             let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let code = before_tests(&text);
             let name = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
             if name.starts_with("file_access") {
                 continue;
@@ -1012,6 +1026,33 @@ mod tests {
                     "smart.rs::look_checked",
                     "smart.rs::mark_look_checked",
                     "smart.rs::load",
+                    "smart.rs::carry_to",
+                    "smart.rs::scan",
+                    "smart.rs::restore",
+                    "smart.rs::recover",
+                    "smart.rs::remove_if_second_copy",
+                    // library's own `Profiles/` folder copy writer (called with `profiles_dir(s)`)
+                    "cmd/lut_profiles.rs::ready_profiles_dir",
+                    "cmd/lut_profiles.rs::write_profile_copy",
+                    // library's own `Interop` import index folder (guarded by `OpenedFolder::check()` + `require_real_directory`)
+                    "lightroom_job.rs::require_index_folder",
+                    "lightroom_job.rs::finish",
+                    // constructs an `OpenOptions` only; opens no path
+                    "rename/fs.rs::partial_options",
+                    // fsyncs the parent folder after a checked write or rename
+                    "rename/fs.rs::sync_parent",
+                    // low-level Trash / OS-handle helpers (RealBin::erase and put_back check write roots on user paths)
+                    "trash.rs::link_no_replace",
+                    "trash.rs::id",
+                    "trash.rs::entry_id",
+                    "trash.rs::list",
+                    "trash.rs::open_folder",
+                    "trash.rs::taken_away",
+                    "trash_job.rs::open_link",
+                    "trash_job.rs::of",
+                    "trash_job.rs::disk_of",
+                    // Windows handle identity helper used inside `walk`, which checks read roots
+                    "walk.rs::same_entry",
                 ];
                 if LIBRARY_OR_PRIVATE.contains(&qualified.as_str()) {
                     continue;

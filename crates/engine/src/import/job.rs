@@ -354,6 +354,7 @@ pub(crate) struct CopyOutput {
 }
 
 impl CopyOutput {
+    /// Record a copied output file handle and optional verified content hash.
     pub(crate) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
         #[cfg(not(windows))]
         let _ = path;
@@ -365,12 +366,14 @@ impl CopyOutput {
             // Last-write time settles when the writer closes. Deny writes, check identity
             // during the worker's readback and through the catalog decision.
             drop(file);
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
-                .open(path)
-                .ok()
-                .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
+            crate::file_access::check_read(path).ok().and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
+                    .open(path)
+                    .ok()
+                    .filter(|f| identity.is_some() && lightcraft_catalog::safe_file::open_file_id(f) == identity)
+            })
         };
         #[cfg(windows)]
         let stamp = guard.as_ref().and_then(|f| f.metadata().ok()).and_then(RestoreStamp::from_metadata);
@@ -409,6 +412,7 @@ impl CopyOutput {
         use std::{fs, io};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let source = Path::new(path);
+        crate::file_access::check_write(source).map_err(io::Error::other)?;
         // Keep only the stamp between preparation and commit, even for a whole card in
         // one batch. Pin the inode again for this one removal, including the rename.
         #[cfg(unix)]
@@ -924,11 +928,12 @@ pub(crate) fn check_dng_redo(path: String, hash: String, image: &crate::cmd::con
     (copy_path_stamp(&checked.path) == Some(before)).then_some((before, checked, actual))
 }
 
+/// Verify that a restored file still matches its expected hash and read stamp.
 fn check_file(path: String, hash: String) -> RestoreCheck {
     #[cfg(windows)]
     let read_guard = {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).ok()
+        crate::file_access::check_read(&path).ok().and_then(|()| std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).ok())
     };
     let stamp = restore_stamp(&path);
     #[cfg(windows)]
@@ -1302,8 +1307,11 @@ impl ImportJob {
                 }
                 continue;
             }
+            let original = super::scan::library_original(&library, p);
             if let Source::File { path } = &p.source {
-                self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                if original.is_none_or(|o| o.source != p.source) {
+                    self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
@@ -1331,7 +1339,8 @@ impl ImportJob {
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
                 if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
-                    self.by_hash.insert(h.clone(), Some(p.id));
+                    // (a virtual copy counts as its original, which the library has)
+                    self.by_hash.insert(h.clone(), Some(super::scan::content_owner(&library, p)));
                 }
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore

@@ -2499,6 +2499,29 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert!(!damaged(cr3, RawError::Corrupt("bad".into())));
 }
 
+/// Issue #6955: pinned `craft-libs` reports some size limits and decoder layout assumptions through
+/// `RawError::Corrupt`; they must not be presented to the user as file damage.
+#[test]
+fn non_damage_corrupt_messages_are_not_classified_as_damaged() {
+    use lightcraft_raw::RawError;
+    let cr3 = b"\0\0\0\x18ftypcrx \0\0\0\x01";
+    let damaged = |bytes: &[u8], e| preview_reason(bytes, e).is_ok_and(|w| preview_only_damaged(&w));
+    assert!(!damaged(b"x", RawError::Corrupt("a lossy JPEG of 12000 × 8000 × 3 would exceed the 268435456 output samples allowed".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("the tile grid is much larger than the image".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("ARW6: tiles do not cover the image".into())));
+    assert!(!damaged(b"x", RawError::Corrupt("ARW6: tiles overlap".into())));
+    assert!(!damaged(cr3, RawError::Corrupt("truncated tile table".into())));
+    assert!(damaged(b"x", RawError::Corrupt("bad strip".into())));
+    assert!(damaged(b"x", RawError::Corrupt("lossy JPEG tile: invalid marker".into())));
+    assert!(damaged(b"x", RawError::Corrupt("ARW6: truncated tile table".into())));
+    assert!(damaged(b"x", RawError::Tiff(craft_tiff::TiffError::Truncated(8))));
+    // the import error for such a reason is "unsupported" without the internal prefix
+    let err = |e| super::probe::no_preview_error(&preview_reason(b"x", e).unwrap_or_default());
+    let overlap = err(RawError::Corrupt("ARW6: tiles overlap".into()));
+    assert_eq!(overlap, "unsupported raw (ARW6: tiles overlap) without an embedded preview");
+    assert!(err(RawError::Limit("too big")).starts_with("unsupported raw (") && !err(RawError::Limit("too big")).contains("corrupt raw data"));
+}
+
 /// A sample file is asked for only where one helps: the stored reason of an unsupported variant (CR3 too) reads
 /// back as one; that of every other decoder failure (damage, an invalid structure, a size limit, any CR3 failure),
 /// also as earlier versions stored it, or a codec refused for licensing does not.

@@ -56,7 +56,11 @@ impl Disk<'static> {
         fn exists(path: &str) -> bool {
             crate::file_access::may_probe(path) && std::fs::symlink_metadata(path).is_ok()
         }
+        /// Whether `a` and `b` refer to the same file (false when either is outside the automation roots).
         fn same_file(a: &str, b: &str) -> bool {
+            if !crate::file_access::may_probe(a) || !crate::file_access::may_probe(b) {
+                return false;
+            }
             use lightcraft_catalog::safe_file::{same_file, same_file_identity};
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
@@ -91,6 +95,7 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
 /// folder can fail: where the lock can't be taken the export goes on without it.
 fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    crate::file_access::check_write_container(dir).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     if !exclusive {
         return Ok(None);
@@ -162,6 +167,10 @@ pub(super) struct Placer<'a> {
     /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
+    /// How many photos were placed so far (their results arrive in the order of the batch's items).
+    placed: usize,
+    /// The positions in the batch of the items whose looks were written.
+    pub(super) published: Vec<usize>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: Disk<'a>,
     stop_on_error: bool,
@@ -296,7 +305,7 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -334,6 +343,8 @@ impl<'a> Placer<'a> {
     ) -> Result<(), String> {
         use serde_json::json;
         use std::path::Path;
+        let position = self.placed;
+        self.placed += 1;
         let exact = self.to.exact.as_deref();
         let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let conflict = self.o.conflict;
@@ -396,7 +407,8 @@ impl<'a> Placer<'a> {
                         let sidecars = files[1..].iter().zip(&e.sidecars).try_for_each(|(p, (_, bytes))| (self.write)(p, bytes));
                         if let Err(err) = sidecars {
                             // The image is there: its names stay this photo's, so a later photo of the batch
-                            // doesn't replace it.
+                            // doesn't replace it. It is not published: sidecars come only with an original
+                            // file, copied as it is, so the sidecar that failed held the look. No boundary.
                             for f in &files {
                                 self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
                             }
@@ -436,6 +448,7 @@ impl<'a> Placer<'a> {
                     entry["transparencyWarning"] = json!(warning);
                 }
                 self.out.push(entry);
+                self.published.push(position);
             }
             Err(err) if self.stop_on_error => return Err(err),
             Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),

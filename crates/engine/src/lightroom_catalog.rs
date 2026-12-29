@@ -451,6 +451,7 @@ impl ImportIndex {
 }
 
 /// The import index at `path` (`None`: no library on disk); empty when there is none yet.
+#[cfg(test)]
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     load_index_checked(path, None)
 }
@@ -2238,6 +2239,10 @@ impl LightroomApply {
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
                 p.copy_name = Some(text(&src.image, "copyName").to_string());
+                // the master's earlier edits and its versions are its own: the copy has the catalog's settings
+                p.history.clear();
+                p.history_cursor = None;
+                p.versions.clear();
                 // a new copy of a master in Recently Deleted is imported, not trashed with it
                 p.deleted = false;
                 p.deleted_at = None;

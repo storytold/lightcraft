@@ -58,12 +58,14 @@ pub trait Bin: Send + Sync {
 
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(to).map_err(std::io::Error::other)?;
         move_back(at, to)
     }
 
     /// Erase the file at `path` for good: only for a file on a disk without a Trash, after the
     /// person was asked about exactly that.
     fn erase(&self, path: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(path).map_err(std::io::Error::other)?;
         std::fs::remove_file(path)
     }
 
@@ -97,8 +99,10 @@ impl Bin for SystemBin {
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
+    /// Move a trashed file from `at` back to `to` after verifying write-root access on `to`, removing the XDG Trash note.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        crate::file_access::check_write(to).map_err(std::io::Error::other)?;
         move_back(at, to)?;
         // the Trash's note about it goes with it (the file is back either way: a note that
         // can't be removed is written to the log, not reported as a file that stayed out)

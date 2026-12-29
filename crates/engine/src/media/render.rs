@@ -75,6 +75,9 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
+    /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
+    /// photo's local tone mapping salts the keys of its renders, not of a picture that never went through them.
+    pub embedded: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
@@ -160,6 +163,12 @@ impl RenderJob {
                 SourceRef::File { .. } | SourceRef::Demo { .. } => true,
                 SourceRef::Fit { .. } | SourceRef::Smart { .. } => false,
             }
+    }
+
+    /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
+    /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
+    pub(crate) fn reads_denoised(&self) -> bool {
+        self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
@@ -749,9 +758,7 @@ impl RenderJob {
                 };
                 // A product can disappear after this job gets its key. Show the plain fallback, but
                 // keep it out of the slots reserved for the denoised render.
-                let missing_denoise = self.settings.denoise_amount() > 0.0
-                    && source.denoised.is_none()
-                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                let missing_denoise = self.reads_denoised() && source.denoised.is_none();
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });

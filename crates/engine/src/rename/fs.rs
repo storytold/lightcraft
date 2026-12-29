@@ -411,6 +411,25 @@ impl<'a> ListedSources<'a> {
         }
     }
 
+    /// A shared packet is safe to leave only if another photo stays beside it.
+    pub(super) fn staying_photo(&self, path: &Path, leaving: &HashSet<&Path>) -> bool {
+        let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else { return false };
+        let stays = |name: &Path| {
+            let photo = dir.join(name);
+            photo != path && !leaving.contains(photo.as_path()) && self.inner.is_file(&photo)
+        };
+        if let Some(photos) = self.photos.borrow().get(dir) {
+            return photos.get(stem.to_string_lossy().as_ref()).is_some_and(|names| names.iter().any(|n| stays(Path::new(n))));
+        }
+        let folder = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        self.inner.list_dir(folder, crate::walk::MAX_ENTRIES).is_some_and(|names| {
+            names.iter().any(|n| {
+                let name = Path::new(n);
+                name.file_stem() == Some(stem) && crate::import::is_supported(name) && stays(name)
+            })
+        })
+    }
+
     /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
     fn photo_name(name: &str) -> Option<(String, String)> {
         let path = Path::new(name);
@@ -703,6 +722,9 @@ fn one_unlinked_file(a: &Path, b: &Path) -> bool {
 /// rename would then replace another photo. Where the drive gives no full id, they are two files.
 #[cfg(windows)]
 fn same_id(a: &Path, b: &Path) -> bool {
+    if !crate::file_access::may_probe(a) || !crate::file_access::may_probe(b) {
+        return false;
+    }
     use lightcraft_catalog::safe_file::open_full_file_id;
     let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
     open_full_file_id(&a).is_some_and(|id| open_full_file_id(&b) == Some(id))
@@ -717,6 +739,9 @@ fn same_id(a: &Path, b: &Path) -> bool {
 /// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly, unless the file itself
 /// shows that it is one entry ([`one_unlinked_file`]).
 fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    if crate::file_access::check_read(a).is_err() || crate::file_access::check_read(b).is_err() {
+        return false;
+    }
     let (Some(dir), Some(_), Some(_)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);

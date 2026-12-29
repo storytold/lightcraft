@@ -597,11 +597,13 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         // forced: the thumbnail job's cache is only written to, after the render (a job reads its cache first;
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
+        let reads_denoised = j.reads_denoised();
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let r = j.run_for_preview_build();
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
-        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
+        // (nor is the plain picture, when the photo's denoised one is gone: #7260)
+        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy || (reads_denoised && l.denoised.is_none())) {
             ok = false;
             break;
         }
