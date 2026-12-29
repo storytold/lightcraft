@@ -484,23 +484,6 @@ fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media:
     Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
 }
 
-/// The perspective correction the scopes' frame of `id` has just been rendered with, when the edit only names an automatic
-/// one (as imported settings do) and the render worked it out from the photo. It is worked out again from the same pixels,
-/// which the photo's cache has by now: on the desktop that finds the render's own analysis.
-pub(crate) fn solved_upright(
-    session: &mut lightcraft_engine::Session,
-    id: PhotoId,
-) -> Option<(lightcraft_develop::Upright, lightcraft_geom::Homography)> {
-    use lightcraft_pipeline::upright::{auto_transform, needs_resolution};
-    if !needs_resolution(&session.catalog.photo(id)?.develop) {
-        return None;
-    }
-    let job = session.render_job(id, EDGE, EDGE, false, true)?;
-    let lightcraft_engine::media::SourceRef::Loaded(source) = &job.source else { return None };
-    let mode = job.settings.geometry.upright;
-    Some((mode, auto_transform(&source.image, &source.info_or(job.info.clone()), &job.settings, mode)))
-}
-
 /// The scopes' next render request for `id`, as (colour space, soft proof).
 #[cfg(test)]
 pub(crate) fn requested(

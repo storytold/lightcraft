@@ -87,8 +87,8 @@ impl PinMap {
         let mut develop = std::borrow::Cow::Borrowed(&*photo.develop);
         if lightcraft_pipeline::upright::needs_resolution(&develop) {
             let frame = app.renderer.scope_frame.as_ref().filter(|frame| frame.photo == photo.id)?;
-            let (_, solved) = frame.upright.filter(|(mode, _)| *mode == develop.geometry.upright)?;
-            develop.to_mut().geometry.upright_transform = Some(solved);
+            let solved = frame.upright.filter(|solved| solved.fits(&develop))?;
+            develop.to_mut().geometry.upright_transform = Some(solved.transform);
         }
         let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &develop, true, photo.embedded_lens.as_deref());
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(Self::SIDE));

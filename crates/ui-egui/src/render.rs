@@ -94,8 +94,8 @@ pub struct ScopeFrame {
     /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
     /// The perspective correction it was rendered with, when that is an automatic one the edit names but doesn't hold
-    /// ([`crate::panels::scopes::solved_upright`]).
-    pub upright: Option<(lightcraft_develop::Upright, lightcraft_geom::Homography)>,
+    /// ([`RenderResult::solved_upright`]).
+    pub upright: Option<lightcraft_pipeline::upright::Solved>,
 }
 
 /// The active plot and Lab histogram can be visible together. Share one
@@ -2523,14 +2523,20 @@ impl Renderer {
     /// Keep the result of a slot that measures the photo instead of showing it
     /// ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`], [`Slot::Scopes`]); whether it changed
     /// anything.
-    fn keep_measurement(&mut self, session: &mut Session, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
+    fn keep_measurement(
+        &mut self,
+        slot: Slot,
+        photo: PhotoId,
+        key: u64,
+        upright: Option<lightcraft_pipeline::upright::Solved>,
+        rendered: lightcraft_pipeline::Rendered,
+    ) -> bool {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
         // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
         // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
         let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
-        let upright = crate::panels::scopes::solved_upright(session, photo);
         self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image), upright });
         true
     }
@@ -3042,7 +3048,7 @@ impl Renderer {
                 continue;
             }
             if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram | Slot::Scopes) {
-                changed |= self.keep_measurement(session, slot, r.photo, r.key, rendered);
+                changed |= self.keep_measurement(slot, r.photo, r.key, r.solved_upright, rendered);
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
@@ -4043,6 +4049,7 @@ mod color_image_tests {
             display: None,
             frame: None,
             slide_photo: None,
+            solved_upright: None,
         };
         let histogram = Histogram::of_srgb8(&image);
         let ok = Renderer::run_for(|| result(Ok(lightcraft_pipeline::Rendered { image: image.clone(), histogram, deep: None, alpha: None })), &None);

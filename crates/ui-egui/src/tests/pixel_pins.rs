@@ -242,7 +242,14 @@ fn a_point_stays_on_its_place_under_a_correction_only_the_render_knows() {
     let corrected = points(&mut h);
     assert!(red(&corrected) && !near(at(&corrected[0]), mark), "{corrected:?}");
     // the same place as with that correction kept in the edit
-    let (_, solved) = h.app.renderer.scope_frame.as_ref().unwrap().upright.expect("worked out by the render");
+    let solved = h.app.renderer.scope_frame.as_ref().unwrap().upright.expect("worked out by the render").transform;
+    // turned, the photo has another correction, which the next render tells
+    done(&mut h, "photo.rotateRight", json!({}));
+    let turned = points(&mut h);
+    assert!(red(&turned), "{turned:?}");
+    h.app.run("photo.rotateLeft", json!({})).unwrap();
+    let early = h.app.run("view.pixelPins", json!({"add": [0.5, 0.5]})).unwrap_err();
+    assert!(early.contains("try again"), "{early}");
     correct(&mut h, Some(solved));
     let kept = points(&mut h);
     assert!(red(&kept) && near(at(&kept[0]), at(&corrected[0])), "{kept:?}");
