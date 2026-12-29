@@ -519,7 +519,7 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
 fn loses_exposure_offset(s: &Session, p: &Photo, path: &str) -> bool {
     use lightcraft_pipeline::default_tone::lost_in_dng;
     // (cheap checks first: the file is read only for a photo they leave open)
-    if p.develop.process.process() < lightcraft_develop::Process::V48
+    if p.develop.process.process() < lightcraft_develop::Process::V49
         || !s.media.camera_profile_of(p).is_some_and(|(_, dcp)| dcp.color.profile.tone_curve.is_none())
     {
         return false;

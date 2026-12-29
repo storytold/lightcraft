@@ -152,7 +152,7 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
-    /// Stops added to `default_tone` from process V48 on: the camera's offset when it was measured after V18
+    /// Stops added to `default_tone` from process V49 on: the camera's offset when it was measured after V18
     /// ([`default_tone::camera_ev_later`]; 0 for other cameras and for a DNG).
     pub default_tone_later: f32,
     /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks

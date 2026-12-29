@@ -2794,11 +2794,11 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V48): a photo saved on an
+/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V49): a photo saved on an
 /// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
 /// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
 #[test]
-fn the_a7cr_offset_waits_for_process_v48() {
+fn the_a7cr_offset_waits_for_process_v49() {
     use lightcraft_develop::{DevelopSettings, ProcessVersion};
     use lightcraft_pipeline::{RenderRequest, SourceInfo};
     use lightcraft_raw::dcp::DcpProfile;
@@ -2824,11 +2824,11 @@ fn the_a7cr_offset_waits_for_process_v48() {
     for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
         let before = SourceInfo { default_tone_later: 0.0, ..info.clone() };
         for exposure in [0.0, 0.5] {
-            // 42 to 47 name no process and render as V41
-            for process in [18, 37, 41, 47] {
+            // 42 to 48 name no process and render as V41
+            for process in [18, 37, 41, 48] {
                 assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
             }
-            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 48));
+            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 49));
             let mid = old.len() / 2;
             assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
         }
@@ -2877,7 +2877,7 @@ fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
     let render = |s: &mut crate::Session, id: PhotoId| s.render_job(id, 48, 48, false, true).unwrap().run().rendered.unwrap().image.data;
     let formats = |s: &crate::Session| [id, copy].map(|p| s.catalog.photo(p).unwrap().format.clone());
     // the photo itself, then only its copy, on the process with the offset
-    for (master, other, named) in [(Process::V48, Process::V41, id), (Process::V41, Process::V48, copy)] {
+    for (master, other, named) in [(Process::V49, Process::V41, id), (Process::V41, Process::V49, copy)] {
         edit(&mut s, id, master);
         edit(&mut s, copy, other);
         let before = [id, copy].map(|p| render(&mut s, p));
