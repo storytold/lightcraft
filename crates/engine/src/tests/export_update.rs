@@ -291,7 +291,9 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
 
     // gone without the library knowing yet, it is exported from the Smart Preview once, and again when that is another
     let preview = crate::smart::PreviewPath::new(&dir.join("smart"), &photo);
-    for (made_again, rendered) in [(false, 1), (false, 0), (true, 1), (false, 0)] {
+    // (made again with the same pixels, it gives the same file, which stays)
+    for (made_again, rendered, reason) in [(false, 1, None), (false, 0, Some("upToDate")), (true, 1, Some("upToDate")), (false, 0, Some("upToDate"))]
+    {
         if made_again {
             let file = std::fs::File::options().write(true).open(preview.write_path()).unwrap();
             file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
@@ -302,8 +304,54 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
         std::fs::remove_file(&source).unwrap();
         let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
         assert_eq!(batch.written.len(), rendered);
+        let files = batch.files.unwrap();
+        assert!(files[0]["error"].is_null(), "{files:?}");
+        assert_eq!(reasons(&files), [reason]);
         s.record_written_exports(batch.written);
     }
+}
+
+/// A Smart Preview made again after its pixels were read into memory: the export of an offline original is of the file as
+/// it is when the export runs, which is what the export's record says.
+#[test]
+fn an_export_is_of_the_smart_preview_as_it_is_not_of_an_older_one_in_memory() {
+    let dir = TestDir::new("export-update-smart-memory");
+    let preview = |name: &str, blue: u8| {
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut s, ids, source) = one_photo(&dir);
+        std::fs::write(&source, picture(blue, "jpeg")).unwrap();
+        s.media.smart_dir = Some(dir.join("smart"));
+        assert_eq!(s.execute("library.smartPreviews", &json!({"ids": [ids[0].0]})).unwrap()["built"], 1);
+        let photo = s.catalog.photo(ids[0]).unwrap().clone();
+        let file = crate::smart::PreviewPath::new(&dir.join("smart"), &photo).write_path().to_path_buf();
+        std::fs::remove_file(&source).unwrap();
+        (s, ids, file)
+    };
+    let (mut s, ids, file) = preview("one", 90);
+    let (_, _, other) = preview("two", 250);
+    let photo = s.catalog.photo(ids[0]).unwrap().clone();
+    for level in [SourceLevel::Preview, SourceLevel::Full] {
+        let shown = s.media.source_ref_uncached(&photo, level).load_source().unwrap();
+        assert!(shown.from_proxy);
+        s.media.insert_source(ids[0], level, shown);
+    }
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update"}));
+    let to = |name: &str| Destination { dir: dir.join(name).to_string_lossy().into_owned(), exact: None };
+    let run = |s: &mut Session, name: &str, between: &dyn Fn()| {
+        let items = prepare_batch(s, &ids, &options).unwrap();
+        between();
+        let batch = run_batch_with_history(items, &options, &to(name), &mut write_file, Disk::native(), false, &mut |_, _| true);
+        s.record_written_exports(batch.written);
+        std::fs::read(dir.join(name).join("shot.jpg")).unwrap()
+    };
+    let before = run(&mut s, "before", &|| {});
+    let made = run(&mut s, "out", &|| {
+        std::fs::copy(&other, &file).unwrap();
+    });
+    assert_ne!(made, before, "the pixels of the Smart Preview in memory");
+    s.media.clear_sources();
+    assert_eq!(made, run(&mut s, "after", &|| {}), "what the file shows");
 }
 
 /// The logo is read at its path without the spaces around it, so that is the file whose changes count.

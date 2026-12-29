@@ -105,10 +105,13 @@ struct RenderWork {
 
 impl RenderWork {
     /// Decode the original, which is `now` on disk, when the pixels in memory were not read from it as it is. One that
-    /// can't be reached is exported from them.
+    /// can't be reached is exported from them, or from its Smart Preview's file when they are of a Smart Preview: that
+    /// can have been made again since they were read.
     fn follow_original(&mut self, now: Option<&FileStamp>) {
-        let old = |job: &crate::media::RenderJob| job.source.in_memory().is_some_and(|s| s.read_from.as_ref() != now);
-        if now.is_none() || !(old(&self.job) || self.hdr_job.as_ref().is_some_and(old)) {
+        let old = |job: &crate::media::RenderJob| {
+            job.source.in_memory().is_some_and(|s| if now.is_some() { s.read_from.as_ref() != now } else { s.from_proxy })
+        };
+        if !(old(&self.job) || self.hdr_job.as_ref().is_some_and(old)) || (now.is_none() && !self.smart_previews().iter().any(|p| p.is_file())) {
             return;
         }
         if let Some(original) = self.original.take() {
