@@ -48,6 +48,10 @@ Checked 2026-12-10 against the naming rules above. No trademark-register search 
 
 The finder for dust, hairs and scratches on film scans (#5911) is labelled **Find Film Defects** in the Remove panel, with a **Sensitivity** slider, and its command is `spot.findFilmDefects`. "Film defects" is the plain description of what it finds; no other product's name for this kind of feature is used. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since the label is plain descriptive wording.
 
+## Group by Folder
+
+The grid's grouping by folder (#6435) is labelled **Group by Folder**, beside **Group by Day** and the other date groupings, under the sort menu's heading **Group by**. The words are the plain description of what it does, and no other product's feature name is used. Checked 2026-12-30 against the naming standard's rules and names list; no trademark search was run, since the label is plain descriptive wording.
+
 ## Crop to Frame
 
 The Convert Negative panel's button that crops a film scan to its exposed frame is labelled **Crop to Frame**, and its command is `crop.toFilmFrame`. Both are plain descriptive words for what it does: it crops to the frame of the film. They do not use another product's name for a similar function. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.

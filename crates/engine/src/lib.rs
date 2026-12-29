@@ -4051,6 +4051,10 @@ impl Session {
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
             if self.source != LibrarySource::RecentlyDeleted {
+                // (after `base` was kept: an edit is followed in the plain order, then grouped again)
+                if sort.group == lightcraft_catalog::GroupBy::Folder && lightcraft_catalog::dates::groups_by_date(sort.key, sort.group) {
+                    visible = self.catalog.gather_folders(&visible);
+                }
                 visible = self.catalog.arrange_stacks(&visible);
             }
             self.visible = visible.into();

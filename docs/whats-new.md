@@ -33,6 +33,11 @@
   try again. Undo and redo check too; their names and folders are fixed, so move the file in the way to a safe
   place outside the folder, without replacing any file, and try again (issue #4718).
 
+### Group the grid by folder
+- View ▸ Sort ▸ Group by Folder (also in the grid's sort menu) brings each folder's photos together under a header
+  with the folder's name and photo count, in both grids and whatever the sort. Two events shot on the same days no
+  longer mix. A folder's name has its parent's in front where two folders share it.
+
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
   and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”

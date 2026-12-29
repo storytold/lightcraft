@@ -42,3 +42,28 @@ fn a_date_header_is_named_with_the_text_it_shows() {
         assert!(!buttons.iter().any(|name| name == key), "the bare key is not a name: {buttons:?}");
     }
 }
+
+/// Grouped by folder, a header is named with the folder's own name and its count.
+#[test]
+fn a_folder_header_is_named_with_its_folder() {
+    let mut h = grid(GroupBy::Day);
+    let ids = h.state_mut().session.visible_cloned();
+    for (id, folder) in [(ids[0], "2026/Fair"), (ids[1], "2026/Picnic"), (ids[2], "2026/Fair")] {
+        let path = format!("/photos/{folder}/{}.jpg", id.0);
+        let relink = lightcraft_catalog::Op::Relink {
+            id,
+            file_name: format!("{}.jpg", id.0),
+            source: lightcraft_catalog::Source::File { path },
+            format: None,
+            kind: None,
+        };
+        h.state_mut().session.catalog.apply(relink).unwrap();
+    }
+    h.state_mut().session.sort.group = GroupBy::Folder;
+    h.run_steps(10);
+    let buttons: Vec<String> =
+        h.root().children_recursive().filter(|n| n.accesskit_node().role() == Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
+    for (folder, count) in [("Fair", "2 photos"), ("Picnic", "1 photo")] {
+        assert!(buttons.iter().any(|b| b.contains(folder) && b.contains(count)), "{folder}, {count}: {buttons:?}");
+    }
+}

@@ -128,7 +128,7 @@ pub enum SortKey {
 pub struct Sort {
     pub key: SortKey,
     pub ascending: bool,
-    /// Date headers in the grid (date sort keys only).
+    /// Headers in the grid: by date (date sort keys only) or by folder.
     pub group: crate::GroupBy,
     /// Which shuffle [`SortKey::Random`] gives (ignored by the other keys).
     pub seed: u64,

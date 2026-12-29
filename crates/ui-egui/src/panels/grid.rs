@@ -635,7 +635,9 @@ fn arrangement(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::Libra
         LibrarySource::RecentlyAdded => true,
         _ => matches!(sort.key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate),
     };
-    (order, if grid && dated { sort.group } else { GroupBy::Auto })
+    // (by folder, the photos move in the filmstrip too)
+    let gathered = sort.group == GroupBy::Folder && source != LibrarySource::RecentlyDeleted && sort.key != SortKey::Custom;
+    (order, if gathered || (grid && dated) { sort.group } else { GroupBy::Auto })
 }
 
 /// What a scrolling photo strip does on this pass.
@@ -906,7 +908,11 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
     let t = Tokens::get(ui.ctx());
     // the header's name is the text it shows (date, then count), so Voice Control's "click Sunday" finds it
-    let label = crate::i18n::date_group_label(&run.key, false);
+    let label = match app.session.sort.group {
+        GroupBy::Folder if run.key.is_empty() => crate::i18n::tr("No Folder").to_string(),
+        GroupBy::Folder => run.label.clone(),
+        _ => crate::i18n::date_group_label(&run.key, false),
+    };
     let n = run.count;
     let count = crate::i18n::tr_format!("· {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing

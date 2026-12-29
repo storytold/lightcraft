@@ -448,7 +448,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand)|deleteDate (when photos moved to Recently Deleted; only there, where it is the default, newest first, and where the key and direction chosen are kept apart from the library's; the date grouping is shared), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand)|deleteDate (when photos moved to Recently Deleted; only there, where it is the default, newest first, and where the key and direction chosen are kept apart from the library's; the date grouping is shared), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year|folder, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let current = s.chosen_sort();
@@ -460,7 +460,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("library.sort", "Date Deleted sorts Recently Deleted: open it first"));
                 }
                 let group = match str_param(p, "group") {
-                    Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.sort", "group must be auto|none|day|month|year"))?,
+                    Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.sort", "group must be auto|none|day|month|year|folder"))?,
                     None => current.group,
                 };
                 let mut seed = seed_param(p, "library.sort", current.seed)?;
@@ -551,11 +551,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: auto|day|month|year (default: the sort's grouping; auto = days, with neighbouring days of one or two photos folded under their month)} → [{key, label, start, count}] date headers of the grid (Recently Added groups by import date, Recently Deleted has none); key is a day, a month, a year or, for a fold of part of a month, an interval like 2026-09-01/2026-09-18",
+            "{by?: auto|day|month|year|folder (default: the sort's grouping; auto = days, with neighbouring days of one or two photos folded under their month)} → [{key, label, start, count}] date headers of the grid (Recently Added groups by import date, Recently Deleted has none); key is a day, a month, a year or, for a fold of part of a month, an interval like 2026-09-01/2026-09-18; by folder, whatever the sort but a Custom Order, the folder's path",
             always,
             |s, p| {
                 let by = match str_param(p, "by") {
-                    Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
+                    Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year|folder"))?,
                     None => s.sort.group,
                 };
                 let Some(key) = s.source.group_key(s.view_sort().key) else {
