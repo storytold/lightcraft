@@ -224,15 +224,24 @@ fn scroll_id() -> egui::Id {
     egui::Id::unique("photo-scroll")
 }
 
-// A stationary finger landing alongside a wheel turn has not panned yet.
-// Start egui's new contact (and end wheel smoothing) only at its first move.
-pub(super) fn defer_idle_start(app: &LightcraftApp, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+#[derive(Clone, Default)]
+struct StationarySwipe {
+    modifiers: egui::Modifiers,
+    last: f64,
+    // Only postpone egui's Start when it would interrupt an ordinary wheel zoom.
+    deferred: Option<egui::Event>,
+}
+
+pub(super) fn prepare_swipe(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     use egui::{Event::MouseWheel, MouseWheelSource::Trackpad, TouchPhase};
+    let events = &mut raw.events;
     if !events.iter().any(|e| matches!(e, MouseWheel { source: Trackpad, .. })) {
         return;
     }
     let id = egui::Id::unique("pending-photo-swipe");
-    let mut pending = ctx.data_mut(|d| d.remove_temp::<Option<egui::Event>>(id)).flatten();
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time + f64::from(raw.predicted_dt)));
+    // Match egui's resting-finger timeout if the backend omits End.
+    let mut pending = ctx.data_mut(|d| d.remove_temp::<StationarySwipe>(id)).filter(|s| now - s.last <= 1.0);
     let at = events.iter().rev().find_map(super::brush::pointer_motion).unwrap_or_else(|| ctx.input(|i| i.pointer.hover_pos()));
     if !matches!(app.ui.view, crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Reference)
         || !at.zip(app.canvas_rect).is_some_and(|(p, canvas)| canvas.contains(p))
@@ -243,41 +252,49 @@ pub(super) fn defer_idle_start(app: &LightcraftApp, ctx: &egui::Context, events:
     }
     let smoothing = ctx.input(|i| i.is_scrolling())
         && ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).is_some_and(|s| matches!(s.mode, WheelMode::WheelZoom { hand: false }));
-    if !smoothing {
-        pending = None;
-    }
-    if !smoothing && wheel_notches(events) == 0.0 {
-        return;
-    }
+    let defer = smoothing || wheel_notches(events) != 0.0;
     let mut i = 0;
     while i < events.len() {
-        if let MouseWheel { source: Trackpad, phase, delta, .. } = &events[i] {
+        if let MouseWheel { source: Trackpad, phase, delta, modifiers, .. } = &mut events[i] {
             match phase {
                 TouchPhase::Start if *delta == egui::Vec2::ZERO => {
-                    pending = Some(events.remove(i));
-                    continue;
-                }
-                TouchPhase::Move if pending.is_some() && *delta == egui::Vec2::ZERO => {
-                    events.remove(i);
-                    continue;
-                }
-                TouchPhase::Move => {
-                    if let Some(start) = pending.take() {
-                        events.insert(i, start);
-                        i += 1;
+                    pending = Some(StationarySwipe { modifiers: *modifiers, last: now, deferred: defer.then(|| events.remove(i)) });
+                    if defer {
+                        continue;
                     }
                 }
-                TouchPhase::End | TouchPhase::Cancel if pending.is_some() => {
-                    pending = None;
-                    events.remove(i);
-                    continue;
+                TouchPhase::Move => {
+                    if let Some(s) = &mut pending {
+                        // egui adds newly pressed modifiers to a contact and keeps released
+                        // ones. Choose the hand's axis from that same first movement.
+                        s.modifiers |= *modifiers;
+                        if *delta == egui::Vec2::ZERO {
+                            s.last = now;
+                            if s.deferred.is_some() {
+                                events.remove(i);
+                                continue;
+                            }
+                        } else {
+                            *modifiers = s.modifiers;
+                            if let Some(start) = pending.take().and_then(|s| s.deferred) {
+                                events.insert(i, start);
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                TouchPhase::End | TouchPhase::Cancel => {
+                    if pending.take().is_some_and(|s| s.deferred.is_some()) {
+                        events.remove(i);
+                        continue;
+                    }
                 }
                 _ => pending = None,
             }
         }
         i += 1;
     }
-    if pending.is_some() {
+    if let Some(pending) = pending {
         ctx.data_mut(|d| d.insert_temp(id, pending));
     }
 }

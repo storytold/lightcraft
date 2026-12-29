@@ -664,6 +664,17 @@ fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifie
         && modifiers.alt == m.alt
 }
 
+/// The wheel pass runs before shortcuts. Space's default alias yields to a
+/// saved binding, except when the user gives Space to Toggle Zoom itself.
+pub(crate) fn hand_press(app: &LightcraftApp, event: &egui::Event) -> bool {
+    let egui::Event::Key { key: Key::Space, pressed: true, repeat: false, modifiers, .. } = event else { return false };
+    let keymap = &app.ui.settings.keymap;
+    if let Some((id, _)) = saved_keys(keymap).find(|(_, (m, k))| key_matches(Key::Space, None, *modifiers, *m, *k)) {
+        return id == "view.zoomToggle" && !app.native_shortcuts.contains(&keymap[id]);
+    }
+    *modifiers == Modifiers::NONE && !app.native_shortcuts.contains("Space")
+}
+
 /// Whether the chord `mods` + `key` is a command binding the shortcut pass would act on: a bindable command's
 /// shortcut or an alias, not one the native menu bar takes itself.
 pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {

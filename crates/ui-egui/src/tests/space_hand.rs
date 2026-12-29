@@ -2165,6 +2165,86 @@ fn leaving_the_photo_after_a_hand_notch_preserves_its_anchor_and_spends_the_tap(
 }
 
 #[test]
+fn a_remapped_space_does_not_discard_a_sidebar_turn() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for action in ["view.zoomToggle", "edit.undo"] {
+        let mut h = over_brush();
+        crate::shortcuts::assign(&mut h.app.ui.settings.keymap, action, Some("Space")).unwrap();
+        let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+        let notch = scroll(-1., Move, Wheel);
+        h.events.extend([space_key(true), scroll(1., Move, Wheel), PointerMoved(sidebar), notch.clone()]);
+        h.step();
+        let hand = action == "view.zoomToggle";
+        assert_eq!(h.app.space_hand.is_some(), hand);
+        assert_eq!(h.view.ctx.input(|i| i.raw.events.contains(&notch)), !hand, "{action}");
+    }
+}
+
+fn stationary_start(keys: egui::Modifiers) -> egui::Event {
+    let mut start = scroll(0., egui::TouchPhase::Start, egui::MouseWheelSource::Trackpad);
+    if let egui::Event::MouseWheel { modifiers, .. } = &mut start {
+        *modifiers = keys;
+    }
+    start
+}
+
+#[test]
+fn a_stationary_start_outlasts_wheel_smoothing_but_not_the_contact() {
+    use egui::{
+        Event::PointerMoved,
+        Modifiers,
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{Cancel, End, Move, Start},
+    };
+    for finish in [None, Some(End), Some(Cancel), Some(Start)] {
+        let mut h = detail(None);
+        zoom_in(&mut h);
+        h.events.push(PointerMoved(h.app.canvas_rect.unwrap().center()));
+        h.step();
+        h.events.push(scroll(1., Move, Wheel));
+        h.step();
+        h.events.push(stationary_start(Modifiers::SHIFT));
+        h.step();
+        for _ in 0..30 {
+            h.step();
+        }
+        assert!(!h.view.ctx.input(|i| i.is_scrolling()));
+        let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
+        if let Some(phase) = finish {
+            h.events.push(scroll(0., phase, Trackpad));
+        }
+        h.events.push(scroll(16., Move, Trackpad));
+        h.step();
+        assert_eq!(h.app.ui.zoom, zoom);
+        assert_eq!(h.app.ui.pan.0 != pan.0, finish.is_none(), "{finish:?}");
+        assert_eq!(h.app.ui.pan.1 != pan.1, finish.is_some(), "{finish:?}");
+    }
+}
+
+#[test]
+fn the_hand_chooses_the_axis_with_the_keys_held_at_trackpad_start() {
+    for together in [false, true] {
+        for key in [egui::Modifiers::SHIFT, egui::Modifiers::ALT] {
+            let mut h = detail(Some("panel.crop"));
+            zoom_in(&mut h);
+            h.events.push(egui::Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+            space(&mut h, "down");
+            let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
+            h.events.push(stationary_start(key));
+            if !together {
+                h.step();
+            }
+            // Release the modifier before moving. egui keeps it for this contact.
+            h.events.push(if key.shift { trackpad_move(0., 16.) } else { trackpad_move(16., 0.) });
+            h.step();
+            assert_eq!(h.app.ui.pan.0 != pan.0, key.shift);
+            assert_eq!(h.app.ui.pan.1, pan.1);
+            assert_eq!(h.app.ui.zoom != zoom, key.alt);
+        }
+    }
+}
+
+#[test]
 fn a_hand_turn_discards_a_sidebar_notch_only_in_the_same_batch() {
     use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
     let run = |mixed: bool| {

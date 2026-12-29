@@ -70,7 +70,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         return;
     }
     let brush = brush_in_use(app, app.ui.right) && !app.ui.fullscreen && !app.mask_effects_hidden();
-    let transition = raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e)));
+    let transition = raw.events.iter().any(|e| crate::shortcuts::hand_press(app, e) || (app.space_hand.is_some() && crate::space_hand::space_up(e)));
     // Keep an independent notch out of both a hand glide and a new swipe.
     // The swipe can pan while the wheel still sizes the brush.
     let trackpad = brush
@@ -110,7 +110,8 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     let hover = raw.events.iter().rev().find_map(pointer_motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
     let mut change = pending.unwrap_or(ReleasedNotches { pass, photo: app.session.active(), panel: app.ui.right, ..Default::default() });
-    let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
+    let (mut space_held, now) =
+        ctx.input(|i| (app.space_hand.is_some() && i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     // A turn we remove below belongs to the tool, even if egui still
     // carries a smoothed tail from an earlier hand zoom.
     if raw.events.iter().any(crate::space_hand::fresh_scroll) {
@@ -123,9 +124,11 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         if let Some(pos) = pointer_motion(e) {
             pointer = pos;
         }
-        if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
-            space_held = *pressed;
-            released |= !space_held;
+        if crate::space_hand::space_up(e) {
+            released |= space_held;
+            space_held = false;
+        } else if crate::shortcuts::hand_press(app, e) {
+            space_held = true;
         }
         // egui routes by final hover. A turn outside the photo cannot become
         // hand navigation (or spend a tap) just because the pointer came back.
@@ -183,15 +186,11 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     }
 }
 
-fn space_press(e: &egui::Event) -> bool {
-    matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. })
-}
-
 /// The brush has spent the notch already. Clear egui's pending wheel smoothing before
 /// it adds the first hand notch, even if Space and that notch arrive together.
 pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     split_notches(app, ctx, raw);
-    super::geometry::defer_idle_start(app, ctx, &mut raw.events);
+    super::geometry::prepare_swipe(app, ctx, raw);
     let cancel = egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::Vec2::ZERO,
@@ -202,7 +201,7 @@ pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw:
     if let Some(start) = super::geometry::swipe_boundary(ctx, &raw.events) {
         raw.events.insert(start, cancel.clone());
     }
-    if raw.events.iter().any(space_press) && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false)) {
+    if raw.events.iter().any(|e| crate::shortcuts::hand_press(app, e)) && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false)) {
         raw.events.insert(0, cancel);
     }
 }
