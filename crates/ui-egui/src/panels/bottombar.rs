@@ -88,7 +88,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .response
                 .rect
                 .right();
-            centre(app, ui, full, left_end + 12.0, right_start - 12.0);
+            let from = left_end + 12.0;
+            let pill = centre(app, ui, full, from, right_start - 12.0);
+            active_position(app, ui, full, from, pill.map_or(right_start, |pill| pill.left()) - 12.0);
         });
 }
 
@@ -109,7 +111,8 @@ const PILL_W: f32 = 208.0;
 
 /// The rating/flag pill and copy/paste settings, between `from` and `to` (the side groups): the
 /// copy buttons go first when there is no room (they are in the Edit menu too), then the pill.
-fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+/// Returns where the pill is.
+fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) -> Option<Rect> {
     let t = Tokens::get(ui.ctx());
     let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
@@ -117,10 +120,13 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
-        return;
+        return None;
     }
     let with_copy = room >= centre_width;
     let w = if with_copy { centre_width } else { PILL_W };
+    // room the controls don't need goes to the photo count before them ([`active_position`])
+    let count = count_size(app, ui).x + 12.0;
+    let from = if room - w >= count { from + count } else { from };
     // where it sits with room to spare (slightly left of centre), kept between the side groups
     let left = (full.center().x - 60.0 - PILL_W / 2.0).clamp(from, to - w);
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
@@ -195,11 +201,42 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
     // copy / paste settings
     if !with_copy {
-        return;
+        return Some(pill);
     }
     let copy_r = Rect::from_min_size(pos2(pill.right() + 10.0, pill.top()), vec2(copy_width, 30.0));
     let gear_r = Rect::from_min_size(pos2(copy_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
     settings_transfer_sdk(app, ui, &t, copy_r, gear_r, label, active.is_some());
+    Some(pill)
+}
+
+/// The room [`active_position`] takes: that of the last photo's, so stepping through the photos moves nothing.
+fn count_size(app: &mut LightcraftApp, ui: &egui::Ui) -> egui::Vec2 {
+    let total = app.session.visible_shared().1.len();
+    ui.painter().layout_no_wrap(format!("{total} / {total}"), Tokens::role(ui, TypeRole::Label), egui::Color32::WHITE).size()
+}
+
+/// "612 / 1807": which photo of the view the active one is, in the order the Sort button beside it sets. Shown
+/// only where there is room between `from` and `to`.
+fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
+    let (generation, ids) = app.session.visible_shared();
+    let Some(at) = app.session.active().and_then(|id| app.session.visible_position(generation, &ids, id)) else { return };
+    let (font, ink) = (Tokens::role(ui, TypeRole::Label), Tokens::get(ui.ctx()).text_label);
+    let total = ids.len();
+    let size = count_size(app, ui);
+    // (half a point for the rounding of the room `centre` left)
+    if to - from + 0.5 < size.x {
+        return;
+    }
+    let text = format!("{} / {total}", at + 1);
+    let rect = Rect::from_min_size(pos2(from, full.center().y - size.y / 2.0), size);
+    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, &text, font, ink);
+    if measuring(ui) {
+        return;
+    }
+    let tip = crate::i18n::tr("Position of the active photo in this view");
+    let target = crate::panels::detail::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip_in_name(tip);
+    crate::panels::detail::host::target(ui, "active-position", rect, target);
+    crate::widgets::register(ui, "activePosition", rect);
 }
 
 // A held transfer belongs to its library, active source, ordered selection, view context,
@@ -874,6 +911,71 @@ mod tests {
         h.run_steps(3);
         let shortcut = crate::menubar::shortcut_text("Shift+F11", true);
         assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
+    }
+
+    /// The bar of `app` at `width`: its controls, and the texts it paints.
+    fn shown(app: &mut LightcraftApp, width: f32) -> (Vec<(String, Rect)>, Vec<String>) {
+        let mut view = HeadlessView::new();
+        for frame in 0..3 {
+            crate::widgets::take_registry(&view.ctx);
+            view.run(HeadlessView::raw_input(vec2(width, 100.0), 1.0, f64::from(frame) / 60.0, vec![]), |ui| show(app, ui));
+        }
+        let texts = view.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None });
+        let texts = texts.collect();
+        (crate::widgets::take_registry(&view.ctx), texts)
+    }
+
+    #[test]
+    fn the_bar_counts_the_active_photo_in_the_order_of_the_view() {
+        for view in [ViewMode::PhotoGrid, ViewMode::Detail] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+            app.ui.view = view;
+            let ids = app.session.visible().to_vec();
+            let total = ids.len();
+            let counted = |app: &mut LightcraftApp| shown(app, 1400.0).1.into_iter().find(|text| text.contains(" / "));
+            app.run("library.select", json!({"ids": [ids[2].0]})).unwrap();
+            assert_eq!(counted(&mut app), Some(format!("3 / {total}")), "{view:?}");
+            app.run("library.next", json!({})).unwrap();
+            assert_eq!(counted(&mut app), Some(format!("4 / {total}")), "{view:?}: the next photo");
+            // the same photo, counted from the other end
+            let ascending = app.session.view_sort().ascending;
+            app.run("library.sort", json!({"ascending": !ascending})).unwrap();
+            let at = app.session.visible().iter().position(|id| *id == ids[3]).unwrap() + 1;
+            assert_ne!(at, 4, "the order changed");
+            assert_eq!(counted(&mut app), Some(format!("{at} / {total}")), "{view:?}: another order");
+            assert_eq!(app.run("library.state", json!({})).unwrap()["activePosition"], at, "scripts read the same number");
+            app.session.selection = Default::default();
+            assert_eq!(counted(&mut app), None, "{view:?}: no active photo");
+        }
+    }
+
+    #[test]
+    fn the_photo_count_only_takes_room_the_controls_do_not_need() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let first = app.session.visible()[0];
+        let (mut with, mut without) = (0, 0);
+        for view in [ViewMode::PhotoGrid, ViewMode::Detail, ViewMode::Compare, ViewMode::Survey, ViewMode::Map] {
+            app.ui.view = view;
+            for width in (300..1500).step_by(40) {
+                let place = |app: &mut LightcraftApp, active| {
+                    app.session.selection = active;
+                    shown(app, width as f32).0
+                };
+                let bare = place(&mut app, Default::default());
+                let mut controls = place(&mut app, lightcraft_engine::Selection::single(first));
+                let Some(at) = controls.iter().position(|(id, _)| id == "activePosition") else {
+                    without += 1;
+                    continue;
+                };
+                with += 1;
+                let (_, count) = controls.remove(at);
+                assert_eq!(controls, bare, "{view:?} at {width}: the controls stay where they are");
+                for (id, rect) in &controls {
+                    assert!(!rect.intersect(count).is_positive(), "{view:?} at {width}: over {id}");
+                }
+            }
+        }
+        assert!(with > 0 && without > 0, "shown in a wide window, left out of a narrow one: {with}, {without}");
     }
 
     #[test]
