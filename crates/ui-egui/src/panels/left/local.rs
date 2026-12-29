@@ -742,6 +742,7 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     if !measuring {
         let walks = walks(ui.ctx());
         walks.drawn.store(ui.ctx().cumulative_pass_nr(), Ordering::Release);
+        walks.resume(ui.ctx());
         walks.take_found(ui.ctx());
     }
     let tree = local_tree(app, ui, now);
@@ -1398,6 +1399,11 @@ struct WalkQueue {
     done: bool,
     /// Folders drawn closed, with their depth: nothing in them is listed ([`Origin::closed`]).
     closed: HashMap<String, usize>,
+    /// Local's rows are not drawn: no folder is taken from `todo`, and the workers leave once their listing in hand
+    /// is queued, until the rows are drawn again ([`hold_walks_not_drawn`], [`Walks::resume`]).
+    paused: bool,
+    /// The walk's workers alive.
+    workers: usize,
 }
 
 /// Whether `path` is one of the `closed` folders or inside one.
@@ -1420,6 +1426,18 @@ impl Walk {
         self.wake.notify_all();
     }
 
+    /// Take no more folders from the queue (`true`) or go on from it (`false`); a listing in hand still queues what
+    /// it finds, so nothing is lost or listed twice. Whether that changed it.
+    fn pause(&self, paused: bool) -> bool {
+        let mut queue = self.queue();
+        if queue.paused == paused {
+            return false;
+        }
+        queue.paused = paused;
+        self.wake.notify_all();
+        true
+    }
+
     /// Follow the folders drawn closed now: what is queued in them is dropped, and one opened again while the walk
     /// goes on is listed again, with what is below it.
     fn close(&self, closed: &HashMap<String, usize>) {
@@ -1438,9 +1456,22 @@ impl Walk {
         self.wake.notify_all();
     }
 
-    /// A worker: list the next folder until none is left (or the walk is stopped).
+    /// A worker: list the next folder until none is left (or the walk is stopped or paused). It counts in
+    /// [`WalkQueue::workers`] until it leaves; one that leaves as the walk pauses stops counting under the same lock,
+    /// so a walk going on again at once starts a worker for it.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn work(&self, repaint: &egui::Context, list: fn(&str) -> Listing) {
+        /// The worker counts until it leaves, also if a listing panics.
+        struct Live<'a>(&'a Walk, bool);
+        impl Drop for Live<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut queue = self.0.queue();
+                    queue.workers = queue.workers.saturating_sub(1);
+                }
+            }
+        }
+        let mut live = Live(self, true);
         /// A folder being listed; it stops counting as busy even if its listing panics.
         struct Busy<'a>(&'a Walk, Vec<(String, usize)>);
         impl Drop for Busy<'_> {
@@ -1461,15 +1492,23 @@ impl Walk {
                     if self.stop.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(next) = queue.todo.pop_front() {
+                    if !queue.paused
+                        && let Some(next) = queue.todo.pop_front()
+                    {
                         queue.busy += 1;
                         break next;
                     }
-                    if queue.busy == 0 {
+                    if queue.busy == 0 && queue.todo.is_empty() {
                         queue.done = true;
                         self.wake.notify_all();
                         drop(queue);
                         repaint.request_repaint();
+                        return;
+                    }
+                    if queue.paused {
+                        // no thread waits while Local is not drawn
+                        queue.workers = queue.workers.saturating_sub(1);
+                        live.1 = false;
                         return;
                     }
                     queue = self.wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
@@ -1503,8 +1542,8 @@ impl Walk {
 /// app closes.
 struct WalkHandle {
     at: u64,
-    /// The origin's folder and its depth: a walk whose rows are not drawn is closed there ([`hold_walks_not_drawn`]).
-    origin: (String, usize),
+    /// The place the origin hangs from: hiding it stops the walk even while it is paused ([`hold_walks_not_drawn`]).
+    place: String,
     walk: Arc<Walk>,
 }
 
@@ -1535,24 +1574,19 @@ impl Default for Walks {
 }
 
 /// At the end of a UI pass: a walk lists only the folders drawn open, and none are drawn when Local's rows are not
-/// (its section folded, the panel hidden or out of the layout, full screen). Each walk is then closed at its origin,
-/// as a folder collapsed below it is ([`Walk::close`]): nothing more is read, and the next build that draws the rows
-/// follows the folders open again ([`Walks::follow`]).
-pub(crate) fn hold_walks_not_drawn(ctx: &egui::Context) {
+/// (its section folded, the panel hidden or out of the layout, full screen). Each walk is then paused: its workers
+/// take nothing more from its queue, and the next pass that draws the rows goes on from there ([`Walks::resume`]).
+/// A walk whose place is hidden meanwhile is stopped, as the rows would stop it.
+pub(crate) fn hold_walks_not_drawn(ctx: &egui::Context, hidden: &[String]) {
     let walks = walks(ctx);
     if walks.drawn.load(Ordering::Acquire) == ctx.cumulative_pass_nr() {
         return;
     }
-    let running = walks.lock();
-    if running.is_empty() {
-        return;
-    }
+    let mut running = walks.lock();
+    running.retain(|_, walk| !hidden.iter().any(|h| same_folder(h, &walk.place)));
     for walk in running.values() {
-        walk.walk.close(&HashMap::from([walk.origin.clone()]));
+        walk.walk.pause(true);
     }
-    drop(running);
-    // the rows kept would not follow the walks again: the next draw builds them, and so follows
-    ctx.data_mut(|d| d.remove_temp::<LocalTree>(local_tree_id()));
 }
 
 fn walks(ctx: &egui::Context) -> Walks {
@@ -1573,6 +1607,16 @@ impl Walks {
         self.lock().values().any(|walk| !walk.walk.done())
     }
 
+    /// Local's rows are drawn: paused walks go on from their queue, with workers started again for those that left
+    /// ([`hold_walks_not_drawn`]).
+    fn resume(&self, ctx: &egui::Context) {
+        for walk in self.lock().values() {
+            if walk.walk.pause(false) && !walk.walk.done() {
+                self.staff(ctx, &walk.walk);
+            }
+        }
+    }
+
     /// Walk the expansions drawn now and no others: a new expansion starts a walk, one said again starts it again,
     /// and the walk of one no longer drawn stops. Each walk follows the folders drawn closed below its origin.
     fn follow(&self, ctx: &egui::Context, origins: &HashMap<egui::Id, Origin>) {
@@ -1582,7 +1626,7 @@ impl Walks {
             match running.get(id) {
                 Some(walk) => walk.walk.close(&origin.closed),
                 None => {
-                    running.insert(*id, WalkHandle { at: origin.at, origin: (origin.path.clone(), origin.depth), walk: self.start(ctx, origin) });
+                    running.insert(*id, WalkHandle { at: origin.at, place: origin.place.clone(), walk: self.start(ctx, origin) });
                 }
             }
         }
@@ -1592,48 +1636,52 @@ impl Walks {
         let todo = VecDeque::from([(origin.path.clone(), origin.depth)]);
         let walk = Arc::new(Walk {
             stop: AtomicBool::new(false),
-            queue: Mutex::new(WalkQueue { todo, busy: 0, done: false, closed: origin.closed.clone() }),
+            queue: Mutex::new(WalkQueue { todo, busy: 0, done: false, closed: origin.closed.clone(), paused: false, workers: 0 }),
             wake: Condvar::new(),
             found: Mutex::default(),
         });
+        self.staff(ctx, &walk);
+        walk
+    }
+
+    /// Start workers for `walk` up to [`EXPANSION_WORKERS`] alive; with none alive, the rows list themselves.
+    fn staff(&self, ctx: &egui::Context, walk: &Arc<Walk>) {
         #[cfg(not(target_arch = "wasm32"))]
-        let started = (0..EXPANSION_WORKERS)
-            .filter(|_| {
-                // one more worker, while all walks together have fewer than the bound
-                if self.workers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LOCAL_FS_WORKERS).then(|| n + 1)).is_err() {
-                    return false;
+        let alive = walk.queue().workers;
+        #[cfg(not(target_arch = "wasm32"))]
+        for _ in alive..EXPANSION_WORKERS {
+            // one more worker, while all walks together have fewer than the bound
+            if self.workers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LOCAL_FS_WORKERS).then(|| n + 1)).is_err() {
+                break;
+            }
+            struct Alive(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Alive {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
                 }
-                struct Alive(Arc<std::sync::atomic::AtomicUsize>);
-                impl Drop for Alive {
-                    fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
-                    }
-                }
-                let alive = Alive(self.workers.clone());
-                let (worker, repaint, list) = (walk.clone(), ctx.clone(), self.list);
-                // (a worker that cannot start gives its place back as `alive` drops with the closure)
-                std::thread::Builder::new()
-                    .name("lc-fs-walk".into())
-                    .spawn(move || {
-                        let _alive = alive;
-                        worker.work(&repaint, list);
-                    })
-                    .is_ok()
-            })
-            .count();
+            }
+            let alive = Alive(self.workers.clone());
+            let (worker, repaint, list) = (walk.clone(), ctx.clone(), self.list);
+            walk.queue().workers += 1;
+            // (a worker that cannot start gives its place back as `alive` drops with the closure)
+            let spawned = std::thread::Builder::new().name("lc-fs-walk".into()).spawn(move || {
+                let _alive = alive;
+                worker.work(&repaint, list);
+            });
+            if spawned.is_err() {
+                let mut queue = walk.queue();
+                queue.workers = queue.workers.saturating_sub(1);
+            }
+        }
         // (no threads on the web, which has no Local)
         #[cfg(target_arch = "wasm32")]
-        let started = {
-            let _ = ctx;
-            0
-        };
-        if started == 0 {
+        let _ = ctx;
+        let mut queue = walk.queue();
+        if queue.workers == 0 {
             // no worker: the rows list themselves, as rows opened one at a time do
-            let mut queue = walk.queue();
             queue.todo.clear();
             queue.done = true;
         }
-        walk
     }
 
     /// Keep what the walks found in the cache the rows read.
@@ -2340,7 +2388,7 @@ mod tests {
                     egui::ScrollArea::vertical().vertical_scroll_offset(scroll).show(ui, |ui| super::local_rows(app, ui, now));
                 }
                 // (as the app does at the end of each pass)
-                super::hold_walks_not_drawn(ui.ctx());
+                super::hold_walks_not_drawn(ui.ctx(), &[]);
             });
         }
 
@@ -2721,20 +2769,19 @@ mod tests {
             std::thread::yield_now();
         }
         panel.frame();
-        let held_at_origin = || super::in_closed(&walk().queue().closed, &big.to_string_lossy());
+        let paused = || walk().queue().paused;
         panel.folded = true;
         panel.frame();
-        assert!(held_at_origin(), "the walk holds at its origin while Local is folded");
-        // unfolded while g05 is still in hand (nothing new found): the walk follows the rows drawn again at once
+        assert!(paused(), "the walk is paused while Local is folded");
+        // unfolded while g05 is still in hand (nothing new found): the walk goes on at once
         panel.folded = false;
         panel.frame();
-        assert!(!held_at_origin(), "the walk no longer holds at its origin");
+        assert!(!paused(), "the walk is no longer paused");
         panel.folded = true;
         panel.frame();
-        assert!(walk().queue().todo.is_empty(), "nothing is queued while Local is folded");
         HOLD_G05.store(false, Ordering::Release);
-        while !walk().done() {
-            assert!(std::time::Instant::now() < deadline, "the walk did not end while Local was folded");
+        while walk().queue().busy > 0 {
+            assert!(std::time::Instant::now() < deadline, "the listing in hand did not answer while Local was folded");
             panel.frame();
             std::thread::yield_now();
         }
@@ -2742,6 +2789,7 @@ mod tests {
         let read = READ.lock().unwrap().clone();
         assert!(read.iter().any(|p| std::path::Path::new(p) == g05), "the listing in hand answered");
         assert!(!read.iter().any(|p| std::path::Path::new(p).starts_with(&g05) && std::path::Path::new(p) != g05), "nothing below it is read");
+        assert!(!walk().queue().todo.is_empty() && !walk().done(), "what it found waits in the queue");
         let (found, read_before) = (walk().found.lock().unwrap().len(), read.len());
         panel.frame();
         assert_eq!(READ.lock().unwrap().len(), read_before, "nothing more is read while Local is folded");
@@ -2751,6 +2799,147 @@ mod tests {
         panel.settle();
         for path in made.iter().filter(|p| p.starts_with(&big)) {
             assert!(panel.listed_at(path).is_some(), "{} is listed once Local is unfolded", path.display());
+        }
+    }
+
+    /// The walk's reads of folders read more than once.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_twice(read: &[String]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        read.iter().filter(|p| !seen.insert(p.as_str())).cloned().collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn folding_local_while_a_listing_is_held_reads_no_folder_twice() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLD_G05: AtomicBool = AtomicBool::new(true);
+        static READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn held(path: &str) -> super::Listing {
+            if path.ends_with("g05") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while HOLD_G05.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
+            READ.lock().unwrap().push(path.to_owned());
+            super::list_subfolders(path)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let made = big_tree(&root);
+        let big = root.join("Big");
+        let mut panel = Panel::new(&[&root]).listing(held);
+        panel.open(&root, &root);
+        panel.expand(&root, &big);
+        let ctx = panel.ctx();
+        let walk = || super::walks(&ctx).lock().values().next().map(|w| w.walk.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !(panel.listed_at(&big.join("g19").join("s2")).is_some() && walk().queue().busy == 1 && walk().queue().todo.is_empty()) {
+            assert!(std::time::Instant::now() < deadline, "the walk did not get past g05");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        // folded and unfolded while g05 is in hand, then folded while it answers
+        for folded in [true, false, true, false, true] {
+            panel.folded = folded;
+            panel.frame();
+        }
+        HOLD_G05.store(false, Ordering::Release);
+        while walk().queue().busy > 0 {
+            assert!(std::time::Instant::now() < deadline, "g05 did not answer");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        panel.folded = false;
+        panel.settle();
+        for path in made.iter().filter(|p| p.starts_with(&big)) {
+            assert!(panel.listed_at(path).is_some(), "{} is listed once Local is unfolded", path.display());
+        }
+        let read = READ.lock().unwrap().clone();
+        assert_eq!(read_twice(&read), Vec::<String>::new(), "no folder is read twice");
+        for path in made.iter().filter(|p| p.starts_with(&big)) {
+            assert!(read.iter().any(|p| std::path::Path::new(p) == path), "the walk read {}", path.display());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn folding_local_many_times_quickly_reads_no_folder_twice() {
+        static READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn counted(path: &str) -> super::Listing {
+            // slow enough that the folds land while listings are in hand
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            READ.lock().unwrap().push(path.to_owned());
+            super::list_subfolders(path)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let made = big_tree(&root);
+        let big = root.join("Big");
+        let mut panel = Panel::new(&[&root]).listing(counted);
+        panel.open(&root, &root);
+        panel.expand(&root, &big);
+        for n in 0..200 {
+            panel.folded = n % 2 == 1;
+            panel.frame();
+        }
+        panel.folded = false;
+        panel.settle();
+        for path in made.iter().filter(|p| p.starts_with(&big)) {
+            assert!(panel.listed_at(path).is_some(), "{} is listed", path.display());
+        }
+        let read = READ.lock().unwrap().clone();
+        assert_eq!(read_twice(&read), Vec::<String>::new(), "no folder is read twice");
+        for path in made.iter().filter(|p| p.starts_with(&big)) {
+            assert!(read.iter().any(|p| std::path::Path::new(p) == path), "the walk read {}", path.display());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_paused_walk_keeps_no_thread_and_ends_when_dropped_or_its_place_is_hidden() {
+        use std::sync::atomic::Ordering;
+        fn slow(path: &str) -> super::Listing {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            super::list_subfolders(path)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        big_tree(&root);
+        let big = root.join("Big");
+        for hide in [false, true] {
+            let mut panel = Panel::new(&[&root]).listing(slow);
+            panel.open(&root, &root);
+            panel.expand(&root, &big);
+            let ctx = panel.ctx();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            // folded once the walk has listed Big, with its 620 folders still to list
+            while panel.listed_at(&big).is_none() {
+                assert!(std::time::Instant::now() < deadline, "the walk did not list Big");
+                panel.frame();
+                std::thread::yield_now();
+            }
+            panel.folded = true;
+            panel.frame();
+            let walk = super::walks(&ctx).lock().values().next().map(|w| w.walk.clone()).unwrap();
+            // the workers leave once their listings in hand are queued: none waits while Local is folded
+            while super::walks(&ctx).workers.load(Ordering::Acquire) > 0 {
+                assert!(std::time::Instant::now() < deadline, "a paused walk's workers did not leave");
+                std::thread::yield_now();
+            }
+            let queue = walk.queue();
+            assert!(queue.paused && queue.workers == 0 && !queue.todo.is_empty() && !queue.done, "the walk is paused with its queue kept");
+            drop(queue);
+            if hide {
+                // its place hidden while Local is folded (as the local.hide command does)
+                super::hold_walks_not_drawn(&ctx, &[root.to_string_lossy().into_owned()]);
+            } else {
+                // the walks dropped, as when the app's context goes
+                super::walks(&ctx).lock().clear();
+            }
+            assert!(walk.stop.load(Ordering::Acquire) && walk.queue().todo.is_empty(), "the paused walk is stopped");
+            assert!(super::walks(&ctx).lock().is_empty(), "no walk is left");
         }
     }
 
