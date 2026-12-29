@@ -724,6 +724,17 @@ fn the_grid_and_the_loupe_say_how_many_photos_are_hidden_and_show_them_again() {
     h.request("engine.execute", json!({"command": "library.filter", "params": {"text": "a"}}), t);
     h.request("engine.execute", json!({"command": "view.detail"}), t);
     h.settle(SETTLE);
+    let pill = h.view.accesskit.as_ref().and_then(|tree| {
+        let filtered =
+            |n: &egui::accesskit::Node| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Filtered: "));
+        tree.nodes.iter().map(|(_, n)| n).find(|n| filtered(n)).map(|n| (n.label().map(str::to_owned), n.description().map(str::to_owned)))
+    });
+    let (name, what_it_does) = pill.expect("the pill is a button named as it reads");
+    assert!(name.is_some_and(|l| l.contains(" hidden")), "its name says how many photos are hidden");
+    assert!(
+        what_it_does.is_some_and(|d| d.contains("clear these filters") && d.contains("show the hidden photos")),
+        "and its description both actions"
+    );
     press(&mut h, "loupe:filters");
     assert_eq!(h.app.session.visible_cloned(), all, "the pill clears the filter and shows them");
 }

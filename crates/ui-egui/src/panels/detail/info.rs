@@ -196,12 +196,15 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
     let only_hidden = chips.iter().all(|c| c.hidden().is_some());
+    let some_hidden = chips.iter().any(|c| c.hidden().is_some());
     let (label, tip) = if only_hidden {
         (label, crate::i18n::tr("Show Hidden Photos"))
     } else {
-        (crate::i18n::tr_format!("Filtered: {label}", label = label), crate::i18n::tr("Click to clear these filters"))
+        let tip = if some_hidden { "Click to clear these filters and show the hidden photos" } else { "Click to clear these filters" };
+        (crate::i18n::tr_format!("Filtered: {label}", label = label), crate::i18n::tr(tip))
     };
-    let name = if only_hidden { label.clone() } else { crate::i18n::tr("Filters").to_string() };
+    // named as it reads (the tooltip, its description, says what a click does)
+    let name = label.clone();
     let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Label), t.photo_text);
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
