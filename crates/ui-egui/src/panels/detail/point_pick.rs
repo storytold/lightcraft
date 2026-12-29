@@ -1,5 +1,5 @@
 //! The pickers that choose one point on the photo (the White Balance selector, the Channel Mixer's
-//! Neutral pick, Point Color's samplers (the photo's and a mask's), Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
+//! Neutral pick, the vignette's center, Point Color's samplers (the photo's and a mask's), Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
 //!
@@ -24,6 +24,7 @@ struct Picker {
 const POINT_PICKERS: &[Picker] = &[
     Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
     Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
+    Picker { tool: "vignetteCenter", button: "vignetteCenter", cursor: "Vignette center point" },
     Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "maskPointColor", button: "maskPointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "negBase", button: "negBase", cursor: "Film Base selector point" },
@@ -189,6 +190,14 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             }
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
+        "vignetteCenter" => {
+            let n = map.photo_point(q);
+            // (a point of a lens-corrected picture's edge can lie a little outside the photo)
+            if let Err(e) = app.run("develop.vignetteCenter", json!({"x": n.x.clamp(0.0, 1.0), "y": n.y.clamp(0.0, 1.0)})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            app.ui.tool.clear();
+        }
         "pointColor" => {
             let n = map.norm(q);
             match app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {

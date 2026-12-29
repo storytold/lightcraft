@@ -1279,6 +1279,31 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
+            "develop.vignetteCenter",
+            "Vignette Center",
+            [],
+            None,
+            "{x, y} the point the vignette is centered on, as normalized photo coords (0..1, before crop and lens corrections, as develop.wbPick takes them); it stays there when the crop changes. {} (no parameters): centered on the crop again. Shows once vignette.amount is not 0",
+            has_active,
+            |s, p| {
+                const C: &str = "develop.vignetteCenter";
+                let center = if p.get("x").is_none() && p.get("y").is_none() {
+                    None
+                } else {
+                    let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+                    if ![x, y].iter().all(|v| (0.0..=1.0).contains(v)) {
+                        return Err(bad(C, "x and y are 0..1"));
+                    }
+                    Some(Point::new(x, y))
+                };
+                edit(s, C, "Vignette Center", |d| {
+                    d.vignette.center = center;
+                    Ok(())
+                })?;
+                Ok(json!({"center": center}))
+            }
+        ),
+        cmd!(
             "develop.treatment",
             "Black & White",
             ["Photo"],

@@ -164,7 +164,7 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
 /// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 36] = [
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
@@ -198,6 +198,7 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["negative", "mid_amount"], |s| serde_json::to_value(s.negative.mid_amount).unwrap_or(Value::Null)),
     (&["negative", "highlight_rolloff"], |s| serde_json::to_value(s.negative.highlight_rolloff).unwrap_or(Value::Null)),
     (&["negative", "shadow_rolloff"], |s| serde_json::to_value(s.negative.shadow_rolloff).unwrap_or(Value::Null)),
+    (&["vignette", "center"], |s| serde_json::to_value(s.vignette.center).unwrap_or(Value::Null)),
     (&["infrared"], |s| Value::Bool(s.infrared)),
     (&["channel_mixer"], |s| serde_json::to_value(s.channel_mixer).unwrap_or(Value::Null)),
 ];

@@ -2,7 +2,8 @@
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
 use crate::journal::{
-    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record, has_history_provenance,
+    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, SNAPSHOT, VERSION, VIGNETTE_CENTER_FORMAT_VERSION, encode_record,
+    has_history_provenance,
 };
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
@@ -1079,6 +1080,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
+        41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1475,6 +1477,35 @@ fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
         let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
         assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].curve, mask_curve());
     }
+}
+
+/// An older build would drop a vignette's chosen center, so none is written to a library in its format, and one that is
+/// there already isn't left in it.
+#[test]
+fn a_vignettes_chosen_center_waits_for_the_format_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = VIGNETTE_CENTER_FORMAT_VERSION - 1;
+    let mut settings = DevelopSettings::default();
+    settings.vignette.center = Some(lightcraft_geom::Point::new(0.2, 0.7));
+    let settings = Arc::new(settings);
+    let change = Op::Batch { ops: vec![Op::SetDevelop { id, settings: settings.clone(), label: "Vignette Center".into(), edited: None }] };
+
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    let blocked = || Box::new(Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT });
+    let (mut journal, _, report) = Journal::open(blocked()).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    drop(journal);
+
+    files.set(LOG, format!("{}\n", encode_record(3, &change)).into_bytes());
+    assert!(Journal::open(blocked()).is_err(), "it is not opened without the upgrade");
+    let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert_eq!(catalog.photo(id).unwrap().develop, settings);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop, settings);
 }
 
 #[test]

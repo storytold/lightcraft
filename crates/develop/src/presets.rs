@@ -392,8 +392,9 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
                 }
             }
             // A model's id, version and digest are one discrete choice, and so is a negative's
-            // measurement (a half-blended one would be a measurement nobody made).
-            Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
+            // measurement (a half-blended one would be a measurement nobody made) and the vignette's
+            // centre (halfway between two subjects is neither).
+            Value::Object(_) if k == "denoise_model" || k == "measured" || (path == "vignette" && k == "center") => interpolate_leaf(bv, pv, t),
             Value::Object(p) => {
                 let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
                 Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
@@ -858,8 +859,9 @@ mod tests {
             "lens_blur": {"enabled": true, "amount": 80.0},
             "treatment": "bw",
             "optics": {"lens_profile": false},
-            "vignette": {"style": style, "amount": -40.0},
+            "vignette": {"style": style, "amount": -40.0, "center": {"x": 0.2, "y": 0.8}},
         }));
+        original.vignette.center = Some(lightcraft_geom::Point::new(0.6, 0.6));
         let mut current = original.clone();
         current.light.exposure = 1.0;
         let low = p.apply_on(&current, &original, 0.25);
@@ -867,7 +869,7 @@ mod tests {
         assert_eq!(low.lens_blur.amount, 50.0, "below half the original's own amount");
         assert_eq!(low.treatment, original.treatment);
         assert!(low.optics.lens_profile);
-        assert_eq!((low.vignette.style, low.vignette.amount), (original.vignette.style, original.vignette.amount));
+        assert_eq!(low.vignette, original.vignette);
         assert_eq!(low.light.exposure, 1.0, "a setting the preset doesn't name keeps the photo's value");
         let half = p.apply_on(&current, &original, 0.5);
         assert!(half.lens_blur.enabled);
@@ -875,6 +877,7 @@ mod tests {
         assert_eq!(half.treatment, crate::Treatment::Bw);
         assert!(!half.optics.lens_profile);
         assert_eq!(half.vignette.style, crate::VignetteStyle::ColorPriority);
+        assert_eq!(half.vignette.center, Some(lightcraft_geom::Point::new(0.2, 0.8)), "a chosen point, not one between two");
         assert!((half.vignette.amount + 20.0).abs() < 1e-9, "{}", half.vignette.amount);
         assert_eq!(p.apply_on(&current, &original, 0.0), current, "0 % changes nothing");
     }

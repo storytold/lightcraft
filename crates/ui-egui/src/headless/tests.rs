@@ -7035,6 +7035,7 @@ fn trackpad_navigation_keeps_the_image_cursor_between_events() {
         ("", egui::CursorIcon::Grab),
         ("wbPicker", egui::CursorIcon::Crosshair),
         ("mixerPicker", egui::CursorIcon::Crosshair),
+        ("vignetteCenter", egui::CursorIcon::Crosshair),
         ("colorRange", egui::CursorIcon::Crosshair),
         ("pointColor", egui::CursorIcon::Crosshair),
         ("negBase", egui::CursorIcon::Crosshair),

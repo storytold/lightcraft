@@ -192,11 +192,13 @@ pub(crate) struct Supplied {
     pub(crate) shape: bool,
     pub(crate) focus_strokes: bool,
     pub(crate) blur_strokes: bool,
+    pub(crate) vignette_center: bool,
 }
 
 impl Supplied {
     /// Whole settings: nothing of the photo's own is left.
-    pub(crate) const ALL: Self = Self { masks: true, spots: true, red_eye: true, area: true, shape: true, focus_strokes: true, blur_strokes: true };
+    pub(crate) const ALL: Self =
+        Self { masks: true, spots: true, red_eye: true, area: true, shape: true, focus_strokes: true, blur_strokes: true, vignette_center: true };
 
     /// What the partial settings `partial` name, for an edit that puts them on the photo in place of its own.
     pub(crate) fn of_partial(partial: &Value) -> Self {
@@ -211,6 +213,7 @@ impl Supplied {
             shape: has("shape"),
             focus_strokes: has("focus_strokes"),
             blur_strokes: has("blur_strokes"),
+            vignette_center: partial.pointer("/vignette/center").is_some(),
         }
     }
 
@@ -3599,6 +3602,9 @@ impl Session {
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
+            if !supplied.vignette_center && settings.vignette.center == now.vignette.center {
+                settings.vignette.center = settings.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(t, c));
+            }
             let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
             // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval

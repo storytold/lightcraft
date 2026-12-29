@@ -1158,11 +1158,15 @@ pub struct Vignette {
     pub feather: f64,
     pub highlights: f64,
     pub style: VignetteStyle,
+    /// The point it is centred on, in mask coordinates on the photo ([`Mask::on_photo`]), so it stays on its subject when
+    /// the crop changes; `None`: the crop's centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<Point>,
 }
 
 impl Default for Vignette {
     fn default() -> Self {
-        Self { amount: 0.0, midpoint: 50.0, roundness: 0.0, feather: 50.0, highlights: 0.0, style: VignetteStyle::HighlightPriority }
+        Self { amount: 0.0, midpoint: 50.0, roundness: 0.0, feather: 50.0, highlights: 0.0, style: VignetteStyle::HighlightPriority, center: None }
     }
 }
 

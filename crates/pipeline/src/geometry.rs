@@ -161,12 +161,28 @@ impl Frame {
     /// crop the edit exports (#3484).
     pub fn vignette_frame(&self, s: &DevelopSettings, w: usize, h: usize) -> (Affine, (f64, f64)) {
         let whole = self.output_vignette_frame(w, h);
-        let Some((to_crop, size)) = self.crop_vignette_frame(s, whole.1) else { return whole };
-        let a = to_crop * whole.0;
-        if a.0.iter().any(|v| !v.is_finite()) {
-            return whole;
+        let of_crop = self.crop_vignette_frame(s, whole.1).map(|(to_crop, size)| (to_crop * whole.0, size));
+        let frame = of_crop.filter(|(a, _)| a.0.iter().all(|v| v.is_finite())).unwrap_or(whole);
+        self.centred_vignette_frame(s, (w, h), frame)
+    }
+
+    /// The vignette's frame `(a, size)` of a `w × h` render, moved so that its middle is on the point the vignette is
+    /// centred on ([`lightcraft_develop::Vignette::center`]); its size, and so the vignette's shape, stays. A point the
+    /// crop leaves out counts as the nearest one on the crop's edge.
+    pub(crate) fn centred_vignette_frame(
+        &self,
+        s: &DevelopSettings,
+        (w, h): (usize, usize),
+        (a, size): (Affine, (f64, f64)),
+    ) -> (Affine, (f64, f64)) {
+        let place = |center: Point| {
+            let p = a.apply(self.for_mask(true).mask_to_out(w, h)(center)?);
+            (p.x.is_finite() && p.y.is_finite()).then(|| Vec2::new(size.0 / 2.0 - p.x.clamp(0.0, size.0), size.1 / 2.0 - p.y.clamp(0.0, size.1)))
+        };
+        match s.vignette.center.and_then(place) {
+            Some(shift) => (Affine::translate(shift) * a, size),
+            None => (a, size),
         }
-        (a, size)
     }
 
     /// The crop tool's [`Frame::vignette_frame`] for the whole `fw × fh` output, not a window of it:

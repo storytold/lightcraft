@@ -6,7 +6,7 @@ use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel,
 /// photo, the White Balance Selector only while Close after a pick is on): closing or switching a panel
 /// must not end it.
 fn picker_alive(tool: &str) -> bool {
-    matches!(tool, "wbPicker" | "mixerPicker")
+    matches!(tool, "wbPicker" | "mixerPicker" | "vignetteCenter")
 }
 
 /// Whether the workspace is locked: its panels cannot be closed.
@@ -2074,10 +2074,10 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "wbPicker".into();
                 }
-                "mixerPicker" => {
+                "mixerPicker" | "vignetteCenter" => {
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
-                    app.ui.tool = "mixerPicker".into();
+                    app.ui.tool = tool.into();
                 }
                 "negBase" | "negGray" => {
                     // (only a photo that converts in Advanced has the row: a pick elsewhere would switch its conversion on)

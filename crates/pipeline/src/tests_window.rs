@@ -798,6 +798,59 @@ fn the_crop_tools_vignette_frames_the_constrained_crop() {
     assert!(max <= 2, "the crop tool's vignette differs from the export's by {max} levels");
 }
 
+/// #7294: a vignette centred on a point of the photo is brightest there, in the export, the crop tool and a zoomed-in
+/// part of either, whatever the crop, flip, perspective or lens correction does to that point.
+#[test]
+fn a_chosen_vignette_centre_is_on_its_point_of_the_photo() {
+    let centre = lightcraft_geom::Point::new(0.25, 0.6);
+    // the level at the point, the brightest one around it, and the point's pixel
+    let level = |s: &DevelopSettings, apply_crop: bool, window: Option<PixelWindow>| {
+        let req = RenderRequest { apply_crop, window, ..RenderRequest::fit(W, H) };
+        let image = render(&flat(), &SourceInfo::default(), s, &req).image;
+        let frame = crate::geometry::Frame::new(480, 320, s, apply_crop);
+        let (w, h) = frame.fit(W, H);
+        let p = frame.for_mask(true).mask_to_out(w, h)(centre).expect("the point is in the picture");
+        let (x, y) = (p.x as usize, p.y as usize);
+        let (x0, y0) = window.map_or((0, 0), |w| (w.x, w.y));
+        // (not the whole picture: the warp's empty border is white)
+        let near = |(i, _): &(usize, &[u8; 4])| (i % image.width + x0).abs_diff(x) < 150 && (i / image.width + y0).abs_diff(y) < 150;
+        let brightest = image.data.iter().enumerate().filter(near).map(|(_, p)| p[1]).max().unwrap();
+        (image.get(x - x0, y - y0)[1], brightest, (x, y))
+    };
+    let edits: [(&str, fn(&mut DevelopSettings)); 4] = [
+        ("cropped and turned", |_| {}),
+        ("flipped", |s| s.crop.flip_h = true),
+        ("another crop", |s| s.crop.geometry.rect = Rect { x0: 0.05, y0: 0.4, x1: 0.95, y1: 0.95 }),
+        ("warped", |s| {
+            s.crop.geometry = lightcraft_geom::CropGeometry::default();
+            s.geometry.vertical = -40.0;
+            s.optics.distortion = 30.0;
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut plain = crop_tool_vignette();
+        plain.vignette.midpoint = 0.0;
+        edit(&mut plain);
+        let mut chosen = plain.clone();
+        chosen.vignette.center = Some(centre);
+        for apply_crop in [true, false] {
+            let (without, _, _) = level(&plain, apply_crop, None);
+            let (at, brightest, (x, y)) = level(&chosen, apply_crop, None);
+            assert!(at > without + 2, "{name}, crop {apply_crop}: {at} at the point, {without} without a chosen centre");
+            // (dithering moves a level by one)
+            assert!(brightest - at <= 1, "{name}, crop {apply_crop}: {at} at the point, {brightest} at the brightest place");
+            let window = PixelWindow { x: x.saturating_sub(60), y: y.saturating_sub(40), w: 100, h: 60 };
+            let part = level(&chosen, apply_crop, Some(window)).0;
+            assert!(part.abs_diff(at) <= 1, "{name}, crop {apply_crop}: {part} in a part of it, {at} in the whole");
+        }
+    }
+    let mut s = crop_tool_vignette();
+    s.vignette.center = Some(centre);
+    let shown = uncropped(&s, None);
+    let max = crop_tool_vs_cropped(&s, &shown, PixelWindow { x: 0, y: 0, w: shown.width, h: shown.height });
+    assert!(max <= 2, "the crop tool's vignette differs from the export's by {max} levels");
+}
+
 /// Dragging the crop must preserve the frame used to cache earlier rendering stages.
 #[test]
 fn the_crop_tools_frame_does_not_change_with_the_crop() {

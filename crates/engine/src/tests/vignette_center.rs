@@ -1,0 +1,39 @@
+//! A vignette centred on a chosen point (#7294).
+
+use super::*;
+use lightcraft_catalog::PhotoId;
+use lightcraft_geom::{Orientation, Point};
+
+fn center(s: &Session, id: PhotoId) -> Option<Point> {
+    s.develop_of(id).unwrap().vignette.center
+}
+
+/// The point stays on its content when the photo turns, and goes along with a copy; a copy without one brings the
+/// crop's centre back.
+#[test]
+fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
+    let mut s = Session::with_demo();
+    let ids = s.visible();
+    let (a, b) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
+    assert!(s.execute("develop.vignetteCenter", &json!({"x": 1.2, "y": 0.9})).is_err(), "off the photo");
+    assert!(s.execute("develop.vignetteCenter", &json!({"x": 0.2})).is_err(), "half a point");
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = center(&s, a).unwrap();
+    let (x, y) = Orientation::Normal.rotated(true).map(0.2, 0.9, 1.0, 1.0);
+    assert!((turned.x - x).abs() < 1e-9 && (turned.y - y).abs() < 1e-9, "{turned:?}");
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let (there, here) = (center(&s, b).unwrap(), center(&s, a).unwrap());
+    assert!((there.x - 0.2).abs() < 1e-9 && (there.y - 0.9).abs() < 1e-9 && there == here, "{there:?}, {here:?}");
+
+    s.execute("develop.vignetteCenter", &json!({})).unwrap();
+    assert_eq!(center(&s, b), None);
+    s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(center(&s, a), None, "the copy says: the crop's centre");
+}

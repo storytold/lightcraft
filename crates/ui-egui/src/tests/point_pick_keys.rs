@@ -571,3 +571,37 @@ fn a_held_return_does_not_arm_the_picker_again() {
         assert_focus_on_button(&h, "White Balance Selector");
     }
 }
+
+/// #7294: the vignette's center is chosen by keyboard as by a click, and Center on Crop puts it back.
+#[test]
+fn the_vignettes_center_is_chosen_on_the_photo_and_put_back() {
+    let mut h = edit();
+    h.app.ui.open_sections = vec!["effects".into()];
+    let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "vignette.amount", "value": -50}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(has(&h, "icon:vignetteCenter"));
+    assert!(!has(&h, "button:vignetteCenterReset"), "nothing to put back yet");
+    arm(&mut h, "vignetteCenter");
+    tab_to_cursor(&mut h);
+    key(&mut h, "right", true);
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
+    let by_keys = develop(&h).vignette.center.expect("a chosen center");
+
+    arm(&mut h, "vignetteCenter");
+    let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.5 + BIG, "fy": 0.5}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let by_click = develop(&h).vignette.center.expect("a chosen center");
+    assert!((by_click.x - by_keys.x).abs() < 0.01 && (by_click.y - by_keys.y).abs() < 0.01, "{by_click:?}, {by_keys:?}");
+
+    let r = h.request("ui.clickWidget", json!({"id": "button:vignetteCenterReset"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).vignette.center, None);
+    assert!(!has(&h, "button:vignetteCenterReset"));
+}

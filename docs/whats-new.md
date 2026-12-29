@@ -536,6 +536,15 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Center the vignette on a point you choose
+- The vignette was always centered on the crop. In **Edit ▸ Effects**, the eyedropper under the Vignette sliders now
+  centers it on the point you click, such as an off-center face. The point stays on the photo when you change the crop
+  later, and goes along when you copy, sync or make a preset. **Center on Crop** puts it back. For scripts:
+  `develop.vignetteCenter` (issue #7294).
+- **Older versions cannot open a library this one wrote** (catalog format 41), so they cannot drop a chosen center. The
+  library as it was before is kept beside it.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

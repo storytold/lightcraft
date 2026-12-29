@@ -620,6 +620,10 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.highlights = 50.0;
             s.vignette.roundness = -40.0;
         }),
+        ("vignette (highlight, centered on a point)", |s| {
+            s.vignette.amount = -60.0;
+            s.vignette.center = Some(Point::new(0.2, 0.7));
+        }),
         ("vignette (paint, +)", |s| {
             s.vignette.amount = 40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
