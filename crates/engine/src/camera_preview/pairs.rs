@@ -976,6 +976,8 @@ fn fit_partial_on_pairs(
     };
     let matrix = match measured {
         Some(measured) => measured,
+        // The fit is checked as measured: damping halves how far a noise fit goes wrong, and it would still turn the
+        // colour the photo doesn't have.
         None => colourful
             .then(|| fit_matrix(pairs, highlights.policy))
             .flatten()

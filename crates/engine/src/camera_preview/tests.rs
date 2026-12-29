@@ -5228,16 +5228,24 @@ fn a_scene_without_red_does_not_turn_red_yellow() {
     };
     let red = to_sensor.apply([0.5, 0.15, 0.15]);
     let against_green = |look: &CameraLook| look.matrix.apply(red)[0] / look.matrix.apply(red)[1] / (red[0] / red[1]);
+    let shown = |look: &CameraLook| {
+        let rgb = look.matrix.apply(red).map(|v| v as f32);
+        let table = look.hue_sat.as_ref().and_then(HueSat::new);
+        let p = displayed(table.as_ref().map_or(rgb, |t| t.apply(rgb)).map(f64::from), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0));
+        p[0] / p[1] / (red[0] / red[1])
+    };
 
     let (sensor, reference) = scene(false);
     let first = fit_pairs(&sensor, &reference).expect("the photo's own fit passes the gates");
     assert!(against_green(&first) < 0.95, "and turns red toward yellow: {}", against_green(&first));
     let look = fit_look(&sensor, &reference, &[], None).expect("the photo still gets the camera's tone");
     assert!(against_green(&look) > 0.99, "{}", against_green(&look));
+    assert!(shown(&look) > 0.99, "with its chroma and hue table: {}", shown(&look));
 
     let (sensor, reference) = scene(true);
     let look = fit_look(&sensor, &reference, &[], None).expect("a look");
     assert!(against_green(&look) > 1.0, "{}", against_green(&look));
+    assert!(shown(&look) > 1.0, "with its chroma and hue table: {}", shown(&look));
 }
 
 #[test]
