@@ -95,10 +95,17 @@ tree and every process whose `/proc/<pid>/environ` holds the run's exact marker 
 process), which finds those that outlived their parent (one that also cleared its environment isn't
 found and may keep running). Each is held by a pidfd and signalled only through it, so a pid reused
 meanwhile is never signalled. They are frozen with SIGSTOP, then killed; one whose SIGKILL fails twice
-is continued with SIGCONT rather than left stopped, and the report names it. Without pidfds (other
-Unix, Linux before 5.3) only xtask's own child is killed (the test binary, or under the full `ci`
-cargo, whose test binary may then keep running) and the report says so; Windows uses `taskkill /T`. The child stays in xtask's process group, so Ctrl-C
-still reaches it. The run reports `timed out after N min: <binary>`, what
+is continued with SIGCONT rather than left stopped, and the report names it. The child stays in
+xtask's process group, so Ctrl-C still reaches it. Without pidfds (other Unix, Linux before 5.3 or
+with them blocked) the run is started in a process group led by a guard, a small `/bin/sh` that xtask
+talks to over a socket (`xtask/src/deadline/guard.rs`). On timeout, and when xtask itself dies (Ctrl-C
+included), the guard kills its own group, so no pid or group id is named that may be another's by
+then. A process that moves to another group isn't killed with it, Ctrl-C ends the tests with SIGKILL
+there, Ctrl-Z stops xtask but not the tests, and one that reads the terminal is stopped until its time
+is up. If the guard can't start or has died, only xtask's
+own child is killed (the test binary, or under the full `ci` cargo), or nothing when its pid may no
+longer be its own, and the report says so. Windows
+uses `taskkill /T`. The run reports `timed out after N min: <binary>`, what
 the kill found, the tests still running (libtest's "has been running for over 60 seconds" warnings,
 or the test a single-threaded run started) and those that never reported a result (`--list`, itself
 bounded in time and size). Under nextest, xtask sets `NEXTEST_PROFILE=xtask` (unless the caller set
@@ -129,6 +136,7 @@ steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | minor | Quality gates: without pidfds a timed-out test run is killed with its whole process group, by a guard process that also ends it when xtask dies |
 | 2026-12-28 | minor | Quality gates: a `ci --shard`'s run of each test binary's `--list` has a time limit too |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-11-20 | minor | Quality gates: nextest's 30-minute limit per test is in an `xtask` profile that `ci` and `xtask test` pick, so a plain `cargo nextest run` keeps nextest's defaults |

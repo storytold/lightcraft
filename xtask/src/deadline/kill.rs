@@ -7,17 +7,19 @@
 //! has its children reaped by the kernel even while it is stopped. So the only process signalled
 //! by its pid is the direct child, which xtask hasn't reaped yet, and only while xtask doesn't
 //! ignore `SIGCHLD` itself (inherited from whatever started it; then the kernel reaps xtask's
-//! children too, and on Linux the direct child is treated like the others below). On Linux every
+//! children too, and on Linux the direct child is treated like the others below; when xtask can't
+//! tell, it counts as ignored). On Linux every
 //! other one is held by a pidfd ([`Held`]), opened *before* what makes it ours is read again, and
 //! signalled only through it, so if its pid passed to another process in between, the signal fails
 //! as "gone" and reaches no one. What makes a process ours: the run's marker in its environment, or
 //! a parent that is one of the held processes and that its pidfd says hasn't exited (asked after
 //! the child's parent pid is read, so that pid can't have passed to another process meanwhile; when
 //! it can't be asked, the child isn't trusted). Where there are no pidfds (Unix other than Linux, a
-//! Linux kernel before 5.3), only the direct child is killed (on such a Linux not even that one
-//! when xtask ignores `SIGCHLD`), and the report says that what it started may still run. Where
-//! xtask starts the test binary itself, that is what the binary started; where cargo does (the full
-//! `ci`'s tests, the HEIF steps, doctests, the GPU probe) it is the hung test binary too.
+//! Linux kernel before 5.3 or one that blocks them; [`needs_guard`]) the run is started in a process
+//! group led by a guard process of xtask's, which signals its own group when told to
+//! ([`super::guard`]). If that guard couldn't start, or has died, only the direct child is killed (not
+//! even that one when its pid may not be its own, as above), and the report says so and that what it
+//! started may still run.
 //!
 //! **Nothing waits without a bound, and a frozen process is continued if it can't be killed.**
 //! Every signal's result is kept. A process whose SIGKILL fails is sent it once more, and if that
@@ -32,47 +34,146 @@ use std::collections::BTreeSet;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
-use super::{Marker, TICK};
+use super::{Contained, Marker, TICK};
 
 /// How long the direct child is waited for after the kill, and the others to exit.
-const AFTER_KILL: Duration = Duration::from_secs(2);
+pub(super) const AFTER_KILL: Duration = Duration::from_secs(2);
 /// How many rounds of looking for new processes (each a level of the tree) before killing.
 #[cfg(target_os = "linux")]
 const ROUNDS: usize = 64;
+
+/// Whether a run's processes can't be held one by one here, so that it needs a guard
+/// ([`super::guard`]).
+#[cfg(target_os = "linux")]
+pub(super) fn needs_guard() -> bool {
+    !std::path::Path::new("/proc/self/environ").exists() || pidfds().is_err()
+}
+
+/// Whether a process can be held by a pidfd and signalled through it here; why not, when it can't.
+/// A sandbox may block either call, so both are tried, on xtask itself and with a signal that does
+/// nothing unless it is handled.
+#[cfg(target_os = "linux")]
+pub(super) fn pidfds() -> Result<(), rustix::io::Errno> {
+    let own = open_pidfd(std::process::id())?;
+    rustix::process::pidfd_send_signal(own, rustix::process::Signal::URG)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn needs_guard() -> bool {
+    cfg!(unix)
+}
 
 /// Kill everything a run started that can be signalled safely, reap its direct child, and say
 /// what was done.
 ///
 /// `child` is the run's direct child while it hasn't been reaped (so its pid is still its own):
-/// it is signalled, plus what it started. `None` once it has been reaped: then only processes
-/// carrying the marker are, never the old pid, which may belong to another process by now.
-pub(super) fn kill_run(child: Option<&mut Child>, marker: &Marker) -> String {
-    // whether the direct child is unreaped until xtask waits for it, so its pid is its own
+/// it is signalled, plus what it started. `None` once it has been reaped: then only its guard's
+/// group or the processes carrying the marker are, never the old pid, which may belong to another
+/// process by now.
+pub(super) fn kill_run(child: Option<&mut Child>, run: &mut Contained) -> String {
+    let killed = run.guard.as_mut().map(super::guard::Guard::kill);
+    // whether the direct child is unreaped until xtask waits for it, so its pid is its own: not when
+    // xtask ignores SIGCHLD, which how the guard was reaped tells too
+    let ignored = run.guard.as_mut().and_then(super::guard::Guard::reaped_by_kernel).or_else(sigchld_ignored);
+    let own = ignored == Some(false);
+    let unguarded = match killed {
+        Some(Ok(())) => return group_killed(child, own, &run.marker),
+        Some(Err(why)) => Some(why),
+        None => run.unguarded.take(),
+    };
     #[cfg(target_os = "linux")]
-    let own = !sigchld_ignored().unwrap_or(false);
-    #[cfg(target_os = "linux")]
-    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, marker, &mut Real);
+    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, &run.marker, &mut Real);
     #[cfg(not(target_os = "linux"))]
-    let (own, mut note) = (true, kill_all(child.as_ref().map(|c| c.id()), marker));
+    let mut note = kill_all(child.as_ref().map(|c| c.id()), own, &run.marker);
     if let Some(child) = child {
-        if own {
-            let _ = child.kill();
+        let failed = if own { child.kill().err() } else { None };
+        if matches!(wait_for(child, AFTER_KILL), Waited::Running) {
+            note.push_str(&format!("; it was still running {} s later (pid {})", AFTER_KILL.as_secs(), child.id()));
+            if let Some(e) = failed {
+                note.push_str(&format!(", and killing it failed ({e})"));
+            }
         }
-        if wait_for(child, AFTER_KILL).is_none() && own {
-            note.push_str(&format!("; it was still running {} s after the kill (pid {})", AFTER_KILL.as_secs(), child.id()));
-        }
+    }
+    if let Some(why) = unguarded {
+        note.push_str(&format!("; its process group wasn't killed ({why})"));
     }
     note
 }
 
-/// Wait at most `limit` for `child` to exit; its status if it did (and was reaped).
-fn wait_for(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+/// Reap the direct child after the guard killed the run's process group, and say what was done.
+fn group_killed(child: Option<&mut Child>, own: bool, marker: &Marker) -> String {
+    let mut note = match child {
+        None => "killed what it left in its process group".to_owned(),
+        Some(child) => match wait_for(child, AFTER_KILL) {
+            Waited::Running => still_running(child, own),
+            Waited::Exited(_) | Waited::Reaped => "killed it and all that was in its process group".to_owned(),
+        },
+    };
+    note.push_str(&left_behind(marker));
+    note
+}
+
+/// Kill the direct child, which outlived the kill of the group by [`AFTER_KILL`] (it moved to another
+/// group, or is slow to die), by its pid if that is its `own`.
+fn still_running(child: &mut Child, own: bool) -> String {
+    let still = format!("killed its process group, but it was still running {} s later (pid {})", AFTER_KILL.as_secs(), child.id());
+    if !own {
+        return format!("{still}; {NOT_OWN}");
+    }
+    let failed = child.kill().err().map(|e| format!(" (which failed: {e})")).unwrap_or_default();
+    let running = if matches!(wait_for(child, AFTER_KILL), Waited::Running) { " and is still running" } else { "" };
+    format!("{still}, so it was killed by its pid{failed}{running}")
+}
+
+/// Why the direct child isn't signalled by its pid.
+const NOT_OWN: &str = "it wasn't signalled by its pid, which may be another's by now if xtask ignores SIGCHLD";
+
+/// What still carries the run's marker after its group was killed, for the report: it left the group.
+#[cfg(target_os = "linux")]
+fn left_behind(marker: &Marker) -> String {
+    if !std::path::Path::new("/proc/self/environ").exists() {
+        return NOT_LOOKED_FOR.to_owned();
+    }
+    let mut problems = Vec::new();
+    let alive = wait_exited(&mut Real, &[], &marker.entry(), &mut problems);
+    problems.extend(still_alive(&alive, marker));
+    problems.iter().map(|p| format!("; {p}")).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn left_behind(_marker: &Marker) -> String {
+    NOT_LOOKED_FOR.to_owned()
+}
+
+const NOT_LOOKED_FOR: &str = "; a process it started that moved to another group wasn't looked for, and may still run";
+
+/// The report's line on the pids still `alive` after the kill, if any are.
+#[cfg(target_os = "linux")]
+fn still_alive(alive: &[u32], marker: &Marker) -> Option<String> {
+    let pids: Vec<String> = alive.iter().map(u32::to_string).collect();
+    (!pids.is_empty()).then(|| format!("still alive after the kill: pid {} (they carry {})", pids.join(", "), marker.key))
+}
+
+/// How a bounded wait for a child of xtask's ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Waited {
+    Exited(ExitStatus),
+    /// It is gone, but not by this wait: the kernel reaped it, as it does when xtask ignores `SIGCHLD`.
+    Reaped,
+    /// It was still running at the end (or couldn't be asked).
+    Running,
+}
+
+/// Wait at most `limit` for `child` to exit.
+pub(super) fn wait_for(child: &mut Child, limit: Duration) -> Waited {
+    const ECHILD: i32 = 10;
     let until = Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => return Waited::Exited(status),
             Ok(None) if Instant::now() < until => std::thread::sleep(TICK),
-            _ => return None,
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(ECHILD) => return Waited::Reaped,
+            _ => return Waited::Running,
         }
     }
 }
@@ -84,6 +185,17 @@ fn sigchld_ignored() -> Option<bool> {
     ignores_sigchld(&std::fs::read_to_string("/proc/self/status").ok()?)
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sigchld_ignored() -> Option<bool> {
+    None
+}
+
+/// There is no such signal, and a child's handle keeps its pid from passing to another process.
+#[cfg(not(unix))]
+fn sigchld_ignored() -> Option<bool> {
+    Some(false)
+}
+
 /// Whether a `/proc/<pid>/status` text's `SigIgn` mask holds `SIGCHLD`.
 #[cfg(target_os = "linux")]
 fn ignores_sigchld(status: &str) -> Option<bool> {
@@ -93,25 +205,27 @@ fn ignores_sigchld(status: &str) -> Option<bool> {
     Some(mask.checked_shr(bit).is_some_and(|m| m & 1 == 1))
 }
 
-/// What the kill says when it can signal only the direct child.
+/// What the kill says when it can signal only the direct child, and that only if its pid is its `own`.
 #[cfg(not(target_os = "windows"))]
-fn child_only(root: Option<u32>, why: &str) -> String {
+fn child_only(root: Option<u32>, own: bool, why: &str) -> String {
     match root {
+        Some(_) if !own => format!("killed nothing: {NOT_OWN}, and the processes it started weren't signalled ({why}); they may still run"),
         Some(_) => format!("killed it; the processes it started weren't signalled ({why}), and may still run"),
         None => format!("the processes it started that outlived it weren't looked for ({why}), and may still run"),
     }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(super) fn kill_all(root: Option<u32>, _marker: &Marker) -> String {
+pub(super) fn kill_all(root: Option<u32>, own: bool, _marker: &Marker) -> String {
     child_only(
         root,
+        own,
         "this OS has no pidfds, and a bare pid may name another process by the time it is signalled; under cargo, the test binary is one of them",
     )
 }
 
 #[cfg(windows)]
-pub(super) fn kill_all(root: Option<u32>, _marker: &Marker) -> String {
+pub(super) fn kill_all(root: Option<u32>, _own: bool, _marker: &Marker) -> String {
     use std::process::{Command, Stdio};
     let Some(root) = root else {
         return "on this OS the processes it started that outlived it can't be found, and may still run".to_owned();
@@ -122,9 +236,11 @@ pub(super) fn kill_all(root: Option<u32>, _marker: &Marker) -> String {
         Err(e) => return format!("could not run taskkill ({e}): the processes it started may still run"),
     };
     match wait_for(&mut taskkill, Duration::from_secs(10)) {
-        Some(s) if s.success() => "killed it and its process tree (taskkill /T); processes that outlived their parent may still run".to_owned(),
-        Some(s) => format!("taskkill /T failed ({s}): the processes it started may still run"),
-        None => {
+        Waited::Exited(s) if s.success() => {
+            "killed it and its process tree (taskkill /T); processes that outlived their parent may still run".to_owned()
+        }
+        Waited::Exited(s) => format!("taskkill /T failed ({s}): the processes it started may still run"),
+        Waited::Reaped | Waited::Running => {
             let _ = taskkill.kill();
             let _ = wait_for(&mut taskkill, AFTER_KILL);
             "taskkill /T didn't finish in 10 s: the processes it started may still run".to_owned()
@@ -133,8 +249,8 @@ pub(super) fn kill_all(root: Option<u32>, _marker: &Marker) -> String {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn kill_all(root: Option<u32>, _marker: &Marker) -> String {
-    child_only(root, "not supported on this OS")
+pub(super) fn kill_all(root: Option<u32>, own: bool, _marker: &Marker) -> String {
+    child_only(root, own, "not supported on this OS")
 }
 
 /// A signal sent while ending a run.
@@ -232,12 +348,12 @@ impl Os for Real {}
 #[cfg(target_os = "linux")]
 pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut dyn Os) -> String {
     if !std::path::Path::new("/proc/self/environ").exists() {
-        return child_only(root, "no /proc to find them in");
+        return child_only(root, own, "no /proc to find them in");
     }
     let entry = marker.entry();
     let mut end = Ending::default();
     if !own && root.is_some() {
-        end.problems.push("xtask ignores SIGCHLD, so its child's pid was trusted only with the run's marker".to_owned());
+        end.problems.push("xtask may ignore SIGCHLD, so its child's pid was trusted only with the run's marker".to_owned());
     }
     let rounds = freeze(root.map(|pid| (pid, own)), &entry, os, &mut end);
     let kill_failed = kill(os, &end.held);
@@ -246,10 +362,18 @@ pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut d
     // those are told of above
     alive.retain(|p| !kill_failed.iter().any(|(i, _)| end.held.get(*i).is_some_and(|h| h.pid == *p)));
     let started = end.held.iter().filter(|h| Some(h.pid) != root).count();
-    let mut note = summary(root, started);
-    if let Some(root) = root.filter(|r| !end.held.iter().any(|h| h.pid == *r)) {
-        note.push_str(&format!("; but pid {root} wasn't signalled: it no longer named the run's process (it may have exited and been reaped)"));
-    }
+    let missed = root.filter(|r| !end.held.iter().any(|h| h.pid == *r));
+    let mut note = match missed {
+        None => summary(root, started, end.unheld.len()),
+        Some(pid) => {
+            let killed = if started == 0 { "killed nothing".to_owned() } else { format!("killed {started} process(es) it started") };
+            let why = match &end.root_unheld {
+                Some(why) => format!("it couldn't be held by a pidfd or looked at ({why})"),
+                None => "it no longer named the run's process (it may have exited and been reaped)".to_owned(),
+            };
+            format!("{killed}; pid {pid} wasn't signalled: {why}")
+        }
+    };
     if rounds == ROUNDS {
         note.push_str(&format!("; it kept starting processes, so xtask stopped looking after {ROUNDS} rounds"));
     }
@@ -259,10 +383,7 @@ pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut d
     if let Some((n, why)) = end.unseen.first().map(|why| (end.unseen.len(), why)) {
         note.push_str(&format!("; {n} process(es) of this user couldn't be looked at ({why}); any of them it started weren't signalled"));
     }
-    if !alive.is_empty() {
-        let pids: Vec<String> = alive.iter().map(u32::to_string).collect();
-        end.problems.push(format!("still alive after the kill: pid {} (they carry {})", pids.join(", "), marker.key));
-    }
+    end.problems.extend(still_alive(&alive, marker));
     for problem in &end.problems {
         note.push_str("; ");
         note.push_str(problem);
@@ -276,7 +397,9 @@ pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut d
 struct Ending {
     held: Vec<Held>,
     problems: Vec<String>,
-    /// Why each process found that couldn't be held wasn't.
+    /// Why the direct child couldn't be held.
+    root_unheld: Option<String>,
+    /// Why each process found that it started couldn't be held.
     unheld: Vec<String>,
     /// Why each process the scans couldn't look at couldn't be.
     unseen: BTreeSet<String>,
@@ -287,18 +410,21 @@ struct Ending {
 #[cfg(target_os = "linux")]
 fn freeze(root: Option<(u32, bool)>, entry: &str, os: &mut dyn Os, end: &mut Ending) -> usize {
     let mut fresh: Vec<Held> = Vec::new();
+    // the stopped ones, whose children are looked for, and every pid already dealt with
+    let (mut stopped, mut seen) = (BTreeSet::new(), BTreeSet::from([std::process::id()]));
     match root {
         Some((pid, true)) => fresh.push(os.hold_root(pid)),
         // reaped by the kernel perhaps, so its pid may be another's: held only as a marked process
         Some((pid, false)) => match os.hold(pid, entry) {
             Hold::Held(held, _, true) => fresh.push(held),
             Hold::Held(..) | Hold::Not => {}
-            Hold::Unheld(why) => end.unheld.push(why),
+            Hold::Unheld(why) => {
+                seen.insert(pid);
+                end.root_unheld = Some(why);
+            }
         },
         None => {}
     }
-    // the stopped ones, whose children are looked for, and every pid already dealt with
-    let (mut stopped, mut seen) = (BTreeSet::new(), BTreeSet::from([std::process::id()]));
     for round in 1..=ROUNDS {
         for mut held in fresh.drain(..) {
             match os.send(&held, Sig::Stop) {
@@ -419,10 +545,12 @@ fn wait_exited(os: &mut dyn Os, held: &[Held], entry: &str, problems: &mut Vec<S
     }
 }
 
-/// What the kill did, before its problems.
+/// What the kill did, before its problems. `unheld` processes of the run were found and not signalled.
 #[cfg(target_os = "linux")]
-fn summary(root: Option<u32>, started: usize) -> String {
+fn summary(root: Option<u32>, started: usize, unheld: usize) -> String {
     match (root, started) {
+        (Some(_), 0) if unheld > 0 => "killed it, and nothing it started".to_owned(),
+        (None, 0) if unheld > 0 => "killed nothing it started".to_owned(),
         (Some(_), 0) => "killed it; it had started no other process (looked for in its process tree and by the run's environment marker)".to_owned(),
         (Some(_), n) => format!(
             "killed it and the {n} process(es) it started (found in its process tree and by the run's environment marker, so reparented ones too)"
@@ -626,14 +754,27 @@ pub(super) mod tests {
         children: Vec<Child>,
         others: Vec<Held>,
         dir: Option<std::path::PathBuf>,
+        pidfds: bool,
     }
 
     #[cfg(target_os = "linux")]
     impl Cleanup {
-        /// Before the test starts anything: these tests need pidfds (Linux 5.3).
-        fn new() -> Self {
-            assert!(open_pidfd(std::process::id()).is_ok(), "this kernel has pidfds (Linux 5.3)");
-            Self { children: Vec::new(), others: Vec::new(), dir: None }
+        /// Before the test starts anything, for one that needs pidfds: `None`, and the skip recorded,
+        /// where there are none (Linux before 5.3, or a sandbox that blocks them).
+        fn new() -> Option<Self> {
+            if let Err(e) = pidfds() {
+                lightcraft_testkit::skip!(System, "no pidfds here ({e})");
+                return None;
+            }
+            let mut cleanup = Self::without_pidfds();
+            cleanup.pidfds = true;
+            Some(cleanup)
+        }
+
+        /// For a test that holds nothing by a pidfd: what its script starts must end by itself once
+        /// the scratch directory is gone.
+        fn without_pidfds() -> Self {
+            Self { children: Vec::new(), others: Vec::new(), dir: None, pidfds: false }
         }
     }
 
@@ -675,10 +816,11 @@ pub(super) mod tests {
             assert!(Instant::now() < until, "the script wrote no pid");
             std::thread::sleep(TICK);
         };
-        let held = Real.hold_root(pid);
-        let fd = held.fd.is_some();
-        cleanup.others.push(held);
-        assert!(fd, "the grandchild is held by a pidfd");
+        if cleanup.pidfds {
+            let held = Real.hold_root(pid);
+            assert!(held.fd.is_some(), "the grandchild is held by a pidfd");
+            cleanup.others.push(held);
+        }
         (root, marker, pid)
     }
 
@@ -689,6 +831,55 @@ pub(super) mod tests {
         let pid = c.id();
         cleanup.children.push(c);
         pid
+    }
+
+    /// The real OS, except that no pidfd can be opened.
+    #[cfg(target_os = "linux")]
+    struct NoPidfds;
+
+    #[cfg(target_os = "linux")]
+    impl Os for NoPidfds {
+        fn hold(&mut self, _pid: u32, _entry: &str) -> Hold {
+            Hold::Unheld("pidfd: refused by the test".to_owned())
+        }
+
+        fn hold_root(&mut self, pid: u32) -> Held {
+            Held { pid, frozen: false, fd: None }
+        }
+    }
+
+    /// Its background process ends with the scratch directory, after a minute at most.
+    #[cfg(target_os = "linux")]
+    const ENDS_ITSELF: &str = "sh -c 'echo $$ > PIDFILE; i=0; while [ -e PIDFILE ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done' & wait";
+
+    /// What is left when there are neither pidfds nor a guard: the unreaped direct child is killed by
+    /// its pid, what it started is left alone, and the report says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_pidfds_only_the_direct_child_is_killed() {
+        let mut cleanup = Cleanup::without_pidfds();
+        let (root, marker, grandchild) = marked_sh(ENDS_ITSELF, "child", &mut cleanup);
+        let note = kill_all(Some(root), true, &marker, &mut NoPidfds);
+        assert!(matches!(wait_for(&mut cleanup.children[0], AFTER_KILL), Waited::Exited(s) if !s.success()), "{note}");
+        assert!(state(grandchild).is_some_and(|s| s != 'T' && s != 'Z'), "it runs on, not left stopped: {note}");
+        assert!(note.starts_with("killed it, and nothing it started") && note.contains("couldn't be held by a pidfd"), "{note}");
+        // its `sleep` carries the marker too, so it needn't be the only one, nor the first
+        let alive = note.split_once("still alive after the kill: pid ").and_then(|(_, pids)| pids.split_once(" (")).map_or("", |(pids, _)| pids);
+        assert!(alive.split(", ").any(|pid| pid == grandchild.to_string()), "{note}");
+    }
+
+    /// The same when the direct child's pid may not be its own either: nothing is signalled, and the
+    /// report doesn't say that anything was killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_was_not_signalled_is_not_reported_killed() {
+        let mut cleanup = Cleanup::without_pidfds();
+        let (root, marker, grandchild) = marked_sh(ENDS_ITSELF, "unsignalled", &mut cleanup);
+        let note = kill_all(Some(root), false, &marker, &mut NoPidfds);
+        for pid in [root, grandchild] {
+            assert!(state(pid).is_some_and(|s| s != 'T' && s != 'Z'), "pid {pid} runs on: {note}");
+        }
+        assert!(note.starts_with(&format!("killed nothing; pid {root} wasn't signalled: it couldn't be held")), "{note}");
     }
 
     /// The real OS, except that SIGKILL fails for every process but the direct child.
@@ -714,7 +905,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_process_whose_kill_fails_is_not_left_stopped() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let (root, marker, grandchild) = marked_sh("sleep 300 & echo $! > PIDFILE; wait", "thaw", &mut cleanup);
         let mut os = KillFails { root, refused: Vec::new() };
         let note = kill_all(Some(root), true, &marker, &mut os);
@@ -751,7 +942,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pid_that_passed_to_another_process_is_not_signalled() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let decoy = decoy(&mut cleanup);
         let (root, marker, grandchild) = marked_sh("sleep 300 & echo $! > PIDFILE; wait", "reused", &mut cleanup);
         let note = kill_all(Some(root), true, &marker, &mut PidReused { decoy: Some(decoy) });
@@ -803,7 +994,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_children_of_a_parent_that_exited_are_not_trusted() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let decoy = decoy(&mut cleanup);
         // a direct child that has exited but isn't reaped: a zombie, held by its pidfd
         let mut c = std::process::Command::new("true");
@@ -826,7 +1017,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_parent_that_cannot_be_asked_vouches_for_no_child() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let decoy = decoy(&mut cleanup);
         let (root, marker, grandchild) = marked_sh("sleep 300 & echo $! > PIDFILE; wait", "poll", &mut cleanup);
         // the root's pidfd is the one asked: held through the marker path, it has one
@@ -846,12 +1037,12 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_that_may_have_been_reaped_is_trusted_only_with_the_marker() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let decoy = decoy(&mut cleanup);
         let note = kill_all(Some(decoy), false, &Marker::new(), &mut Real);
         let s = state(decoy);
         assert!(s.is_some_and(|s| s != 'T' && s != 'Z'), "an unmarked process under the child's pid runs on: state {s:?}");
-        assert!(note.contains("xtask ignores SIGCHLD"), "{note}");
+        assert!(note.starts_with("killed nothing") && note.contains("xtask may ignore SIGCHLD"), "{note}");
         // and a marked child is still killed
         let (root, marker, grandchild) = marked_sh("sleep 300 & echo $! > PIDFILE; wait", "sigign", &mut cleanup);
         let note = kill_all(Some(root), false, &marker, &mut Real);
@@ -864,7 +1055,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_held_process_that_was_reaped_gets_no_signal() {
-        let mut cleanup = Cleanup::new();
+        let Some(mut cleanup) = Cleanup::new() else { return };
         let pid = decoy(&mut cleanup);
         let held = Real.hold_root(pid);
         assert!(held.fd.is_some(), "held by a pidfd");

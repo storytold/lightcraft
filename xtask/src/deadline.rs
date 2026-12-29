@@ -40,12 +40,13 @@
 //! another process in between is never signalled. Once no new one turns up they are killed with
 //! SIGKILL; one it fails for is tried again and then continued with SIGCONT rather than left
 //! stopped, and the report says how many were killed and names any that failed or are still alive.
-//! Without pidfds (Unix other than Linux, Linux before 5.3) only xtask's own child is killed (the
-//! test binary, or under the full `ci` cargo, whose test binary may then keep running) and the
-//! report says what it started may still run; Windows uses `taskkill /T /F` (bounded). Only a
-//! process that clears its environment and leaves the tree escapes on Linux. The child stays in
-//! xtask's process group rather than one of its own, so Ctrl-C in the terminal still reaches the
-//! test binaries as before.
+//! Only a process that clears its environment and leaves the tree escapes there. The child stays in
+//! xtask's process group, so Ctrl-C in the terminal still reaches the test binaries as before.
+//! Without pidfds (Unix other than Linux, Linux before 5.3 or with them blocked) the run gets a
+//! process group instead, led by a guard process that kills it on timeout, and when xtask dies
+//! (which covers Ctrl-C); a process that moves to another group escapes ([`guard`]). If the guard
+//! fails, at most xtask's own child is killed (the test binary, or under the full `ci` cargo) and the
+//! report says so. Windows uses `taskkill /T /F` (bounded).
 //!
 //! A timeout xtask's clock found (not one of nextest's) also turns off the optional probes after it
 //! in the same run ([`any_timed_out`]): the GPU probe, which runs bounded too
@@ -60,8 +61,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+mod guard;
 mod kill;
-use kill::kill_run;
+use kill::{kill_run, needs_guard};
+
+/// Only Unix runs are contained by a guard ([`needs_guard`]).
+#[cfg(not(unix))]
+mod guard {
+    pub(super) enum Guard {}
+
+    impl Guard {
+        pub(super) fn start(_run: &mut std::process::Command) -> Result<Self, String> {
+            Err("not supported on this OS".to_owned())
+        }
+
+        pub(super) fn release(self) {
+            match self {}
+        }
+
+        pub(super) fn kill(&mut self) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub(super) fn reaped_by_kernel(&mut self) -> Option<bool> {
+            match *self {}
+        }
+    }
+}
 
 /// The limit, in minutes, on each test binary's run.
 pub const TEST_BINARY_TIMEOUT_ENV: &str = "LIGHTCRAFT_TEST_BINARY_TIMEOUT";
@@ -476,6 +503,35 @@ fn spawn_marked(cmd: &mut Command) -> std::io::Result<(Child, Marker)> {
     Ok((cmd.spawn()?, marker))
 }
 
+/// What ends a run with all it started ([`kill_run`]).
+struct Contained {
+    marker: Marker,
+    /// The leader of the run's process group, where its processes can't be held one by one.
+    guard: Option<guard::Guard>,
+    /// Why the run has no guard though it needed one: it is in xtask's own group.
+    unguarded: Option<String>,
+}
+
+impl Contained {
+    /// The run ended by itself: what it left behind lives on.
+    fn release(self) {
+        if let Some(guard) = self.guard {
+            guard.release();
+        }
+    }
+}
+
+/// [`spawn_marked`], in the process group of a guard if `guarded` ([`needs_guard`]).
+fn spawn_contained(cmd: &mut Command, guarded: bool) -> std::io::Result<(Child, Contained)> {
+    let (guard, unguarded) = match guarded.then(|| guard::Guard::start(cmd)) {
+        None => (None, None),
+        Some(Ok(guard)) => (Some(guard), None),
+        Some(Err(why)) => (None, Some(why)),
+    };
+    let (child, marker) = spawn_marked(cmd)?;
+    Ok((child, Contained { marker, guard, unguarded }))
+}
+
 /// Set when a watched run runs out of time: the optional probes after it (the GPU probe, the
 /// translation gaps report) are skipped, as what hung the tests would hang them too.
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
@@ -555,13 +611,22 @@ struct Shared {
 /// Run `cmd` with its output streamed through (or captured) and read for libtest's lines, until it
 /// exits or `limit` runs out (timed as `clock` says); then kill it and every process it started.
 pub fn watch(cmd: Command, limit: Duration, clock: Clock, output: Output) -> Result<Watched, String> {
-    watch_into(cmd, limit, clock, output, stdio(), DRAIN)
+    watch_into(cmd, limit, clock, output, stdio(), DRAIN, needs_guard())
 }
 
-/// [`watch`], streaming to `sink` and waiting `drain` for the output pipes to close after the run.
-fn watch_into(mut cmd: Command, limit: Duration, clock: Clock, output: Output, sink: Sink, drain: Duration) -> Result<Watched, String> {
+/// [`watch`], streaming to `sink` and waiting `drain` for the output pipes to close after the run,
+/// which is contained by a guard if `guarded`.
+fn watch_into(
+    mut cmd: Command,
+    limit: Duration,
+    clock: Clock,
+    output: Output,
+    sink: Sink,
+    drain: Duration,
+    guarded: bool,
+) -> Result<Watched, String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, marker) = spawn_marked(&mut cmd).map_err(|e| format!("failed to start: {e}"))?;
+    let (mut child, mut run) = spawn_contained(&mut cmd, guarded).map_err(|e| format!("failed to start: {e}"))?;
     let shared = Arc::new(Shared {
         state: Mutex::new(Watch {
             progress: Progress::default(),
@@ -587,7 +652,7 @@ fn watch_into(mut cmd: Command, limit: Duration, clock: Clock, output: Output, s
         });
         if let Err(e) = spawned {
             shared.closed.store(true, Ordering::Release);
-            kill_run(Some(&mut child), &marker);
+            kill_run(Some(&mut child), &mut run);
             return Err(format!("could not start a thread to read its output: {e}"));
         }
         readers += 1;
@@ -612,20 +677,21 @@ fn watch_into(mut cmd: Command, limit: Duration, clock: Clock, output: Output, s
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                run.release();
                 let held_open = !drained(readers);
                 return Ok(finish(Ended::Exited(status), held_open));
             }
             Ok(None) => {}
             Err(e) => {
                 shared.closed.store(true, Ordering::Release);
-                kill_run(Some(&mut child), &marker);
+                kill_run(Some(&mut child), &mut run);
                 return Err(format!("waiting for it failed: {e}"));
             }
         }
         if lock(&shared.state).since.is_some_and(|since| since.elapsed() >= limit) {
             TIMED_OUT.store(true, Ordering::Relaxed);
             // not reaped yet (try_wait said it runs): its pid is still its own
-            let killed = kill_run(Some(&mut child), &marker);
+            let killed = kill_run(Some(&mut child), &mut run);
             let held_open = !drained(readers);
             let progress = Box::new(lock(&shared.state).progress.clone());
             return Ok(finish(Ended::TimedOut(progress, killed), held_open));
@@ -729,7 +795,7 @@ pub struct Listed {
 /// The tests a timed-out test binary would run, for its report: [`list_run`] of `c` (the binary with
 /// its arguments) plus `--list`, `None` when that fails.
 fn list_tests(c: Command, limit: Duration, max_bytes: usize) -> Option<Listed> {
-    list_run(with_options(&c, &["--list"]), limit, max_bytes).ok()
+    list_run(with_options(&c, &["--list"]), limit, max_bytes, needs_guard()).ok()
 }
 
 /// The names of the tests a shard's test binary would run, from `cmd` (its `--list` run, arguments
@@ -743,7 +809,7 @@ pub fn list_for_shard(mut cmd: Command, limit: Option<Duration>) -> Result<Vec<S
         }
         return Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(str::to_owned).collect());
     };
-    let listed = list_run(cmd, limit.min(SHARD_LIST_LIMIT), LIST_MAX_BYTES)?;
+    let listed = list_run(cmd, limit.min(SHARD_LIST_LIMIT), LIST_MAX_BYTES, needs_guard())?;
     if listed.cut {
         return Err("named more tests than xtask keeps".to_owned());
     }
@@ -753,14 +819,14 @@ pub fn list_for_shard(mut cmd: Command, limit: Option<Duration>) -> Result<Vec<S
 /// Run `c`, a test binary's `--list`, and read the tests it names; the error says why it failed: it
 /// didn't start, exited with an error, or took over `limit` from start to exit. At most `max_bytes`
 /// of its output are read. Whatever it started is killed when it is done, early or not, including
-/// processes that outlived it and hold its output open.
-fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed, String> {
+/// processes that outlived it and hold its output open (by its guard if `guarded`).
+fn list_run(mut c: Command, limit: Duration, max_bytes: usize, guarded: bool) -> Result<Listed, String> {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let until = Instant::now() + limit;
-    let (mut child, marker) = spawn_marked(&mut c).map_err(|e| format!("failed to start: {e}"))?;
+    let (mut child, mut run) = spawn_contained(&mut c, guarded).map_err(|e| format!("failed to start: {e}"))?;
     let unread = || "gave no output to read".to_owned();
     let Some(mut stdout) = child.stdout.take() else {
-        kill_run(Some(&mut child), &marker);
+        kill_run(Some(&mut child), &mut run);
         return Err(unread());
     };
     let (tx, rx) = mpsc::channel();
@@ -799,7 +865,7 @@ fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed,
         let _ = tx.send(Ok(Listed { names, cut }));
     });
     if let Err(e) = reader {
-        kill_run(Some(&mut child), &marker);
+        kill_run(Some(&mut child), &mut run);
         return Err(format!("could not start a thread to read its output: {e}"));
     }
     let (mut status, mut listed) = (None, None);
@@ -830,8 +896,8 @@ fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed,
         }
         std::thread::sleep(TICK);
     };
-    // its pid is signalled only while it is unreaped; after that, only the marked processes
-    let killed = kill_run(if status.is_none() { Some(&mut child) } else { None }, &marker);
+    // its pid is signalled only while it is unreaped; after that, only its group or the marked processes
+    let killed = kill_run(if status.is_none() { Some(&mut child) } else { None }, &mut run);
     result.unwrap_or_else(|| {
         TIMED_OUT.store(true, Ordering::Relaxed);
         Err(format!("timed out after {} ({killed})", show(limit)))
@@ -1053,7 +1119,7 @@ pub fn capture_cargo(cmd: &Command, limit: Duration) -> Result<Captured, String>
 mod tests {
     use super::*;
 
-    const MIN: Duration = Duration::from_secs(60);
+    pub(super) const MIN: Duration = Duration::from_secs(60);
 
     #[test]
     fn limits_parse_as_minutes_and_hostile_values_are_errors() {
@@ -1250,21 +1316,25 @@ mod tests {
     }
 
     /// Whether process `pid` is gone (or a zombie no one has reaped yet).
-    #[cfg(target_os = "linux")]
-    fn gone(pid: &str) -> bool {
-        pid.parse().map_or(true, |pid| kill::tests::state(pid).is_none_or(|s| s == 'Z'))
+    #[cfg(unix)]
+    pub(super) fn gone(pid: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        let state = pid.parse().ok().and_then(kill::tests::state);
+        #[cfg(not(target_os = "linux"))]
+        let state = String::from_utf8_lossy(&Command::new("ps").args(["-o", "state=", "-p", pid]).output().unwrap().stdout).trim().chars().next();
+        state.is_none_or(|s| s == 'Z')
     }
 
     #[cfg(unix)]
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("xtask-deadline-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    #[cfg(target_os = "linux")]
-    fn wait_gone(pid: &str) -> bool {
+    #[cfg(unix)]
+    pub(super) fn wait_gone(pid: &str) -> bool {
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             if gone(pid) {
@@ -1276,14 +1346,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn sh(script: &str) -> Command {
+    pub(super) fn sh(script: &str) -> Command {
         let mut c = Command::new("/bin/sh");
         c.args(["-c", script]);
         c
     }
 
-    // Linux: elsewhere the processes the binary started aren't signalled (no pidfds)
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_hung_binary_is_killed_with_the_processes_it_started_and_named() {
         let dir = scratch("hung");
@@ -1302,14 +1371,15 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(14), "the limit ended it, and --list answered: {:?}", t.elapsed());
         assert_eq!(err, "timed out after 2 s (still running: b)");
         let shown = shown.join("\n");
-        assert!(shown.starts_with("timed out after 2 s: fake (sh)\n  killed it and the 1 process(es) it started"), "{shown}");
+        let killed = if needs_guard() { "all that was in its process group" } else { "the 1 process(es) it started" };
+        assert!(shown.starts_with(&format!("timed out after 2 s: fake (sh)\n  killed it and {killed}")), "{shown}");
         assert!(shown.contains("no result from 1 other test(s) of 3") && shown.ends_with("(0 for none)"), "c, from --list: {shown}");
         let grandchild = std::fs::read_to_string(&pidfile).unwrap();
         assert!(wait_gone(grandchild.trim()), "the sleep it started was killed too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_process_that_outlived_its_parent_is_killed_too() {
         let dir = scratch("orphan");
@@ -1322,13 +1392,18 @@ mod tests {
         let orphan = std::fs::read_to_string(&pidfile).unwrap();
         assert!(wait_gone(orphan.trim()), "the reparented sleep was found by its marker and killed: {shown:?}");
         let killed = shown.get(1).cloned().unwrap_or_default();
-        assert!(killed.contains("2 process(es)") && killed.contains("reparented ones too") && !killed.contains("still alive"), "{killed}");
+        assert!(needs_guard() || (killed.contains("2 process(es)") && killed.contains("reparented ones too")), "{killed}");
+        assert!(!killed.contains("still alive"), "{killed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_binary_that_started_nothing_is_reported_as_such() {
+        if needs_guard() {
+            lightcraft_testkit::skip!(System, "what the run started is counted through pidfds, and there are none here");
+            return;
+        }
         let mut shown = Vec::new();
         let script = "case \"$0\" in --list) exit;; esac; exec sleep 300";
         assert!(test_binary(sh(script), "fake", Some(Duration::from_millis(500)), &mut shown).is_err());
@@ -1338,8 +1413,7 @@ mod tests {
         );
     }
 
-    // Linux: elsewhere the processes the binary started aren't signalled (no pidfds)
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn a_list_run_that_hangs_is_bounded_and_killed() {
         let dir = scratch("list");
@@ -1355,8 +1429,8 @@ mod tests {
     }
 
     /// A `--list` run that exits but leaves a process holding its output: past the deadline that
-    /// process is killed by its marker (the exited run's own pid is not signalled).
-    #[cfg(target_os = "linux")]
+    /// process is killed by its marker or its group (the exited run's own pid is not signalled).
+    #[cfg(unix)]
     #[test]
     fn what_an_exited_list_run_left_behind_is_killed() {
         let dir = scratch("list-left");
@@ -1421,8 +1495,7 @@ mod tests {
         assert!(run("kill -9 $$").unwrap_err().contains("SIGKILL"));
     }
 
-    // Linux: elsewhere the processes the binary started aren't signalled (no pidfds)
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn under_cargo_each_binary_gets_the_limit_and_the_build_does_not_count() {
         // the "build" outlasts the limit, then each "binary" finishes in time
@@ -1512,8 +1585,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let t = Instant::now();
         let watcher = std::thread::spawn(move || {
-            let watched =
-                watch_into(sh("echo out; exec sleep 300"), Duration::from_secs(1), Clock::Start, Output::Stream, sink, Duration::from_millis(300));
+            let watched = watch_into(
+                sh("echo out; exec sleep 300"),
+                Duration::from_secs(1),
+                Clock::Start,
+                Output::Stream,
+                sink,
+                Duration::from_millis(300),
+                needs_guard(),
+            );
             let _ = tx.send(watched.map(|w| matches!(w.ended, Ended::TimedOut(..))));
         });
         let timed_out = rx.recv_timeout(Duration::from_secs(15));
@@ -1549,7 +1629,7 @@ mod tests {
             go.display(),
             done.display()
         );
-        let watched = watch_into(sh(&script), MIN, Clock::Start, Output::Stream, sink, Duration::from_millis(300)).unwrap();
+        let watched = watch_into(sh(&script), MIN, Clock::Start, Output::Stream, sink, Duration::from_millis(300), needs_guard()).unwrap();
         assert!(matches!(watched.ended, Ended::Exited(s) if s.success()));
         assert!(watched.held_open, "the subshell still held the pipes");
         std::fs::write(&go, b"").unwrap();
