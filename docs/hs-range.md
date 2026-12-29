@@ -29,10 +29,10 @@ Region size barely matters: the response follows the frame's range, not how much
    a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
-   thumbnail, a preview and an export of one photo share it (up to V41 each output still shrinks the photo through a filter
-   of its own, see [V42](#what-v42-does)). The proxy goes through the same stages as the render
-   before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
-   then the white balance.
+   thumbnail, a preview and an export of one photo share it, as far as they are developed from the same pixels (and up to
+   V41 each shrinks them through a filter of its own, see [V42](#what-v42-does)). The proxy goes through the same stages
+   as the render before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns
+   it on, then the white balance.
 2. **Highlights** adds `amount × a × smooth(low, 2.8, base)` to the base layer's log luminance (`FrameRange::highlights`):
    - `span` is the range's width in stops, from 0.1 to 8. The fit's photos spanned 4.2 to 7.5 stops; a wider frame
      gets the strength of an 8-stop one instead of an extrapolation.
@@ -146,7 +146,23 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
    V41 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
    export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
-   Highlights keeps V18's rule: exports render it as on V41, and previews now match them.
+   Highlights keeps V18's rule: exports render it as on V41, and previews now come closer to them.
+
+   The sources of a raw differ too. Thumbnails, previews and small exports are developed from blocks of its photosites,
+   larger exports from each of them, and small clipped lights come out of that differently. So every decode of a raw
+   also develops one picture of this size in the same way (`SourceInfo::metering`), and from it Shadows takes the
+   photo's light, its two ends, what Dehaze does to them and how strong the Highlights before it is. The picture is made
+   from the blocks of a thumbnail, but only those that are clipped on average are rebuilt as highlights. In a thumbnail
+   one small light turns its whole block white, which would put the light of a night scene up to a stop off that of its
+   export. Denoised photos are measured on it too, because noise averages out at this size. Highlights itself, Dehaze
+   itself and the difference between the channels' mean and luminance still come from the output's own source, so in a
+   raw full of small lights a preview's Highlights can still differ from its export's, as on V41. Rendered photos and
+   offline smart previews have no such picture and are measured on their own source throughout.
+
+   Two kinds of thumbnails only come close to their exports, because they are not developed from the same samples in the
+   same way: those of a DNG that keeps smaller copies of its raw image (Lightroom's merges) in the grid, and those of a
+   mosaic that cannot be binned, which get a simpler demosaic. In synthetic raws full of single clipped photosites
+   Shadows +100 lifted them by up to a tenth less. The previews and exports of such files still agree.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
    `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it, at most to 0. Both corners are rounded
    over about 0.45 stops. A faint rest comes on top, `0.0125 × (top − knee) × max(top − max(tone, knee), 0)`: the same
@@ -232,7 +248,9 @@ after Shadows, so what Shadows adds in stops does not depend on it, on V30 eithe
 After the last fit the rule was measured, once, on 22 raws that took no part in it: 12 from the ILCE-7CR and 10 from the
 Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier versions of the
 rule. When its limits were made gradual in review, without a new fit, all were measured again. That moved no mean on this
-page by more than 0.03, and the numbers here are those of the rule as it is now.
+page by more than 0.03. Then the light of a raw moved to the picture that all its outputs share. That left the exports of
+the charts as they were and moved those of the 5 photos by at most 0.03 on average (at Shadows +100), so nothing was
+measured again for it.
 
 | V30 → V42 | The 5 photos of the fit | 12 others, ILCE-7CR | 10 others, DMC-G70 |
 |---|---|---|---|

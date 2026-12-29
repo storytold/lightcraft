@@ -89,7 +89,7 @@ pub enum SourceLevel {
 }
 
 impl SourceLevel {
-    pub const fn max_edge(self) -> usize {
+    pub fn max_edge(self) -> usize {
         match self {
             SourceLevel::Thumb => 512,
             SourceLevel::Preview => 2560,
@@ -321,8 +321,8 @@ impl DecodedSource {
             .data
             .len()
             .saturating_mul(12)
-            .saturating_add(metering)
             .saturating_add(64 + std::mem::size_of::<SourceInfo>())
+            .saturating_add(metering)
             .saturating_add(mattes)
             .saturating_add(local)
             .saturating_add(color)

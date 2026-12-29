@@ -26,13 +26,14 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 1. **How far the tones reach** (`FrameTones::reach`). Measured on a 200 px render of the whole photo, without its crop, after
    Exposure and Highlights and without clipping at white. Every output shrinks it through one filter
-   (`hs_range::proxy_filter`) from one small picture of the raw (`SourceInfo::metering`, 512 px). The decoder develops that from
-   the sensor's samples in the same way whether it decodes a binned preview or a demosaiced export, so the two agree also where
-   small lights are clipped. The tones are held to −9 to 3.5. On the axis of the cube root of the light, every place weighs as
-   much as the share of the pixels within 0.002 of it, to the power 0.33. The reach is the mean of the points with 80 to 90 % of
-   these weights below them. So it counts which tones are there and hardly how many pixels have them: a plain white area acts
-   alike at 2 % of the picture and at half of it, which no percentile does. Neither step has a line that a tone could step
-   over, so a small move of Exposure changes the reach little (`levels::reach`).
+   (`hs_range::proxy_filter`) from the small picture of the raw that Shadows measures the light on
+   (`SourceInfo::metering`, [hs-range.md](hs-range.md)). The decoder develops that from the sensor's samples in the same way
+   whether it decodes a thumbnail, a binned preview or a demosaiced export, so they agree also where small lights are clipped.
+   How strong Highlights is here comes from the same picture. The tones are held to −9 to 3.5. On the axis of the cube root of
+   the light, every place weighs as much as the share of the pixels within 0.002 of it, to the power 0.33. The reach is the
+   mean of the points with 80 to 90 % of these weights below them. So it counts which tones are there and hardly how many
+   pixels have them: a plain white area acts alike at 2 % of the picture and at half of it, which no percentile does. Neither
+   step has a line that a tone could step over, so a small move of Exposure changes the reach little (`levels::reach`).
 
    The upper bound is the photo's own: where Exposure or Highlights brightens a tone, it moves up with it. A bright sky pushed
    past a fixed bound would fall onto one tone and all but stop to count, and Whites would jump to its strength on a dark photo.

@@ -178,9 +178,9 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
-    /// A small picture of the whole raw, upright, developed the same way from the sensor's samples whatever size the source was
-    /// decoded at. Whites reads the photo's tones from it, so that a preview (binned) and an export (demosaiced) of a photo with
-    /// small bright details agree (`docs/levels.md`). `None`: they are read from the source.
+    /// A small picture of the whole raw, upright, which is developed the same way from the sensor's samples whatever size the
+    /// source was decoded at (`docs/hs-range.md` names two exceptions among thumbnails). From process V42 global Shadows takes the
+    /// light of the photo from it, and from V43 Whites its tones, so that thumbnails, previews and exports render alike. `None`: it is measured on the source.
     pub metering: Option<Arc<Rgb32f>>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
@@ -669,8 +669,9 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, V42 with Shadows or V43 with Whites: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows and Whites take their tones from the uncropped photo.
+    /// Process V18 with Highlights, V42 with Shadows or V43 with Whites: the whole frame's tonal range ([`hs_range`]), from a small
+    /// render of it so that every render of the photo (a window, a preview, an export) shares it. The light that Shadows follows
+    /// and the tones that Whites follows are those of the uncropped photo, for a raw on [`SourceInfo::metering`].
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -734,18 +735,21 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut keep = None;
     let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let range_of = |frame: &geometry::Frame, whole, haze| {
+    let range_of = |source, frame: &geometry::Frame, whole, haze| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
-    // (a crop keeps the light and the tones of its photo, which are measured on a frame of its own; the crop tool shows that very frame)
+    // Shadows follows the light and Whites the tones of the whole photo. They are measured on the picture that all sources of a raw
+    // share, and otherwise on this source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
     let whites = levels::whites_follow(s, info);
+    let photo_source = info.metering.as_ref().map_or(source, Src::Shared);
     let photo = (measure && (hs_range::shadows_relative(s, lr_tone) || whites))
-        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(src, info, s) })
-        .filter(|photo| *photo != frame);
-    let mut hs_range = if measure && (hs_range::wanted(s, lr_tone) || whites) { range_of(&frame, photo.is_none(), haze.as_ref()) } else { None };
+        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
+        .filter(|photo| info.metering.is_some() || *photo != frame);
+    let mut hs_range =
+        if measure && (hs_range::wanted(s, lr_tone) || whites) { range_of(source, &frame, photo.is_none(), haze.as_ref()) } else { None };
     if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
-        && let Some(whole) = range_of(photo, true, None)
+        && let Some(whole) = range_of(photo_source, photo, true, None)
     {
         range.measured_on(&whole);
     }

@@ -682,8 +682,7 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
 /// #4100), but for a drag of Dehaze, or of Exposure on a rendered source, with Shadows set.
 pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Option<crate::hs_range::FrameRange> {
     type Light = ((f32, f32), Option<(u64, bool)>);
-    type Key =
-        (Frame, usize, usize, Process, usize, bool, Option<Option<u64>>, Option<[[u32; 3]; 3]>, [Option<u64>; 2], Option<String>, Option<Light>);
+    type Key = (Frame, usize, usize, Process, usize, [bool; 2], Option<[[u32; 3]; 3]>, [Option<u64>; 2], Option<String>, Option<Light>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), of.frame.downscale), ..of.frame.clone() };
     let of = Measured { frame, ..of };
@@ -695,8 +694,7 @@ pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, 
         of.size.1,
         s.process.process(),
         tone_base_detail(s, ppl),
-        base_keeps_gaps(s),
-        whites.then(|| info.metering.as_ref().map(id_of)),
+        [base_keeps_gaps(s), whites],
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         [crate::local_tone::id(info, s), crate::looks::deferred_id(info)],
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
@@ -711,8 +709,8 @@ pub(crate) struct Measured<'a> {
     pub frame: &'a Frame,
     /// Its width and height.
     pub size: (usize, usize),
-    /// The frame is the whole photo. A crop takes its light and its tones from there ([`crate::hs_range::FrameRange::measured_on`]), so the
-    /// tones and the stages that move only the light are left out for it.
+    /// This measure gives Shadows the light and Whites the tones of the whole photo. Any other one takes them from there
+    /// ([`crate::hs_range::FrameRange::measured_on`]), so the tones and the stages that move only the light are left out for it.
     pub whole: bool,
     /// The output keeps the source's transparency ([`crate::RenderRequest::alpha`]): its pixels have their straight colour.
     pub straight: bool,
@@ -786,10 +784,6 @@ fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of
     });
     // (Whites' tones are those before Dehaze, see docs/levels.md; Exposure compresses no raw)
     let tones = whites.then(|| {
-        // (`of` is the whole photo here, so this is the same frame on the other source)
-        let metering =
-            info.metering.as_ref().map(|m| (m, Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..crate::photo_frame(m, info, s) }));
-        let (src, frame) = metering.as_ref().map_or((src, frame), |(m, frame)| (Src::Shared(m), frame));
         let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
         let img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w.max(1), h.max(1))));
         let base = layer_at(&img.map(log_lum), frame.px_per_long(w.max(1)));
