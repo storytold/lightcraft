@@ -10483,12 +10483,20 @@ fn an_import_review_filters_by_type_label_and_lock() {
     // the label in the file itself changed after the review read it, and the file kept its size
     let embedded = src.join("embedded.png");
     let was = std::fs::metadata(&embedded).unwrap();
+    let date = |at| std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(at).unwrap();
     write_png_with_metadata(&embedded, 3, None, Some(&label("Tan")));
     s.execute("label.setNames", &json!({"names": {"blue": "To Do", "yellow": "Tan"}})).unwrap();
-    std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(was.modified().unwrap() + std::time::Duration::from_secs(60)).unwrap();
+    date(was.modified().unwrap() + std::time::Duration::from_secs(60));
     assert_eq!(std::fs::metadata(&embedded).unwrap().len(), was.len());
     assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
     assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and in a file dated before 1970, whose date can't tell
+    let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Red")));
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
     // the label shown is the one the import gives
     let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
     assert!(all.get("filteredOut").is_none(), "{all}");
@@ -10502,7 +10510,11 @@ fn an_import_review_filters_by_type_label_and_lock() {
     s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
     s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
     assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["green"]})), ["embedded.png"]);
-    assert_eq!(review(&mut s, folder, json!({"labels": ["red"]})), ["plain.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and, like the photos the library shows, doesn't count as locked
+    lock("embedded.png", true);
+    assert_eq!(review(&mut s, folder, json!({"locked": true})), [""; 0]);
+    lock("embedded.png", false);
     lock("plain.png", false);
     let _ = std::fs::remove_dir_all(src);
 }

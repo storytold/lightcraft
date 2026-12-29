@@ -413,11 +413,6 @@ pub(crate) enum Seen {
     },
 }
 
-/// Whether two modification times, where both are known, are of different files.
-pub(super) fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> bool {
-    a.zip(b).is_some_and(|(a, b)| a != b)
-}
-
 /// [`Seen`] of `path` from the file system.
 fn stat_file(path: &str) -> Seen {
     match std::fs::metadata(path) {
