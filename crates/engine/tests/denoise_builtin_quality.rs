@@ -194,7 +194,8 @@ fn the_built_in_denoiser_scored_on_a_real_raw_with_added_noise() {
         let mut rng = Rng(11);
         let noisy: Vec<f32> = truth.iter().map(|&v| v + rng.normal() * (a * v.max(0.0) + b).sqrt()).collect();
         let started = Instant::now();
-        let params = Params { tile: TILE as usize, overlap: OVERLAP as usize, gain: Gain::None, clip: Some(0.99), parallel: 4 };
+        let params =
+            Params { tile: TILE as usize, overlap: OVERLAP as usize, gain: Gain::None, clip: Some(0.99), protect_saturated: false, parallel: 4 };
         // LC_EST=v1 (the first estimator) | true (the noise that was added) | anything else: the current estimator
         // LC_FULL=1: measure the noise on the whole frame with the same noise added, as the app does (it measures the whole
         // photo), instead of on the crop
