@@ -112,3 +112,31 @@ fn a_drag_ended_by_redo_edits_nothing_more() {
         assert!(h.app.session.interaction.is_none(), "{drag}: and its release lets go");
     }
 }
+
+/// A click on a wheel, and the double-click that resets it, are undo steps of their own also while a script's interaction
+/// is open on the photo: cancelling that one later leaves them.
+#[test]
+fn a_wheel_click_during_a_scripts_interaction_is_kept() {
+    let mut h = showing("wheel:midtones");
+    // (between two frames, so that the clicks are a double-click)
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    };
+    let grading = |h: &Headless| settings(h).grading.midtones;
+    let pos = hand(&h, "wheel:midtones").0 + egui::vec2(20.0, 0.0);
+    for resets in [false, true] {
+        let before = grading(&h);
+        run(&mut h, "develop.beginInteraction", json!({"label": "Exposure"}));
+        run(&mut h, "develop.set", json!({"control": "light.exposure", "value": if resets { 1.0 } else { 0.5 }}));
+        press(&mut h, pos);
+        button(&mut h, pos, false);
+        h.step();
+        let clicked = grading(&h);
+        assert_eq!(clicked.sat == 0.0, resets, "{before:?} to {clicked:?}");
+        run(&mut h, "develop.cancelInteraction", json!({}));
+        assert_eq!(grading(&h), clicked, "kept, resets: {resets}");
+        run(&mut h, "edit.undo", json!({}));
+        assert_eq!(grading(&h), before, "a step of its own, resets: {resets}");
+        run(&mut h, "edit.redo", json!({}));
+    }
+}

@@ -464,6 +464,14 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     if wheel_input && resp.drag_started() {
         app.begin_held_drag(&crate::i18n::tr_format!("{label} Grading", label = label));
     }
+    // a click is an edit of its own: in an interaction that a script, say, has open on the photo it would only be a preview,
+    // and go when that one is cancelled
+    if wheel_input
+        && (resp.clicked() || double_clicked)
+        && let Err(error) = app.try_end_drag()
+    {
+        app.toast_error(ui.ctx(), error);
+    }
     if wheel_input
         && (resp.clicked() || (resp.dragged() && app.holds_drag()))
         && let Some(q) = pointer
