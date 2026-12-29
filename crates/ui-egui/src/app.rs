@@ -868,6 +868,10 @@ impl LightcraftApp {
                         names.join(", ")
                     )
                 }),
+                "photo.hide" => r.as_ref().ok().and_then(|v| v["hidden"].as_u64()).map(|n| {
+                    // where they went and how to have them back: the next photo is in their place already
+                    i18n::tr_format!("Photos hidden: {n} (View → Show Hidden Photos)", n = n)
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),

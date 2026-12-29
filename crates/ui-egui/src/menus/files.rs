@@ -221,13 +221,15 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
 
 /// Show in Folders' refusal of a photo its folder's view leaves out: said in the window too, whichever way it was
 /// asked for (the grid's menu, Photo ▸ Show in Folders), since the folder has changed by then and the photo is
-/// nowhere to be seen. The reason named is the part of the view that leaves the photo out: the filter bar, or the
-/// Map view's Location Filter. The command's own error stays the untranslated English text.
+/// nowhere to be seen. The reason named is what leaves the photo out: Hide Until Restart, the filter bar, or the Map
+/// view's Location Filter. The command's own error stays the untranslated English text.
 fn refuse_hidden(app: &mut LightcraftApp, ctx: &egui::Context, photo: lightcraft_catalog::PhotoId) -> String {
     let in_filter = app.session.filter_matches(photo);
     let filtered = !in_filter && app.session.filter != lightcraft_catalog::Filter::default();
     let narrowed = in_filter && !app.session.view_matches(photo);
-    let (said, error) = if filtered {
+    let (said, error) = if app.session.is_hidden(photo) {
+        (crate::i18n::tr("You hid this photo. Choose View → Show Hidden Photos to see it."), "this photo is hidden (library.showHidden shows it)")
+    } else if filtered {
         (
             crate::i18n::tr("The filter hides this photo in its folder. Clear or change the filter to see it."),
             "the filter hides this photo in its folder",

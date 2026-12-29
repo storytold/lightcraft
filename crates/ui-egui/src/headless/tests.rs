@@ -682,6 +682,33 @@ fn clearing_the_loupe_filters_empties_the_search_field() {
     assert_eq!((h.app.ui.search.as_str(), h.app.session.filter.text.as_str()), ("", ""));
 }
 
+/// Hidden photos are never invisible: the grid has a chip that says how many and brings them back, and so does the
+/// loupe's pill, together with the filters it clears.
+#[test]
+fn the_grid_and_the_loupe_say_how_many_photos_are_hidden_and_show_them_again() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let all = h.app.session.visible_cloned();
+    let hide = json!({"command": "photo.hide", "params": {"ids": [all[0].0, all[1].0]}});
+    let press = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.clickWidget", json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        h.settle(SETTLE);
+    };
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible().len(), all.len() - 2);
+    press(&mut h, "chip:0");
+    assert_eq!(h.app.session.visible_cloned(), all, "the chip brings them back");
+    h.request("engine.execute", hide, t);
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"text": "a"}}), t);
+    h.request("engine.execute", json!({"command": "view.detail"}), t);
+    h.settle(SETTLE);
+    press(&mut h, "loupe:filters");
+    assert_eq!(h.app.session.visible_cloned(), all, "the pill clears the filter and shows them");
+}
+
 /// Esc in the search field gives back the search from before the edit, and the filter with it.
 #[test]
 fn escape_in_the_search_field_gives_back_the_search() {

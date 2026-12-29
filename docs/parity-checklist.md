@@ -39,7 +39,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | A. Import (IMP) | 13 | 3 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
 | B. Library management (LIB) | 22 | 2 | 1 | 2 | 9/9 (100%) | 9/9 (100%) |
 | C. Views & navigation (VIEW) | 15 | 3 | 1 | 0 | 8/9 (89%) | 4/4 (100%) |
-| D. Search & filter (FILT) | 11 | 1 | 1 | 0 | 4/4 (100%) | 4/4 (100%) |
+| D. Search & filter (FILT) | 12 | 1 | 1 | 0 | 4/4 (100%) | 4/4 (100%) |
 | E. Metadata (META) | 5 | 1 | 0 | 0 | 2/2 (100%) | 2/2 (100%) |
 | F. Edit panel — global adjustments (EDIT) | 42 | 7 | 2 | 1 | 25/28 (89%) | 13/15 (87%) |
 | G. Profiles (PROF) | 7 | 2 | 2 | 0 | 3/4 (75%) | 3/3 (100%) |
@@ -63,11 +63,11 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 89 | 2 | 3 | 8 | 46/47 (98%) | 23/23 (100%) |
 | Z. Keyboard shortcuts (desktop) | 76 | 6 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 45 | 26 | 17 | 8 | — | 24/27 (89%) |
-| **Total** | 426 | 82 | 48 | 35 | 190/203 (94%) | 147/164 (90%) |
+| **Total** | 427 | 82 | 48 | 35 | 190/203 (94%) | 147/164 (90%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.0%** of 556 in-scope rows — P0 96.8% of 203 · P1 93.9% of 164 · P2 61.4% of 188.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **84.0%** of 557 in-scope rows — P0 96.8% of 203 · P1 93.9% of 164 · P2 61.6% of 189.
 
-Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **200 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 391 unknown of 591 rows.
+Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **201 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 391 unknown of 592 rows.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -172,6 +172,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-FILT-PEOPLE | People filter | P2 | 🟡 | `cmd:library.filter`, `crates/catalog/src/query.rs` | filter by a person's name (case-insensitive, named Face regions only) from the People view, a filter chip, `person:` (`person:"Jane Doe"` for a name of several words) or a plain word in Search Photos (part of the name); no People picker in the filter bar and one person at a time (issue #1449); no unnamed / suggested people |
 | LR-FILT-CULL | Culling-score filters | P2 | ✅ | `cmd:library.filter` (`ruleSet` fields `sharpness`, `bestOfGroup`) | Focus and Best of Similar Shots in the rule editor / smart albums |
 | LR-FILT-SORT | Sort | P0 | ✅ | `cmd:library.sort`, `cmd:library.shuffle`, `cmd:album.orderPhotos`, `cmd:album.setPhotoOrder`, `cmd:album.moveEarlier`, `cmd:album.moveLater`, `cmd:album.duplicate`, `crates/ui-egui/src/panels/bottombar.rs`, `crates/ui-egui/src/panels/grid.rs`, `crates/catalog/src/query.rs` (`cmp_name`) | Flag groups picks, unflagged photos and rejects in that order when descending and in reverse when ascending. File Name sorts numbers in names by value (`IMG_2` before `IMG_10`, #4881), as do the import list, Recently Added and Auto-Stack; Random sort (seeded, stable under edits; choosing Random or Reshuffle picks a new seed); the shuffle is part of the saved view state; the grid and the filmstrip keep the active photo in view across a new order (the grid starts at the top when it was off screen); the sort key and direction have no effect in Recently Added (always newest import first, so they leave the scroll position alone; its date grouping still lays the grid out again and keeps the photo in view). Custom Order in regular albums: drag photos in the grid to reorder (dragging in another sort switches to Custom Order, as in Classic); View ▸ Sort ▸ Move Earlier / Move Later in Album (⌘⇧← / ⌘⇧→, Ctrl+Shift+← / → off macOS) move the selection one place without dragging; saved per album in the library, followed by Rename `{seq}` and export of a selection; smart albums and other sources fall back to capture date. Recently Deleted has its own sort, Date Deleted newest first by default (`deleteDate`, offered only there), kept apart from the library's. No colour-label sort; no reordering in the filmstrip yet |
+| LR-FILT-HIDE | Hide photos for the session | P2 | ✅ | `cmd:photo.hide`, `cmd:library.showHidden`, `cmd:library.hidden`, `crates/engine/src/cmd/hide.rs`, `crates/ui-egui/src/panels/chips.rs` | takes the selected photos (a collapsed stack whole) out of the grid, filmstrip and map until Show Hidden Photos, another library or a restart; nothing is saved. A chip above the grid and the loupe's filter pill say how many are hidden and bring them back (#7338) |
 | LR-FILT-SAVED | Filter presets [Classic] | P2 | ✅ | `cmd:filter.savePreset`, `cmd:filter.applyPreset`, `cmd:filter.presets`, `cmd:filter.deletePreset`, `crates/ui-egui/src/panels/filterbar.rs` | filter bar → Presets: apply, save current filter, delete (right-click); saved with the library |
 
 ## E. Metadata (META)
@@ -834,6 +835,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | minor | LR-FILT-HIDE (new, ✅): Hide Until Restart and Show Hidden Photos (#7338). |
 | 2026-12-28 | minor | LRC-DEV-HISTORY, LR-VER-HISTORY: Compress History in the History row menu and `history.compress` keep the last edit per control (catalog format 40, #7307). Statuses unchanged. |
 | 2026-12-28 | minor | LR-MASK-CURVE (new, ✅): a local Curve per mask, the Tone Curve's editor in the mask's adjustments (RGB / Red / Green / Blue, presets shared with the Tone Curve), rendered on the CPU and the GPU; the curve commands take `mask`, `mask.sectionEnabled` takes `curve`; a mask's Curve follows the overlay rules of its sliders; catalog format 38 (`Mask.curve`, issue #1932) |
 | 2026-12-27 | patch | LR-EDIT-COLOR-GRADING: Alt/Option-drag on Blending previews the wheels that have a tint at saturation 100; releasing Alt restores the real colours during the same drag (#6526). Status and counts unchanged. |

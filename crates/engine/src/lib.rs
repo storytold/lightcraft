@@ -933,6 +933,10 @@ pub struct Session {
     pub filter: Filter,
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
+    /// The photos `photo.hide` keeps out of every view; not persisted.
+    pub(crate) hidden: std::collections::HashSet<PhotoId>,
+    /// How many of them [`Session::visible`] left out.
+    pub(crate) hidden_here: usize,
     pub sort: Sort,
     /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
     /// date grouping is not used). See [`Session::chosen_sort`].
@@ -1353,6 +1357,8 @@ impl Session {
             source: LibrarySource::All,
             filter: Filter::default(),
             shelved_filter: None,
+            hidden: Default::default(),
+            hidden_here: 0,
             sort: Sort::default(),
             deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
@@ -4050,6 +4056,7 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
+            self.leave_out_hidden(&mut visible);
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
@@ -4102,10 +4109,12 @@ impl Session {
         f
     }
 
-    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
-    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]) and isn't
+    /// hidden, stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
     pub fn view_matches(&self, id: PhotoId) -> bool {
-        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+        !self.is_hidden(id)
+            && self.filter_matches(id)
+            && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
     }
 
     /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
