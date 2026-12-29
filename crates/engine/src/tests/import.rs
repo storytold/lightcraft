@@ -10480,6 +10480,15 @@ fn an_import_review_filters_by_type_label_and_lock() {
     assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), ["plain.png"]);
     assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
     assert!(s.execute("library.importPreview", &json!({"paths": folder, "filter": {"lock": true}})).is_err());
+    // the label in the file itself changed after the review read it, and the file kept its size
+    let embedded = src.join("embedded.png");
+    let was = std::fs::metadata(&embedded).unwrap();
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Tan")));
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do", "yellow": "Tan"}})).unwrap();
+    std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(was.modified().unwrap() + std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(std::fs::metadata(&embedded).unwrap().len(), was.len());
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
     // the label shown is the one the import gives
     let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
     assert!(all.get("filteredOut").is_none(), "{all}");

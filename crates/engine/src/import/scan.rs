@@ -1,5 +1,6 @@
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, modified_differs, probe_all,
+    reusable_probes,
 };
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -428,11 +429,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         todo.push(file.clone());
     }
     progress.total.store(todo.len(), Relaxed);
-    // probes from a preceding `scan` are reused when the file is unchanged (same size, locked as it was); a file that
+    // probes from a preceding `scan` are reused when the file is unchanged (same size and date, locked as it was: its
+    // embedded label can change without its size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
     // disk; what is not reached counts as not probed, like the files after it)
     let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, locked, .. } => len == info.file_size && locked == info.locked,
+        Seen::At { len, locked, modified, .. } => {
+            len == info.file_size && locked == info.locked && !modified_differs(modified, info.file_modified_stamp)
+        }
         Seen::Gone => true,
         Seen::Unchecked => false,
     });

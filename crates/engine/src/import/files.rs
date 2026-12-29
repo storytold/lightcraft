@@ -408,13 +408,20 @@ pub(crate) enum Seen {
         is_file: bool,
         len: u64,
         locked: bool,
+        /// When it was modified, since the Unix epoch ([`ProbeInfo::file_modified_stamp`]).
+        modified: Option<std::time::Duration>,
     },
+}
+
+/// Whether two modification times, where both are known, are of different files.
+pub(super) fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a != b)
 }
 
 /// [`Seen`] of `path` from the file system.
 fn stat_file(path: &str) -> Seen {
     match std::fs::metadata(path) {
-        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len(), locked: super::is_locked(&m) },
+        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len(), locked: super::is_locked(&m), modified: crate::files::modified_stamp(&m) },
         Err(_) => Seen::Gone,
     }
 }
@@ -1022,10 +1029,10 @@ mod prepared_tests {
             }
             together.fetch_max(active.load(Relaxed), Relaxed);
             active.fetch_sub(1, Relaxed);
-            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX), locked: false }
+            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX), locked: false, modified: None }
         });
         assert!(together.load(Relaxed) >= 2, "the files were asked about one at a time");
-        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len, locked: false }).collect();
+        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len, locked: false, modified: None }).collect();
         assert_eq!(seen, lens, "the answers keep the order of the files");
     }
 

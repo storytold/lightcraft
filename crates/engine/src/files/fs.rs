@@ -234,7 +234,7 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
-fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
+pub(crate) fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
     meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
 }
 
