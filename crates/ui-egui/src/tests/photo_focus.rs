@@ -813,6 +813,40 @@ fn a_screen_readers_click_on_the_focused_photo_selects_it_alone() {
     }
 }
 
+/// A screen reader's Click and a typed Enter or Space that reach the focused photo in one frame, in either order: the
+/// key does what it does after the Click alone (Enter opens the photo in Detail, Space in the Loupe). The Click's
+/// activation comes from no key press and the key's from its own, so the Click cannot hide the key.
+#[test]
+fn a_screen_readers_click_and_a_typed_key_in_one_frame_each_act() {
+    for (key, _) in KEYS_LEFT_TO_THE_APP.into_iter().take(2) {
+        let (mut apart, order) = three_selected_and_focused_at_once();
+        ask(&mut apart, egui::accesskit::Action::Click, order[0]);
+        press(&mut apart, key, false);
+        for click_first in [true, false] {
+            let (mut h, order) = three_selected_and_focused_at_once();
+            let node = cell_node(&h, order[0]).expect("the stop is built");
+            let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: node,
+                data: None,
+            });
+            if click_first {
+                h.events.push(click.clone());
+            }
+            queue(&mut h, key, false);
+            if !click_first {
+                h.events.push(click);
+            }
+            still(&mut h);
+            let what = format!("{key:?} click first {click_first}");
+            assert_ne!(apart.app.ui.view, crate::state::ViewMode::PhotoGrid, "{what}: the key alone leaves the grid");
+            assert_eq!(h.app.ui.view, apart.app.ui.view, "{what}: the key is not lost");
+            assert_eq!(h.app.session.active(), Some(order[0]), "{what}: on the focused photo");
+        }
+    }
+}
+
 /// A person who uses only the mouse sees nothing move: a right click on the active photo partly in view opens its
 /// menu, and a click that closes it (the menu may give the keyboard focus back to the photo) leaves the grid where it
 /// was, as before the photos were a Tab stop.

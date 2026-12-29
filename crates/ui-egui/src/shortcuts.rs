@@ -439,7 +439,8 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
 /// presses they were, each at its place among the pass's events, so they do what they do with nothing focused, in the
 /// order they were typed: the focus on a photo is a place for Tab and a screen reader, and the photo keys act on the
 /// active photo and the selection, which is the photo that has the focus (#5713). A screen reader's Click stays the
-/// photo's and selects it, as a click does; the menu keys stay the photo's and open its menu.
+/// photo's and selects it, as a click does, and never holds back a typed Enter or Space of the same pass; the menu keys
+/// stay the photo's and open its menu.
 fn return_photo_moves(ctx: &egui::Context) {
     use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
     if craft::ui::runtime::measure::active(ctx) || !crate::panels::grid::photos_have_focus(ctx) {
@@ -449,12 +450,14 @@ fn return_photo_moves(ctx: &egui::Context) {
     let original = pass_events(ctx);
     let keyed = |place: Option<usize>| place.is_some_and(|place| original.iter().any(|(at, e)| *at == place && matches!(e, egui::Event::Key { .. })));
     let mut intents = intents_of(ctx, Some(rec.stop.id), false);
-    // (a screen reader's Click is an activation of no press: a pass that has one keeps its activations on the photo)
-    let mut look = intents.clone();
-    let pressed = std::iter::from_fn(|| look.take_where_placed(|intent| *intent == Intent::Activate)).all(|(_, place)| keyed(place));
-    let returned = |intent: &Intent| matches!(intent, Intent::Move(..)) || (*intent == Intent::Activate && pressed);
     let (mut places, mut took) = (Vec::new(), false);
-    while let Some((_, place)) = intents.take_where_placed(returned) {
+    while let Some((_, place)) = intents.take_where_placed(|intent| matches!(intent, Intent::Move(..))) {
+        took = true;
+        places.extend(place);
+    }
+    // Each activation by its own source: a typed Enter or Space comes from its key press and goes back, a screen
+    // reader's Click from an event that is no key and stays the photo's, whatever else the pass holds.
+    while let Some(place) = take_activation_where(&mut intents, keyed) {
         took = true;
         places.extend(place);
     }
@@ -463,6 +466,19 @@ fn return_photo_moves(ctx: &egui::Context) {
     }
     settle(ctx, Some(rec.stop.id), &intents);
     ctx.input_mut(|input| input.events = with_returned(std::mem::take(&mut input.events), &original, &places));
+}
+
+/// Takes the first of `intents`' activations whose place among the pass's events `wanted` accepts, leaving the others
+/// untaken, and returns that place. The activations are alike but for their source, which only the take shows, so each
+/// is found by its rank among the untaken activations on a copy, and the same rank is then taken from `intents`.
+fn take_activation_where(intents: &mut craft::ui::runtime::keys::Intents, wanted: impl Fn(Option<usize>) -> bool) -> Option<Option<usize>> {
+    use craft::ui::runtime::keys::Intent;
+    let nth = |n: usize| {
+        let seen = std::cell::Cell::new(0_usize);
+        move |intent: &Intent| *intent == Intent::Activate && seen.replace(seen.get() + 1) == n
+    };
+    let n = (0..).map_while(|n| intents.clone().take_where_placed(nth(n)).map(|(_, place)| place)).position(&wanted)?;
+    intents.take_where_placed(nth(n)).map(|(_, place)| place)
 }
 
 /// `events` with the pass's `original` events at `places` put back where they were: an event of `events` keeps its
