@@ -6,15 +6,33 @@ use super::{MediaKind, Meta, Orientation, ProbeInfo};
 /// [`preview_reason`] puts before a truncated TIFF structure.
 const DAMAGED_PREFIX: &str = "corrupt raw data: ";
 
-/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
-/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
-/// bodies, and the error may be ours.
-pub fn preview_only_damaged(reason: &str) -> bool {
-    reason.starts_with(DAMAGED_PREFIX)
+/// Messages that pinned `craft-libs` reports via [`lightcraft_raw::RawError::Corrupt`] for our own size/budget
+/// limits or decoder layout assumptions rather than proof of damaged data. Leave them unclassified here until
+/// `craft-libs` emits `RawError::Limit` or distinct error variants and LightCraft repins.
+///
+/// Sources in pinned `craft-libs` (`ef61dfc`):
+/// - `crates/raw/src/tiffraw.rs:521`: lossy JPEG output-sample limit (also used for zero-sized frames)
+/// - `crates/raw/src/tiffraw.rs:166`: nominal tile-grid padding limit
+/// - `crates/raw/src/arw6.rs:85, :91`: ARW6 tile-layout assumptions
+fn is_non_damage_corrupt(detail: &str) -> bool {
+    let is_lossy_jpeg_limit = detail
+        .strip_prefix("a lossy JPEG of ")
+        .and_then(|rest| rest.strip_suffix(" output samples allowed"))
+        .is_some_and(|rest| rest.contains(" would exceed the "));
+    is_lossy_jpeg_limit
+        || matches!(detail, "the tile grid is much larger than the image" | "ARW6: tiles overlap" | "ARW6: tiles do not cover the image")
 }
 
-/// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
-/// isn't a damaged one (see [`preview_only_damaged`]).
+/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
+/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
+/// bodies, and the error may be ours. Some `RawError::Corrupt` messages are also excluded when they reflect our
+/// own limits or decoder layout assumptions instead of damaged data.
+pub fn preview_only_damaged(reason: &str) -> bool {
+    reason.strip_prefix(DAMAGED_PREFIX).is_some_and(|detail| !is_non_damage_corrupt(detail))
+}
+
+/// What a reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it doesn't start with
+/// one. That includes the `RawError::Corrupt` messages [`preview_only_damaged`] doesn't count as damage.
 pub fn preview_only_damage(reason: &str) -> &str {
     reason.strip_prefix(DAMAGED_PREFIX).unwrap_or(reason)
 }
@@ -24,7 +42,8 @@ pub(super) fn no_preview_error(why: &str) -> String {
     if preview_only_damaged(why) {
         format!("damaged or incomplete raw ({}) without an embedded preview", preview_only_damage(why))
     } else {
-        format!("unsupported raw ({why}) without an embedded preview")
+        // (a reason that merely isn't classed as damage, like an excluded limit message, still carries the prefix)
+        format!("unsupported raw ({}) without an embedded preview", preview_only_damage(why))
     }
 }
 

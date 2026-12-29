@@ -105,6 +105,8 @@ pub struct Expansion {
     pub unreadable: usize,
     /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
     pub inaccessible: usize,
+    /// Entries left out because they couldn't be examined ([`crate::walk::Walked::unexamined`]).
+    pub unexamined: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
     /// is attempted whatever its extension and is never counted here.
@@ -189,6 +191,7 @@ fn expand_filtered(
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
             out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
+            out.unexamined = out.unexamined.saturating_add(w.unexamined);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {

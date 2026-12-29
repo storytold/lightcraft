@@ -1300,8 +1300,11 @@ impl ImportJob {
                 }
                 continue;
             }
+            let original = super::scan::library_original(&library, p);
             if let Source::File { path } = &p.source {
-                self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                if original.is_none_or(|o| o.source != p.source) {
+                    self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
+                }
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
                 }
@@ -1329,7 +1332,8 @@ impl ImportJob {
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
                 if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
-                    self.by_hash.insert(h.clone(), Some(p.id));
+                    // (a virtual copy counts as its original, which the library has)
+                    self.by_hash.insert(h.clone(), Some(super::scan::content_owner(&library, p)));
                 }
                 if p.deleted
                     && self.opts.on_deleted == OnDeleted::Restore

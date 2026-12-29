@@ -290,17 +290,6 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let holders = std::cell::OnceCell::new();
     let copies_by_original = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
-    // the photos whose own profile, or a virtual copy's, is a measured look, with that look: listed once for the batch
-    // (the catalog does not change until it is committed), the first in catalog order for a photo
-    let mut with_look = std::collections::HashMap::new();
-    for c in s.catalog.photos() {
-        if let Some(look) = crate::camera_looks::find(&c.develop.profile.id) {
-            with_look.entry(c.id).or_insert(look);
-            if let Some(original) = c.copy_of {
-                with_look.entry(original).or_insert(look);
-            }
-        }
-    }
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let Source::File { path } = &ph.source else {
@@ -345,7 +334,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
         // it) would lose the look without a word
-        if let Some(look) = with_look.get(&id) {
+        if let Some(look) = group.clone().find_map(|p| crate::camera_looks::find(&p.develop.profile.id)) {
             skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
             continue;
         }
@@ -598,6 +587,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
+    // other photos of the selection, and a copy made before would hold the look they no longer have.
+    s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
     let mut copies = Vec::new();
     // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
     // so they are the result, with the photos that got none (#6116)
@@ -1429,6 +1421,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();
+        q.history_exports.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {
