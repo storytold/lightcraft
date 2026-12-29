@@ -153,11 +153,11 @@ pub struct DownloadStatus {
 /// [`Segmenter::settings_file`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunOn {
-    /// The GPU when there is one: Metal on macOS, elsewhere the image encoder through wgpu unless
-    /// the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
+    /// The GPU when there is one: Metal on a Mac where candle's Metal backend can run, elsewhere the
+    /// image encoder through wgpu unless the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
     #[default]
     Auto,
-    /// The CPU for all of it, on every platform (on macOS candle's CPU device instead of Metal).
+    /// The CPU for all of it, on every platform (candle's CPU device instead of Metal too).
     Cpu,
 }
 
@@ -264,6 +264,16 @@ impl Segmenter {
     /// Whether this build can compute AI masks at all.
     pub const AVAILABLE: bool = cfg!(feature = "sam");
 
+    /// Whether Automatic runs the model through candle's Metal backend, on a Mac that can
+    /// (`lightcraft_segment::metal_usable`): there the GPU preference doesn't move it. Elsewhere, Macs included, it
+    /// runs as on Linux and Windows, where turning off the GPU preference puts it on the CPU.
+    pub fn candle_on_metal() -> bool {
+        #[cfg(feature = "sam")]
+        return lightcraft_segment::GPU_BUILD && lightcraft_segment::metal_usable().is_ok();
+        #[cfg(not(feature = "sam"))]
+        false
+    }
+
     /// Where SAM 3 runs: the user's choice.
     pub fn run_on(&self) -> RunOn {
         self.run_on
@@ -334,8 +344,8 @@ impl Segmenter {
             if b.device.is_none() {
                 b.fallback = match self.run_on {
                     RunOn::Cpu => Some(CPU_CHOSEN.into()),
-                    // macOS: Metal, unless the environment switches the GPU off (the preference is wgpu's)
-                    RunOn::Auto if cfg!(target_os = "macos") => lightcraft_gpu::env_off_reason().map(Into::into),
+                    // candle on Metal, the worker's question: only the environment switches it off (the preference is wgpu's)
+                    RunOn::Auto if lightcraft_segment::metal_usable().is_ok() => lightcraft_gpu::env_off_reason().map(Into::into),
                     RunOn::Auto => lightcraft_gpu::switched_off(),
                 };
             }
@@ -887,13 +897,22 @@ impl Session {
         }
         // not an undo step of its own (the failed tile leaves nothing to undo or redo): what the
         // commit sets aside, the redo history and the oldest undo step, goes back
+        // (Auto Sync can carry the removal to the other selected photos, whose masks then change with no step to go back to)
+        let receivers: Vec<_> = self.selection.ids.iter().filter(|x| **x != photo).filter_map(|x| self.develop_of(*x).map(|d| (*x, d))).collect();
         let before = self.before_step();
-        let done = self.set_develop(photo, d, "Subject");
+        let done = self.set_develop_of_masks(photo, d, "Subject");
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
         drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
+        // the steps of a photo whose masks changed that way no longer go back to the masks it shows: they edit none in place
+        for (receiver, was) in receivers {
+            if self.develop_of(receiver).is_some_and(|now| now.masks != was.masks) {
+                crate::forget_mask_marks(&mut self.undo, Some(receiver));
+                crate::forget_mask_marks(&mut self.redo, Some(receiver));
+            }
+        }
         match done {
             Ok(()) => polled.changed = true,
             Err(e) => return polled.messages.push(e.to_string()),
@@ -996,7 +1015,7 @@ impl Session {
                 if let Some(invert) = fill.and_then(|f| f.invert) {
                     c.invert = invert;
                 }
-                match self.set_develop(photo, d, "Object Mask") {
+                match self.set_develop_of_masks(photo, d, "Object Mask") {
                     Ok(()) => {
                         polled.changed = true;
                         // (a Subject's selection is not refined by a zoomed-in pass, which would ask for people again)
@@ -1114,7 +1133,7 @@ impl Session {
                                 return polled.messages.push(e);
                             }
                         }
-                        if let Err(e) = self.set_develop(photo, d, "Find Subject") {
+                        if let Err(e) = self.set_develop_of_masks(photo, d, "Find Subject") {
                             polled.messages.push(e.to_string());
                         } else {
                             polled.changed = true;
@@ -1126,7 +1145,7 @@ impl Session {
                 let text = SUBJECT_PROMPT.to_string();
                 c.shape = MaskShape::Prompt { text, seg: Some(seg), detail: Vec::new(), edge };
                 c.invert = fill.invert.unwrap_or(c.invert);
-                match self.set_develop(photo, d, "Find Subject") {
+                match self.set_develop_of_masks(photo, d, "Find Subject") {
                     Ok(()) => polled.changed = true,
                     Err(e) => polled.messages.push(e.to_string()),
                 }
@@ -1147,7 +1166,7 @@ impl Session {
                     MaskShape::Object { detail, .. } | MaskShape::Prompt { detail, .. } => *detail = vec![patch],
                     _ => return,
                 }
-                match self.set_develop(photo, d, "AI Mask Detail") {
+                match self.set_develop_of_masks(photo, d, "AI Mask Detail") {
                     Ok(()) => polled.changed = true,
                     Err(e) => log::warn!("AI mask detail: {e}"),
                 }
@@ -1408,6 +1427,45 @@ mod tests {
         assert!(matches!(&c2.shape, MaskShape::Prompt { seg: Some(seg), .. } if seg == &b), "{:?}", c2.shape);
         assert!(!c2.invert, "its own Subject, not inverted");
         assert!(s.segmenter.subjects.is_empty());
+        // The removal of a failed Subject tile reaches the other selected photos through Auto Sync, and leaves no step of
+        // its own to take back there: their older steps edit no masks in place any more.
+        {
+            use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+            use serde_json::json;
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+            let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+            let range = |x: f64| MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::ColorRange { samples: vec![[x, 0.1, 0.1]], refine: 50.0 },
+            };
+            let waiting = MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 },
+            };
+            // B has a range of its own and a step that changed its samples, taken back: the redo step edits B's masks in place
+            s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+            s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+            s.execute("mask.sampleColor", &json!({"x": 0.05, "y": 0.05})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.undo.last().unwrap().edits_masks_in_place(b) && s.redo.last().unwrap().edits_masks_in_place(b));
+            // A waits for a Subject selection
+            let mut d = (*s.develop_of(a).unwrap()).clone();
+            d.masks.push(Mask { id: 1, components: vec![range(0.4), waiting], ..Default::default() });
+            s.set_develop(a, d, "test").unwrap();
+            s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+            s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+            let (masks, undo, redo) = (s.develop_of(b).unwrap().masks.clone(), s.undo.len(), s.redo.len());
+            s.drop_waiting((a, 1, 1), SubjectFill { request: 1, invert: Some(true), at: None }, &mut Polled::default());
+            assert_ne!(s.develop_of(b).unwrap().masks, masks, "Auto Sync carried the removal to B");
+            assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "no step of its own");
+            assert!(s.undo.iter().chain(&s.redo).all(|e| !e.edits_masks_in_place(b)), "B's steps");
+        }
     }
 
     /// Undoing a waiting Subject mask forgets its request: a plain Object mask that takes its id

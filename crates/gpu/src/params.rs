@@ -4,14 +4,14 @@
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
-use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
+use lightcraft_pipeline::finish::{CURVE_LUT_N, FinishParams, GrainModel, LocalCurve, MASK_TERMS, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
 
 use crate::MAX_MASK_POINTS;
 use crate::ctx::{FailKind, fail};
 
 /// Entries per tone-curve table (`lightcraft_pipeline::finish` builds them at this size).
-pub const CURVE_N: u32 = 1024;
+pub const CURVE_N: u32 = CURVE_LUT_N as u32;
 
 /// Set on every deep output word to distinguish a written zero from a missing sample.
 pub const DEEP_WRITTEN: u32 = 1 << 31;
@@ -29,6 +29,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("SRGB_OFF", 1),
     ("CURVE_OFF", 1),
     ("CURVES", 1),
+    // the masks' local Curves in `aux`: per mask a slot per colour channel (its table, or −1: none), then the tables
+    ("LCURVE_OFF", 1),
+    ("LCURVES", 1),
     ("STAGE", 1),
     ("STAGE_OFF", 1),
     ("STAGE_REFINE", 1),
@@ -101,7 +104,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_STYLE", 1),
     // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
     ("VIG_KEEP", 1),
-    // the window's offset in the whole output and the whole output's size (pixels), shared with Dehaze
+    // the vignette's frame (`FinishParams::vig_aff`): render pixel → frame pixel, and the frame's size
+    ("VIG_AFF", 6),
+    ("VIG_SIZE", 2),
+    // Full-output window offset and size for dithering and Dehaze.
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
     // 0 = value noise (processes V1 to V6: GRAIN_AMT, GRAIN_SC, GRAIN_ROUGH), 1 = crystal layers (V7)
@@ -133,6 +139,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_N", 1),
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
+    ("LUT_EXTEND", 1),
+    ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
     ("LUT_KNEE", 1),
@@ -345,6 +353,43 @@ fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]])
     Some(total > 0)
 }
 
+/// The masks of a render as [`finish_block`] packs them, each list in the order the masks are evaluated: their local
+/// adjustments' terms, their Point Color samples and their local Curves
+/// ([`lightcraft_pipeline::finish::local_curve_luts`]).
+#[derive(Clone, Copy)]
+pub struct MaskTables<'a> {
+    pub terms: &'a [[f32; MASK_TERMS]],
+    pub points: &'a [&'a [PointK]],
+    pub curves: &'a [Option<LocalCurve>],
+}
+
+/// Appends the masks' local Curves to `aux` and says whether any mask has one: three slots per mask (red, green, blue:
+/// the number of the channel's table, or −1 where its curve is linear), then the tables. `None` fails the render
+/// ([`FailKind::Fatal`]): a table is not [`CURVE_N`] long, which would shift every offset after it.
+fn local_curve_tables(aux: &mut Vec<f32>, masks: usize, curves: &[Option<LocalCurve>]) -> Option<bool> {
+    let tables = || curves.iter().take(masks).flatten().flatten().flatten();
+    if tables().next().is_none() {
+        return Some(false);
+    }
+    if let Some(l) = tables().find(|l| l.v.len() != CURVE_N as usize) {
+        fail(FailKind::Fatal, format!("local curve table has {} entries, expected {CURVE_N}", l.v.len()));
+        return None;
+    }
+    let mut next = 0.0f32;
+    for mask in 0..masks {
+        let channels = curves.get(mask).and_then(Option::as_ref);
+        aux.extend((0..3).map(|c| {
+            if channels.is_none_or(|channels| channels[c].is_none()) {
+                return -1.0;
+            }
+            next += 1.0;
+            next - 1.0
+        }));
+    }
+    aux.extend(tables().flat_map(|l| l.v.iter().copied()));
+    Some(true)
+}
+
 fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
     if let Some(map) = haze {
         let (w, h) = map.size();
@@ -358,23 +403,46 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
+/// The LUT profile's fields of the `finish` parameter block (none without a table), its data at `lut_off` in `aux`.
+fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
+    let Some((l, amount)) = fp.lut() else { return };
+    p.b("LUT", true);
+    p.u("LUT_OFF", lut_off as u32);
+    p.u("LUT_N", l.size as u32);
+    p.f("LUT_AMT", *amount);
+    p.b("LUT_CLIP", fp.lut_clips());
+    p.b("LUT_EXTEND", fp.lut_extends());
+    let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+    p.u("LUT_KNEE0", k0 as u32);
+    p.u("LUT_KNEE", k1 as u32);
+    p.fs("LUT_MIN", &l.domain_min);
+    p.fs("LUT_MAX", &l.domain_max);
+    if let Some(c) = fp.lut_clip_space() {
+        p.fs("LUT_INTO", c.into.as_flattened());
+        p.fs("LUT_BACK", c.back.as_flattened());
+    } else if let Some(x) = fp.lut_extend_space() {
+        p.u("LUT_TRC", x.transfer.code());
+        p.fs("LUT_INTO", x.space.into.as_flattened());
+        p.fs("LUT_BACK", x.space.back.as_flattened());
+    }
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
-/// `fp` with `masks` (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same
-/// order). The crystal
+/// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
+/// LUT profile | haze compensation) for `fp` with `masks`. The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
-/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
+/// A curve or local-Curve table whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
 pub fn finish_block(
     fp: &FinishParams,
-    masks: &[[f32; MASK_TERMS]],
-    mask_points: &[&[PointK]],
+    masks: &MaskTables<'_>,
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
     haze: Option<&HazeMap>,
 ) -> (Vec<u32>, Vec<f32>) {
+    let MaskTables { terms: masks, points: mask_points, curves: local_curves } = *masks;
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
         None => (fp.tone.lut(), fp.tone.chroma_lut()),
@@ -427,6 +495,11 @@ pub fn finish_block(
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
     let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+        return (Vec::new(), aux);
+    };
+    // the masks' local Curves: three slots per mask (red, green, blue), then the tables they name
+    let lcurve_off = aux.len();
+    let Some(has_lcurves) = local_curve_tables(&mut aux, masks.len(), local_curves) else {
         return (Vec::new(), aux);
     };
     let light_off = aux.len();
@@ -487,6 +560,8 @@ pub fn finish_block(
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
     p.b("CURVES", fp.curves.is_some());
+    p.u("LCURVE_OFF", lcurve_off as u32);
+    p.b("LCURVES", has_lcurves);
     p.b("STAGE", fp.curve_stage.is_some());
     p.u("STAGE_OFF", stage_off as u32);
     p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
@@ -562,6 +637,8 @@ pub fn finish_block(
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
         p.b("VIG_KEEP", v.keep_headroom);
+        p.fs("VIG_AFF", &fp.vig_aff);
+        p.fs("VIG_SIZE", &fp.vig_size);
         p.u(
             "VIG_STYLE",
             match v.style {
@@ -583,22 +660,7 @@ pub fn finish_block(
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
-    if let Some((l, amount)) = fp.lut() {
-        p.b("LUT", true);
-        p.u("LUT_OFF", lut_off as u32);
-        p.u("LUT_N", l.size as u32);
-        p.f("LUT_AMT", *amount);
-        p.b("LUT_CLIP", fp.lut_clips());
-        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
-        p.u("LUT_KNEE0", k0 as u32);
-        p.u("LUT_KNEE", k1 as u32);
-        p.fs("LUT_MIN", &l.domain_min);
-        p.fs("LUT_MAX", &l.domain_max);
-        if let Some(c) = fp.lut_clip_space() {
-            p.fs("LUT_INTO", c.into.as_flattened());
-            p.fs("LUT_BACK", c.back.as_flattened());
-        }
-    }
+    lut_fields(&mut p, fp, lut_off);
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);
         p.fs("PROOF_M", pp.to_proof.as_flattened());
