@@ -2839,15 +2839,11 @@ fn the_a7cr_offset_waits_for_process_v49() {
     assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.0));
 }
 
-/// Convert to DNG relinks a photo and its virtual copies, and a DNG doesn't get the α7CR's exposure offset: a photo that
-/// renders with it, or has a copy that does, is skipped with the reason and keeps its file and its pixels. On an earlier
-/// process, or without such a profile, it converts, and renders as before.
-#[test]
-fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
+/// A library in a fresh folder with one α7CR raw, `a.arw`, developed with an imported profile that has no tone curve.
+fn a7cr_library(name: &str) -> (std::path::PathBuf, crate::Session, lightcraft_catalog::PhotoId) {
     use lightcraft_catalog::PhotoId;
-    use lightcraft_develop::Process;
     use serde_json::json;
-    let dir = std::env::temp_dir().join(format!("lc-a7cr-dng-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lc-a7cr-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("a.arw");
@@ -2868,18 +2864,32 @@ fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
     let dcp = r["imported"][0]["id"].as_str().unwrap().to_string();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     s.execute("develop.profile", &json!({"id": dcp})).unwrap();
+    (dir, s, id)
+}
+
+/// Saves an edit of the photo on `process`.
+fn edit_on(s: &mut crate::Session, id: lightcraft_catalog::PhotoId, process: lightcraft_develop::Process) {
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    (d.light.exposure, d.process) = (0.3, process.version());
+    s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+}
+
+/// Convert to DNG relinks a photo and its virtual copies, and a DNG doesn't get the α7CR's exposure offset: a photo that
+/// renders with it, or has a copy that does, is skipped with the reason and keeps its file and its pixels. On an earlier
+/// process, or without such a profile, it converts, and renders as before.
+#[test]
+fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, id) = a7cr_library("dng");
     let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
-    let edit = |s: &mut crate::Session, id: PhotoId, process: Process| {
-        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
-        (d.light.exposure, d.process) = (0.3, process.version());
-        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
-    };
     let render = |s: &mut crate::Session, id: PhotoId| s.render_job(id, 48, 48, false, true).unwrap().run().rendered.unwrap().image.data;
     let formats = |s: &crate::Session| [id, copy].map(|p| s.catalog.photo(p).unwrap().format.clone());
     // the photo itself, then only its copy, on the process with the offset
     for (master, other, named) in [(Process::V49, Process::V41, id), (Process::V41, Process::V49, copy)] {
-        edit(&mut s, id, master);
-        edit(&mut s, copy, other);
+        edit_on(&mut s, id, master);
+        edit_on(&mut s, copy, other);
         let before = [id, copy].map(|p| render(&mut s, p));
         assert!(before[0] != before[1], "the offset shows");
         s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -2891,12 +2901,36 @@ fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
         assert!([id, copy].map(|p| render(&mut s, p)) == before);
         assert!(!dir.join("a.dng").exists(), "nothing is written");
     }
-    edit(&mut s, copy, Process::V41);
+    edit_on(&mut s, copy, Process::V41);
     let before = [id, copy].map(|p| render(&mut s, p));
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!((r["converted"].as_array().unwrap().len(), &r["skipped"]), (1, &json!([])), "{r}");
     assert_eq!(formats(&s), ["DNG", "DNG"]);
     assert!([id, copy].map(|p| render(&mut s, p)) == before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Build Smart Previews leaves the imported profile out, so the α7CR's exposure offset shows only while the original is
+/// there: offline, from the smart preview, a photo on V49 looks as on V41.
+#[test]
+fn a_smart_preview_shows_no_a7cr_offset() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, id) = a7cr_library("smart");
+    let render = |s: &mut crate::Session, process: Process| {
+        edit_on(s, id, process);
+        let r = s.render_job(id, 48, 48, false, true).unwrap().run();
+        r.rendered.unwrap().image.data
+    };
+    assert!(render(&mut s, Process::V49) != render(&mut s, Process::V41), "the offset shows from the original");
+    let r = s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["built"], 1, "{r}");
+    std::fs::rename(dir.join("a.arw"), dir.join("offline.arw")).unwrap();
+    s.media.forget(id);
+    let state = s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap();
+    assert_eq!((&state["smartPreview"], &state["originalOnline"]), (&json!(true), &json!(false)), "{state}");
+    let offline = render(&mut s, Process::V49);
+    assert!(offline == render(&mut s, Process::V41), "the smart preview has no offset");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
