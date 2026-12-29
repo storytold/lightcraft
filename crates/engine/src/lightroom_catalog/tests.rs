@@ -3634,8 +3634,9 @@ fn a_virtual_copy_of_a_skipped_master_is_skipped_too() {
     }
 }
 
-/// A keyword whose parents loop used to fail the whole read; it is now cut where the loop comes
-/// back, with one warning however many photos have it.
+/// A keyword whose parents loop used to fail the whole read; each loop is now cut once, at its
+/// oldest keyword, so the paths of all the keywords in it or below it are in one tree, with one
+/// warning however many of them the photos have.
 #[test]
 fn a_looping_keyword_hierarchy_is_cut_not_fatal() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -3643,16 +3644,41 @@ fn a_looping_keyword_hierarchy_is_cut_not_fatal() {
     tables.push((
         "AgLibraryKeyword",
         "id_local INTEGER PRIMARY KEY, name, parent",
-        vec![vec![N, T("Travel".into()), I(2)], vec![N, T("Goa".into()), I(1)]],
+        vec![
+            vec![N, T("Travel".into()), I(2)],
+            vec![N, T("Goa".into()), I(1)],
+            vec![N, T("Beach".into()), I(2)], // below the loop, not in it
+            vec![N, T("Self".into()), I(4)],  // no photo has it: not reported
+            vec![N, T("Fauna".into()), I(6)],
+            vec![N, T("Birds".into()), I(5)],
+        ],
     ));
-    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(1)], vec![N, I(1), I(1)]]));
+    let assigned = [3, 2, 1, 1, 6].map(|tag| vec![N, I(1), I(tag)]);
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", assigned.to_vec()));
     let catalog = read_tables(&tables, "keyword-loop");
-    assert_eq!(catalog.photos[0].keywords, ["Goa|Travel", "Goa|Travel"]);
+    assert_eq!(catalog.photos[0].keywords, ["Travel|Goa|Beach", "Travel|Goa", "Travel", "Travel", "Fauna|Birds"]);
     assert_eq!(
         catalog.warnings,
-        ["keyword “Travel”: its parent keywords form a loop or are nested more than 64 deep; its path is cut to “Goa|Travel”"]
+        [
+            "keyword “Travel”: its parent keywords form a loop; taken as a top-level keyword",
+            "keyword “Fauna”: its parent keywords form a loop; taken as a top-level keyword",
+        ]
     );
     assert!(catalog.skipped.is_empty());
+}
+
+/// A keyword nested too deep keeps the 64 levels nearest to it, with a warning that says so (and not that it loops).
+#[test]
+fn a_keyword_nested_too_deep_is_cut_to_64_levels() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let chain = (1..=65).map(|id| vec![N, T(format!("K{id}")), I(id - 1)]).collect();
+    tables.push(("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", chain));
+    tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(1), I(64)], vec![N, I(1), I(65)]]));
+    let catalog = read_tables(&tables, "keyword-deep");
+    let path = |ids: std::ops::RangeInclusive<i64>| ids.map(|id| format!("K{id}")).collect::<Vec<_>>().join("|");
+    assert_eq!(catalog.photos[0].keywords, [path(1..=64), path(2..=65)]);
+    assert_eq!(catalog.warnings, [format!("keyword “K65”: its parent keywords are nested more than 64 deep; its path is cut to “{}”", path(2..=65))]);
 }
 
 /// A catalog that can't be read at all is still an error, but it names the file and says what is

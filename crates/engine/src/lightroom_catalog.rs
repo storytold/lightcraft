@@ -554,18 +554,16 @@ pub(crate) fn skip_inconsistent_records(data: &mut CatalogImport) {
     });
 }
 
-/// The collections whose parent link must go for the hierarchy to be a tree no deeper than
-/// [`MAX_DEPTH`], and why. A loop is cut at its oldest collection (the lowest id: Lightroom numbers
-/// records as they are made, so it is most likely the loop's real top); a chain too deep is cut
-/// every [`MAX_DEPTH`] levels from its top, the collection there going to the top level. Each
-/// chain is followed once.
-fn collection_cuts(collections: &[&Row]) -> HashMap<i64, &'static str> {
-    let mut parents: HashMap<i64, i64> = collections.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
-    let ids: Vec<i64> = collections.iter().map(|r| number(r, "id_local")).filter(|id| *id != 0).collect();
-    let mut cut = HashMap::new();
-    // loops: a collection met again on the chain being followed closes one
+/// Cut each loop among `parents` (a record's id to its parent's, 0 for none), and give the records it
+/// was cut at, which are now at the top level. A loop is cut once, at its oldest record (the lowest id:
+/// Lightroom numbers records as they are made, so it is most likely the loop's real top). Each chain is
+/// followed once.
+fn cut_loops(parents: &mut HashMap<i64, i64>) -> HashSet<i64> {
+    let ids: Vec<i64> = parents.keys().copied().collect();
+    let mut cut = HashSet::new();
+    // a record met again on the chain being followed closes a loop
     let mut done = HashSet::new();
-    for &start in &ids {
+    for start in ids {
         let mut chain = Vec::new();
         let mut on_chain = HashMap::new();
         let mut at = start;
@@ -574,7 +572,7 @@ fn collection_cuts(collections: &[&Row]) -> HashMap<i64, &'static str> {
             if let Some(&i) = on_chain.get(&at) {
                 if let Some(&top) = chain.get(i..).and_then(|looped: &[i64]| looped.iter().min()) {
                     parents.insert(top, 0);
-                    cut.insert(top, "its parent collections form a loop");
+                    cut.insert(top);
                 }
                 break;
             }
@@ -584,6 +582,17 @@ fn collection_cuts(collections: &[&Row]) -> HashMap<i64, &'static str> {
         }
         done.extend(chain);
     }
+    cut
+}
+
+/// The collections whose parent link must go for the hierarchy to be a tree no deeper than
+/// [`MAX_DEPTH`], and why. A loop is cut as [`cut_loops`] does; a chain too deep is cut every
+/// [`MAX_DEPTH`] levels from its top, the collection there going to the top level. Each chain is
+/// followed once.
+fn collection_cuts(collections: &[&Row]) -> HashMap<i64, &'static str> {
+    let mut parents: HashMap<i64, i64> = collections.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
+    let ids: Vec<i64> = collections.iter().map(|r| number(r, "id_local")).filter(|id| *id != 0).collect();
+    let mut cut: HashMap<i64, &'static str> = cut_loops(&mut parents).into_iter().map(|id| (id, "its parent collections form a loop")).collect();
     // depth from the top, now that no chain loops (bounded all the same)
     let mut depth: HashMap<i64, usize> = HashMap::new();
     for &start in &ids {
@@ -861,9 +870,11 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
     let names_read = keyword_rows.is_some();
     let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
+    // loops are cut once for the whole table, so every photo's keywords are paths in one tree
+    let mut keyword_parents: HashMap<i64, i64> = keyword_rows.iter().map(|(id, r)| (*id, number(r, "parent"))).collect();
+    let mut unreported_loops = cut_loops(&mut keyword_parents);
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
-    // each keyword's path is resolved once, however many photos carry it (so a hierarchy that has to be cut is
-    // reported once per keyword)
+    // each keyword's path is resolved once, however many photos carry it (so one nested too deep is reported once)
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
     let mut keyword_bytes = 0usize;
     let keyword_images = table_if_read("AgLibraryKeywordImage", &["image", "tag"], &mut warnings)?;
@@ -874,12 +885,15 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         let path = match paths.get(&tag) {
             Some(p) => p.clone(),
             None => {
-                let (parts, cut) = keyword_path(tag, &keyword_rows);
+                let name = |id: i64| keyword_rows.get(&id).map_or("", |k| text(k, "name"));
+                let (parts, top, too_deep) = keyword_path(tag, &keyword_rows, &keyword_parents);
                 let p = (!parts.is_empty()).then(|| parts.join("|"));
-                if cut {
-                    let name = keyword_rows.get(&tag).map_or("", |k| text(k, "name"));
+                if too_deep {
                     let outcome = p.as_ref().map_or("none of them has a name, so it is left out".into(), |p| format!("its path is cut to “{p}”"));
-                    warnings.push(format!("keyword “{name}”: its parent keywords form a loop or are nested more than 64 deep; {outcome}"));
+                    warnings.push(format!("keyword “{}”: its parent keywords are nested more than 64 deep; {outcome}", name(tag)));
+                }
+                if unreported_loops.remove(&top) {
+                    warnings.push(format!("keyword “{}”: its parent keywords form a loop; taken as a top-level keyword", name(top)));
                 }
                 paths.insert(tag, p.clone());
                 p
@@ -1030,17 +1044,17 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     Ok(out)
 }
 
-/// A keyword's path from the top of its hierarchy (`Travel|Goa`), and whether its parent chain had
-/// to be cut: when it loops, the path stops before the first keyword that comes again; when it is
-/// deeper than [`MAX_DEPTH`], at that depth.
-fn keyword_path(tag: i64, keywords: &HashMap<i64, Row>) -> (Vec<String>, bool) {
+/// A keyword's path from the top of its hierarchy (`Travel|Goa`), the id of the keyword it starts at,
+/// and whether it was cut there because the hierarchy is deeper than [`MAX_DEPTH`]. `parents` are the
+/// keywords' parents, their loops cut ([`cut_loops`]).
+fn keyword_path(tag: i64, keywords: &HashMap<i64, Row>, parents: &HashMap<i64, i64>) -> (Vec<String>, i64, bool) {
     let mut parts = Vec::new();
-    let mut seen = HashSet::new();
-    let mut at = tag;
-    let mut cut = false;
+    let (mut at, mut top) = (tag, tag);
+    let mut levels = 0;
+    let mut too_deep = false;
     while at != 0 {
-        if seen.len() >= MAX_DEPTH || !seen.insert(at) {
-            cut = true;
+        if levels >= MAX_DEPTH {
+            too_deep = true;
             break;
         }
         let Some(k) = keywords.get(&at) else { break };
@@ -1048,10 +1062,12 @@ fn keyword_path(tag: i64, keywords: &HashMap<i64, Row>) -> (Vec<String>, bool) {
         if !name.is_empty() {
             parts.push(name.to_string());
         }
-        at = number(k, "parent");
+        levels += 1;
+        top = at;
+        at = parents.get(&at).copied().unwrap_or(0);
     }
     parts.reverse();
-    (parts, cut)
+    (parts, top, too_deep)
 }
 
 /// Drop the virtual copies whose master was skipped, adding them to the skipped images: a copy has

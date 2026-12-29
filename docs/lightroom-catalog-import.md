@@ -87,8 +87,8 @@ image is skipped with the same reasons; it does not resolve to the record whose 
 into that record's photo.
 A keyword or collection
 hierarchy that loops, or is nested more than 64 levels deep, is cut with a warning instead of failing the import:
-a keyword keeps its path up to where the loop comes back, and a collection loop is cut at its oldest collection
-(the lowest id), which is imported at the top level. A capture time that isn't a
+a loop is cut once, at its oldest keyword or collection (the lowest id), which is imported at the top level, so all
+photos' keywords in it are paths in one tree; a keyword nested too deep keeps the 64 levels nearest to it. A capture time that isn't a
 date, including an impossible one such as 2026-02-30, is left out with a warning naming the image, which imports
 without it. Such a time an earlier release stored on a library photo is cleared on reimport (with a warning when the
 catalog has no time for the photo), a new virtual copy doesn't inherit it, and undoing the import puts it back.
