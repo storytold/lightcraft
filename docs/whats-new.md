@@ -529,6 +529,11 @@
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
 
+- The import review can show only some of the files it found: by file type, by colour label and by whether they are
+  **locked** (read-only, the mark a camera's protect button leaves on the card). **Check All**, **Uncheck All** and
+  Shift-click then keep to the files shown; the review says how many checked files are hidden, and **Uncheck Hidden**
+  leaves them out of the import. `library.importPreview` takes the same `filter` (#7337).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

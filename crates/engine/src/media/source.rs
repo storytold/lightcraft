@@ -542,6 +542,8 @@ pub struct ProbeInfo {
     pub file_modified: Option<String>,
     /// Modification time of a native filesystem probe, since the Unix epoch at filesystem precision.
     pub file_modified_stamp: Option<std::time::Duration>,
+    /// The file is locked: read-only, as a camera's protect button marks it.
+    pub locked: bool,
     /// The native probe successfully read only the raw headers and any required embedded preview.
     pub sparse_header: bool,
     pub meta: lightcraft_catalog::Meta,

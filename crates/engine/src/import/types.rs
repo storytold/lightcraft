@@ -220,6 +220,12 @@ pub struct ImportCandidate {
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
+    /// The file's colour label: its photo's for one the library has at this path, else what its XMP says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<lightcraft_catalog::ColorLabel>,
+    /// The file is locked (read-only), as a camera's protect button marks it. Not looked at for a file the library has.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

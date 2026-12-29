@@ -10432,3 +10432,62 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+/// Issue #7337: the review reads each file's lock and the label an import of it would give, and its filter leaves out the
+/// rest. The files are locked, unlocked and labelled between two reviews, which a kept probe must not hide.
+#[test]
+fn an_import_review_filters_by_type_label_and_lock() {
+    let src = temp_dir("review-filter");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let lock = |name: &str, on: bool| {
+        let mut p = std::fs::metadata(src.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(src.join(name), p).unwrap();
+    };
+    write_png(&src.join("plain.png"), 1);
+    write_png(&src.join("locked.png"), 2);
+    write_png_with_metadata(&src.join("embedded.png"), 3, None, Some(&label("Red")));
+    write_png_with_metadata(&src.join("both.png"), 4, None, Some(&label("Red")));
+    std::fs::write(src.join("both.xmp"), label("To Do")).unwrap();
+    lock("locked.png", true);
+    let mut s = Session::new().with_fs();
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do"}})).unwrap();
+    let review = |s: &mut Session, paths: Value, filter: Value| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter})).unwrap();
+        let names: Vec<String> = r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(r["scanned"], 4, "{r}");
+        assert_eq!(r["filteredOut"], json!(4 - names.len()), "{r}");
+        names
+    };
+    // the folder, and its files picked one by one
+    let picked = ["plain.png", "locked.png", "embedded.png", "both.png"].map(|n| src.join(n).to_string_lossy().into_owned());
+    for paths in [json!([src.to_string_lossy()]), json!(picked)] {
+        assert_eq!(review(&mut s, paths.clone(), json!({"locked": true})), ["locked.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red"]})), ["embedded.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["blue"]})), ["both.png"], "the sidecar's label wins, by its own name");
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red", "blue"], "locked": true})), [""; 0]);
+        assert_eq!(review(&mut s, paths, json!({"types": ["NEF"]})), [""; 0]);
+    }
+    lock("locked.png", false);
+    lock("plain.png", true);
+    std::fs::write(src.join("plain.xmp"), label("Red")).unwrap();
+    let folder = json!([src.to_string_lossy()]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), ["plain.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "filter": {"lock": true}})).is_err());
+    // the label shown is the one the import gives
+    let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
+    assert!(all.get("filteredOut").is_none(), "{all}");
+    s.execute("library.import", &json!({"paths": folder})).unwrap();
+    for c in all["candidates"].as_array().unwrap() {
+        let p = s.catalog.photos().find(|p| p.file_name == c["name"].as_str().unwrap()).unwrap();
+        assert_eq!(c.get("label").cloned().unwrap_or(Value::Null), json!(p.label), "{c}");
+    }
+    lock("plain.png", false);
+    let _ = std::fs::remove_dir_all(src);
+}
