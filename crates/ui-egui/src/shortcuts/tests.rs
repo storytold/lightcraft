@@ -29,10 +29,85 @@ fn key(h: &mut crate::headless::Headless, key: &str, shift: bool) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
+#[test]
+fn repeated_shift_arrows_extend_the_selection_without_copying_the_view() {
+    use lightcraft_catalog::PhotoId;
+
+    let mut h = library();
+    let copies = h.app.session.visible_copies();
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(1)));
+    for _ in 0..4 {
+        key(&mut h, "right", true);
+    }
+    assert_eq!(h.app.session.active(), Some(PhotoId(4)));
+    key(&mut h, "left", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(3)));
+    assert_eq!(h.app.session.selection.ids, [PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(4)]);
+    assert_eq!(h.app.session.visible_copies(), copies);
+
+    h.app.session.execute("library.sort", &json!({"ascending": false, "group": "none"})).unwrap();
+    key(&mut h, "right", true);
+    assert_eq!(h.app.session.active(), Some(PhotoId(2)), "follow the new order from photo 3");
+}
+
 /// Press the default Select Only Active Photo chord (the command key on every platform).
 fn select_only_active_chord(h: &mut crate::headless::Headless) {
     let r = h.request("ui.key", json!({"key": "D", "cmd": true, "shift": true}), std::time::Duration::from_secs(20));
     assert_eq!(r["ok"], true, "{r}");
+}
+
+/// On macOS ⌃⌘F (window full screen) is not ⌘F (Find) with Control held, and a bare ⌃F is not
+/// window full screen: Control counts as Command only where Ctrl *is* Command (Windows, Linux).
+/// The menu bar takes both keys itself; this is what the handler does when it gets them (no native
+/// menu, `LIGHTCRAFT_NO_NATIVE_MENU`).
+#[cfg(target_os = "macos")]
+#[test]
+fn control_command_f_is_window_full_screen_and_not_find_and_control_f_is_nothing() {
+    let mut h = library();
+    let t = std::time::Duration::from_secs(20);
+    h.request("ui.key", json!({"key": "f", "ctrl": true}), t);
+    h.step();
+    assert!(!h.app.window_is_fullscreen, "⌃F alone is not window full screen");
+    h.request("ui.key", json!({"key": "f", "cmd": true, "ctrl": true}), t);
+    h.step();
+    assert!(h.app.window_is_fullscreen, "⌃⌘F is");
+    assert!(!h.app.ui.focus_search && !h.app.text_focus, "and it doesn't also run Find (⌘F)");
+}
+
+/// On macOS a Control binding (⌃H, HDR…) is Control alone: ⌃⌘H, which is Command's, doesn't run it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_control_binding_does_not_match_with_command_held_on_macos() {
+    let mut h = library();
+    let t = std::time::Duration::from_secs(20);
+    h.app.session.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
+    h.request("ui.key", json!({"key": "h", "cmd": true, "ctrl": true}), t);
+    h.step();
+    assert!(h.app.ui.dialog.is_none(), "⌃⌘H is not ⌃H");
+    h.request("ui.key", json!({"key": "h", "ctrl": true}), t);
+    h.step();
+    assert!(h.app.ui.dialog.is_some(), "⌃H opens HDR…");
+}
+
+/// ⌃⌘F, the macOS default of window full screen, survives Restore and recording: Control is never
+/// Command there, so the saved text keeps both, and Find (⌘F) keeps its own key.
+#[cfg(target_os = "macos")]
+#[test]
+fn control_command_f_survives_restore_and_recording_without_taking_finds_key() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    crate::shortcuts::assign(&mut keymap, "view.enterFullScreen", None).unwrap();
+    assert_eq!(crate::shortcuts::shortcut_of(&keymap, "view.enterFullScreen"), None, "cleared");
+    let lost = crate::shortcuts::reset(&mut keymap, "view.enterFullScreen").unwrap();
+    assert!(lost.is_empty(), "Restore takes no other command's key: {lost:?}");
+    assert_eq!(crate::shortcuts::shortcut_of(&keymap, "view.enterFullScreen"), Some("Ctrl+Cmd+F"));
+    assert_eq!(crate::shortcuts::shortcut_of(&keymap, "view.focusSearch"), Some("Cmd+F"));
+    // recording the chord: the dialog hands over what `format` writes for the key press
+    let recorded = crate::shortcuts::format(egui::Modifiers { ctrl: true, mac_cmd: true, command: true, ..Default::default() }, egui::Key::F);
+    assert_eq!(recorded.as_deref().and_then(crate::shortcuts::parse), crate::shortcuts::parse("Ctrl+Cmd+F"));
+    let lost = crate::shortcuts::assign(&mut keymap, "view.enterFullScreen", recorded.as_deref()).unwrap();
+    assert!(lost.is_empty(), "recording ⌃⌘F takes no other command's key: {lost:?}");
+    assert_eq!(crate::shortcuts::shortcut_of(&keymap, "view.focusSearch"), Some("Cmd+F"));
 }
 
 #[test]
@@ -673,6 +748,103 @@ fn contextual_partners_are_not_conflicts() {
     assert!(conflicts(&keymap, "photo.reject", "X").is_empty());
 }
 
+/// Off macOS Control is Cmd, so a `Ctrl` shortcut and a `Cmd` one can be the same press: no press runs
+/// two commands (Ctrl+Shift+H used to show the Histogram and start an HDR merge).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn no_press_runs_two_commands_where_control_is_cmd() {
+    let bound: Vec<_> = bindable().iter().filter_map(|b| Some((b.id, b.default.and_then(parse)?))).collect();
+    for (i, (a, (m, k))) in bound.iter().enumerate() {
+        let held = m.ctrl || m.command;
+        let press = Modifiers { ctrl: held, command: held, ..*m };
+        for (b, (m2, k2)) in &bound[i + 1..] {
+            let contextual = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+            assert!(contextual || !key_matches(*k, None, press, *m2, *k2), "{a} and {b} run on the same press");
+        }
+    }
+}
+
+/// There, a key recorded for one command is also taken from the command that has it as `Ctrl`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_recorded_key_is_taken_from_its_control_spelling() {
+    let mut keymap = Keymap::new();
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+    assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), None);
+}
+
+thread_local! {
+    /// What a test says the host's OS is (`Some(true)` = a Mac), for this test's thread only: `None` = the build's own.
+    pub(super) static MAC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` as if on a Mac (or not), whatever the build target.
+fn on_os<T>(mac: bool, f: impl FnOnce() -> T) -> T {
+    MAC_OVERRIDE.with(|o| o.set(Some(mac)));
+    let out = f();
+    MAC_OVERRIDE.with(|o| o.set(None));
+    out
+}
+
+/// A Mac browser runs the web build, where the build target says nothing: there Control and ⌘ are two keys, so
+/// Cmd+H does not take the merge dialog's Ctrl+H, and Ctrl+Q is no Quit key.
+#[test]
+fn control_and_cmd_stay_apart_on_a_mac_whatever_the_build() {
+    on_os(true, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), Vec::<&str>::new());
+        assert_eq!(shortcut_of(&keymap, "dialog.mergeHdr"), Some("Ctrl+H"));
+        assert!(assign(&mut keymap, "view.survey", Some("Ctrl+Q")).is_ok());
+        assert!(assign(&mut keymap, "view.survey", Some("Cmd+Q")).is_err());
+        // a keymap saved with Cmd+H keeps the Ctrl+H default
+        let saved: Keymap = [("view.photoGrid".to_string(), "Cmd+H".to_string())].into();
+        assert_eq!(shortcut_of(&saved, "dialog.mergeHdr"), Some("Ctrl+H"));
+    });
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+H")).unwrap(), ["dialog.mergeHdr"]);
+    });
+}
+
+/// Where Control is Cmd, Ctrl+Q and Ctrl+, are the reserved keys too: they can't take Quit's or Settings' key.
+#[test]
+fn control_spellings_of_the_reserved_keys_are_refused_where_control_is_cmd() {
+    on_os(false, || {
+        let mut keymap = Keymap::new();
+        for sc in ["Ctrl+Q", "Ctrl+,", "Cmd+Q", "Cmd+,"] {
+            assert!(assign(&mut keymap, "view.survey", Some(sc)).is_err(), "{sc}");
+        }
+        assert!(keymap.is_empty());
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
+}
+
+/// A keymap saved before the reserved keys were refused (or edited by hand) can hold Ctrl+Q or Ctrl+, for another
+/// command: where Control is Cmd it is ignored, so Quit and Settings keep their keys and the other command its own.
+/// Where Control is its own key it is no reserved key and stays.
+#[test]
+fn saved_entries_on_the_reserved_keys_are_ignored_where_control_is_cmd() {
+    on_os(false, || {
+        for (id, key, owner) in
+            [("view.survey", "Ctrl+Q", "app.quit"), ("view.survey", "Ctrl+,", "app.settings"), ("view.survey", "Cmd+Q", "app.quit")]
+        {
+            let keymap: Keymap = [(id.to_string(), key.to_string())].into();
+            assert_eq!(shortcut_of(&keymap, owner), find_bindable(owner).unwrap().default, "{key}");
+            assert_eq!(shortcut_of(&keymap, id), find_bindable(id).unwrap().default, "{key}");
+            assert!(saved_keys(&keymap).next().is_none(), "{key}");
+        }
+        // the owner's own entry for its key stays
+        let own: Keymap = [("app.quit".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&own, "app.quit"), Some("Ctrl+Q"));
+    });
+    on_os(true, || {
+        let keymap: Keymap = [("view.survey".to_string(), "Ctrl+Q".to_string())].into();
+        assert_eq!(shortcut_of(&keymap, "view.survey"), Some("Ctrl+Q"));
+        assert_eq!(shortcut_of(&keymap, "app.quit"), Some("Cmd+Q"));
+    });
+}
+
 /// No key fires two different actions (a UI command may shadow the engine command it wraps).
 #[test]
 fn no_conflicting_bindings() {
@@ -866,6 +1038,61 @@ mod issue1771 {
     }
 }
 
+/// Detail with the Crop panel open (the only view that shows it as a tool: `tool_panel`) and Auto Advance on, photo 1
+/// active and photo 2 selected too.
+fn detail_with_crop_open() -> crate::headless::Headless {
+    let mut h = library();
+    h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 1})).unwrap();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    h.app.ui.right = crate::state::RightPanel::Crop;
+    h.app.ui.auto_advance = true;
+    h
+}
+
+/// With the Crop panel open P and U are still the culling keys: they flag the active photo and Auto Advance moves on
+/// once. (They skipped `cull`, so the plain command ran and the photo stayed.)
+#[test]
+fn pick_and_unflag_with_crop_open_auto_advance_once() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    for (k, start, end) in [("P", "none", Flag::Pick), ("U", "pick", Flag::None)] {
+        let mut h = detail_with_crop_open();
+        h.app.session.execute("photo.flag", &json!({"flag": start})).unwrap();
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, end, "{k}: the active photo");
+        assert_eq!(h.app.session.active(), Some(PhotoId(2)), "{k}: Auto Advance moves on once");
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "{k}: Crop stays open");
+    }
+}
+
+/// With Auto Advance off, P and U with the Crop panel open flag the active photo and stay on it.
+#[test]
+fn pick_and_unflag_with_crop_open_without_auto_advance_stay() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    for (k, start, end) in [("P", "none", Flag::Pick), ("U", "pick", Flag::None)] {
+        let mut h = detail_with_crop_open();
+        h.app.ui.auto_advance = false;
+        h.app.session.execute("photo.flag", &json!({"flag": start})).unwrap();
+        key(&mut h, k, false);
+        assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, end, "{k}: the active photo");
+        assert_eq!(h.app.session.active(), Some(PhotoId(1)), "{k}: no advance");
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "{k}: Crop stays open");
+    }
+}
+
+/// X with the Crop panel open stays Swap Crop Aspect (#1866): it never rejects, and being no culling key it never
+/// advances either.
+#[test]
+fn reject_key_with_crop_open_is_not_a_culling_key() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    let mut h = detail_with_crop_open();
+    let active = h.app.session.active();
+    key(&mut h, "X", false);
+    for id in [1, 2] {
+        assert_eq!(h.app.session.catalog.photo(PhotoId(id)).unwrap().flag, Flag::None, "photo {id} stays unflagged");
+    }
+    assert_eq!(h.app.session.active(), active, "no Auto Advance");
+}
+
 /// Space in the library grid opens the active photo in Detail, as in Lightroom Classic (issue #4417).
 mod issue4417 {
     use super::*;
@@ -914,4 +1141,14 @@ mod issue4417 {
             assert_eq!(h.app.ui.zoom, zoom, "the zoom a photo opens at later is left alone");
         }
     }
+}
+
+/// The keyword-set slots are bound to Alt+1..9, so off macOS the UI names Alt, never the Mac Option glyph.
+#[test]
+fn keyword_set_key_names_the_key_the_platform_uses() {
+    let other = super::keyword_set_key(1, false);
+    assert!(other.contains("Alt") && !other.contains('⌥'), "{other}");
+    let mac = super::keyword_set_key(1, true);
+    assert!(mac.contains('⌥') && !mac.contains("Alt"), "{mac}");
+    assert_ne!(super::keyword_set_key(1, false), super::keyword_set_key(9, false));
 }

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::activity::{Cancel, MAX_WAITING, TaskGuard};
-use crate::cmd::previews::PreviewBuild;
+use crate::cmd::previews::{FollowUp, PreviewBuild};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-task-queue-{tag}-{}", std::process::id()));
@@ -271,6 +271,93 @@ fn a_build_replaced_by_the_one_waiting_behind_it_is_kept_until_it_is_announced()
     settle(&mut s);
 }
 
+#[test]
+fn explicit_takeover_keeps_a_draining_builds_failures_until_it_finishes() {
+    for (deferred, cancelled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut s = Session::new();
+        let build = Arc::new(PreviewBuild { background: true, total: 2, ..Default::default() });
+        build.deferred_for_visibility.store(deferred, Ordering::Relaxed);
+        s.preview_build = Some(build.clone());
+        if cancelled {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
+
+        let params = json!({"ids": [], "wait": true});
+        s.execute("library.buildPreviews", &params).unwrap();
+        let replacement = s.preview_build.clone().unwrap();
+        assert!(!Arc::ptr_eq(&replacement, &build));
+        assert!(s.take_unreported_builds().is_empty(), "the displaced build is still draining");
+
+        s.execute("library.buildPreviews", &params).unwrap();
+        let ready = s.take_unreported_builds();
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &replacement), "a finished result can pass a draining build");
+
+        build.done.store(1, Ordering::Relaxed);
+        build.failed.store(1, Ordering::Relaxed);
+        build.finished.store(true, Ordering::Release);
+        let kept = s.take_unreported_builds();
+        assert_eq!(kept.len(), 1);
+        assert!(Arc::ptr_eq(&kept[0], &build));
+        assert_eq!(kept[0].failed.load(Ordering::Relaxed), 1);
+        assert!(s.take_unreported_builds().is_empty(), "each result is returned once");
+    }
+}
+
+#[test]
+fn displaced_builds_keep_separate_finished_and_draining_capacity() {
+    let mut s = Session::new();
+    let builds: Vec<_> = (0..34).map(|total| Arc::new(PreviewBuild { total, ..Default::default() })).collect();
+    // Queue 16 finished builds and 17 draining builds, so the oldest draining build is evicted.
+    for build in &builds[..33] {
+        build.finished.store(build.total < 16, Ordering::Release);
+        s.keep_unreported_build(build.clone());
+    }
+
+    // Two retained builds finish before the next insertion and displace the two oldest finished results.
+    for build in &builds[17..19] {
+        build.finished.store(true, Ordering::Release);
+    }
+    s.keep_unreported_build(builds[33].clone());
+
+    let report_totals = |s: &mut Session| s.take_unreported_builds().into_iter().map(|build| build.total).collect::<Vec<_>>();
+    assert_eq!(report_totals(&mut s), (2..16).chain(17..19).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+
+    for build in &builds[16..] {
+        build.finished.store(true, Ordering::Release);
+    }
+    assert_eq!(report_totals(&mut s), (19..34).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn worker_spawn_failures_leave_the_current_result_available_once() {
+    let dir = temp_dir("spawn-failure");
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    let h = hold(&mut s);
+    let first = h.build.clone();
+    release(h);
+
+    for command in ["library.buildPreviews", "library.smartPreviews"] {
+        crate::cmd::previews::test_gate::fail_next_spawn();
+        let err = s.execute(command, &json!({"ids": [], "background": true})).unwrap_err();
+        assert!(err.to_string().contains("could not start"), "{err}");
+        assert!(s.preview_build.as_ref().is_some_and(|b| Arc::ptr_eq(b, &first)));
+        assert!(s.take_unreported_builds().is_empty());
+    }
+
+    s.execute("library.buildPreviews", &json!({"ids": [], "wait": true})).unwrap();
+    let kept = s.take_unreported_builds();
+    assert_eq!(kept.len(), 1);
+    assert!(Arc::ptr_eq(&kept[0], &first));
+    assert!(s.take_unreported_builds().is_empty());
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A build the frontend announced already is not kept when the next one replaces it.
 #[test]
 fn a_build_that_was_announced_is_not_kept_when_the_next_one_replaces_it() {
@@ -315,4 +402,159 @@ fn builds_waiting_in_line_all_start_in_turn() {
     settle(&mut s);
     // the held build, and the first of the two, were replaced by the next: three builds ran in all
     assert_eq!(s.take_unreported_builds().len(), 2, "both waiting builds started");
+}
+
+/// Given a build that another job's row shows (`row: false`), when others wait in line, then they keep their places
+/// until it ends, though no row holds the lane, and are built after it.
+#[test]
+fn builds_wait_for_one_without_a_row_of_its_own() {
+    let mut s = Session::with_demo();
+    let ids = build_ids(&s, 2);
+    let rowless = Arc::new(PreviewBuild::default());
+    s.preview_build = Some(rowless.clone());
+    for id in &ids {
+        let r = s.execute("library.buildPreviews", &json!({"ids": [id], "edge": 256, "queue": true})).unwrap();
+        assert!(r["queued"].is_u64(), "{r}");
+    }
+    assert_eq!(tasks(&mut s).len(), 2, "both still wait");
+    rowless.finished.store(true, Ordering::Release);
+    settle(&mut s);
+    let last = s.preview_build.clone().unwrap();
+    assert_eq!((last.total, last.done.load(Ordering::Relaxed)), (1, 1));
+    assert_eq!(s.take_unreported_builds().len(), 2, "the one without a row and the first of the two");
+}
+
+/// Given ended builds whose follow-ups wait in line and which no frontend has announced yet, when the library is
+/// switched or every task cancelled, then they no longer say that a build follows.
+#[test]
+fn a_build_promises_no_follow_up_that_was_dropped_from_the_line() {
+    let dir = temp_dir("dropped-follow-up");
+    let mut s = Session::new().with_fs();
+    for switch in [true, false] {
+        let builds = [1, 2].map(|id| {
+            let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+            build.outdated.lock().unwrap().push(id);
+            build.finished.store(true, Ordering::Release);
+            s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+            build
+        });
+        // (one was replaced by the other, and another task has the lane)
+        s.keep_unreported_build(builds[0].clone());
+        s.preview_build = Some(builds[1].clone());
+        let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+        s.start_waiting();
+        assert_eq!(tasks(&mut s).len(), 3, "both follow-ups wait");
+        assert_eq!(builds.each_ref().map(|b| b.again()), [1, 1]);
+        if switch {
+            s.open_library(&dir, true).unwrap();
+        } else {
+            s.execute("activity.cancel", &json!({"all": true})).unwrap();
+        }
+        assert_eq!(tasks(&mut s).len(), 1, "switched: {switch}");
+        assert_eq!(builds.each_ref().map(|b| b.again()), [0, 0], "switched: {switch}");
+        assert!(!s.take_unreported_builds().is_empty(), "still to be announced");
+        s.preview_build = None;
+        drop(row);
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Given an ended build whose follow-up waits in line, when the user takes that one row out of the line by its id, then
+/// that build no longer says that its photos follow, and the other build's follow-up is left alone.
+#[test]
+fn a_build_promises_no_follow_up_that_was_cancelled_in_the_line() {
+    let mut s = Session::new().with_fs();
+    let ended = |s: &mut Session| {
+        let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+        build.outdated.lock().unwrap().push(1);
+        build.finished.store(true, Ordering::Release);
+        s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+        build
+    };
+    let [first, second] = [(); 2].map(|()| ended(&mut s));
+    // (another task has the lane, so that both follow-ups wait in line)
+    let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+    s.start_waiting();
+    let waiting = tasks(&mut s);
+    assert_eq!(waiting.len(), 1 + 2, "both follow-ups wait");
+    assert_eq!([first.again(), second.again()], [1, 1]);
+    // (the last in line, so that the id picks the build it belongs to)
+    let id = waiting.last().and_then(|t| t["id"].as_u64()).expect("a waiting row");
+    s.execute("activity.cancel", &json!({"id": id})).unwrap();
+    assert_eq!(tasks(&mut s).len(), 1 + 1);
+    assert_eq!([first.again(), second.again()], [1, 0], "only the build whose follow-up was cancelled stops promising it");
+    assert_eq!(s.queued_follow_ups.len(), 1);
+    // an id that is no waiting task any more changes nothing
+    assert!(s.execute("activity.cancel", &json!({"id": id})).is_err());
+    assert_eq!(first.again(), 1);
+    drop(row);
+}
+
+/// Given an ended build whose follow-up waits in line, when the follow-up's worker can't start, then the build no longer
+/// says that its photos follow.
+#[test]
+fn a_build_promises_no_follow_up_that_could_not_start() {
+    let mut s = Session::with_demo();
+    let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+    build.outdated.lock().unwrap().extend(build_ids(&s, 1));
+    build.finished.store(true, Ordering::Release);
+    s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+    let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+    s.start_waiting();
+    assert_eq!(build.again(), 1);
+    drop(row);
+    crate::cmd::previews::test_gate::fail_next_spawn();
+    s.start_waiting();
+    assert!(s.queued_follow_ups.is_empty());
+    assert_eq!(build.again(), 0, "a follow-up that could not start is not announced");
+    settle(&mut s);
+}
+
+/// The photos a build set aside (a camera profile was saved meanwhile) are built again once it has ended, whatever its
+/// size; not when it was stopped, nor after every task was cancelled, nor in the library opened after it.
+#[test]
+fn photos_set_aside_are_built_again_unless_the_build_was_stopped_or_its_library_closed() {
+    let dir = temp_dir("follow-up");
+    let mut s = Session::new().with_fs();
+    let ended = |s: &mut Session, edge: Option<usize>, between: &dyn Fn(&mut Session, &PreviewBuild)| {
+        let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+        build.outdated.lock().unwrap().push(1);
+        s.follow_ups.push(FollowUp { build: build.clone(), edge, force: false });
+        // (another task has the lane, so that what is asked for waits in line)
+        let _row = s.activity.start("previews", "Building previews", Cancel::Yes);
+        assert_eq!(tasks(s).len(), 1, "nothing follows a build that still runs");
+        between(s, &build);
+        build.finished.store(true, Ordering::Release);
+        s.start_waiting();
+        let waiting = tasks(s).len() - 1;
+        s.activity.library_changed();
+        assert_eq!(tasks(s).len(), 1, "asked for once");
+        waiting
+    };
+    for edge in [Some(256), None] {
+        assert_eq!(ended(&mut s, edge, &|_, _| ()), 1, "{edge:?}");
+        assert_eq!(ended(&mut s, edge, &|_, build| build.cancel.store(true, Ordering::Relaxed)), 0, "{edge:?}");
+        let cancel_all = |s: &mut Session, build: &PreviewBuild| {
+            build.finished.store(true, Ordering::Release);
+            assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2, "the row there is, and the rest");
+            assert_eq!(build.again(), 0, "nothing follows any more");
+        };
+        assert_eq!(ended(&mut s, edge, &cancel_all), 0, "{edge:?}");
+        // one that still runs, without a row to stop it by
+        let cancel_running = |s: &mut Session, build: &PreviewBuild| {
+            assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2);
+            assert!(build.cancel.load(Ordering::Relaxed));
+        };
+        assert_eq!(ended(&mut s, edge, &cancel_running), 0, "{edge:?}");
+        let other = dir.join(format!("{edge:?}").replace(['(', ')'], ""));
+        let switch = |s: &mut Session, build: &PreviewBuild| {
+            assert_eq!(build.again(), 1);
+            s.open_library(&other, true).unwrap();
+            assert_eq!(build.again(), 0, "it runs on, but doesn't announce what won't follow");
+        };
+        assert_eq!(ended(&mut s, edge, &switch), 0, "{edge:?}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }
