@@ -1,11 +1,11 @@
-//! The snapshot's photos in segment files (catalog format 18).
+//! The snapshot's photos in segment files.
 //!
 //! `catalog.snap` holds everything about the catalog but its photos, and lists the **segments**
 //! that hold those: files `segments/<first id>-<seq>.json` in the library folder, each a run of
 //! photos in id order,
 //!
 //! ```text
-//! {"format":"lightcraft-catalog-segment","version":11,"photos":{"<id>":{…},…}}
+//! {"format":"lightcraft-catalog-segment","version":<catalog format>,"photos":{"<id>":{…},…}}
 //! ```
 //!
 //! with its size and CRC-32 in the list. A compaction writes only the segments whose photos
@@ -35,21 +35,22 @@
 //! with an error naming the file, and nothing is modified.
 //!
 //! **Stores without segments** ([`Store::segmented`] is false: the browser's) keep the photos in
-//! `catalog.snap` itself, as formats up to 10 did. Either layout is read wherever it is found.
+//! `catalog.snap` itself: one file, as catalogs before segments. Either layout is read wherever it
+//! is found.
 //!
-//! This module is the writer and reader of the segments, used by [`crate::journal`] for format 18
-//! (the journal that calls it comes in the next change; until then only the tests below do).
+//! This module is the writer and reader of the segments, for [`crate::journal`] to use in the
+//! format that brings segments (it does not call it yet; only the tests below do).
 
-#![allow(dead_code, reason = "called by the journal in the change that brings format 18")]
+#![allow(dead_code, reason = "called by the journal in the change that brings segments")]
 
-use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::PhotoId;
+use crate::photo_map::PhotoMap;
 use crate::store::Store;
-use crate::{Photo, PhotoId};
 
 /// The folder in the library that holds the segment files.
 pub const SEGMENT_DIR: &str = "segments";
@@ -68,7 +69,7 @@ const SEGMENT_FORMAT: &str = "lightcraft-catalog-segment";
 /// Segments read at once when a library is opened.
 const LOAD_THREADS: usize = 8;
 
-pub(crate) type Photos = BTreeMap<PhotoId, Arc<Photo>>;
+pub(crate) type Photos = PhotoMap;
 
 /// One segment, as `catalog.snap` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +165,7 @@ fn plan(segments: &[Segment], baseline: &Photos, photos: &Photos, size: &Size) -
     let mut steps = Vec::new();
     if segments.is_empty() {
         steps.push(Step::Changed(Bound::Unbounded, Bound::Unbounded));
-        pieces(photos.keys(), None, size.photos(size.record_bytes), &mut steps);
+        pieces(photos.iter().map(|(id, _)| id), None, size.photos(size.record_bytes), &mut steps);
         return steps;
     }
     for (k, segment) in segments.iter().enumerate() {
@@ -175,12 +176,12 @@ fn plan(segments: &[Segment], baseline: &Photos, photos: &Photos, size: &Size) -
         let mut after = None;
         if k + 1 == segments.len()
             && segment.photos >= per as u64
-            && let Some((last, _)) = span(baseline, lo, hi).next_back()
+            && let Some((last, _)) = baseline.range(lo, hi).next_back()
         {
             hi = Bound::Included(*last);
             after = Some(*last);
         }
-        let (mut was, mut now) = (span(baseline, lo, hi), span(photos, lo, hi));
+        let (mut was, mut now) = (baseline.range(lo, hi), photos.range(lo, hi));
         let same = loop {
             match (was.next(), now.next()) {
                 (None, None) => break true,
@@ -189,17 +190,17 @@ fn plan(segments: &[Segment], baseline: &Photos, photos: &Photos, size: &Size) -
             }
         };
         // (a segment the baseline has no photos for is not known to be on disk as it should be)
-        if same && span(baseline, lo, hi).next().is_some() {
+        if same && baseline.range(lo, hi).next().is_some() {
             steps.push(Step::Keep(segment.clone()));
         } else {
             steps.push(Step::Changed(lo, hi));
-            pieces(span(photos, lo, hi).map(|(id, _)| id), Some(segment.first), per, &mut steps);
+            pieces(photos.range(lo, hi).map(|(id, _)| id), Some(segment.first), per, &mut steps);
         }
         if let Some(last) = after
-            && span(photos, Bound::Excluded(last), Bound::Unbounded).next().is_some()
+            && photos.range(Bound::Excluded(last), Bound::Unbounded).next().is_some()
         {
             steps.push(Step::Changed(Bound::Excluded(last), Bound::Unbounded));
-            pieces(span(photos, Bound::Excluded(last), Bound::Unbounded).map(|(id, _)| id), None, per, &mut steps);
+            pieces(photos.range(Bound::Excluded(last), Bound::Unbounded).map(|(id, _)| id), None, per, &mut steps);
         }
     }
     steps
@@ -242,25 +243,14 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|stem| !stem.is_empty() && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
 }
 
-/// The photos with ids from `lo` to `hi` (none when the bounds are the wrong way round, which
-/// `BTreeMap::range` would not take).
-fn span(photos: &Photos, lo: Bound<PhotoId>, hi: Bound<PhotoId>) -> std::collections::btree_map::Range<'_, PhotoId, Arc<Photo>> {
-    let ordered = match (lo, hi) {
-        (Bound::Included(a), Bound::Included(b)) => a <= b,
-        (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b)) | (Bound::Excluded(a), Bound::Included(b)) => a < b,
-        (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
-    };
-    if ordered { photos.range((lo, hi)) } else { photos.range(PhotoId(0)..PhotoId(0)) }
-}
-
 fn write_segment(store: &mut dyn Store, name: &str, version: u32, piece: &Piece, photos: &Photos) -> std::io::Result<Segment> {
     let mut crc = 0;
     let bytes = store.write_new_with(name, &mut |w| {
         use std::io::Write;
         let mut b = Summed { inner: std::io::BufWriter::with_capacity(1 << 20, w), crc: crc32fast::Hasher::new() };
         write!(b, "{{\"format\":\"{SEGMENT_FORMAT}\",\"version\":{version},\"photos\":")?;
-        let run = span(photos, Bound::Included(piece.first), Bound::Included(piece.last));
-        serde_json::to_writer(&mut b, &crate::stored::PhotoRange(run)).map_err(std::io::Error::other)?;
+        let run = crate::stored::PhotoRange { photos, lo: Bound::Included(piece.first), hi: Bound::Included(piece.last) };
+        serde_json::to_writer(&mut b, &run).map_err(std::io::Error::other)?;
         b.write_all(b"}\n")?;
         b.flush()?;
         crc = b.crc.clone().finalize();
@@ -341,11 +331,13 @@ pub(crate) struct Written {
 /// not a copy of every photo's pointer.
 pub(crate) fn refresh(baseline: &mut Photos, photos: &Photos, changed: &[(Bound<PhotoId>, Bound<PhotoId>)]) {
     for (lo, hi) in changed {
-        let gone: Vec<PhotoId> = span(baseline, *lo, *hi).map(|(id, _)| *id).collect();
+        let gone: Vec<PhotoId> = baseline.range(*lo, *hi).map(|(id, _)| *id).collect();
         for id in gone {
             baseline.remove(&id);
         }
-        baseline.extend(span(photos, *lo, *hi).map(|(id, p)| (*id, p.clone())));
+        for (id, p) in photos.range(*lo, *hi) {
+            baseline.insert(*id, p.clone());
+        }
     }
 }
 
@@ -418,7 +410,7 @@ pub(crate) fn write(store: &mut dyn Store, photos: &Photos, on_disk: &OnDisk<'_>
             for (k, segment) in out.segments.iter().enumerate() {
                 let read = read_segment(store, &out.segments, k)?;
                 let (lo, hi) = range(&out.segments, k);
-                let mut held = span(photos, lo, hi);
+                let mut held = photos.range(lo, hi);
                 let same = read.iter().all(|(a, p)| {
                     held.next()
                         .is_some_and(|(b, q)| a == b && p == q && serde_json::to_string(p.as_ref()).ok() == serde_json::to_string(q.as_ref()).ok())
@@ -517,7 +509,7 @@ struct SegmentFile {
 
 /// Read and check one segment.
 fn read_segment(store: &mut dyn Store, segments: &[Segment], k: usize) -> std::io::Result<Photos> {
-    let Some(segment) = segments.get(k) else { return Ok(Photos::new()) };
+    let Some(segment) = segments.get(k) else { return Ok(Photos::default()) };
     let name = &segment.name;
     let bytes =
         store.read(name).map_err(|e| std::io::Error::new(e.kind(), format!("{name}: {e}")))?.ok_or_else(|| corrupt(format!("{name} is missing")))?;
@@ -535,7 +527,7 @@ fn read_segment(store: &mut dyn Store, segments: &[Segment], k: usize) -> std::i
         return Err(corrupt(format!("{name} holds {} photos where the snapshot lists {}", file.photos.len(), segment.photos)));
     }
     let next = segments.get(k + 1).map(|s| s.first);
-    if file.photos.keys().any(|id| *id < segment.first || next.is_some_and(|n| *id >= n)) {
+    if file.photos.iter().any(|(id, _)| *id < segment.first || next.is_some_and(|n| *id >= n)) {
         return Err(corrupt(format!("{name} holds photos of another segment")));
     }
     Ok(file.photos)
@@ -587,11 +579,13 @@ pub(crate) fn load(store: &mut dyn Store, handles: Vec<Box<dyn Store>>, segments
             }
         }
     }
-    let mut photos = Photos::new();
+    let mut photos = Photos::default();
     for (segment, part) in segments.iter().zip(parts) {
         // (a thread that died leaves its segment unread)
-        let mut part = part.unwrap_or_else(|| Err(corrupt(format!("{} could not be read", segment.name))))?;
-        photos.append(&mut part);
+        let part = part.unwrap_or_else(|| Err(corrupt(format!("{} could not be read", segment.name))))?;
+        for (id, p) in part.iter() {
+            photos.insert(*id, p.clone());
+        }
     }
     Ok(photos)
 }
@@ -607,7 +601,7 @@ pub(crate) fn segment_of(segments: &[Segment], id: PhotoId) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemStore;
+    use crate::{MemStore, Photo};
     use std::collections::BTreeSet;
 
     fn photo(id: u64) -> Photo {
@@ -624,6 +618,12 @@ mod tests {
 
     fn photos(ids: impl IntoIterator<Item = u64>) -> Photos {
         ids.into_iter().map(|id| (PhotoId(id), Arc::new(photo(id)))).collect()
+    }
+
+    fn add(held: &mut Photos, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            held.insert(PhotoId(id), Arc::new(photo(id)));
+        }
     }
 
     /// `per` photos to a segment, whatever their size.
@@ -648,7 +648,7 @@ mod tests {
     fn written_segments_read_back_as_the_photos() {
         let held = photos(1..=10);
         let mut store = MemStore::new();
-        let out = write_over(&mut store, &held, &[], &Photos::new(), 7, 4);
+        let out = write_over(&mut store, &held, &[], &Photos::default(), 7, 4);
         // (10 photos: more than twice 4, so in pieces of 4)
         assert_eq!(out.segments.iter().map(|s| (s.first.0, s.photos)).collect::<Vec<_>>(), [(1, 4), (5, 4), (9, 2)]);
         assert_eq!((out.written, out.new.len(), out.obsolete.len()), (3, 3, 0));
@@ -668,7 +668,7 @@ mod tests {
     fn only_the_segments_whose_photos_changed_are_written() {
         let mut held = photos(1..=12);
         let mut store = MemStore::new();
-        let first = write_over(&mut store, &held, &[], &Photos::new(), 1, 4);
+        let first = write_over(&mut store, &held, &[], &Photos::default(), 1, 4);
         let baseline = held.clone();
         let again = write_over(&mut store, &held, &first.segments, &baseline, 2, 4);
         assert_eq!((again.written, again.segments.clone(), again.obsolete.len(), again.changed.len()), (0, first.segments.clone(), 0, 0));
@@ -685,7 +685,7 @@ mod tests {
         // and what is on disk now is known from the stretch that changed
         let mut on_disk = baseline.clone();
         refresh(&mut on_disk, &held, &next.changed);
-        assert!(on_disk.iter().zip(&held).all(|((a, p), (b, q))| a == b && Arc::ptr_eq(p, q)));
+        assert!(on_disk.iter().zip(held.iter()).all(|((a, p), (b, q))| a == b && Arc::ptr_eq(p, q)));
     }
 
     /// Given segments on disk, when photos are added after a full last segment they start
@@ -695,23 +695,25 @@ mod tests {
     fn segments_split_when_they_grow_and_go_when_they_empty() {
         let mut store = MemStore::new();
         let mut held = photos(1..=8);
-        let out = write_over(&mut store, &held, &[], &Photos::new(), 1, 4);
+        let out = write_over(&mut store, &held, &[], &Photos::default(), 1, 4);
         assert_eq!(out.segments.iter().map(|s| s.photos).collect::<Vec<_>>(), [8], "8 is not more than twice 4: one segment");
         // the last segment is full: the added photos are segments of their own, and it is kept
         let baseline = held.clone();
-        held.extend(photos(9..=10));
+        add(&mut held, 9..=10);
         let added = write_over(&mut store, &held, &out.segments, &baseline, 2, 4);
         assert_eq!(added.segments.iter().map(|s| (s.first.0, s.photos)).collect::<Vec<_>>(), [(1, 8), (9, 2)]);
         assert_eq!((added.written, added.segments[0].clone()), (1, out.segments[0].clone()));
         // the last one is not full (2 of 4): it takes the added photos, and splits at 20 > 2 * 4
         let baseline = held.clone();
-        held.extend(photos(11..=20));
+        add(&mut held, 11..=20);
         let grown = write_over(&mut store, &held, &added.segments, &baseline, 3, 4);
         assert_eq!(grown.segments.iter().map(|s| (s.first.0, s.photos)).collect::<Vec<_>>(), [(1, 8), (9, 4), (13, 4), (17, 4)]);
         assert_eq!((grown.written, grown.obsolete), (3, vec![added.segments[1].name.clone()]));
         // every photo of the first segment is removed: it goes, the others stay as they are
         let baseline = held.clone();
-        held.retain(|id, _| id.0 > 8);
+        for id in 1..=8 {
+            held.remove(&PhotoId(id));
+        }
         let gone = write_over(&mut store, &held, &grown.segments, &baseline, 4, 4);
         assert_eq!(gone.segments, grown.segments[1..]);
         assert_eq!((gone.written, gone.obsolete), (0, vec![grown.segments[0].name.clone()]));
@@ -744,7 +746,7 @@ mod tests {
     fn a_damaged_segment_fails_the_load_and_is_named() {
         let held = photos(1..=20);
         let mut store = MemStore::new();
-        let out = write_over(&mut store, &held, &[], &Photos::new(), 1, 4);
+        let out = write_over(&mut store, &held, &[], &Photos::default(), 1, 4);
         let name = out.segments[1].name.clone();
         let bytes = store.get(&name).unwrap();
         let mut flipped = bytes.clone();
@@ -774,7 +776,7 @@ mod tests {
     fn a_segment_whose_photos_are_not_the_ones_listed_fails_the_load() {
         let held = photos(1..=12);
         let mut store = MemStore::new();
-        let out = write_over(&mut store, &held, &[], &Photos::new(), 1, 4);
+        let out = write_over(&mut store, &held, &[], &Photos::default(), 1, 4);
         let name = out.segments[1].name.clone();
         let bytes = store.get(&name).unwrap();
 
@@ -786,7 +788,7 @@ mod tests {
 
         // the file of another segment (right size and checksum, four photos, but ids 1 to 4)
         let mut other = MemStore::new();
-        let first = write_over(&mut other, &photos(1..=4), &[], &Photos::new(), 1, 4);
+        let first = write_over(&mut other, &photos(1..=4), &[], &Photos::default(), 1, 4);
         let theirs = other.get(&first.segments[0].name).unwrap();
         assert_ne!(theirs, bytes);
         let mut swapped = out.segments.clone();
@@ -810,7 +812,7 @@ mod tests {
     fn only_unlisted_segment_files_are_discarded() {
         let held = photos(1..=4);
         let mut store = MemStore::new();
-        let out = write_over(&mut store, &held, &[], &Photos::new(), 1, 4);
+        let out = write_over(&mut store, &held, &[], &Photos::default(), 1, 4);
         for name in ["catalog.snap", "catalog.log", "segments/9-1.json", "segments/9-2.json.tmp", "segments/notes.txt"] {
             store.set(name, b"x".to_vec());
         }
@@ -881,7 +883,7 @@ mod tests {
     fn a_failed_write_leaves_no_new_segment_behind() {
         let mut held = photos(1..=20);
         let mut mem = MemStore::new();
-        let first = write_over(&mut mem, &held, &[], &Photos::new(), 1, 4);
+        let first = write_over(&mut mem, &held, &[], &Photos::default(), 1, 4);
         assert_eq!(first.segments.len(), 5);
         let before: BTreeSet<String> = mem.files.lock().unwrap().keys().cloned().collect();
         let baseline = held.clone();
@@ -909,12 +911,12 @@ mod tests {
         }
         let held = photos(1..=60);
         let mut one = MemStore::new();
-        let single = write_over(&mut one, &held, &[], &Photos::new(), 1, 4);
+        let single = write_over(&mut one, &held, &[], &Photos::default(), 1, 4);
         assert_eq!(single.segments.len(), 15);
         let mut many = MemStore::new();
         many.background = true;
         assert!(readers(&many, 15).len() >= 2);
-        let parallel = write_over(&mut many, &held, &[], &Photos::new(), 1, 4);
+        let parallel = write_over(&mut many, &held, &[], &Photos::default(), 1, 4);
         assert_eq!(parallel.segments, single.segments);
         let handles = readers(&many, 15);
         assert_eq!(load(&mut many, handles, &parallel.segments).unwrap(), held);
@@ -930,12 +932,12 @@ mod tests {
         }
         let baseline = photos(1..=60);
         let mut mem = MemStore::new();
-        let first = write_over(&mut mem, &baseline, &[], &Photos::new(), 1, 4);
+        let first = write_over(&mut mem, &baseline, &[], &Photos::default(), 1, 4);
         let before: BTreeSet<String> = mem.files.lock().unwrap().keys().cloned().collect();
         // every photo changed: every segment is written again, as `<first>-2`
         let held: Photos = baseline
-            .keys()
-            .map(|id| {
+            .iter()
+            .map(|(id, _)| {
                 let mut edited = photo(id.0);
                 edited.rating = 2;
                 (*id, Arc::new(edited))

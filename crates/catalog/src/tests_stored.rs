@@ -1,5 +1,5 @@
-//! The stored form of catalog records ([`crate::stored`]): what is saved is only what was set,
-//! and a saved library reads back exactly as it was.
+//! What a library's missing develop settings read as ([`crate::stored`]): a saved library states
+//! them, and a build whose own differ reads the library over them.
 
 use std::sync::Arc;
 
@@ -7,16 +7,12 @@ use lightcraft_develop::DevelopSettings;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::journal::{LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{LOG, SNAPSHOT, STATED_DEFAULTS_FORMAT_VERSION, VERSION, encode_record};
 use crate::tests_format_version::Refusing;
 use crate::*;
 
-// ---- fixtures (also used, as they are, to write `fixtures/v6.*` with the format 6 build)
-
 /// Settings with nothing stated, as every saved library reads them: every value its default,
-/// on the first rendering process (new photos get the latest one, see
-/// `the_rendering_process_survives`). The fixtures start from these, so they stay what the
-/// format 6 build wrote when a new process becomes the default.
+/// on the first rendering process (a missing process never means "the default one").
 pub(crate) fn base() -> DevelopSettings {
     serde_json::from_str("{}").unwrap()
 }
@@ -34,6 +30,8 @@ fn plain(id: u64) -> Photo {
     p.develop = Arc::new(base());
     p
 }
+
+// ---- fixtures (also used, as they are, to write `fixtures/v<N>-catalog.*` with the build of format N)
 
 pub(crate) fn edited(d: impl FnOnce(&mut DevelopSettings)) -> Arc<DevelopSettings> {
     let mut s = base();
@@ -105,7 +103,7 @@ pub(crate) fn rich() -> DevelopSettings {
 
 /// A photo with every field set to something other than what [`plain`] has, but for the few that
 /// formats after 6 added (the focus point, the camera's and lens's makers, the flash, the exposure bias, the serial
-/// number, the History cursor, the preview-only recheck).
+/// number, the History cursor, the preview-only recheck, the country code, the film notes, the Fujifilm recipe).
 fn full() -> Photo {
     let look = edited(|s| s.light.contrast = 20.0);
     let now = Arc::new(DevelopSettings { light: lightcraft_develop::Light { exposure: 0.3, ..Default::default() }, ..rich() });
@@ -141,7 +139,14 @@ fn full() -> Photo {
             name: Some("Ana".into()),
             description: None,
         }],
-        // (no format with a fixture had these; see `fields_since_the_fixtures_survive_the_stored_form`)
+        // (no format with a fixture had these)
+        country_code: String::new(),
+        film_stock: String::new(),
+        film_camera: String::new(),
+        film_lens: String::new(),
+        fuji_recipe: None,
+        fuji_recipe_known: false,
+        fuji_recipe_recheck: false,
         exposure_time: None,
         make: String::new(),
         lens_make: String::new(),
@@ -156,7 +161,10 @@ fn full() -> Photo {
     p.develop = now.clone();
     p.edited = Some("2026-10-10T13:00:00".into());
     p.versions = vec![Version { name: "Warm".into(), created: "2026-10-10T12:30:00".into(), settings: look.clone(), auto: true }];
-    p.history = vec![HistoryStep { label: "Contrast".into(), settings: look.clone() }, HistoryStep { label: "Exposure".into(), settings: now }];
+    p.history = vec![
+        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false, control: None },
+        HistoryStep { label: "Exposure".into(), settings: now, start: false, control: None },
+    ];
     p.deleted = true;
     p.local = true;
     p.duration = Some(12.5);
@@ -177,7 +185,7 @@ fn later_ops() -> Vec<Op> {
     let warm = edited(|s| s.wb.temp += 500.0);
     vec![
         Op::SetDevelop { id: PhotoId(8), settings: warm.clone(), label: "Temperature".into(), edited: Some("2026-10-10T14:00:00".into()) },
-        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm } },
+        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false, control: None } },
         Op::SetMeta { id: PhotoId(8), meta: Box::new(Meta { title: "Harbour".into(), keywords: vec!["boats".into()], ..Default::default() }) },
         Op::SetRating { id: PhotoId(9), rating: 3 },
         Op::SetVersions {
@@ -201,13 +209,59 @@ fn kelvin_ops() -> Vec<Op> {
     ]
 }
 
-/// The changes a fixture's log holds: [`later_ops`], and from format 7 on [`kelvin_ops`]. (The
-/// fixtures of formats 8 and 9 hold the same library as format 7's: what those formats added, the
-/// History cursor and the preview-only recheck, is not in them.)
+/// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
+/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
+/// format 37 on a photo described by a header probe, from format 38 on a mask's Curve and from format 40 on History
+/// export boundaries.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
         ops.extend(kelvin_ops());
+    }
+    if version >= 8 {
+        ops.push(Op::SetHistoryCursor { id: PhotoId(8), cursor: Some(0) });
+    }
+    if version >= 9 {
+        ops.push(Op::SetContent {
+            id: PhotoId(9),
+            width: 6000,
+            height: 4000,
+            file_size: 24_000_000,
+            content_hash: None,
+            preview_only: Some("unsupported raw variant".into()),
+            preview_checked: "0.2.0".into(),
+        });
+    }
+    if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
+        ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
+    }
+    if version >= crate::journal::HEADER_PROBE_FORMAT_VERSION {
+        let path = "/pictures/2019/trip/IMG_0010.dng".to_owned();
+        let mut photo = Photo::new(PhotoId(10), Source::File { path: path.clone() }, "IMG_0010.dng", "DNG", 4032, 3024, "2026-10-11T10:00:00");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 24_000_000;
+        photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
+        ops.push(Op::AddPhoto { photo: Box::new(photo) });
+    }
+    if version >= crate::journal::MASK_CURVE_FORMAT_VERSION {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        use lightcraft_geom::Point;
+
+        let settings = edited(|d| {
+            let shape = MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.4) };
+            let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+            let mut mask = Mask { id: 1, components: vec![component], ..Default::default() };
+            mask.curve.master = vec![Point::new(0.0, 0.1), Point::new(0.5, 0.6), Point::new(1.0, 1.0)];
+            d.masks.push(mask);
+        });
+        ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Curve".into(), edited: Some("2026-10-11T10:30:00".into()) });
+    }
+    if version >= crate::journal::HISTORY_EXPORTS_FORMAT_VERSION {
+        let id = PhotoId(8);
+        let settings = edited(|s| s.wb.temp += 500.0);
+        let control = Some(HistoryControl { id: "wb.temp".into(), serial: 7 });
+        ops.push(Op::SetHistoryExports { id, serials: vec![7] });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Temp".into(), settings, start: false, control } });
     }
     ops
 }
@@ -228,395 +282,8 @@ fn record(c: &Catalog) -> Value {
     v["photos"].as_object().unwrap().values().next().unwrap().clone()
 }
 
-/// The catalog saved and read again (counting changes like the one it was read from). Every
-/// photo must also read back with the same public JSON, which tells apart what `==` doesn't
-/// (-0.0 and 0.0) and is what a photo's fingerprint and its preview-cache key are made from.
-fn reopened(c: &Catalog) -> Catalog {
-    let mut r = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
-    r.revision = c.revision;
-    // and it reads the same over the defaults a library states (the path a library written with
-    // other defaults takes) as it does plainly: every setting is a value in a struct
-    {
-        let _over = stored::reading_over(Some(Arc::new(stored::base().1.clone())));
-        let mut filled = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
-        filled.revision = c.revision;
-        assert_eq!(filled, r, "read over the library's defaults");
-    }
-    for (a, b) in c.photos().zip(r.photos()) {
-        assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
-        assert_eq!((a.fingerprint(), a.develop.hash64()), (b.fingerprint(), b.develop.hash64()));
-    }
-    r
-}
-
-/// Given a photo nobody edited or described, when the library is saved, then its record holds
-/// what identifies the file and nothing else.
-#[test]
-fn an_untouched_photo_is_stored_without_defaults() {
-    let c = catalog_of([plain(1)]);
-    let r = record(&c);
-    let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["develop", "file_name", "format", "height", "id", "imported", "source", "width"]);
-    assert_eq!(r["develop"], serde_json::json!({}));
-    assert_eq!(reopened(&c), c);
-}
-
-/// The stored form leaves out a photo's fields that are unset, so libraries depend on what
-/// "unset" reads as. If this fails because the record of an untouched photo changed, or one of
-/// these defaults did: that is a new catalog format ([`journal::VERSION`]) whose loader gives
-/// the photos of older libraries the old value.
-#[test]
-fn the_record_of_an_untouched_photo_is_pinned() {
-    let c = catalog_of([plain(1)]);
-    assert_eq!(
-        stored_text(&c),
-        r#"{"id":1,"source":{"type":"file","path":"/pictures/2019/trip/IMG_0001.jpg"},"file_name":"IMG_0001.jpg","format":"JPEG","width":4032,"height":3024,"imported":"2026-10-10T12:00:00","develop":{}}"#
-    );
-    let unset = plain(1);
-    assert_eq!(
-        (unset.kind, unset.flag, unset.rating, unset.file_size, unset.deleted, unset.local),
-        (MediaKind::Image, Flag::None, 0, 0, false, false)
-    );
-    assert_eq!((MediaKind::default(), Flag::default(), CopyrightStatus::default()), (MediaKind::Image, Flag::None, CopyrightStatus::Unknown));
-    assert_eq!(Meta::default().copyright_status, CopyrightStatus::Unknown);
-}
-
-/// The stored record of the catalog's only photo (id 1), as it is written.
-fn stored_text(c: &Catalog) -> String {
-    let snapshot = c.to_snapshot();
-    let start = snapshot.find(r#""1":{"#).unwrap() + 4;
-    let end = snapshot.find(r#"},"albums""#).unwrap();
-    snapshot[start..end].to_string()
-}
-
-/// Given a photo with a title only, then the stored metadata is the title only.
-#[test]
-fn metadata_is_stored_field_by_field() {
-    let mut p = plain(1);
-    p.meta.title = "Harbour".into();
-    let c = catalog_of([p]);
-    assert_eq!(record(&c)["meta"], serde_json::json!({"title": "Harbour"}));
-    assert_eq!(reopened(&c), c);
-}
-
-/// Given an edited photo, then its settings, history steps, versions and import look are stored
-/// as what differs from the defaults.
-#[test]
-fn develop_settings_are_stored_as_their_difference_from_the_defaults() {
-    let mut p = plain(1);
-    p.develop = edited(|s| s.light.exposure = 0.3);
-    p.history = vec![HistoryStep { label: "Exposure".into(), settings: p.develop.clone() }];
-    p.versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: p.develop.clone(), auto: false }];
-    p.import_look = Some(edited(|s| s.light.contrast = 20.0));
-    let c = catalog_of([p]);
-    let r = record(&c);
-    let exposure = serde_json::json!({"light": {"exposure": 0.3}});
-    assert_eq!(r["develop"], exposure);
-    assert_eq!(r["history"][0]["settings"], exposure);
-    assert_eq!(r["versions"][0]["settings"], exposure);
-    assert_eq!(r["import_look"], serde_json::json!({"light": {"contrast": 20.0}}));
-    assert_eq!(reopened(&c), c);
-}
-
-/// The fixture sets every field of the photo's and the metadata's public form (and the listed
-/// ones that form leaves out when unset): a field added to [`Photo`] or [`Meta`] that is always
-/// written must be set in it before this passes. (A new field that is left out when unset is
-/// still stated by the stored form at compile time: `StoredPhoto` and `StoredMeta` list every
-/// field.)
-#[test]
-fn the_full_fixture_sets_every_field() {
-    let (f, b) = (serde_json::to_value(full()).unwrap(), serde_json::to_value(plain(1)).unwrap());
-    for (k, v) in f.as_object().unwrap() {
-        if !["format", "width", "height", "imported"].contains(&k.as_str()) {
-            assert_ne!(Some(v), b.get(k), "the fixture leaves `{k}` at its default");
-        }
-    }
-    let empty = serde_json::to_value(Meta::default()).unwrap();
-    for (k, v) in f["meta"].as_object().unwrap() {
-        assert_ne!(Some(v), empty.get(k), "the fixture leaves `meta.{k}` at its default");
-    }
-    // fields left out of the public form when unset are set too
-    for k in ["local", "content_hash", "embedded_lens", "copy_of", "copy_name", "import_look", "analysis", "preview_only", "local_baseline"] {
-        assert!(f.get(k).is_some(), "`{k}`");
-    }
-    for k in ["copyright_status", "usage_terms", "copyright_url", "regions"] {
-        assert!(f["meta"].get(k).is_some(), "`meta.{k}`");
-    }
-}
-
-/// Given a photo with the fields no fixture's format has (a focus point, the camera's and lens's makers, whether the
-/// flash fired, the exposure bias, the serial number, the build that checked a preview-only raw), when the library is
-/// saved and reopened, then the stored form keeps each of them.
-#[test]
-fn fields_since_the_fixtures_survive_the_stored_form() {
-    let mut p = plain(1);
-    p.meta.focus = Some(lightcraft_meta::FocusPoint {
-        rect: lightcraft_meta::Rect { x0: 0.4, y0: 0.4, x1: 0.5, y1: 0.5 },
-        mode: Some("AF-C".into()),
-        area: Some("Wide".into()),
-        tracking: None,
-    });
-    p.meta.make = "Camera Maker".into();
-    p.meta.lens_make = "Lens Maker".into();
-    p.meta.flash = Some(true);
-    p.meta.exposure_bias = Some(-0.5);
-    p.meta.serial_number = "1234567".into();
-    p.preview_checked = "0.8.0".into();
-    let c = catalog_of([p]);
-    let r = record(&c);
-    assert_eq!(r["meta"]["focus"]["mode"], "AF-C");
-    assert_eq!(r["meta"]["make"], "Camera Maker");
-    assert_eq!(r["meta"]["lens_make"], "Lens Maker");
-    assert_eq!(r["meta"]["flash"], true);
-    assert_eq!(r["meta"]["exposure_bias"], -0.5);
-    assert_eq!(r["meta"]["serial_number"], "1234567");
-    assert_eq!(r["preview_checked"], "0.8.0");
-    assert_eq!(reopened(&c), c);
-}
-
-/// Given a photo with everything set, when the library is saved and reopened, nothing is lost.
-#[test]
-fn a_photo_with_everything_set_reads_back_exactly() {
-    let c = catalog_of([full(), plain(8)]);
-    assert_eq!(reopened(&c), c);
-}
-
-/// Every change that carries a photo, settings or metadata reads back from the log as it was.
-#[test]
-fn log_records_read_back_exactly_and_are_stored_compactly() {
-    let p = full();
-    let ops = [
-        Op::AddPhoto { photo: Box::new(p.clone()) },
-        Op::AddPhoto { photo: Box::new(plain(9)) },
-        Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Exposure".into(), edited: None },
-        Op::SetDevelop { id: p.id, settings: Arc::new(DevelopSettings::default()), label: "Reset".into(), edited: None },
-        Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
-        Op::SetMeta { id: p.id, meta: Box::default() },
-        Op::SetVersions { id: p.id, versions: p.versions.clone() },
-        Op::SetHistory { id: p.id, history: p.history.clone() },
-        Op::PushHistory { id: p.id, step: p.history[0].clone() },
-        Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(plain(10)) }] },
-    ];
-    for (i, op) in ops.iter().enumerate() {
-        let line = encode_record(i as u64 + 1, op);
-        assert_eq!(journal::decode_record(&line), Some((i as u64 + 1, op.clone())), "{line}");
-    }
-    let reset = encode_record(1, &ops[3]);
-    assert!(reset.len() < 200, "a reset stores no settings: {reset}");
-    let added = encode_record(1, &ops[1]);
-    assert!(added.len() < 320, "{added}");
-    let cleared = encode_record(1, &ops[5]);
-    assert!(cleared.len() < 80, "{cleared}");
-}
-
-/// Settings made before process versions existed leave the process out and read back as the
-/// first process; settings on any other process state it. Neither may be confused with the other.
-#[test]
-fn the_rendering_process_survives() {
-    let on = |process: &str| -> Arc<DevelopSettings> { Arc::new(serde_json::from_str(process).unwrap()) };
-    for json in ["{}", r#"{"process":1}"#, r#"{"process":7}"#, r#"{"process":7,"light":{"exposure":1.0}}"#] {
-        let mut p = plain(1);
-        p.develop = on(json);
-        let c = catalog_of([p]);
-        assert_eq!(reopened(&c), c, "{json}");
-    }
-    // a new photo: the default settings on the default process, stating only what that needs
-    let mut p = plain(1);
-    p.develop = Arc::new(DevelopSettings::default());
-    let c = catalog_of([p]);
-    assert!(record(&c)["develop"].as_object().unwrap().keys().all(|k| k == "process"), "{}", record(&c)["develop"]);
-    assert_eq!(reopened(&c), c);
-}
-
-/// Settings with lists, choices and optional values (masks, curve points, guides, the Upright
-/// transform, a locked crop aspect, spots, red eye) read back exactly, in a photo and in the log.
-#[test]
-fn rich_develop_settings_survive() {
-    let rich = Arc::new(rich());
-    let v = serde_json::to_value(rich.as_ref()).unwrap();
-    for list in ["masks", "spots", "red_eye", "point_colors", "disabled_sections"] {
-        assert!(v[list].as_array().is_some_and(|a| !a.is_empty()), "`{list}`");
-    }
-    assert!(!v["geometry"]["upright_transform"].is_null() && !v["crop"]["aspect"].is_null());
-    let mut p = plain(1);
-    p.develop = rich.clone();
-    p.history = vec![HistoryStep { label: "Masks".into(), settings: rich.clone() }];
-    let c = catalog_of([p]);
-    assert_eq!(reopened(&c), c);
-    let op = Op::SetDevelop { id: PhotoId(1), settings: rich, label: "Masks".into(), edited: None };
-    assert_eq!(journal::decode_record(&encode_record(1, &op)), Some((1, op)));
-}
-
-/// A negative zero is a different number in the saved JSON (a camera's as-shot tint of -0.3
-/// rounds to it), and a photo's fingerprint and preview-cache key are made from that JSON: it is
-/// stored, also where everything else is the default. Otherwise an untouched Local record would
-/// count as changed once the library was reopened.
-#[test]
-fn a_negative_zero_survives() {
-    // on its own, where the default is 0.0
-    let mut p = plain(1);
-    p.develop = edited(|s| s.wb.tint = -0.0);
-    assert_ne!(p.develop.hash64(), base().hash64());
-    let c = catalog_of([p]);
-    assert_eq!(record(&c)["develop"].to_string(), r#"{"wb":{"tint":-0.0}}"#);
-    assert_eq!(reopened(&c), c);
-
-    // a browsed raw whose as-shot tint rounded to -0.0: still untouched after reopening
-    let mut p = plain(2);
-    p.kind = MediaKind::Raw;
-    p.format = "DNG".into();
-    p.as_shot_wb = Some((5200.0, (-0.3f64).round()));
-    p.develop = edited(|s| {
-        s.wb.temp = 5200.0;
-        s.wb.tint = (-0.3f64).round();
-        s.detail.sharpen_amount = 40.0;
-    });
-    p.local = true;
-    p.set_local_baseline();
-    assert!(p.untouched_local());
-    let c = catalog_of([p.clone()]);
-    let r = reopened(&c);
-    assert!(r.photos().next().unwrap().untouched_local());
-
-    // settings equal to the ones just stored, but for the sign of a zero, are not taken for them
-    let mut q = plain(3);
-    q.develop = edited(|s| {
-        s.wb.temp = 5200.0;
-        s.wb.tint = 0.0;
-        s.detail.sharpen_amount = 40.0;
-    });
-    let c = catalog_of([q, p.clone(), plain(4)]);
-    assert_eq!(reopened(&c), c);
-
-    // and in the log
-    let op = Op::SetDevelop { id: PhotoId(2), settings: p.develop.clone(), label: "x".into(), edited: None };
-    let (_, back) = journal::decode_record(&encode_record(1, &op)).unwrap();
-    let Op::SetDevelop { settings, .. } = back else { panic!() };
-    assert_eq!(settings.hash64(), p.develop.hash64());
-}
-
-/// What other parts of the program read (the photo as JSON, and the Local browse fingerprint
-/// made from it) is not the stored form: it still states every field.
-#[test]
-fn the_public_form_of_a_photo_still_states_every_field() {
-    let v = serde_json::to_value(plain(1)).unwrap();
-    for k in
-        ["kind", "file_size", "captured", "meta", "rating", "flag", "label", "edited", "versions", "history", "deleted", "duration", "as_shot_wb"]
-    {
-        assert!(v.get(k).is_some(), "`{k}`");
-    }
-    assert_eq!(v["develop"], serde_json::to_value(base()).unwrap());
-    assert_eq!(v["meta"], serde_json::to_value(Meta::default()).unwrap());
-}
-
-/// A Local record browsed by an earlier version still counts as untouched: its fingerprint is
-/// made from the public form, which did not change. (The number is what the format 6 build
-/// computes for this record.)
-#[test]
-fn local_fingerprints_are_unchanged() {
-    let mut p = plain(1);
-    p.local = true;
-    assert_eq!(p.fingerprint(), FINGERPRINT_OF_PLAIN_LOCAL_1);
-}
-const FINGERPRINT_OF_PLAIN_LOCAL_1: u64 = 18_354_247_549_712_272_181;
-
-/// The library the fixture of format `version` holds (`fixtures/v<N>-catalog.*`): three photos
-/// in the snapshot, with a log of later changes.
-pub(crate) fn fixture_library(version: u32) -> Catalog {
-    let mut library = fixture_snapshot();
-    for op in fixture_ops(version) {
-        library.apply(op).unwrap();
-    }
-    // (the fixtures were written before a mask could stay on the photo, `Mask.on_photo` of main's format 10: their masks
-    // read as drawn on the corrected image, which is not how the masks built here are)
-    let mut library = Catalog::from_snapshot(&library.to_snapshot().replace("\"on_photo\":true", "\"on_photo\":false")).unwrap();
-    // (photo nine's baseline is the fingerprint of its settings as the builds that wrote the fixtures worked it out: this
-    // build gets another number for the same settings, since main's develop code changed after them)
-    if let Some(p) = library.photos.get_mut(&PhotoId(9)) {
-        Arc::make_mut(p).local_baseline = Some(5_167_973_575_965_256_545);
-    }
-    library
-}
-
-/// What the fixtures' snapshot holds: a photo with every field set, an untouched one, and a
-/// Local record with rich develop settings.
-fn fixture_snapshot() -> Catalog {
-    let mut rich_photo = plain(9);
-    rich_photo.develop = Arc::new(rich());
-    rich_photo.local = true;
-    rich_photo.set_local_baseline();
-    catalog_of([full(), plain(8), rich_photo])
-}
-
-/// Writes this build's fixture, `fixtures/v<VERSION>-catalog.*`: the fixture library as this
-/// build saves it, snapshot and log. Run it once, when a format is new: put two empty files there
-/// (the tests include them), then
-/// `cargo test -p lightcraft-catalog write_this_formats_fixture -- --ignored`. The files are then
-/// what that build wrote, and are never written again.
-#[test]
-#[ignore = "writes fixtures/v<VERSION>-catalog.*"]
-fn write_this_formats_fixture() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
-    let (snap, log) = (dir.join(format!("v{VERSION}-catalog.snap.json")), dir.join(format!("v{VERSION}-catalog.log.jsonl")));
-    let written = |f: &std::path::Path| std::fs::metadata(f).is_ok_and(|m| m.len() > 0);
-    assert!(!written(&snap) && !written(&log), "format {VERSION} has its fixture: a fixture is what that build wrote");
-    let m = MemStore::new();
-    let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
-    // the snapshot first, then the later changes as the log beside it
-    let mut library = fixture_snapshot();
-    let photos: Vec<Op> = library.photos().map(|p| Op::AddPhoto { photo: Box::new((**p).clone()) }).collect();
-    j.append(&photos).unwrap();
-    j.snapshot(&library).unwrap();
-    for op in fixture_ops(VERSION) {
-        library.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
-    }
-    drop(j);
-    std::fs::write(snap, m.get(SNAPSHOT).unwrap()).unwrap();
-    std::fs::write(log, m.get(LOG).unwrap()).unwrap();
-}
-
-/// Given a library saved by the format 6 build (every field of every record written out; the
-/// files in `fixtures/` were written by that build from the fixtures above, with a log of later
-/// changes), when it is opened, then it reads as it was and is rewritten in the compact form.
-#[test]
-fn a_v6_library_loads_and_is_upgraded() {
-    let old = include_str!("fixtures/v6-catalog.snap.json");
-    let log = include_str!("fixtures/v6-catalog.log.jsonl");
-    assert!(old.starts_with(r#"{"format":"lightcraft-catalog","version":6,"#) && log.lines().count() == later_ops().len());
-    let expected = fixture_library(6);
-
-    let m = MemStore::new();
-    m.set(SNAPSHOT, old.as_bytes().to_vec());
-    m.set(LOG, log.as_bytes().to_vec());
-    let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
-    assert_eq!((r.replayed, r.failed, r.upgraded_from), (later_ops().len(), 0, Some(6)));
-    loaded.revision = expected.revision;
-    assert_eq!(loaded, expected);
-    let public = |c: &Catalog| c.photos().map(|p| serde_json::to_string(p.as_ref()).unwrap()).collect::<Vec<_>>();
-    assert_eq!(public(&loaded), public(&expected));
-    // the Local record browsed with format 6 is still untouched (rating it since made it touched
-    // in both: compare the fingerprint of its state)
-    assert_eq!(loaded.photo(PhotoId(9)).unwrap().fingerprint(), expected.photo(PhotoId(9)).unwrap().fingerprint());
-
-    // rewritten in this format, compactly, and it reads the same again
-    let new = m.get(SNAPSHOT).unwrap();
-    let head: Value = serde_json::from_slice(&new).unwrap();
-    assert_eq!(head["version"].as_u64(), Some(u64::from(VERSION)));
-    assert!(m.get(LOG).unwrap().is_empty());
-    // (The file is smaller, but not by half: a snapshot's masks refer to its table of shared grids (#2154), which a difference from the
-    // defaults doesn't read back, so settings that hold a mask are written whole in it, and two of the fixture's three photos hold one.
-    // The stored form, which is what a log record and a library without that table hold, is what is held to half.)
-    assert!(new.len() < old.len() + log.len(), "{} + {} -> {}", old.len(), log.len(), new.len());
-    let compact = loaded.to_snapshot().len() + stored::base().0.len();
-    assert!(compact * 2 < old.len() + log.len(), "{} + {} -> {compact}", old.len(), log.len());
-    let (_, mut again, r) = Journal::open(Box::new(m)).unwrap();
-    again.revision = expected.revision;
-    assert_eq!((again, r.upgraded_from), (expected, None));
-}
-
-/// The stored form leaves out values equal to the defaults, so a library depends on what a
-/// missing value reads as: if that changed, every photo relying on it would silently change.
+/// A record may leave a setting out, so a library depends on what a missing value reads as: if
+/// that changed, every photo relying on it would silently change.
 /// `develop_defaults.json` is what settings with nothing stated (`{}`) read as.
 ///
 /// If this fails because a setting was **added**, add it to the file (the test prints what it
@@ -646,10 +313,15 @@ fn what_missing_develop_settings_read_as_is_unchanged() {
 /// `catalog.snap` as a build with these defaults would have written it: `photos` are stored
 /// records by id.
 fn snapshot_stating(defaults: &Value, photos: Value) -> Vec<u8> {
+    snapshot_stating_at(VERSION, defaults, photos)
+}
+
+/// [`snapshot_stating`] in catalog format `version`.
+fn snapshot_stating_at(version: u32, defaults: &Value, photos: Value) -> Vec<u8> {
     let mut catalog: Value = serde_json::from_str(&Catalog::new().to_snapshot()).unwrap();
     catalog["photos"] = photos;
     catalog["next_photo"] = 100.into();
-    format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2,\"defaults\":{defaults},\"catalog\":{catalog}}}\n").into_bytes()
+    format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":2,\"defaults\":{defaults},\"catalog\":{catalog}}}\n").into_bytes()
 }
 
 fn stated_defaults(m: &MemStore) -> Value {
@@ -674,26 +346,6 @@ fn stored_record(id: u64, develop: Value) -> Value {
     r
 }
 
-/// Given a library in the newest format before compact records (16, what #2948 writes) that states this build's defaults and whose
-/// upgrade can't be written, when it is opened, then it is refused and left as it was: a compact record appended under its format 16
-/// header would be read by builds of that format as their own defaults. It opens, upgraded, once the disk takes the write.
-#[test]
-fn a_library_before_compact_records_that_states_defaults_is_refused_when_it_cannot_be_upgraded() {
-    const BEFORE: u32 = 16;
-    let snap = String::from_utf8(snapshot_stating(&stored::base().1, serde_json::json!({}))).unwrap();
-    let snap = snap.replace(&format!("\"version\":{VERSION}"), &format!("\"version\":{BEFORE}")).into_bytes();
-    let m = MemStore::new();
-    m.set(SNAPSHOT, snap.clone());
-    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
-    let e = Journal::open(Box::new(store)).err().expect("refused");
-    assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be upgraded")), "{e}");
-    assert_eq!((m.get(SNAPSHOT), m.get(LOG)), (Some(snap), None));
-    assert_eq!(m.files.lock().unwrap().keys().collect::<Vec<_>>(), [SNAPSHOT], "nothing half kept");
-
-    let (_, _, r) = Journal::open(Box::new(m.clone())).unwrap();
-    assert_eq!(r.upgraded_from, Some(BEFORE));
-}
-
 /// Given a saved library, then its snapshot states what a record's missing develop settings read
 /// as: the settings of a record with nothing stated.
 #[test]
@@ -708,11 +360,28 @@ fn a_library_states_what_missing_settings_read_as() {
     assert_eq!(serde_json::from_value::<DevelopSettings>(pinned).unwrap(), base());
 }
 
+/// Given a library in the last format that states no defaults, when this build opens it, then it
+/// is upgraded: builds of that format refuse a snapshot with the statement, so its file as it was
+/// is kept for them.
+#[test]
+fn a_library_that_states_no_defaults_is_upgraded_and_kept_as_it_was() {
+    let m = MemStore::new();
+    let from = STATED_DEFAULTS_FORMAT_VERSION - 1;
+    let catalog = catalog_of([plain(1)]).to_snapshot();
+    let snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{from},\"seq\":2,\"catalog\":{catalog}}}\n").into_bytes();
+    m.set(SNAPSHOT, snap.clone());
+    let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.upgraded_from, r.other_defaults, r.kept.len()), (Some(from), false, 1), "{r:?}");
+    assert_eq!(m.get(&r.kept[0]), Some(snap));
+    assert_eq!(stated_defaults(&m), stored::base().1);
+    assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base());
+}
+
 /// Given a library written by a build whose defaults were an Exposure of +1 and a red hue of 5,
 /// when this build opens it, then its photos are as that build left them: a photo that states
 /// nothing has that Exposure and hue (not this build's 0), in its settings and in the history
 /// step its log added; a photo that states an Exposure of 0 has 0. And the library is rewritten
-/// with this build's defaults, stating what the photos now differ in, so it opens the same again.
+/// with this build's defaults, so it opens the same again.
 #[test]
 fn a_library_written_with_other_defaults_reads_as_it_was_written() {
     let m = MemStore::new();
@@ -737,12 +406,9 @@ fn a_library_written_with_other_defaults_reads_as_it_was_written() {
     expected.mixer.red.hue = 5.0;
     assert_eq!(*one.develop, expected);
 
-    // rewritten: this build's defaults, the photos' differences from them stated, no log
+    // rewritten: this build's defaults, no log
     assert_eq!(stated_defaults(&m), stored::base().1);
     assert!(m.get(LOG).unwrap().is_empty());
-    let saved: Value = serde_json::from_slice(&m.get(SNAPSHOT).unwrap()).unwrap();
-    assert_eq!(saved["catalog"]["photos"]["1"]["develop"].to_string(), r#"{"light":{"exposure":1.0},"mixer":{"red":{"hue":5.0}}}"#);
-    assert_eq!(saved["catalog"]["photos"]["2"]["develop"].to_string(), r#"{"mixer":{"red":{"hue":5.0}}}"#);
     let (_, mut again, r) = Journal::open(Box::new(m)).unwrap();
     again.revision = c.revision;
     assert!(!r.other_defaults);
@@ -818,6 +484,12 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
     let log = String::from_utf8(m.get(LOG).unwrap()).unwrap();
     assert!(log.contains("lens_blur"), "whole while the header can't give its default: {log}");
     assert!(j.snapshot(&c).is_err(), "still full");
+    // closing wants the snapshot that ends the whole records, but only for that: a close whose
+    // snapshot fails loses nothing, since the log holds every record (the snapshot is large
+    // enough that closing wouldn't rewrite it for any other reason)
+    j.policy.close_bytes = 0;
+    assert!(j.wants_snapshot_on_close());
+    assert!(j.snapshot_on_close_only_restates_header());
     let op = edit(&c, 0.6);
     c.apply(op.clone()).unwrap();
     j.append(&[op]).unwrap();
@@ -825,6 +497,7 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
 
     DISK_FULL.store(false, std::sync::atomic::Ordering::SeqCst);
     j.snapshot(&c).unwrap();
+    assert!(!j.wants_snapshot_on_close() && !j.snapshot_on_close_only_restates_header(), "the header is whole again");
     assert_eq!(stated_defaults(&m), stored::base().1, "now states every setting");
     let op = edit(&c, 0.7);
     c.apply(op.clone()).unwrap();
@@ -866,8 +539,150 @@ fn a_library_with_other_defaults_that_cannot_be_rewritten_is_refused() {
     let snap = snapshot_stating(&other_defaults(), serde_json::json!({"1": stored_record(1, serde_json::json!({}))}));
     m.set(SNAPSHOT, snap.clone());
     let e = Journal::open(Box::new(ReadOnly(m.clone()))).err().expect("refused");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("other develop defaults") && why.contains("disk full")), "{e:?}");
+    assert_eq!(m.files.lock().unwrap().clone(), [(SNAPSHOT.to_string(), snap)].into_iter().collect());
+}
+
+/// Given a library in an older format that states other defaults, whose upgrade can't be written the first time, when it
+/// is opened, then it is refused and left as it is; the next open upgrades it and says what it did.
+#[test]
+fn an_older_library_with_other_defaults_is_not_upgraded_by_a_second_try() {
+    struct FailsOnce {
+        files: MemStore,
+        failed: bool,
+    }
+    impl Store for FailsOnce {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.files.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            if name == SNAPSHOT && !std::mem::replace(&mut self.failed, true) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.files.write_atomic(name, data)
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.files.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.files.truncate(name, len)
+        }
+        fn remove(&mut self, name: &str) -> std::io::Result<()> {
+            self.files.remove(name)
+        }
+        fn describe(&self) -> String {
+            "fails once".into()
+        }
+    }
+    let m = MemStore::new();
+    let photos = serde_json::json!({"1": stored_record(1, serde_json::json!({}))});
+    let snap = snapshot_stating_at(VERSION - 1, &other_defaults(), photos);
+    m.set(SNAPSHOT, snap.clone());
+    let e = Journal::open(Box::new(FailsOnce { files: m.clone(), failed: false })).err().expect("refused");
     assert!(matches!(e, CatalogError::Io(_)), "{e:?}");
     assert_eq!(m.files.lock().unwrap().clone(), [(SNAPSHOT.to_string(), snap)].into_iter().collect());
+
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(r.upgraded_from, Some(VERSION - 1), "{r:?}");
+    assert!(r.other_defaults && !r.kept.is_empty(), "{r:?}");
+    assert_eq!(c.photo(PhotoId(1)).unwrap().develop.light.exposure, 1.0);
+}
+
+/// The same snapshot in both layouts: the one this build writes (read in one pass), and with the
+/// defaults after the catalog (read by the checks one by one).
+fn both_layouts(defaults: &Value, photos: Value) -> [Vec<u8>; 2] {
+    let written = snapshot_stating(defaults, photos.clone());
+    let head = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{VERSION},\"seq\":2");
+    let text = String::from_utf8(snapshot_stating(&Value::Null, photos)).unwrap();
+    let catalog = text.strip_prefix(&format!("{head},\"defaults\":null")).unwrap().strip_suffix("}\n").unwrap();
+    [written, format!("{head}{catalog},\"defaults\":{defaults}}}\n").into_bytes()]
+}
+
+/// Given a library whose `"defaults"` is not an object, or has a section that is not one, when it
+/// is opened, then that states nothing: it is read as it is, however its snapshot is laid out, and
+/// rewritten only to state every setting, which records appended to it leave out at its default.
+#[test]
+fn defaults_that_are_not_an_object_state_nothing() {
+    let photos = serde_json::json!({"1": stored_record(1, serde_json::json!({}))});
+    for defaults in
+        [Value::Null, serde_json::json!([]), serde_json::json!(7), serde_json::json!("x"), serde_json::json!({"light": null, "masks": [{}]})]
+    {
+        for snap in both_layouts(&defaults, photos.clone()) {
+            let m = MemStore::new();
+            m.set(SNAPSHOT, snap);
+            let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+            assert!(r.defaults_added && !r.other_defaults, "{defaults}: {r:?}");
+            assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base(), "{defaults}");
+            assert_eq!(stated_defaults(&m), stored::base().1, "{defaults}: restated");
+        }
+    }
+}
+
+/// Given a library whose stated defaults hold a list with entries, when this build opens it, then
+/// no record gets them: no build states such a list. The rest of the statement still holds.
+#[test]
+fn a_stated_list_with_entries_is_put_into_no_record() {
+    let mut theirs = other_defaults();
+    theirs["masks"] = serde_json::to_value([lightcraft_develop::Mask::default()]).unwrap();
+    for snap in both_layouts(&theirs, serde_json::json!({"1": stored_record(1, serde_json::json!({}))})) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+        assert!(r.other_defaults, "{r:?}");
+        let d = &c.photo(PhotoId(1)).unwrap().develop;
+        assert!(d.masks.is_empty(), "{:?}", d.masks);
+        assert_eq!(d.light.exposure, 1.0);
+    }
+}
+
+/// Given a library that states a list with entries for a setting and is otherwise this build's, when it is opened, then
+/// that setting counts as not stated: the defaults are restated before anything is appended.
+#[test]
+fn a_stated_list_with_entries_does_not_state_its_setting() {
+    let mut theirs = stored::base().1.clone();
+    theirs["light"]["exposure"] = serde_json::json!([1]);
+    for snap in both_layouts(&theirs, serde_json::json!({"1": stored_record(1, serde_json::json!({}))})) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+        assert!(r.defaults_added && !r.other_defaults, "{r:?}");
+        assert_eq!(*c.photo(PhotoId(1)).unwrap().develop, base());
+        assert_eq!(stated_defaults(&m), stored::base().1, "restated");
+    }
+}
+
+/// Given stated defaults that would put more into each record than any build states, when the
+/// library is opened, then it is refused as corrupt and left as it is. What only takes up room
+/// under keys this build doesn't have is put nowhere, so it refuses nothing.
+#[test]
+fn oversized_stated_defaults_are_refused() {
+    // `other_defaults()` with a profile id that brings its text to `len` bytes
+    let sized = |len: usize| {
+        let mut d = other_defaults();
+        d["profile"]["id"] = "".into();
+        d["profile"]["id"] = "x".repeat(len - d.to_string().len()).into();
+        d
+    };
+    let max = stored::max_stated();
+    assert!(matches!(stored::other_defaults(sized(max)), Ok(Some(_))));
+    assert!(stored::other_defaults(sized(max + 1)).is_err());
+
+    let photos = serde_json::json!({"1": stored_record(1, serde_json::json!({}))});
+    for snap in both_layouts(&sized(max + 1), photos.clone()) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.clone());
+        let e = Journal::open(Box::new(m.clone())).err().expect("refused");
+        assert!(matches!(e, CatalogError::Corrupt(_)), "{e:?}");
+        assert_eq!(m.files.lock().unwrap().clone(), [(SNAPSHOT.to_string(), snap)].into_iter().collect());
+    }
+    let mut unknown = stored::base().1.clone();
+    unknown["aurora"] = "x".repeat(max).into();
+    for snap in both_layouts(&unknown, photos) {
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap);
+        let (_, _, r) = Journal::open(Box::new(m)).unwrap();
+        assert!(!r.other_defaults, "{r:?}");
+    }
 }
 
 /// A reader of one library's defaults leaves the next library read on the thread alone: a record
@@ -916,13 +731,39 @@ fn a_default_that_is_never_written_is_stated_all_the_same() {
     assert_eq!(again, c);
 }
 
+/// Given a library whose default for a setting left out inside a left-out section (the border
+/// Convert Negative's measurement leaves out) was another one, when this build opens it, then a
+/// photo that states only that the conversion is on has the library's border.
+#[test]
+fn a_default_inside_a_left_out_section_is_stated_all_the_same() {
+    let mut theirs = stored::base().1.clone();
+    theirs["negative"]["measure_border"] = 0.2.into();
+    let m = MemStore::new();
+    let develop = serde_json::json!({"negative": {"enabled": true}});
+    m.set(SNAPSHOT, snapshot_stating(&theirs, serde_json::json!({"1": stored_record(1, develop)})));
+    let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert!(r.other_defaults, "{r:?}");
+    let negative = &c.photo(PhotoId(1)).unwrap().develop.negative;
+    assert_eq!((negative.enabled, negative.measure_border), (true, 0.2));
+    // and it reads the same once rewritten with this build's defaults
+    let (_, mut again, r) = Journal::open(Box::new(m)).unwrap();
+    again.revision = c.revision;
+    assert!(!r.other_defaults);
+    assert_eq!(again, c);
+}
+
 /// The settings whose JSON is left out at their default are exactly the ones the library
 /// states by hand (`stored::UNWRITTEN`), and the rendering process, which has no default to
 /// state. A setting given `skip_serializing_if` later fails here until it is stated too.
 #[test]
 fn every_setting_left_out_of_its_json_is_stated() {
     let mut skipped = Skipped::default();
-    base().serialize(&mut skipped).unwrap();
+    let settings = base();
+    settings.serialize(&mut skipped).unwrap();
+    // a section that is itself left out isn't walked into above: walk each on its own
+    skipped.section("negative", &settings.negative);
+    skipped.section("hdr", &settings.hdr);
+    skipped.section("channel_mixer", &settings.channel_mixer);
     let mut expected: Vec<String> = stored::UNWRITTEN.iter().map(|(path, _)| path.join(".")).collect();
     expected.push("process".into());
     expected.sort();
@@ -933,6 +774,15 @@ fn every_setting_left_out_of_its_json_is_stated() {
     for (path, _) in stored::UNWRITTEN {
         assert!(path.iter().try_fold(stated, |v, k| v.get(*k)).is_some(), "{path:?}");
     }
+    // the sections walked above are all the left-out ones: a new one must be walked too
+    let sections: Vec<&str> = stored::UNWRITTEN
+        .iter()
+        .filter_map(|(path, _)| match path {
+            [name] if stated[*name].is_object() => Some(*name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sections, ["hdr", "negative", "channel_mixer"]);
 }
 
 /// Given a library written by a build that knew a setting this build doesn't, when this build
@@ -960,6 +810,15 @@ struct Skipped {
 }
 
 type Walked = std::result::Result<(), std::fmt::Error>;
+
+impl Skipped {
+    /// Walk `section` as the field `name`.
+    fn section(&mut self, name: &'static str, section: &impl Serialize) {
+        self.path.push(name);
+        section.serialize(&mut *self).unwrap();
+        self.path.pop();
+    }
+}
 
 impl serde::Serializer for &mut Skipped {
     type Ok = ();
@@ -1089,4 +948,387 @@ impl serde::ser::SerializeStruct for &mut Skipped {
     fn end(self) -> Walked {
         Ok(())
     }
+}
+
+/// The library the fixture of format `version` holds (`fixtures/v<N>-catalog.*`): three photos
+/// in the snapshot, with a log of later changes.
+pub(crate) fn fixture_library(version: u32) -> Catalog {
+    let mut library = fixture_snapshot();
+    for op in fixture_ops(version) {
+        library.apply(op).unwrap();
+    }
+    // (what the builds up to format 9 wrote differs from what this one makes of the same library; later builds write
+    // both themselves)
+    if version < 10 {
+        // (they were written before a mask could stay on the photo, `Mask.on_photo` of main's format 10: their masks
+        // read as drawn on the corrected image, which is not how the masks built here are)
+        library = Catalog::from_snapshot(&library.to_snapshot().replace("\"on_photo\":true", "\"on_photo\":false")).unwrap();
+        // (photo nine's baseline is the fingerprint of its settings as they worked it out: this build gets another
+        // number for the same settings, since main's develop code changed after them)
+        if let Some(p) = library.photos.get_mut(&PhotoId(9)) {
+            Arc::make_mut(p).local_baseline = Some(5_167_973_575_965_256_545);
+        }
+    }
+    library
+}
+
+/// What the fixtures' snapshot holds: a photo with every field set, an untouched one, and a
+/// Local record with rich develop settings.
+fn fixture_snapshot() -> Catalog {
+    let mut rich_photo = plain(9);
+    rich_photo.develop = Arc::new(rich());
+    rich_photo.local = true;
+    rich_photo.set_local_baseline();
+    catalog_of([full(), plain(8), rich_photo])
+}
+
+/// Writes this build's fixture, `fixtures/v<VERSION>-catalog.*`: the fixture library as this
+/// build saves it, snapshot and log. Run it once, when a format is new:
+/// 1. add what the format adds to `fixture_ops`, gated from its number on (the snapshot takes no
+///    version, so without this the fixture holds nothing the format added, and the fixture test
+///    still passes);
+/// 2. add the format's arm to `tests_format_version::fixture`, naming the two files (without it
+///    `every_format_has_a_fixture_that_opens_as_it_was` fails with "has no fixture", and the
+///    writer refuses to run once the files are written);
+/// 3. put the two empty files there (the arm includes them), then run
+///    `cargo test -p lightcraft-catalog write_this_formats_fixture -- --ignored`.
+///
+/// The files are then what that build wrote, and are never written again.
+#[test]
+#[ignore = "writes fixtures/v<VERSION>-catalog.*"]
+fn write_this_formats_fixture() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
+    let (snap, log) = (dir.join(format!("v{VERSION}-catalog.snap.json")), dir.join(format!("v{VERSION}-catalog.log.jsonl")));
+    let written = |f: &std::path::Path| std::fs::metadata(f).is_ok_and(|m| m.len() > 0);
+    assert!(!written(&snap) && !written(&log), "format {VERSION} has its fixture: a fixture is what that build wrote");
+    let m = MemStore::new();
+    let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
+    // the snapshot first, then the later changes as the log beside it
+    let mut library = fixture_snapshot();
+    let photos: Vec<Op> = library.photos().map(|p| Op::AddPhoto { photo: Box::new((**p).clone()) }).collect();
+    j.append(&photos).unwrap();
+    j.snapshot(&library).unwrap();
+    for op in fixture_ops(VERSION) {
+        library.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+    }
+    drop(j);
+    std::fs::write(snap, m.get(SNAPSHOT).unwrap()).unwrap();
+    std::fs::write(log, m.get(LOG).unwrap()).unwrap();
+}
+
+// ---- the stored form of photos and metadata
+
+/// [`full`] with the fields it leaves unset set as well: those that formats after 6 added.
+fn everything() -> Photo {
+    let mut p = full();
+    let m = &mut p.meta;
+    m.make = "Camera Maker".into();
+    m.lens_make = "Lens Maker".into();
+    m.exposure_time = Some(0.004);
+    m.flash = Some(true);
+    m.exposure_bias = Some(-0.5);
+    m.serial_number = "1234567".into();
+    m.country_code = "PT".into();
+    m.film_stock = "Film 400".into();
+    m.film_camera = "Film Camera".into();
+    m.film_lens = "50mm f/1.8".into();
+    m.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    });
+    m.fuji_recipe_known = true;
+    m.fuji_recipe_recheck = true;
+    m.focus = Some(lightcraft_meta::FocusPoint {
+        rect: lightcraft_meta::Rect { x0: 0.4, y0: 0.4, x1: 0.5, y1: 0.5 },
+        mode: Some("AF-C".into()),
+        area: Some("Wide".into()),
+        tracking: None,
+    });
+    p.history_cursor = Some(0);
+    p.deleted_at = Some("2026-10-11T10:00:00".into());
+    p.source_relative_wb = Some(true);
+    let path = "/pictures/2019/trip/IMG_0007.dng".to_owned();
+    p.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
+    p.dng_origin = Some(Box::new(("00000000000000000000000000000001".into(), "00000000000000000000000000000002".into())));
+    p.lens_checked = "lens rules 1".into();
+    p.proraw_local_tone = true;
+    p.sidecar_read_profile = Some("lc.vivid".into());
+    p.preview_checked = "0.8.0".into();
+    p.sensor_promoted = true;
+    p
+}
+
+/// The catalog saved and read again (counting changes like the one it was read from). Every
+/// photo must also read back with the same public JSON, which tells apart what `==` doesn't
+/// (-0.0 and 0.0) and is what a photo's fingerprint and its preview-cache key are made from.
+fn reopened(c: &Catalog) -> Catalog {
+    let mut r = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    r.revision = c.revision;
+    // and it reads the same over the defaults a library states (the path a library written with
+    // other defaults takes) as it does plainly: every setting is a value in a struct
+    {
+        let _over = stored::reading_over(Some(Arc::new(stored::base().1.clone())));
+        let mut filled = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+        filled.revision = c.revision;
+        assert_eq!(filled, r, "read over the library's defaults");
+    }
+    for (a, b) in c.photos().zip(r.photos()) {
+        assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
+        assert_eq!((a.fingerprint(), a.develop.hash64()), (b.fingerprint(), b.develop.hash64()));
+    }
+    r
+}
+
+/// The stored record of the catalog's only photo (id 1), as it is written.
+fn stored_text(c: &Catalog) -> String {
+    let snapshot = c.to_snapshot();
+    let start = snapshot.find(r#""1":{"#).unwrap() + 4;
+    let end = snapshot.find(r#"},"albums""#).unwrap();
+    snapshot[start..end].to_string()
+}
+
+/// Given a photo nobody edited or described, when the library is saved, then its record holds
+/// what identifies the file and nothing else.
+#[test]
+fn an_untouched_photo_is_stored_without_defaults() {
+    let c = catalog_of([plain(1)]);
+    let r = record(&c);
+    let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["develop", "file_name", "format", "height", "id", "imported", "source", "width"]);
+    assert_eq!(r["develop"], serde_json::json!({}));
+    assert_eq!(reopened(&c), c);
+}
+
+/// The stored form leaves out a photo's fields that are unset, so libraries depend on what
+/// "unset" reads as. If this fails because the record of an untouched photo changed, or one of
+/// these defaults did: that is a new catalog format ([`journal::VERSION`]) whose loader gives
+/// the photos of older libraries the old value.
+#[test]
+fn the_record_of_an_untouched_photo_is_pinned() {
+    let c = catalog_of([plain(1)]);
+    assert_eq!(
+        stored_text(&c),
+        r#"{"id":1,"source":{"type":"file","path":"/pictures/2019/trip/IMG_0001.jpg"},"file_name":"IMG_0001.jpg","format":"JPEG","width":4032,"height":3024,"imported":"2026-10-10T12:00:00","develop":{}}"#
+    );
+    let unset = plain(1);
+    assert_eq!(
+        (unset.kind, unset.flag, unset.rating, unset.file_size, unset.deleted, unset.local),
+        (MediaKind::Image, Flag::None, 0, 0, false, false)
+    );
+    assert_eq!((MediaKind::default(), Flag::default(), CopyrightStatus::default()), (MediaKind::Image, Flag::None, CopyrightStatus::Unknown));
+    assert_eq!(Meta::default().copyright_status, CopyrightStatus::Unknown);
+}
+
+/// Given a photo with a title only, then the stored metadata is the title only.
+#[test]
+fn metadata_is_stored_field_by_field() {
+    let mut p = plain(1);
+    p.meta.title = "Harbour".into();
+    let c = catalog_of([p]);
+    assert_eq!(record(&c)["meta"], serde_json::json!({"title": "Harbour"}));
+    assert_eq!(reopened(&c), c);
+}
+
+/// Given an edited photo, then its record holds its settings, history steps, versions and import
+/// look as what differs from the defaults.
+#[test]
+fn a_photos_record_holds_every_settings_as_a_difference() {
+    let mut p = plain(1);
+    p.develop = edited(|s| s.light.exposure = 0.3);
+    p.history = vec![HistoryStep { label: "Exposure".into(), settings: p.develop.clone(), start: false, control: None }];
+    p.versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: p.develop.clone(), auto: false }];
+    p.import_look = Some(edited(|s| s.light.contrast = 20.0));
+    let c = catalog_of([p]);
+    let r = record(&c);
+    let exposure = serde_json::json!({"light": {"exposure": 0.3}});
+    assert_eq!(r["develop"], exposure);
+    assert_eq!(r["history"][0]["settings"], exposure);
+    assert_eq!(r["versions"][0]["settings"], exposure);
+    assert_eq!(r["import_look"], serde_json::json!({"light": {"contrast": 20.0}}));
+    assert_eq!(reopened(&c), c);
+}
+
+/// [`everything`] sets every field of the photo's and the metadata's public form (and the listed
+/// ones that form leaves out when unset): a field added to [`Photo`] or [`Meta`] that is always
+/// written must be set in it before this passes. (A new field that is left out when unset is
+/// still stated by the stored form at compile time: `StoredPhoto` and `StoredMeta` list every
+/// field.)
+#[test]
+fn the_full_fixture_sets_every_field() {
+    let (f, b) = (serde_json::to_value(everything()).unwrap(), serde_json::to_value(plain(1)).unwrap());
+    for (k, v) in f.as_object().unwrap() {
+        if !["format", "width", "height", "imported"].contains(&k.as_str()) {
+            assert_ne!(Some(v), b.get(k), "`everything` leaves `{k}` at its default");
+        }
+    }
+    let empty = serde_json::to_value(Meta::default()).unwrap();
+    for (k, v) in f["meta"].as_object().unwrap() {
+        assert_ne!(Some(v), empty.get(k), "`everything` leaves `meta.{k}` at its default");
+    }
+    // fields left out of the public form when unset are set too
+    let left_out_when_unset = [
+        "history_cursor",
+        "deleted_at",
+        "local",
+        "source_relative_wb",
+        "content_hash",
+        "header_probe_source",
+        "dng_origin",
+        "embedded_lens",
+        "lens_checked",
+        "proraw_local_tone",
+        "copy_of",
+        "copy_name",
+        "import_look",
+        "sidecar_read_profile",
+        "analysis",
+        "preview_only",
+        "preview_checked",
+        "sensor_promoted",
+        "local_baseline",
+    ];
+    for k in left_out_when_unset {
+        assert!(f.get(k).is_some(), "`{k}`");
+    }
+    let meta_left_out_when_unset = [
+        "make",
+        "lens_make",
+        "exposure_time",
+        "flash",
+        "exposure_bias",
+        "serial_number",
+        "country_code",
+        "copyright_status",
+        "usage_terms",
+        "copyright_url",
+        "film_stock",
+        "film_camera",
+        "film_lens",
+        "regions",
+        "focus",
+        "fuji_recipe",
+        "fuji_recipe_known",
+        "fuji_recipe_recheck",
+    ];
+    for k in meta_left_out_when_unset {
+        assert!(f["meta"].get(k).is_some(), "`meta.{k}`");
+    }
+}
+
+/// Given a photo with everything set, when the library is saved and reopened, nothing is lost.
+#[test]
+fn a_photo_with_everything_set_reads_back_exactly() {
+    let c = catalog_of([everything(), plain(8)]);
+    assert_eq!(reopened(&c), c);
+}
+
+/// Every change that carries a photo, settings or metadata reads back from the log as it was.
+#[test]
+fn log_records_read_back_exactly_and_are_stored_compactly() {
+    let p = everything();
+    let ops = [
+        Op::AddPhoto { photo: Box::new(p.clone()) },
+        Op::AddPhoto { photo: Box::new(plain(9)) },
+        Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Exposure".into(), edited: None },
+        Op::SetDevelop { id: p.id, settings: Arc::new(DevelopSettings::default()), label: "Reset".into(), edited: None },
+        Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
+        Op::SetMeta { id: p.id, meta: Box::default() },
+        Op::SetVersions { id: p.id, versions: p.versions.clone() },
+        Op::SetHistory { id: p.id, history: p.history.clone() },
+        Op::PushHistory { id: p.id, step: p.history[0].clone() },
+        Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(plain(10)) }] },
+    ];
+    for (i, op) in ops.iter().enumerate() {
+        let line = encode_record(i as u64 + 1, op);
+        assert_eq!(crate::journal::decode_record(&line), Some((i as u64 + 1, op.clone())), "{line}");
+    }
+    let reset = encode_record(1, &ops[3]);
+    assert!(reset.len() < 200, "a reset stores no settings: {reset}");
+    let added = encode_record(1, &ops[1]);
+    assert!(added.len() < 320, "{added}");
+    let cleared = encode_record(1, &ops[5]);
+    assert!(cleared.len() < 80, "{cleared}");
+}
+
+/// A photo's negative zero is stored, so a Local record browsed with one (a raw whose as-shot tint
+/// rounded to -0.0) is still untouched after the library is reopened.
+#[test]
+fn an_untouched_local_photo_with_a_negative_zero_stays_untouched() {
+    let mut p = plain(2);
+    p.kind = MediaKind::Raw;
+    p.format = "DNG".into();
+    p.as_shot_wb = Some((5200.0, (-0.3f64).round()));
+    p.develop = edited(|s| {
+        s.wb.temp = 5200.0;
+        s.wb.tint = (-0.3f64).round();
+    });
+    p.local = true;
+    p.set_local_baseline();
+    assert!(p.untouched_local());
+    let c = catalog_of([p]);
+    assert!(reopened(&c).photos().next().unwrap().untouched_local());
+}
+
+/// What other parts of the program read (the photo as JSON, and the Local browse fingerprint
+/// made from it) is not the stored form: it still states every field.
+#[test]
+fn the_public_form_of_a_photo_still_states_every_field() {
+    let v = serde_json::to_value(plain(1)).unwrap();
+    for k in
+        ["kind", "file_size", "captured", "meta", "rating", "flag", "label", "edited", "versions", "history", "deleted", "duration", "as_shot_wb"]
+    {
+        assert!(v.get(k).is_some(), "`{k}`");
+    }
+    assert_eq!(v["develop"], serde_json::to_value(base()).unwrap());
+    assert_eq!(v["meta"], serde_json::to_value(Meta::default()).unwrap());
+}
+
+/// A Local record browsed by an earlier version still counts as untouched: its fingerprint is
+/// made from the public form, which did not change. (The number is what the format 6 build
+/// computes for this record.)
+#[test]
+fn local_fingerprints_are_unchanged() {
+    let mut p = plain(1);
+    p.local = true;
+    assert_eq!(p.fingerprint(), FINGERPRINT_OF_PLAIN_LOCAL_1);
+}
+const FINGERPRINT_OF_PLAIN_LOCAL_1: u64 = 18_354_247_549_712_272_181;
+
+/// Given a library saved by the format 6 build (every field of every record written out; the
+/// files in `fixtures/` were written by that build from the fixtures above, with a log of later
+/// changes), when it is opened, then it reads as it was and is rewritten in the compact form.
+#[test]
+fn a_v6_library_loads_and_is_upgraded() {
+    let old = include_str!("fixtures/v6-catalog.snap.json");
+    let log = include_str!("fixtures/v6-catalog.log.jsonl");
+    assert!(old.starts_with(r#"{"format":"lightcraft-catalog","version":6,"#) && log.lines().count() == later_ops().len());
+    let expected = fixture_library(6);
+
+    let m = MemStore::new();
+    m.set(SNAPSHOT, old.as_bytes().to_vec());
+    m.set(LOG, log.as_bytes().to_vec());
+    let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, r.failed, r.upgraded_from), (later_ops().len(), 0, Some(6)));
+    loaded.revision = expected.revision;
+    assert_eq!(loaded, expected);
+    let public = |c: &Catalog| c.photos().map(|p| serde_json::to_string(p.as_ref()).unwrap()).collect::<Vec<_>>();
+    assert_eq!(public(&loaded), public(&expected));
+    // the Local record browsed with format 6 is still untouched (rating it since made it touched
+    // in both: compare the fingerprint of its state)
+    assert_eq!(loaded.photo(PhotoId(9)).unwrap().fingerprint(), expected.photo(PhotoId(9)).unwrap().fingerprint());
+
+    // rewritten in this format, compactly, and it reads the same again
+    let new = m.get(SNAPSHOT).unwrap();
+    let head: Value = serde_json::from_slice(&new).unwrap();
+    assert_eq!(head["version"].as_u64(), Some(u64::from(VERSION)));
+    assert!(m.get(LOG).unwrap().is_empty());
+    // (The file is smaller, but not by half: a snapshot's masks refer to its table of shared grids (#2154), which a difference from the
+    // defaults doesn't read back, so settings that hold a mask are written whole in it, and two of the fixture's three photos hold one.
+    // The stored form, which is what a log record and a library without that table hold, is what is held to half.)
+    assert!(new.len() < old.len() + log.len(), "{} + {} -> {}", old.len(), log.len(), new.len());
+    let compact = loaded.to_snapshot().len() + stored::base().0.len();
+    assert!(compact * 2 < old.len() + log.len(), "{} + {} -> {compact}", old.len(), log.len());
+    let (_, mut again, r) = Journal::open(Box::new(m)).unwrap();
+    again.revision = expected.revision;
+    assert_eq!((again, r.upgraded_from), (expected, None));
 }

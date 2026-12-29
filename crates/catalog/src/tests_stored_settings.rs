@@ -1,6 +1,6 @@
 //! The stored form of develop settings ([`crate::stored`]), on its own: settings are stored as
 //! their difference from the defaults and read back exactly. The tests name the `serialize_with`
-//! functions the way the ops and photos do; the photo and the log are tested in `tests_stored`.
+//! functions the way the ops and photos do (what a whole record stores is in `tests_stored`).
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::tests_stored::{base, edited, rich};
 use crate::{HistoryStep, Version, stored};
 
-/// What a record holds of develop settings, stored the way format 17 records are.
+/// What a record holds of develop settings, stored the way the records will be.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 struct Record {
     #[serde(serialize_with = "stored::settings", deserialize_with = "stored::read_settings")]
@@ -25,7 +25,7 @@ struct Record {
 }
 
 fn record_of(develop: Arc<DevelopSettings>) -> Record {
-    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone() }];
+    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false, control: None }];
     let versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: develop.clone(), auto: false }];
     let step = history[0].clone();
     Record { develop, step, history, versions }
@@ -35,25 +35,29 @@ fn stored_json(r: &Record) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
+/// The settings of a record.
+fn all_settings(r: &Record) -> Vec<&Arc<DevelopSettings>> {
+    vec![&r.develop, &r.step.settings, &r.history[0].settings, &r.versions[0].settings]
+}
+
 /// The record saved and read again, plainly and over the defaults a library states (the path a
 /// library written with other defaults takes). The settings must read back with the same public
-/// JSON, which tells apart what `==` doesn't (-0.0 and 0.0), and the same hash.
+/// JSON, which tells apart what `==` doesn't (-0.0 and 0.0), and the same hash, on both paths.
 fn reopened(r: &Record) -> Record {
     let text = serde_json::to_string(r).unwrap();
     let back: Record = serde_json::from_str(&text).unwrap();
-    {
+    let over: Record = {
         let _over = stored::reading_over(Some(Arc::new(stored::base().1.clone())));
-        let over: Record = serde_json::from_str(&text).unwrap();
-        assert_eq!(over, back, "read over the library's defaults");
-    }
-    for (a, b) in [
-        (&r.develop, &back.develop),
-        (&r.step.settings, &back.step.settings),
-        (&r.history[0].settings, &back.history[0].settings),
-        (&r.versions[0].settings, &back.versions[0].settings),
-    ] {
-        assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
-        assert_eq!(a.hash64(), b.hash64());
+        serde_json::from_str(&text).unwrap()
+    };
+    assert_eq!(over, back, "read over the library's defaults");
+    for read in [&back, &over] {
+        let (a, b) = (all_settings(r), all_settings(read));
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.into_iter().zip(b) {
+            assert_eq!(serde_json::to_string(a.as_ref()).unwrap(), serde_json::to_string(b.as_ref()).unwrap());
+            assert_eq!(a.hash64(), b.hash64());
+        }
     }
     back
 }
@@ -72,6 +76,21 @@ fn develop_settings_are_stored_as_their_difference_from_the_defaults() {
     assert_eq!(reopened(&r), r);
     // and untouched settings are `{}`
     assert_eq!(stored_json(&record_of(Arc::new(base())))["develop"], json!({}));
+}
+
+/// Given a history step that holds the settings from before the first edit, when it is stored,
+/// then it is still marked as that (alone and in the history), and an ordinary step is not.
+#[test]
+fn a_start_step_stays_a_start_step() {
+    let mut r = record_of(edited(|s| s.light.exposure = 0.3));
+    let v = stored_json(&r);
+    assert!(v["step"].get("start").is_none() && v["history"][0].get("start").is_none(), "{v}");
+    r.step.start = true;
+    r.history[0].start = true;
+    let v = stored_json(&r);
+    assert_eq!(v["step"]["start"], json!(true));
+    assert_eq!(v["history"][0]["start"], json!(true));
+    assert_eq!(reopened(&r), r);
 }
 
 /// The rendering process is stored whenever it is not the first: a record without one is on the
@@ -195,7 +214,7 @@ fn a_negative_zero_survives() {
 }
 
 /// While a library's header doesn't state every setting this build has, settings are stored
-/// whole (as formats up to 12 did), and only on the thread that asked.
+/// whole (as records are now), and only on the thread that asked.
 #[test]
 fn settings_are_stored_whole_while_asked_to() {
     let r = record_of(edited(|s| s.light.exposure = 0.3));
@@ -232,4 +251,43 @@ fn a_library_states_every_setting_or_does_not() {
     let mut more = ours;
     more["a_setting_a_later_build_has"] = json!(1);
     assert!(stored::states_every_setting(&more));
+}
+
+/// Given guards that overlap and are dropped in any order, when settings are stored, then they
+/// are whole while any guard lives and a difference again once the last is gone.
+#[test]
+fn settings_are_stored_whole_until_the_last_guard_is_gone() {
+    let r = record_of(edited(|s| s.light.exposure = 0.3));
+    let compact = json!({"light": {"exposure": 0.3}});
+    let whole = serde_json::to_value(r.develop.as_ref()).unwrap();
+    let outer = stored::writing_full();
+    let inner = stored::writing_full();
+    drop(outer);
+    assert_eq!(stored_json(&r)["develop"], whole, "while the inner guard lives");
+    drop(inner);
+    assert_eq!(stored_json(&r)["develop"], compact, "after the last guard");
+}
+
+/// Given settings that were written outside a snapshot (and so kept for the next equal ones),
+/// when they are written while a snapshot's grid table holds their masks, then the masks are
+/// references into the table, as they are for settings never written before.
+#[test]
+fn a_snapshots_grid_table_is_used_whatever_was_written_before() {
+    use std::collections::HashMap;
+    let r = record_of(Arc::new(rich()));
+    let before = serde_json::to_string(&r).unwrap();
+    assert!(before.contains("eJxjYAAAAAEAAQ=="), "{before}");
+    let table = HashMap::from([("eJxjYAAAAAEAAQ==".to_string(), 0)]);
+    let inside = lightcraft_develop::with_grid_interner(table, || serde_json::to_string(&r).unwrap()).unwrap();
+    // settings with masks in the table are stored whole: the whole form, each mask's data
+    // replaced by its reference (side, grid, rect), and nothing else changed
+    let whole = {
+        let _full = stored::writing_full();
+        serde_json::to_string(&r).unwrap()
+    };
+    let data = r#""data":"eJxjYAAAAAEAAQ==""#;
+    assert!(whole.contains(data), "{whole}");
+    assert_eq!(inside, whole.replace(data, r#""grid":0"#));
+    // and what follows is as it was
+    assert_eq!(serde_json::to_string(&r).unwrap(), before);
 }

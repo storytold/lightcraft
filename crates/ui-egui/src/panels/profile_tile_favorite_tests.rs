@@ -79,7 +79,7 @@ impl Frames {
                             let star = Rect::from_center_size(pos2(thumb.right() - 13.0, thumb.top() + 13.0), vec2(20.0, 20.0));
                             let d = app.session.develop_of(photo).unwrap();
                             let fav = app.session.profile_favorites.iter().any(|id| id == PROFILE);
-                            let controls = profile_cell_controls(ui, tag, PROFILE, NAME, cell, star, d.profile.id == PROFILE, fav);
+                            let controls = profile_cell_controls(ui, tag, PROFILE, NAME, cell, star, d.profile.id == PROFILE, fav, None);
                             visible_focus.push((controls.star.id, controls.star_focus_visible));
                             for response in [&controls.tile, &controls.star] {
                                 // button-role toggles report their state as pressed (toggled), not selected
@@ -436,7 +436,7 @@ fn browser_frame(f: &mut Frames, events: Vec<Event>) {
     let mut registry = Default::default();
     let mut out = f.ctx.run_ui(raw, |ui| {
         let _ = take_registries(ui.ctx());
-        super::show_with_thumbnail(app, ui, id, |_, _, _, _, _| {});
+        super::show_with_thumbnail(app, ui, id, |_, _, _, _, _, _| {});
         registry = take_registries(ui.ctx());
     });
     out.textures_delta.clear(); // headless frame has no texture consumer
@@ -510,3 +510,6 @@ fn profile_browser_group_to_favorites_applies_once_without_star_edit() {
     assert_eq!(f.app.session.journal.len(), baseline_journal + 2);
     assert_eq!(f.app.session.catalog.photo(f.photo).unwrap().history.len(), baseline_history + 1);
 }
+
+#[path = "profile_context_menu_tests.rs"]
+mod profile_context_menu_tests;

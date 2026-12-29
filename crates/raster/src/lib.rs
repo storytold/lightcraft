@@ -232,22 +232,30 @@ impl<T: Copy + Default> Image<T> {
                     let y = band * TILE + dy;
                     for (dx, pixel) in row[x0..ow.min(x0 + TILE)].iter_mut().enumerate() {
                         let x = x0 + dx;
-                        let (sx, sy) = match o {
-                            Normal => (x, y),
-                            FlipH => (w - 1 - x, y),
-                            Rotate180 => (w - 1 - x, h - 1 - y),
-                            FlipV => (x, h - 1 - y),
-                            Transpose => (y, x),
-                            Rotate90 => (y, h - 1 - x),
-                            Transverse => (w - 1 - y, h - 1 - x),
-                            Rotate270 => (w - 1 - y, x),
-                        };
+                        let (sx, sy) = oriented_source(o, w, h, x, y);
                         *pixel = self.get(sx, sy);
                     }
                 }
             }
         });
         out
+    }
+}
+
+/// The pixel of a stored `w` × `h` image that [`Image::oriented`] shows at `(x, y)` of its output, for
+/// reading a few oriented pixels without making the whole picture. `(x, y)` must be inside the output.
+#[inline]
+pub fn oriented_source(o: lightcraft_geom::Orientation, w: usize, h: usize, x: usize, y: usize) -> (usize, usize) {
+    use lightcraft_geom::Orientation::*;
+    match o {
+        Normal => (x, y),
+        FlipH => (w - 1 - x, y),
+        Rotate180 => (w - 1 - x, h - 1 - y),
+        FlipV => (x, h - 1 - y),
+        Transpose => (y, x),
+        Rotate90 => (y, h - 1 - x),
+        Transverse => (w - 1 - y, h - 1 - x),
+        Rotate270 => (w - 1 - y, x),
     }
 }
 

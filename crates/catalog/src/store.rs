@@ -7,10 +7,22 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::opened_folder::OpenedFolder;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Waits for a requested catalog log flush. It can be moved to a worker.
+pub type FlushLog = Box<dyn FnOnce() -> io::Result<()> + Send>;
 
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
@@ -19,6 +31,37 @@ pub trait Store: Send {
     /// Replace a file atomically: after a crash either the old or the new content is visible,
     /// never a mix (native: write temp + fsync + rename + fsync directory).
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
+    /// The length of a file, or `None` if it doesn't exist. The default reads it whole; a store
+    /// that can say it without reading ([`FsStore`], [`MemStore`]) overrides it.
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.read(name)?.map(|data| data.len() as u64))
+    }
+    /// Whether `name` holds a regular file with these bytes. `None` means the name is free.
+    /// Stores with links or other non-file entries must report them as `Some(false)`.
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        match self.len(name)? {
+            None => Ok(None),
+            Some(len) if len != bytes.len() as u64 => Ok(Some(false)),
+            Some(_) => Ok(Some(self.read(name)?.is_some_and(|data| data == bytes))),
+        }
+    }
+    /// Write a file that doesn't exist yet, streamed like [`Store::write_atomic_with`]: its
+    /// content is durable when this returns, but its place in the folder need not be before
+    /// [`Store::sync`], so that several new files that only count once something else names them
+    /// (a snapshot's segments) need one sync for all of them. A name that is taken is an
+    /// [`io::ErrorKind::AlreadyExists`] error and that file keeps its content, even when another
+    /// writer creates it at the same moment (that is the difference from reading first and then
+    /// calling [`Store::write_atomic`]); the file appears whole or not at all. The default can't
+    /// promise that (its replacing write would overwrite): such a store refuses.
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        let _ = (name, fill);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this store can't create new files"))
+    }
+    /// Make the files written with [`Store::write_new_with`] durable in their folders (the
+    /// library's, and its `segments/` folder).
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// [`Store::write_atomic`] with streamed content: `fill` writes the new content into the
     /// given writer (an error aborts and leaves the old file). Same durability: the file is
     /// replaced only once all of it is written (native: and fsynced). Returns its length.
@@ -31,21 +74,6 @@ pub trait Store: Send {
         self.write_atomic(name, &buf)?;
         Ok(buf.len() as u64)
     }
-    /// Write a file that doesn't exist yet, streamed like [`Store::write_atomic_with`]: its
-    /// content is durable when this returns, but its place in the folder need not be before
-    /// [`Store::sync`]. For writing several new files that only count once something else names
-    /// them (a snapshot's segments): one sync of the folder for all of them. A name that is
-    /// taken is an [`io::ErrorKind::AlreadyExists`] error and that file keeps its content. The
-    /// default can't promise that (its replacing write would overwrite): such a store refuses.
-    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        let _ = (name, fill);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "this store can't create new files"))
-    }
-    /// Make the files written with [`Store::write_new_with`] durable in their folders (the
-    /// library's, and its `segments/` folder).
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
     /// Append and make durable (fsync): before returning, or, natively, by the store's own log
     /// thread right after ([`FsStore`]: a write that fails is returned by a later append, and a
     /// read through the store sees every byte handed over). On an error, part of `data` may have
@@ -55,8 +83,10 @@ pub trait Store: Send {
     /// Cut a file to `len` bytes (drop a torn tail before appending again). A missing file is
     /// left missing.
     fn truncate(&mut self, name: &str, len: u64) -> io::Result<()>;
-    /// Remove a file (a missing one is not an error). The default can't: such a store keeps what
-    /// it was asked to remove.
+    /// Remove a file (a missing one is not an error). The removal need not survive a crash (the
+    /// folder isn't synced), so a caller must cope with a removed file being back (the catalog
+    /// removes unlisted segments when it opens). The default can't: such a store keeps what it
+    /// was asked to remove.
     fn remove(&mut self, name: &str) -> io::Result<()> {
         let _ = name;
         Err(io::Error::new(io::ErrorKind::Unsupported, "this store can't remove files"))
@@ -69,7 +99,9 @@ pub trait Store: Send {
         true
     }
     /// The names of the files it holds that it can be asked for by name (a file with a name no
-    /// other call would accept isn't listed). The default knows none.
+    /// other call would accept isn't listed). That includes staging files (`*.tmp`) and other
+    /// plain files of the folder, such as the lock, so a caller removes only names it knows as its
+    /// own. The default knows none.
     fn list(&mut self) -> io::Result<Vec<String>> {
         Ok(Vec::new())
     }
@@ -93,10 +125,22 @@ pub trait Store: Send {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Request a flush and return its completion. Stores without a log worker flush immediately.
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        self.flush()?;
+        Ok(Box::new(|| Ok(())))
+    }
     /// Records handed over by [`Store::append`] that can't be written yet (a write or sync on the
     /// store's own thread failed: they are held and retried), and why. `None`: nothing held back.
     fn unwritten(&self) -> Option<(usize, String)> {
         None
+    }
+    /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
+    /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
+    /// `false`: a long log costs it the log's length on every save, so the journal compacts by length alone
+    /// ([`crate::SnapshotPolicy::whole_file_appends`]).
+    fn appends_in_place(&self) -> bool {
+        true
     }
     /// Is there a folder called `name` among the files? The journal refuses a library laid out
     /// with a folder this version doesn't read (#3962) rather than load part of it and overwrite
@@ -116,6 +160,31 @@ pub trait Store: Send {
         let _ = name;
         Ok(false)
     }
+}
+
+/// A name is a file of the library's folder, or of its segments folder (`segments/<file>`):
+/// anything else (an absolute name, `..`, deeper folders) would leave the library and is refused
+/// before the file system is touched. The segments folder's name is no file's, in any case. The
+/// log has one spelling only: the store knows it (its thread, its recorded length) by that name,
+/// while a case-insensitive folder would let another spelling reach the same file behind its back.
+fn check_name(name: &str) -> io::Result<()> {
+    let valid_part = |p: &str| !matches!(p, "" | "." | "..") && !p.contains(['\\', ':', '\0', '/']);
+    let other_spelling_of_the_log = name != crate::journal::LOG && name.eq_ignore_ascii_case(crate::journal::LOG);
+    let ok = match name.split_once('/') {
+        None => valid_part(name) && !name.eq_ignore_ascii_case(crate::segments::SEGMENT_DIR) && !other_spelling_of_the_log,
+        Some((folder, file)) => folder == crate::segments::SEGMENT_DIR && valid_part(file),
+    };
+    if ok { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is not a name of the catalog's files"))) }
+}
+
+/// [`check_name`] for a write. A name that ends in `.tmp` (in any case: a folder that ignores case makes `a.TMP` the file
+/// `a.tmp`) is a staging name, which a write clears (a leftover of a crashed save): no file is written under one, so a
+/// write never removes a file that was stored. Such a name can still be read, listed and removed, so that a leftover can be.
+fn check_written_name(name: &str) -> io::Result<()> {
+    if name.as_bytes().last_chunk::<4>().is_some_and(|end| end.eq_ignore_ascii_case(b".tmp")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is a staging name, no file is written under it")));
+    }
+    check_name(name)
 }
 
 /// Appends and truncates open the name's own file, so anything else at the name is the library's
@@ -203,32 +272,14 @@ impl FsStore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
-    /// Where the file `name` is. A name is a file of the library's folder, or of its segments
-    /// folder (`segments/<file>`): anything else (an absolute name, `..`, deeper folders) would
-    /// leave the library and is refused before the file system is touched. The log has one
-    /// spelling only: the store knows it (its thread, its recorded length) by that name, while a
-    /// case-insensitive folder would let another spelling reach the same file behind its back.
+    /// Where the file `name` is (see [`check_name`]).
     fn path(&self, name: &str) -> io::Result<PathBuf> {
-        let valid_part = |p: &str| !matches!(p, "" | "." | "..") && !p.contains(['\\', ':', '\0', '/']);
-        let other_spelling_of_the_log = name != crate::journal::LOG && name.eq_ignore_ascii_case(crate::journal::LOG);
-        let ok = match name.split_once('/') {
-            None => valid_part(name) && name != crate::segments::SEGMENT_DIR && !other_spelling_of_the_log,
-            Some((folder, file)) => folder == crate::segments::SEGMENT_DIR && valid_part(file),
-        };
-        if ok {
-            Ok(self.dir.join(name))
-        } else {
-            Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is not a name of the catalog's files")))
-        }
+        check_name(name)?;
+        Ok(self.dir.join(name))
     }
-    /// The staging file of `name` (`<name>.tmp`, beside it). A name that itself ends in `.tmp` (in any case: a folder that
-    /// ignores case makes `a.TMP` the file `a.tmp`) is a staging name, which a write clears (a leftover of a crashed save):
-    /// no file is written under one, so a write never removes a file that was stored. Such a name can still be read,
-    /// listed and removed, so that a leftover can be.
+    /// The staging file of `name` (`<name>.tmp`, beside it), when `name` is one a write takes (see [`check_written_name`]).
     fn staging_path(&self, name: &str) -> io::Result<PathBuf> {
-        if name.as_bytes().last_chunk::<4>().is_some_and(|end| end.eq_ignore_ascii_case(b".tmp")) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is a staging name, no file is written under it")));
-        }
+        check_written_name(name)?;
         self.path(&format!("{name}.tmp"))
     }
     /// The folder a file is in: the library's, or the one its name states (`segments/…`).
@@ -266,7 +317,7 @@ impl FsStore {
         #[cfg(not(windows))]
         {
             match std::fs::File::open(folder) {
-                Ok(d) => d.sync_all().or_else(ignore_unsyncable),
+                Ok(d) => crate::safe_file::sync_file(&d).or_else(ignore_unsyncable),
                 // (no such folder: nothing in it to make durable)
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(e) => ignore_unsyncable(e),
@@ -278,6 +329,65 @@ impl FsStore {
     fn sync_folder(folder: &Path) {
         let _ = Self::sync_folder_checked(folder);
     }
+
+    pub(crate) fn matches_file_with(&self, name: &str, bytes: &[u8], after_match: impl FnOnce()) -> io::Result<Option<bool>> {
+        use std::io::Read;
+
+        self.folder.check()?;
+        let path = self.path(name)?;
+        let len = bytes.len() as u64;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == len => {}
+            Ok(_) => return Ok(Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+
+        // A link or pipe could have taken the name since the metadata check.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        if !m.is_file() || m.len() != len {
+            return Ok(Some(false));
+        }
+        #[cfg(windows)]
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Some(false));
+        }
+        let mut data = Vec::new();
+        (&file).take(len.saturating_add(1)).read_to_end(&mut data)?;
+        if data != bytes {
+            return Ok(Some(false));
+        }
+        let replaced = "the matching catalog file was replaced";
+        // A matching copy may have been written by another process without syncing it.
+        #[cfg(unix)]
+        crate::safe_file::sync_file(&file)?;
+        #[cfg(windows)]
+        {
+            // FlushFileBuffers requires write access. Keep the read handle to verify that
+            // this open reached the same file we compared.
+            let writable = std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+            check_same_windows_file(&file, &writable, replaced)?;
+            crate::safe_file::sync_file(&writable)?;
+        }
+        after_match();
+        self.folder.check()?;
+        check_held_file(&path, &file, replaced)?;
+        Ok(Some(true))
+    }
+
     /// The log thread, when it writes `name`.
     #[cfg(not(target_arch = "wasm32"))]
     fn log_for(&self, name: &str) -> Option<&crate::log_writer::LogWriter> {
@@ -306,9 +416,9 @@ impl FsStore {
         Self::sync_folder(&self.dir);
     }
     /// The new content of `name`, written and fsynced into its staging file (`<name>.tmp`, in the
-    /// folder of the file): the staging file's path and the content's length. The staging file
-    /// is removed again if writing fails.
-    fn stage(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<(PathBuf, u64)> {
+    /// folder of the file): the staging file's path, its handle and the content's length. The
+    /// staging file is removed again if writing fails.
+    fn stage(&self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<(PathBuf, std::fs::File, u64)> {
         use std::io::Write;
         self.folder.check()?;
         let tmp = self.staging_path(name)?;
@@ -316,7 +426,7 @@ impl FsStore {
         self.folder_for(name)?;
         let mut file = create_staging(&tmp)?;
         let written = (|| {
-            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0 };
+            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0, limit: MAX_READ };
             fill(&mut w)?;
             w.flush()?;
             let n = w.n;
@@ -327,12 +437,10 @@ impl FsStore {
         match written {
             Ok(n) => {
                 check_staging(&self.folder, &tmp, &file)?;
-                Ok((tmp, n))
+                Ok((tmp, file, n))
             }
             Err(e) => {
-                if check_staging(&self.folder, &tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+                discard_staging(&self.folder, &tmp, &file);
                 Err(e)
             }
         }
@@ -370,45 +478,15 @@ fn ignore_unsyncable(e: io::Error) -> io::Result<()> {
 #[cfg(not(windows))]
 fn unsyncable(e: &io::Error) -> bool {
     use io::ErrorKind::{InvalidInput, NotFound, Unsupported};
-    // (EBADF 9 and EINVAL 22 everywhere; "not supported" is a platform's own number: on Linux 95,
-    // on the BSDs and macOS 45, and on macOS also the kernel's EOPNOTSUPP 102, which is ENETRESET
-    // on Linux and must fail there)
-    let platform: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
-        &[95]
-    } else if cfg!(target_vendor = "apple") {
-        &[45, 102]
-    } else if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")) {
-        &[45]
-    } else {
-        &[]
+    let kind = matches!(e.kind(), InvalidInput | Unsupported | NotFound);
+    #[cfg(unix)]
+    let errno = {
+        use rustix::io::Errno;
+        e.raw_os_error().is_some_and(|n| [Errno::BADF, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].iter().any(|c| c.raw_os_error() == n))
     };
-    matches!(e.kind(), InvalidInput | Unsupported | NotFound) || e.raw_os_error().is_some_and(|c| matches!(c, 9 | 22) || platform.contains(&c))
-}
-
-/// The file `tmp` becomes `dest` only if `dest` doesn't exist: a name that is taken is an
-/// `AlreadyExists` error and its file is untouched (`rename` would replace it). A hard link is
-/// the no-replace move `std` offers on every platform; on a file system without them (some
-/// network shares, FAT) see [`rename_if_absent`]. `tmp` is removed afterwards, and if that fails
-/// (a virus scanner holding it open) the next write of the name clears it.
-fn commit_new(tmp: &Path, dest: &Path) -> io::Result<()> {
-    let linked = match std::fs::hard_link(tmp, dest) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) => rename_if_absent(tmp, dest),
-        Ok(()) => Ok(()),
-    };
-    let _ = std::fs::remove_file(tmp);
-    linked
-}
-
-/// [`commit_new`] where hard links aren't there: the name is looked up (a dangling link counts
-/// as taken), then `tmp` renamed. A file that appears between the two is replaced: the one
-/// window a file system without a no-replace move leaves.
-fn rename_if_absent(tmp: &Path, dest: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(dest) {
-        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", dest.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(tmp, dest),
-        Err(e) => Err(e),
-    }
+    #[cfg(not(unix))]
+    let errno = false;
+    kind || errno
 }
 
 /// Whether a directory entry whose type was asked for is a file. An entry that is gone by the
@@ -429,31 +507,97 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
     if std::fs::symlink_metadata(tmp).is_ok() {
         std::fs::remove_file(tmp)?;
     }
-    std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(tmp)
 }
 
 /// Recheck after a potentially long fill: neither the folder nor the staging name may now
 /// belong to another save. Holding `file` also prevents Unix inode reuse while comparing it.
 pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) -> io::Result<()> {
     folder.check()?;
+    // Ordinary snapshots and log writes also support Windows shares without file IDs.
+    #[cfg(windows)]
+    {
+        let _ = file;
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("the snapshot staging file was replaced"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    check_held_file(path, file, "the snapshot staging file was replaced")
+}
+
+/// Remove the staging file of a save that failed, unless the folder or the name came to belong to another save. Where
+/// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`]. On Windows it goes by
+/// its handle, when the caller's handle closes, so a file that takes the name between the check and the removal is
+/// safe; only where that is refused and the volume gives no file ID is it removed by name.
+pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) {
+    let ours = check_staging(folder, path, file).is_ok();
+    #[cfg(windows)]
+    let ours =
+        ours && (crate::safe_file::open_file_id(file).is_none() || check_held_file(path, file, "the snapshot staging file was replaced").is_ok());
+    if !ours {
+        return;
+    }
+    #[cfg(windows)]
+    if crate::safe_file::discard_open_output(file).is_err() && crate::safe_file::open_file_id(file).is_none() {
+        let _ = std::fs::remove_file(path);
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_file(path);
+}
+
+/// Check that `path` still names the regular file held open by the caller.
+pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'static str) -> io::Result<()> {
     let named = std::fs::symlink_metadata(path)?;
     if !named.is_file() {
-        return Err(io::Error::other("the snapshot staging file was replaced"));
+        return Err(io::Error::other(replaced));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let held = file.metadata()?;
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Err(io::Error::other("the snapshot staging file was replaced"));
+            return Err(io::Error::other(replaced));
         }
     }
-    #[cfg(not(unix))]
-    let _ = file; // Folder/file identity on Windows remains outside this Unix mitigation.
+    #[cfg(windows)]
+    {
+        let named = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        check_same_windows_file(file, &named, replaced)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
     Ok(())
 }
 
+#[cfg(windows)]
+fn check_same_windows_file(held: &std::fs::File, other: &std::fs::File, replaced: &'static str) -> io::Result<()> {
+    use winapi_util::file::information;
+
+    let nonregular = u64::from(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if (information(held)?.file_attributes() | information(other)?.file_attributes()) & nonregular != 0 {
+        return Err(io::Error::other(replaced));
+    }
+    // The full ID where the volume gives one: on ReFS two files can share the 64-bit file index.
+    let (Some(held), Some(other)) = (crate::safe_file::open_file_id(held), crate::safe_file::open_file_id(other)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
+        ));
+    };
+    if held != other {
+        return Err(io::Error::other(replaced));
+    }
+    Ok(())
+}
+
+/// Most bytes of one catalog file read into memory.
+const MAX_READ: u64 = 8 << 30;
+
 impl Store for FsStore {
+    /// Never through a link at the name, nor from a FIFO or a device (issue #2552): a `prefs.json`
+    /// linked to a private file would be read as damaged and copied into the library.
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
@@ -463,10 +607,9 @@ impl Store for FsStore {
         if self.existing_folder_of(name)?.is_none() {
             return Ok(None);
         }
-        let bytes = match std::fs::read(self.path(name)?) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let bytes = match crate::safe_file::open_regular(&self.path(name)?, std::fs::OpenOptions::new().read(true))? {
+            Some(f) => Some(crate::safe_file::read_capped(f, MAX_READ)?),
+            None => None,
         };
         if name == crate::journal::LOG && self.known_log_len.is_none() {
             self.known_log_len = Some(bytes.as_ref().map_or(0, |b| b.len() as u64));
@@ -491,14 +634,12 @@ impl Store for FsStore {
             f.write_all(data)?;
             f.sync_all()?;
             check_staging(&self.folder, &tmp, &f)?;
-            std::fs::rename(&tmp, self.path(name)?)
+            crate::safe_file::rename_over(&tmp, &self.path(name)?, Some(&f))
         })();
         if let Err(e) = staged {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
-            // folder or a name that came to belong to another save keeps its file (see `check_staging`)
-            if check_staging(&self.folder, &tmp, &f).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            // folder or a name that came to belong to another save keeps its file
+            discard_staging(&self.folder, &tmp, &f);
             return Err(e);
         }
         // (renamed already: a folder that can't be synced is no reason to say nothing was written)
@@ -507,54 +648,50 @@ impl Store for FsStore {
         Ok(())
     }
 
-    fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        use std::io::Write;
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(w) = self.log_for(name) {
-            // (the log is small: buffered, and replaced by its thread after the appends before)
-            let mut buf = Vec::new();
-            fill(&mut buf)?;
-            w.replace(&buf)?;
-            self.sync_dir();
-            return Ok(buf.len() as u64);
+        if self.log_for(name).is_some() {
+            return Ok(self.read(name)?.map(|data| data.len() as u64));
         }
-        self.folder.check()?;
-        let tmp = self.staging_path(name)?;
-        let folder = self.folder_for(name)?;
-        let mut file = create_staging(&tmp)?;
-        let written = (|| {
-            let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0 };
-            fill(&mut w)?;
-            w.flush()?;
-            let n = w.n;
-            drop(w);
-            file.sync_all()?;
-            Ok(n)
-        })();
-        let n = match written {
-            Ok(n) => n,
-            Err(e) => {
-                if check_staging(&self.folder, &tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                return Err(e);
-            }
+        if self.existing_folder_of(name)?.is_none() {
+            return Ok(None);
+        }
+        match std::fs::metadata(self.path(name)?) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        self.matches_file_with(name, bytes, || {})
+    }
+
+    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        // (a staging name is refused, as in the other writes)
+        self.staging_path(name)?;
+        // the log's thread holds that file: it is taken
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.log_for(name).is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists")));
+        }
+        let dest = self.path(name)?;
+        let n = if name.starts_with(crate::segments::SEGMENT_PREFIX) {
+            let (tmp, file, n) = self.stage(name, fill)?;
+            let published = crate::safe_file::publish_catalog_recovery(&self.folder, &tmp, &file, &dest, || {});
+            // (after a rename the staging name is gone; after a hard link or a copy, or a failure, it is left over)
+            discard_staging(&self.folder, &tmp, &file);
+            published?;
+            n
+        } else {
+            crate::safe_file::write_new_with(&self.folder, &dest, fill, |_| {})?
         };
-        check_staging(&self.folder, &tmp, &file)?;
-        if let Err(e) = std::fs::rename(&tmp, self.path(name)?) {
-            // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
-            if check_staging(&self.folder, &tmp, &file).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            return Err(e);
-        }
-        // (renamed already: a folder that can't be synced is no reason to say nothing was written)
-        Self::sync_folder(&folder);
         self.reset_sync_log(name, n);
         Ok(n)
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        self.folder.check()?;
         // (as `sync_dir`: where a folder can't be opened, renames are journaled anyway). The
         // files written with `write_new_with` are the segments, in their folder; the library
         // folder too, for that folder itself when it is new.
@@ -567,15 +704,35 @@ impl Store for FsStore {
         Self::sync_folder_checked(&self.dir)
     }
 
-    fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        let (tmp, n) = self.stage(name, fill)?;
-        commit_new(&tmp, &self.path(name)?)?;
+    fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(w) = self.log_for(name) {
+            // (the log is small: buffered, and replaced by its thread after the appends before)
+            let mut buf = Vec::new();
+            fill(&mut buf)?;
+            w.replace(&buf)?;
+            self.sync_dir();
+            return Ok(buf.len() as u64);
+        }
+        // (both before the staging file is made: a name that is refused leaves none behind)
+        let dest = self.path(name)?;
+        let folder = self.folder_of(name)?;
+        let (tmp, file, n) = self.stage(name, fill)?;
+        if let Err(e) = crate::safe_file::rename_over(&tmp, &dest, Some(&file)) {
+            // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
+            discard_staging(&self.folder, &tmp, &file);
+            return Err(e);
+        }
+        // (renamed already: a folder that can't be synced is no reason to say nothing was written)
+        Self::sync_folder(&folder);
         self.reset_sync_log(name, n);
         Ok(n)
     }
 
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
+        // (a staging name is refused as in the other writes, before the log's thread is started or used)
+        self.staging_path(name)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
             // (not a segment: that is appended to by the code below, which checks its folder on every append)
@@ -587,9 +744,10 @@ impl Store for FsStore {
                 self.folder.check()?;
                 let path = self.path(name)?;
                 check_regular_directory_entry(&path)?;
-                if !path.exists() {
-                    // created here, so the open's errors are this append's and its entry is durable
-                    std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+                // made here when missing, so the open's errors are this append's and its entry is durable; never
+                // through a link at the name (#2552)
+                let (_, created) = crate::safe_file::open_or_create_regular(&path, std::fs::OpenOptions::new().append(true))?;
+                if created {
                     self.sync_dir();
                 }
                 let expected = if name == crate::journal::LOG { self.known_log_len } else { None };
@@ -602,26 +760,26 @@ impl Store for FsStore {
         }
         self.folder.check()?;
         // (a file in a folder of the library's own: the segments folder is made by a write, not here)
-        if self.existing_folder_of(name)?.is_none() {
+        let Some(folder) = self.existing_folder_of(name)? else {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{name:?}: its folder is not there")));
-        }
+        };
         // A note-bearing copy can pass the folder check while an old handle still names the
         // moved-away folder. As the log thread does, reopen the current path for every batch.
         let path = self.path(name)?;
         check_regular_directory_entry(&path)?;
-        let existed = path.exists();
         // Windows append-only handles cannot truncate their own failed write. For LOG,
         // match the native writer's writable handle and seek to the checked length.
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false);
+        options.truncate(false);
         if name == crate::journal::LOG {
             options.write(true);
         } else {
             options.append(true);
         }
-        let mut f = options.open(&path)?;
-        if !existed {
-            self.sync_dir();
+        // never through a link at the name, made when missing (#2552)
+        let (mut f, created) = crate::safe_file::open_or_create_regular(&path, &options)?;
+        if created {
+            Self::sync_folder(&folder);
         }
         if name == crate::journal::LOG {
             let len = f.metadata()?.len();
@@ -663,13 +821,10 @@ impl Store for FsStore {
         if self.existing_folder_of(name)?.is_none() {
             return Ok(());
         }
-        let path = self.path(name)?;
-        check_regular_directory_entry(&path)?;
-        let f = match std::fs::OpenOptions::new().write(true).open(path) {
-            Ok(f) => f,
+        // a link at the name is refused, not cut: a log linked elsewhere would empty that file (issue #2552)
+        let Some(f) = crate::safe_file::open_regular(&self.path(name)?, std::fs::OpenOptions::new().write(true))? else {
             // nothing to cut (an append that failed before creating the file)
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+            return Ok(());
         };
         if name == crate::journal::LOG
             && let Some(good) = self.sync_log.as_ref().map(|log| log.good).or(self.known_log_len)
@@ -767,6 +922,14 @@ impl Store for FsStore {
         self.flush_log()
     }
 
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &self.log {
+            return writer.flush_later();
+        }
+        Ok(Box::new(|| Ok(())))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn unwritten(&self) -> Option<(usize, String)> {
         self.log.as_ref().and_then(|w| w.unwritten())
@@ -786,14 +949,19 @@ impl Store for FsStore {
     }
 }
 
-/// Counts the bytes written through it.
+/// Counts the bytes written through it, and refuses more than [`MAX_READ`]: a file this store cannot read
+/// back is not committed over the one it can (the write fails and the old file stays).
 struct Counter<W> {
     inner: W,
     n: u64,
+    limit: u64,
 }
 
 impl<W: io::Write> io::Write for Counter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.n.saturating_add(buf.len() as u64) > self.limit {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("more than the {} bytes a catalog file may hold", self.limit)));
+        }
         let k = self.inner.write(buf)?;
         self.n += k as u64;
         Ok(k)
@@ -831,21 +999,29 @@ impl Store for MemStore {
         Ok(self.get(name))
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        check_written_name(name)?;
         self.set(name, data.to_vec());
         Ok(())
     }
+    fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self.files.lock().unwrap_or_else(|e| e.into_inner()).get(name).map(|data| data.len() as u64))
+    }
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
+        use std::collections::btree_map::Entry;
+        check_written_name(name)?;
         let mut data = Vec::new();
         fill(&mut data)?;
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        if files.contains_key(name) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} exists")));
+        match self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()) {
+            Entry::Occupied(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists"))),
+            Entry::Vacant(v) => {
+                let n = data.len() as u64;
+                v.insert(data);
+                Ok(n)
+            }
         }
-        let n = data.len() as u64;
-        files.insert(name.to_string(), data);
-        Ok(n)
     }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        check_written_name(name)?;
         self.files.lock().unwrap_or_else(|e| e.into_inner()).entry(name.to_string()).or_default().extend_from_slice(data);
         Ok(())
     }
@@ -881,6 +1057,7 @@ impl Store for MemStore {
 // (its one test plants a symlink, so the module is Unix-only: elsewhere `use super::*` would be unused)
 #[cfg(all(test, unix))]
 mod tests_staging {
+    #[cfg(unix)]
     use super::*;
 
     /// A link planted at a staging name (`<name>.tmp`) is removed, never followed: the file it points to keeps its
@@ -928,6 +1105,42 @@ mod tests_staging {
     }
 }
 
+// Issue #2552 on every system with file links, Windows included (review of #2637)
+#[cfg(all(test, any(unix, windows)))]
+mod tests_links {
+    use super::*;
+
+    /// A link planted at a catalog name is refused, never read through: the library is refused with a message
+    /// naming it instead of having its log's target read and cut back, and a store read through one fails
+    /// (issue #2552).
+    #[test]
+    fn links_at_catalog_names_are_never_read_through() {
+        use crate::journal::{Journal, LOG};
+        use crate::safe_file::plant_link;
+        let symlink = |target: &std::path::Path, link: std::path::PathBuf| plant_link(target, &link);
+        let dir = std::env::temp_dir().join(format!("lc-store-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        // not a record: the journal would cut the log back to its last good record, here 0 bytes
+        if let Err(e) = symlink(&victim, dir.join(LOG)) {
+            lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let opened = Journal::open(Box::new(FsStore::open(&dir).unwrap()));
+        let Err(e) = opened else { panic!("a library with a linked {LOG} was opened") };
+        assert!(e.to_string().contains("is a link or not a regular file"), "{e}");
+
+        // (append and cut back were refused before: append_and_truncate_refuse_a_link_at_the_name)
+        symlink(&victim, dir.join("x.log")).unwrap();
+        assert!(store.read("x.log").is_err(), "read through the link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests_failed_write {
     use super::*;
@@ -937,6 +1150,19 @@ mod tests_failed_write {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(name)).unwrap();
         dir
+    }
+
+    mod counter_tests {
+        use super::super::Counter;
+        use std::io::Write;
+
+        #[test]
+        fn a_counter_refuses_what_passes_its_limit() {
+            let mut c = Counter { inner: Vec::new(), n: 0, limit: 8 };
+            c.write_all(b"12345678").unwrap();
+            assert_eq!(c.write(b"9").unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(c.inner, b"12345678");
+        }
     }
 
     /// A write that can't land (here the rename fails, the name being a directory) leaves no staging file behind: the
@@ -960,6 +1186,23 @@ mod tests_failed_write {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A save that fails after another program put its own file at the staging name leaves that file alone.
+    #[test]
+    fn a_failed_write_keeps_another_programs_staging_file() {
+        let dir = std::env::temp_dir().join(format!("lc-staging-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let tmp = dir.join("catalog.snap.tmp");
+        let mut taken = |_: &mut dyn std::io::Write| {
+            std::fs::rename(&tmp, dir.join("moved"))?;
+            std::fs::write(&tmp, b"theirs")?;
+            Err(std::io::Error::other("the content could not be written"))
+        };
+        assert!(store.write_atomic_with("catalog.snap", &mut taken).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A log that is removed while its thread runs ends the thread: the next append starts one for the new, empty file, and is
     /// written (a thread that outlived its file would find another file than the one it wrote and hold the record back).
     #[test]
@@ -979,61 +1222,33 @@ mod tests_failed_write {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, unix))]
 mod tests_sync_errors {
     use super::unsyncable;
+    use rustix::io::Errno;
     use std::io::{Error, ErrorKind};
 
     /// A file system that can't sync a folder (EINVAL, ENOTSUP, EBADF) does not fail a save; a
     /// real I/O error (EIO, ENOSPC) does.
     #[test]
     fn only_real_io_errors_fail_a_folder_sync() {
-        for code in [9, 22] {
-            assert!(unsyncable(&Error::from_raw_os_error(code)), "{code}");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            assert!(unsyncable(&Error::from_raw_os_error(95)));
-            assert!(!unsyncable(&Error::from_raw_os_error(102)), "ENETRESET on Linux");
-        }
-        #[cfg(target_vendor = "apple")]
-        for code in [45, 102] {
-            assert!(unsyncable(&Error::from_raw_os_error(code)), "{code}");
+        let of = |e: Errno| Error::from_raw_os_error(e.raw_os_error());
+        for e in [Errno::BADF, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP] {
+            assert!(unsyncable(&of(e)), "{e:?}");
         }
         assert!(unsyncable(&Error::from(ErrorKind::Unsupported)) && unsyncable(&Error::from(ErrorKind::InvalidInput)));
-        for code in [5, 28] {
-            assert!(!unsyncable(&Error::from_raw_os_error(code)), "{code}");
+        for e in [Errno::IO, Errno::NOSPC] {
+            assert!(!unsyncable(&of(e)), "{e:?}");
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests_listing {
-    #[cfg(unix)]
     use super::{FsStore, Store};
-    use super::{is_listed_file, rename_if_absent};
-    use std::io::{Error, ErrorKind};
-
-    /// Where hard links aren't there, a taken name is still refused and left as it was, and a
-    /// free one is taken by the rename.
-    #[test]
-    fn the_fallback_without_hard_links_refuses_a_taken_name() {
-        let dir = std::env::temp_dir().join(format!("lc-no-links-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (tmp, dest) = (dir.join("x.tmp"), dir.join("x"));
-        std::fs::write(&tmp, b"new").unwrap();
-        rename_if_absent(&tmp, &dest).unwrap();
-        assert_eq!((std::fs::read(&dest).unwrap(), tmp.exists()), (b"new".to_vec(), false));
-        std::fs::write(&tmp, b"newer").unwrap();
-        assert_eq!(rename_if_absent(&tmp, &dest).unwrap_err().kind(), ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     /// A file whose name the store would refuse for every other call isn't listed, so a name
     /// that is listed can always be read and removed.
-    #[cfg(unix)]
     #[test]
     fn a_listed_name_is_one_the_store_accepts() {
         let dir = std::env::temp_dir().join(format!("lc-listing-names-{}", std::process::id()));
@@ -1044,24 +1259,6 @@ mod tests_listing {
         std::fs::create_dir_all(dir.join("segments")).unwrap();
         std::fs::write(dir.join("segments/1:1.json"), b"").unwrap();
         assert_eq!(store.list().unwrap(), ["catalog.snap"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A directory entry whose type can't be read fails the listing (it would pass for complete
-    /// without it); one that vanished meanwhile is just not there.
-    #[test]
-    fn a_failed_file_type_is_an_error_not_a_missing_file() {
-        let e = is_listed_file(Err(Error::from(ErrorKind::PermissionDenied))).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-        assert!(!is_listed_file(Err(Error::from(ErrorKind::NotFound))).unwrap());
-        let dir = std::env::temp_dir().join(format!("lc-listing-type-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("f"), b"").unwrap();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let entry = entry.unwrap();
-            assert_eq!(is_listed_file(entry.file_type()).unwrap(), entry.file_name() == "f");
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1152,11 +1349,13 @@ mod tests_names_and_sync {
         std::fs::create_dir_all(dir.join("segments")).unwrap();
         std::fs::write(dir.join("segments/a.json.tmp"), b"old").unwrap();
         let fill = &mut |w: &mut dyn io::Write| w.write_all(b"new");
-        for name in ["segments/a.json.tmp", "x.tmp", "x.TMP"] {
+        for name in ["segments/a.json.tmp", "x.tmp", "x.TMP", "catalog.log.TMP"] {
             assert_eq!(store.write_new_with(name, fill).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
             assert_eq!(store.write_atomic_with(name, fill).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
             assert_eq!(store.write_atomic(name, b"new").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert_eq!(store.append(name, b"new").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
         }
+        assert!(!dir.join("catalog.log.TMP").exists());
         assert_eq!(std::fs::read(dir.join("segments/a.json.tmp")).unwrap(), b"old", "the leftover was not touched");
         assert!(!dir.join("x.tmp").exists() && !dir.join("x.tmp.tmp").exists());
         assert_eq!(store.read("segments/a.json.tmp").unwrap(), Some(b"old".to_vec()));
@@ -1164,6 +1363,18 @@ mod tests_names_and_sync {
         store.remove("segments/a.json.tmp").unwrap();
         assert!(!dir.join("segments/a.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The memory store refuses the names the file store refuses, so a test can't pass on one.
+    #[test]
+    fn the_memory_store_takes_no_name_the_file_store_refuses() {
+        let mut store = MemStore::new();
+        for name in ["../x", "a/b", "segments", "Segments", "segments/", "a:b", "CATALOG.LOG", "x.tmp"] {
+            assert_eq!(store.write_new_with(name, &mut |w| w.write_all(b"x")).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert_eq!(store.write_atomic(name, b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert_eq!(store.append(name, b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+        assert!(store.list().unwrap().is_empty());
     }
 
     /// The log is known by one spelling (its thread and recorded length are kept under it), and a folder that ignores case
@@ -1213,6 +1424,62 @@ mod tests_names_and_sync {
         std::fs::remove_file(dir.join("segments")).unwrap();
         std::fs::write(dir.join("segments"), b"not a folder").unwrap();
         assert!(store.sync().unwrap_err().to_string().contains("not a folder"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log's file is the log thread's: it is taken for `write_new_with`, and the thread goes on appending to it.
+    #[test]
+    fn the_log_the_thread_holds_is_a_taken_name() {
+        let (dir, mut store) = library("log-taken");
+        store.append("catalog.log", b"a\n").unwrap();
+        store.flush().unwrap();
+        let e = store.write_new_with("catalog.log", &mut |w| w.write_all(b"other")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{e}");
+        assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), b"a\n");
+        store.append("catalog.log", b"b\n").unwrap();
+        store.flush().unwrap();
+        assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), b"a\nb\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sync` is for the folder the store opened: an empty one that took its place is not synced in its stead.
+    #[cfg(unix)]
+    #[test]
+    fn sync_refuses_a_folder_that_replaced_the_one_opened() {
+        let (dir, mut store) = library("sync-moved");
+        store.sync().unwrap();
+        let away = dir.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(store.sync().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
+    }
+
+    /// An append that creates a segment makes its entry durable in the segments folder, not only in the library's: where the
+    /// segments folder can't be opened to be synced there is one sync less.
+    #[cfg(unix)]
+    #[test]
+    fn an_append_that_creates_a_segment_syncs_its_folder() {
+        use crate::safe_file::syncs_on_this_thread;
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut store) = library("append-sync");
+        let segments = dir.join("segments");
+        std::fs::create_dir_all(&segments).unwrap();
+        let mut syncs_of_an_append = |name: &str| {
+            let before = syncs_on_this_thread();
+            store.append(name, b"x").unwrap();
+            syncs_on_this_thread() - before
+        };
+        let creating = syncs_of_an_append("segments/a.json");
+        assert!(creating > syncs_of_an_append("segments/a.json"), "an append to a file that is there syncs no folder");
+        std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // (root opens it all the same)
+        if std::fs::File::open(&segments).is_err() {
+            assert!(creating > syncs_of_an_append("segments/b.json"));
+        }
+        std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

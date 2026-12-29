@@ -1,6 +1,8 @@
 //! Headless tests of the photo grid's and the filmstrip's scrolling (issue #11): the user's
-//! scroll position stays put until the active photo changes; the mouse wheel scrolls the
-//! filmstrip sideways. The filmstrip also shows which photos are selected (issue #187).
+//! scroll position stays put until the active photo changes or the person asks for a new
+//! order (a new sort key, direction, shuffle seed or date grouping), which brings the active
+//! photo into view; edits that merely reorder the view never move it. The mouse wheel scrolls
+//! the filmstrip sideways. The filmstrip also shows which photos are selected (issue #187).
 
 use std::time::Duration;
 
@@ -44,6 +46,178 @@ fn film_x(h: &Headless) -> f32 {
 
 fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
+}
+
+/// A cold frame asks for more thumbnails than it builds cells. On warm frames the same
+/// thumbnails survive a cache trim and can be painted as soon as the edge scrolls into view.
+#[test]
+fn offscreen_prefetch_keeps_images_without_building_cells() {
+    use crate::state::ViewMode;
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("scroll-prefetch", 26);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid, ViewMode::Detail] {
+        let film = view == ViewMode::Detail;
+        let mut app = library.app();
+        let ids = app.session.visible_cloned();
+        // No active photo, so the loupe's own look-ahead cannot supply a missing prefetch.
+        app.session.selection = Default::default();
+        app.ui.view = view;
+        app.ui.filmstrip = true;
+        // (a square cell is taller, so a small size keeps the library longer than the margin and the prefetch)
+        app.ui.thumb_size = if view == ViewMode::SquareGrid { 200.0 } else { 300.0 };
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let (area, prefix) = if film { ("filmstrip", "film") } else { ("grid:scroll", "thumb") };
+        let cell = |h: &Headless, i: usize| widget_opt(h, &format!("{prefix}:{}", ids[i].0));
+        assert!(h.step_until(T, |h| cell(h, 0).is_some()));
+        assert!(h.settle(SETTLE));
+        let cells = (0..ids.len()).filter(|&i| cell(&h, i).is_some()).count();
+        assert!(
+            cells > 0 && h.app.renderer.thumb_jobs_built > cells,
+            "{view:?}: requests extend past the built cells ({cells} cells, {} jobs)",
+            h.app.renderer.thumb_jobs_built
+        );
+
+        let viewport = widget(&h, area);
+        let (last, edge) =
+            (0..ids.len()).rev().find_map(|i| cell(&h, i).filter(|rect| rect.intersects(viewport)).map(|rect| (i, rect))).expect("visible cells");
+        // the cells just beyond the edge are built, for Tab to reach; the rest are not
+        let next = ids[last + 1];
+        assert!(cell(&h, last + 1).is_some_and(|rect| !rect.intersects(viewport)), "{view:?}: a cell beyond the edge is built for Tab");
+        let beyond = (0..ids.len()).rev().find(|&i| cell(&h, i).is_some()).expect("built cells");
+        assert!(beyond > last && cell(&h, beyond + 1).is_none(), "{view:?}: only the margin past the edge is built");
+        assert!(h.app.renderer.thumb(ids[beyond + 1]).is_some(), "{view:?}: the cell past the margin still has its thumbnail");
+        let texture = h.app.renderer.thumb(next).expect("nearby thumbnail prefetched").id();
+        h.app.renderer.evict_thumbs_within(&Default::default(), 0);
+        assert_eq!(h.app.renderer.thumb(next).map(|t| t.id()), Some(texture), "{view:?}: prefetch survives a trim");
+        assert!(h.app.renderer.thumb(*ids.last().unwrap()).is_none(), "{view:?}: prefetch stays bounded");
+
+        // Reveal part of the next row or filmstrip cell.
+        let scroll = if film {
+            json!({"dx": viewport.right() - edge.right() - edge.width() * 0.75})
+        } else {
+            json!({"dy": viewport.bottom() - edge.bottom() - edge.height() * 0.75})
+        };
+        assert_eq!(h.request("ui.move", json!({"x": viewport.center().x, "y": viewport.center().y}), T)["ok"], true);
+        assert_eq!(h.request("ui.scroll", scroll, T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        let rect = cell(&h, last + 1).expect("partially visible cell");
+        let visible = rect.intersect(viewport);
+        assert!(visible.is_positive() && visible != rect, "{view:?}: the cell straddles the edge");
+        assert!(
+            h.view
+                .painted_shapes()
+                .iter()
+                .any(|s| matches!(s, egui::epaint::Shape::Mesh(m) if m.texture_id == texture && m.calc_bounds().intersects(visible))),
+            "{view:?}: the cell paints its prefetched texture"
+        );
+
+        let at = visible.center();
+        assert_eq!(h.request("ui.click", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.active(), Some(next), "{view:?}: the visible part is clickable");
+        let photo = h.app.session.catalog.photo(next).unwrap();
+        let tree = h.view.accesskit.as_ref().expect("AccessKit enabled");
+        assert!(
+            tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ListItem
+                && n.label() == Some(photo.file_name.as_str())
+                && n.is_selected() == Some(true)),
+            "{view:?}: selected photo in the accessibility tree"
+        );
+    }
+}
+
+/// A grid or filmstrip over a library longer than its view, with no active photo.
+fn long_view(library: &crate::tests_fixtures::SyntheticLibrary, view: crate::state::ViewMode) -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    app.session.selection = Default::default();
+    app.ui.view = view;
+    app.ui.filmstrip = true;
+    app.ui.thumb_size = 300.0;
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(T, |h| widget_opt(h, "grid:scroll").is_some() || widget_opt(h, "filmstrip").is_some()));
+    assert!(h.settle(SETTLE));
+    (h, ids)
+}
+
+/// Tab and Shift+Tab go to the stops built in the last pass: from the last photo in view, the next
+/// photo's cell has to be built although it is out of view, and the one before the first.
+#[test]
+fn tab_crosses_the_edge_of_the_grids_and_the_filmstrip() {
+    use crate::state::ViewMode;
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("scroll-tab", 26);
+    for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid, ViewMode::Detail] {
+        let film = view == ViewMode::Detail;
+        let (mut h, ids) = long_view(&library, view);
+        let (area, prefix, key) = if film { ("filmstrip", "film", "film") } else { ("grid:scroll", "thumb", "cell") };
+        let cell = |h: &Headless, i: usize| widget_opt(h, &format!("{prefix}:{}", ids[i].0));
+        let focus = |i: usize| egui::Id::unique((key, ids[i].0));
+        let viewport = widget(&h, area);
+        let last = (0..ids.len()).rev().find(|&i| cell(&h, i).is_some_and(|r| r.intersects(viewport))).expect("visible cells");
+        h.view.ctx.memory_mut(|m| m.request_focus(focus(last)));
+        h.step();
+        assert!(h.view.ctx.memory(|m| m.has_focus(focus(last))), "{view:?}: the last visible photo has the focus");
+        assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        assert!(h.view.ctx.memory(|m| m.has_focus(focus(last + 1))), "{view:?}: Tab goes on to the next photo, out of view");
+
+        // scrolled away from the start, Shift+Tab from the first visible photo goes back to the one before
+        let at = viewport.center();
+        assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+        let far = if film { json!({"dx": -2.5 * cell(&h, 0).unwrap().width()}) } else { json!({"dy": -1.5 * cell(&h, 0).unwrap().height()}) };
+        assert_eq!(h.request("ui.scroll", far, T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        let first = (0..ids.len()).find(|&i| cell(&h, i).is_some_and(|r| r.intersects(viewport))).expect("visible cells");
+        assert!(first > 1, "{view:?}: scrolled away from the start");
+        h.view.ctx.memory_mut(|m| m.request_focus(focus(first)));
+        h.step();
+        assert_eq!(h.request("ui.key", json!({"key": "Tab", "shift": true}), T)["ok"], true);
+        assert!(h.settle(SETTLE));
+        assert!(h.view.ctx.memory(|m| m.has_focus(focus(first - 1))), "{view:?}: Shift+Tab goes back to the previous photo, out of view");
+    }
+}
+
+/// A photo's menu stays open while the photo scrolls out of view, within the prefetched range.
+#[test]
+fn a_photos_menu_stays_open_when_its_cell_scrolls_out_of_view() {
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("scroll-menu", 26);
+    let (mut h, ids) = long_view(&library, crate::state::ViewMode::PhotoGrid);
+    let (name, viewport) = (format!("thumb:{}", ids[0].0), widget(&h, "grid:scroll"));
+    let cell = widget(&h, &name);
+    let at = cell.center();
+    assert_eq!(h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T)["ok"], true);
+    assert!(widget_opt(&h, "button:contextSetRating").is_some(), "the menu is open");
+    // the photo need not hold the keyboard focus for its menu to be open
+    h.view.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("cell", ids[0].0))));
+    h.step();
+    assert!(widget_opt(&h, "button:contextSetRating").is_some(), "the menu is open");
+    // the pointer leaves the menu and stays over the grid, which scrolls under it
+    assert_eq!(h.request("ui.move", json!({"x": viewport.right() - 20.0, "y": viewport.center().y}), T)["ok"], true);
+    // (the row just above the view is built for Shift+Tab: the photo is a row further)
+    let by = cell.bottom() - viewport.top() + cell.height() + 40.0;
+    assert_eq!(h.request("ui.scroll", json!({"dy": -by}), T)["ok"], true);
+    assert!(h.settle(SETTLE));
+    assert!(!widget(&h, &name).intersects(viewport), "the photo is out of view");
+    assert!(widget_opt(&h, "button:contextSetRating").is_some(), "the menu is still open");
+}
+
+#[test]
+fn a_filmstrip_cell_scrolled_out_of_view_keeps_keyboard_focus() {
+    let mut h = demo("detail");
+    let first = h.app.session.active().unwrap();
+    let key = format!("film:{}", first.0);
+    let cell = widget(&h, &key);
+    let focus = egui::Id::unique(("film", first.0));
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    h.step();
+    assert_eq!(h.request("ui.move", json!({"x": cell.center().x, "y": cell.center().y}), T)["ok"], true);
+    assert_eq!(h.request("ui.scroll", json!({"dx": -3.0 * cell.width()}), T)["ok"], true);
+    assert!(h.settle(SETTLE));
+    assert!(!widget(&h, &key).intersects(widget(&h, "filmstrip")));
+    assert!(h.view.ctx.memory(|m| m.has_focus(focus)));
+    h.view.ctx.memory_mut(|m| m.surrender_focus(focus));
+    h.step();
+    assert!(widget_opt(&h, &key).is_none(), "once focus leaves, only the image is needed");
 }
 
 #[test]
@@ -229,27 +403,36 @@ fn filmstrip_shows_every_selected_photo() {
     let mut h = demo("detail");
     let ids = h.app.session.visible_cloned();
     let (first, second) = (ids[0].0, ids[1].0);
-    // a cell's background, left of its thumbnail
-    let fill = |h: &mut Headless, id: u64| {
-        let r = widget(h, &format!("film:{id}"));
-        let img = h.snapshot(SETTLE);
-        img.pixels[(r.center().y as usize) * img.width() + r.left() as usize + 4]
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    // the colours of the selection rings painted in a photo's cell
+    let rings = |h: &mut Headless, id: u64| -> Vec<egui::Color32> {
+        h.settle(SETTLE);
+        let cell = widget(h, &format!("film:{id}"));
+        h.view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Rect(rs) if rs.stroke_kind == egui::StrokeKind::Outside && cell.contains_rect(rs.rect) => Some(rs.stroke.color),
+                _ => None,
+            })
+            .filter(|c| [t.ring_active, t.ring_selected].contains(c))
+            .collect()
     };
-    let active = fill(&mut h, first);
-    let idle = fill(&mut h, second);
-    assert_ne!(active, idle, "only the active photo is selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo is marked");
+    assert!(rings(&mut h, second).is_empty(), "only the active photo is selected");
     // Select All: the other photos are selected too, the first stays active
     let r = h.request("engine.execute", json!({"command": "library.selectAll"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.session.active().map(|p| p.0), Some(first));
-    assert_eq!(fill(&mut h, second), active, "a selected photo that is not the active one looks selected");
+    assert_eq!(rings(&mut h, first), [t.ring_active], "the active photo keeps its own mark");
+    assert_eq!(rings(&mut h, second), [t.ring_selected], "a selected photo that is not the active one looks selected");
     // back to one photo; then what a ⌘-click on a filmstrip cell runs (toggle) adds the second
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first]}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), idle);
+    assert!(rings(&mut h, second).is_empty(), "back to one selected photo");
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [second], "mode": "toggle"}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fill(&mut h, second), active);
+    assert_eq!(rings(&mut h, second).len(), 1, "the added photo is marked");
 }
 
 /// One notch of a mouse wheel (a line).
@@ -262,6 +445,89 @@ fn notch(h: &mut Headless, dy: f32) {
         modifiers: egui::Modifiers::NONE,
     });
     h.step();
+}
+
+/// A tall Edit panel used to rebuild every slider in the dock's measuring pass, even when only the grid moved.
+#[test]
+fn docked_edit_sliders_replay_while_the_grid_scrolls() {
+    use crate::widgets::slider_builds;
+
+    let initial = slider_builds();
+    let mut h = demo("photoGrid");
+    h.app.ui.open_sections = ["light", "color", "effects", "detail", "optics", "lensBlur", "calibration"].map(String::from).to_vec();
+    let result = h.request("ui.set", json!({"right": "edit"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(h.settle(SETTLE));
+    let settled = slider_builds();
+    assert!(settled > initial, "Edit built no sliders");
+    let panel = widget(&h, "panel:right_panel");
+    let point = widget(&h, "grid:scroll").center();
+    assert!(!panel.contains(point));
+    let before = grid_y(&h);
+    h.request("ui.move", json!({"x": point.x, "y": point.y}), T);
+    notch(&mut h, -1.0);
+    // The grid reports its offset when it next draws the scrolled viewport.
+    h.step();
+    h.step();
+    assert!(grid_y(&h) > before, "the grid did not scroll");
+    assert_eq!(slider_builds(), settled, "scrolling the grid rebuilt Edit sliders");
+    assert!(panel.contains_rect(widget(&h, "slider:light.exposure")));
+}
+
+#[test]
+fn tools_flyout_fills_the_dock_until_given_a_height() {
+    use craft::behavior::dock::Action;
+    use egui::accesskit::Role;
+
+    use crate::docking::{Panel, column_rect};
+
+    let services = Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.run("ui.dock.reset", json!({})).unwrap();
+    app.run("ui.dock", json!({"action": Action::set_iconic(Panel::Tools, true)})).unwrap();
+    app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    assert!(widget_opt(&h, "panel:right_panel").is_none(), "Tools starts collapsed");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let icon = tree.update().nodes.iter().map(|(_, node)| node).find(|node| node.role() == Role::Button && node.label() == Some("Tools"));
+    let bounds = icon.and_then(|node| node.bounds()).expect("the collapsed Tools icon has bounds");
+    let r = h.request("ui.click", json!({"x": (bounds.x0 + bounds.x1) / 2.0, "y": (bounds.y0 + bounds.y1) / 2.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+
+    let resize_window = |h: &mut Headless, height_delta: f32| {
+        h.size.y += height_delta;
+        h.step();
+        h.step();
+    };
+    let tools_height = |h: &Headless| widget(h, "panel:right_panel").height();
+    let assert_fills_dock = |h: &Headless| {
+        let column = column_rect(&h.view.ctx, Panel::Tools).expect("the Tools column is drawn");
+        let height = tools_height(h);
+        assert!((column.height() - height).abs() < 64.0, "flyout body {height} should fill {column:?} except for its chrome");
+    };
+    assert_fills_dock(&h);
+    let initial = tools_height(&h);
+    resize_window(&mut h, 300.0);
+    assert_fills_dock(&h);
+    let grown = tools_height(&h);
+    assert!(grown > initial, "the open flyout grows with the window");
+    resize_window(&mut h, -300.0);
+    assert_fills_dock(&h);
+    assert!(tools_height(&h) < grown, "the open flyout shrinks with the window");
+
+    let requested = 360.0;
+    h.app.run("ui.dock", json!({"action": Action::resize_flyout_height(Panel::Tools, Some(requested))})).unwrap();
+    h.step();
+    h.step();
+    let resized = tools_height(&h);
+    assert!((requested - resized).abs() < 64.0, "flyout body {resized} should use the requested height except for its chrome");
+    resize_window(&mut h, 300.0);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window grows");
+    resize_window(&mut h, -300.0);
+    assert!((tools_height(&h) - resized).abs() < 1.0, "the flyout keeps its explicit height when the window shrinks");
 }
 
 /// A mouse wheel notch scrolls the grid a third of its height, as in Lightroom (two rows of six), not the
@@ -312,4 +578,182 @@ fn a_wheel_notch_scrolls_a_third_of_the_filmstrip() {
     idle(&mut h, 120);
     let moved = film_x(&h) - x0;
     assert!((moved - strip.width() * crate::theme::WHEEL_STRIP_SHARE).abs() < 1.0, "a notch scrolled {moved} of {} points", strip.width());
+}
+
+/// Where the active photo's thumbnail is drawn, if it is drawn at all (the grid also draws a screen of
+/// photos above and below the view, so callers check it against the `grid:scroll` widget).
+fn active_thumb(h: &Headless) -> Option<egui::Rect> {
+    let id = h.app.session.active()?.0;
+    h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{id}")).map(|(_, r)| *r)
+}
+
+fn execute(h: &mut Headless, command: &str, params: serde_json::Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+}
+
+/// A photo in the middle of the library, selected and scrolled to, under a random order.
+fn shuffled_halfway(view: &str) -> Headless {
+    let mut h = demo(view);
+    execute(&mut h, "library.sort", json!({"key": "random", "seed": 7}));
+    let ids = h.app.session.visible_cloned();
+    execute(&mut h, "library.select", json!({"ids": [ids[ids.len() / 2].0]}));
+    idle(&mut h, 60);
+    h
+}
+
+/// Given the active photo is on screen / When the person reshuffles or picks another sort / Then the grid
+/// keeps it on screen, instead of leaving the scroll position where the photo no longer is.
+#[test]
+fn a_new_order_keeps_the_active_photo_in_sight_in_the_grid() {
+    let mut h = shuffled_halfway("photoGrid");
+    let canvas = widget(&h, "grid:scroll");
+    assert!(grid_y(&h) > 600.0, "the grid is scrolled to a photo halfway down ({})", grid_y(&h));
+    let active = h.app.session.active();
+    assert!(active_thumb(&h).is_some_and(|r| r.intersects(canvas)), "the photo starts on screen");
+    let place = |h: &mut Headless| {
+        let active = h.app.session.active();
+        h.app.session.visible_cloned().iter().position(|id| Some(*id) == active)
+    };
+    let mut moved = 0;
+    for seed in [11, 12, 13, 14] {
+        let before = place(&mut h);
+        execute(&mut h, "library.shuffle", json!({"seed": seed}));
+        idle(&mut h, 60);
+        moved += usize::from(place(&mut h) != before);
+        assert_eq!(h.app.session.active(), active, "the shuffle keeps the active photo");
+        let cell = active_thumb(&h).expect("the active photo is drawn");
+        assert!(cell.intersects(canvas), "seed {seed}: the active photo is off screen ({cell:?} vs {canvas:?})");
+    }
+    assert!(moved >= 3, "the shuffles really moved the photo ({moved} of 4)");
+    // another sort key and a flipped direction do the same
+    for params in [json!({"key": "fileName", "ascending": true}), json!({"ascending": false}), json!({"key": "captureDate"})] {
+        execute(&mut h, "library.sort", params.clone());
+        idle(&mut h, 60);
+        let cell = active_thumb(&h).expect("the active photo is drawn");
+        assert!(cell.intersects(canvas), "{params}: the active photo is off screen ({cell:?} vs {canvas:?})");
+    }
+}
+
+/// When the active photo was not on screen (the person scrolled away) the new order starts at the top: its
+/// first photos are what they want to see, not wherever the old scroll position falls in a new order.
+#[test]
+fn a_new_order_starts_at_the_top_when_the_active_photo_was_off_screen() {
+    let mut h = demo("photoGrid");
+    let canvas = widget(&h, "grid:scroll");
+    h.request("ui.move", json!({"x": canvas.center().x, "y": canvas.center().y}), T);
+    for _ in 0..4 {
+        h.request("ui.scroll", json!({"dy": -300.0}), T);
+    }
+    idle(&mut h, 60);
+    assert!(grid_y(&h) > 600.0, "scrolled away from the active (first) photo ({})", grid_y(&h));
+    assert!(!active_thumb(&h).is_some_and(|r| r.intersects(canvas)), "the active photo is off screen");
+    execute(&mut h, "library.shuffle", json!({}));
+    idle(&mut h, 60);
+    assert_eq!(grid_y(&h), 0.0, "a new order starts at the top");
+    // no active photo: the same
+    let mut h = demo("photoGrid");
+    h.request("ui.move", json!({"x": canvas.center().x, "y": canvas.center().y}), T);
+    h.request("ui.scroll", json!({"dy": -900.0}), T);
+    execute(&mut h, "library.select", json!({"ids": []}));
+    idle(&mut h, 60);
+    assert!(grid_y(&h) > 0.0);
+    execute(&mut h, "library.sort", json!({"key": "fileName"}));
+    idle(&mut h, 60);
+    assert_eq!(grid_y(&h), 0.0, "no active photo: from the top");
+}
+
+/// Edits that reorder the view under the sort the person chose (a rating under a rating sort) never move
+/// the scroll position: only a new order asked for does (issue #11).
+#[test]
+fn an_edit_that_reorders_the_view_does_not_move_the_grid() {
+    let mut h = demo("photoGrid");
+    execute(&mut h, "library.sort", json!({"key": "rating", "ascending": true}));
+    let ids = h.app.session.visible_cloned();
+    execute(&mut h, "library.select", json!({"ids": [ids[ids.len() / 2].0]}));
+    idle(&mut h, 60);
+    let canvas = widget(&h, "grid:scroll");
+    h.request("ui.move", json!({"x": canvas.center().x, "y": canvas.center().y}), T);
+    h.request("ui.scroll", json!({"dy": -200.0}), T);
+    idle(&mut h, 60);
+    let y = grid_y(&h);
+    assert!(y > 600.0, "the person scrolled somewhere ({y})");
+    let active = h.app.session.active().expect("active photo");
+    let before = h.app.session.visible_cloned().iter().position(|id| *id == active);
+    let rating = h.app.session.catalog.photo(active).map_or(0, |p| p.rating);
+    execute(&mut h, "photo.rate", json!({"rating": (rating + 3) % 6}));
+    idle(&mut h, 60);
+    assert_ne!(h.app.session.visible_cloned().iter().position(|id| *id == active), before, "the rating moved the photo in the order");
+    assert_eq!(grid_y(&h), y, "an edit moved the grid");
+}
+
+/// Another date grouping lays the photos out again (their day headers come and go): that is the person's
+/// choice too, so the active photo stays in view instead of ending up wherever the old scroll position falls.
+/// A name sort has no date headers, so grouping changes nothing there and the scroll position stays.
+#[test]
+fn changing_the_date_grouping_keeps_the_active_photo_in_sight() {
+    let mut h = demo("photoGrid");
+    let ids = h.app.session.visible_cloned();
+    execute(&mut h, "library.select", json!({"ids": [ids[ids.len() / 2].0]}));
+    idle(&mut h, 60);
+    let canvas = widget(&h, "grid:scroll");
+    assert!(grid_y(&h) > 600.0);
+    for group in ["none", "month", "day"] {
+        execute(&mut h, "library.sort", json!({"group": group}));
+        idle(&mut h, 60);
+        let cell = active_thumb(&h).expect("the active photo is drawn");
+        assert!(cell.intersects(canvas), "{group}: the active photo is off screen ({cell:?} vs {canvas:?})");
+    }
+    execute(&mut h, "library.sort", json!({"key": "fileName"}));
+    idle(&mut h, 60);
+    let y = grid_y(&h);
+    h.request("ui.move", json!({"x": canvas.center().x, "y": canvas.center().y}), T);
+    h.request("ui.scroll", json!({"dy": -200.0}), T);
+    idle(&mut h, 60);
+    let y2 = grid_y(&h);
+    assert!(y2 > y, "the person scrolled ({y} → {y2})");
+    execute(&mut h, "library.sort", json!({"group": "year"}));
+    idle(&mut h, 60);
+    assert_eq!(grid_y(&h), y2, "a name sort has no headers: the scroll position is the user's");
+}
+
+/// The filmstrip follows a new order to the active photo, wherever it lands.
+#[test]
+fn a_new_order_brings_the_active_photo_into_the_filmstrip() {
+    let mut h = shuffled_halfway("detail");
+    let active = h.app.session.active().expect("active photo").0;
+    let in_view = |h: &Headless| widget_opt(h, &format!("film:{active}")).is_some_and(|c| c.left() >= 0.0 && c.right() <= 1200.0);
+    assert!(in_view(&h), "the photo starts in view");
+    let mut moved = 0;
+    for seed in [21, 22, 23, 24] {
+        let x = film_x(&h);
+        execute(&mut h, "library.shuffle", json!({"seed": seed}));
+        idle(&mut h, 60);
+        moved += usize::from(film_x(&h) != x);
+        assert!(in_view(&h), "seed {seed}: the active photo is out of the filmstrip's view");
+    }
+    assert!(moved >= 3, "the strip followed the photo ({moved} of 4)");
+}
+
+fn widget_opt(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+/// A new order right after a scroll to the active photo, while egui's scroll still glides there, counts the
+/// photo as on screen: the grid follows it instead of starting over at the top.
+#[test]
+fn a_new_order_during_the_glide_to_the_active_photo_still_follows_it() {
+    let mut h = demo("photoGrid");
+    execute(&mut h, "library.sort", json!({"key": "random", "seed": 7}));
+    idle(&mut h, 30);
+    let ids = h.app.session.visible_cloned();
+    execute(&mut h, "library.select", json!({"ids": [ids[ids.len() / 2].0]}));
+    h.step();
+    h.step();
+    execute(&mut h, "library.shuffle", json!({"seed": 11}));
+    idle(&mut h, 60);
+    let view = widget(&h, "grid:scroll");
+    let cell = active_thumb(&h).expect("the active photo is drawn");
+    assert!(grid_y(&h) > 0.0, "the grid went to the top ({})", grid_y(&h));
+    assert!(cell.intersects(view), "the active photo is off screen ({cell:?} vs {view:?})");
 }
