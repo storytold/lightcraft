@@ -1541,6 +1541,22 @@ fn an_original_the_trash_loses_keeps_its_photos_and_is_not_said_to_be_unchanged(
     assert_ne!(s.media.availability.known(&a), Some(true), "it isn't there any more");
 }
 
+/// The window shows the first reason only: a lost file's comes before that of a file that stayed, whether or not other
+/// photos left.
+#[test]
+fn a_lost_file_is_told_of_before_one_that_stayed() {
+    for (other, leaves) in [("b.png", 1), ("nas/b.png", 0)] {
+        let dir = Scratch::new(&format!("lost-first-{leaves}"));
+        let (locked, a, b) = (dir.file("locked.jpg", "L"), dir.file("a.jpg", "A"), dir.file(other, "B"));
+        let mut s = losing(&dir, "jpg", 1);
+        let ids = [&locked, &a, &b].map(|file| add(&mut s, file));
+        let r = trash(&mut s, &ids);
+        assert_eq!(r["removed"], leaves, "{r}");
+        let failed: Vec<_> = r["failed"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+        assert_eq!(failed, [ids[1], ids[0]], "{r}");
+    }
+}
+
 /// Another library was opened meanwhile: what the Trash lost does not come back, and the note says so.
 #[test]
 fn putting_back_says_which_file_is_lost() {

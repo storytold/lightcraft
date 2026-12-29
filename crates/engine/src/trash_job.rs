@@ -2226,6 +2226,7 @@ impl TrashWork {
             let restored: HashSet<_> = restored.iter().map(|id| *owner.get(id).unwrap_or(id)).collect();
             shared.extend(removed.iter().copied().filter(|id| restored.contains(owner.get(id).unwrap_or(id))));
         }
+        first_unresolved = told_first(&mut failed, first_unresolved);
         let taken: Vec<_> = removed.iter().filter_map(|id| groups.remove(id).map(|taken| (*id, taken))).collect();
         let files = || taken.iter().flat_map(|(_, group)| group.files());
         let erased_now = files().filter(|t| t.now == Whereabouts::Erased).count();
@@ -2337,4 +2338,11 @@ impl TrashWork {
         }
         Ok(result)
     }
+}
+
+/// Move the failure that left a file out of its folder (`at`) to the front of `failed`, and say where it is now: only the
+/// first reason is shown, and a file that merely stayed can wait.
+fn told_first(failed: &mut [Value], at: Option<usize>) -> Option<usize> {
+    failed.get_mut(..=at?)?.rotate_right(1);
+    Some(0)
 }
