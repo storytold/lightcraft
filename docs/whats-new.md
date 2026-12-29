@@ -533,6 +533,7 @@
 - Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`.
 - Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
   where Delete could take away a mask of its own.
+- **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.
 
 ## 0.24.0 (2026-12-24)
 
