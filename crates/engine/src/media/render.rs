@@ -640,6 +640,12 @@ impl RenderJob {
                         slide_photo: None,
                     };
                 }
+                // (an edited view keeps its own source: its stages are cached by it; an export shrinks sharply itself)
+                let is_thumbnail =
+                    self.level == SourceLevel::Thumb && self.stages.is_none() && self.request.downscale == lightcraft_pipeline::Downscale::Smooth;
+                let (src, info) =
+                    if is_thumbnail { super::source::thumbnail_source(src, info, &self.settings, &self.request) } else { (src.clone(), info) };
+                let src = &src;
                 // Views and exports use the GPU when there is one (waiting for the device if it is
                 // still being created). Thumbnails (grid, filmstrip, preset and profile previews)
                 // use it once it is ready - ~20-30 % faster than the CPU at 256 px with six jobs
