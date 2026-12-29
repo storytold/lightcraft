@@ -147,11 +147,11 @@ fn back_puts_a_held_brush_down() {
 }
 
 /// Two folders for the Local view, in a folder of their own.
-fn local(name: &str) -> (std::path::PathBuf, [String; 2]) {
-    let base = std::env::temp_dir().join(format!("lc-ui-visited-{name}-{}", std::process::id()));
+fn local() -> (tempfile::TempDir, [String; 2]) {
+    let base = tempfile::tempdir().unwrap();
     let folder = |n: &str| {
-        std::fs::create_dir_all(base.join(n).join("sub")).unwrap();
-        lightcraft_engine::import::browse_spelling(&base.join(n)).unwrap().to_string_lossy().into_owned()
+        std::fs::create_dir_all(base.path().join(n).join("sub")).unwrap();
+        lightcraft_engine::import::browse_spelling(&base.path().join(n)).unwrap().to_string_lossy().into_owned()
     };
     let folders = [folder("near"), folder("far")];
     (base, folders)
@@ -176,7 +176,7 @@ fn shown(h: &Headless) -> Option<String> {
 #[test]
 fn back_passes_over_a_deleted_local_folder() {
     let mut h = demo();
-    let (base, [near, far]) = local("gone");
+    let (_base, [near, far]) = local();
     browse(&mut h, &near);
     browse(&mut h, &far);
     run(&mut h, "view.photoGrid", json!({}));
@@ -197,14 +197,13 @@ fn back_passes_over_a_deleted_local_folder() {
     settle(&mut h);
     assert_eq!(h.app.session.source, LibrarySource::Picks, "the deleted folder isn't on the way forward either");
     assert!(h.app.ui.toast.is_none(), "{:?}", h.app.ui.toast);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// With nothing before the deleted folder, the place left is on show again.
 #[test]
 fn back_to_only_a_deleted_local_folder_stays_where_it_was() {
     let mut h = demo();
-    let (base, [near, _]) = local("only");
+    let (_base, [near, _]) = local();
     browse(&mut h, &near);
     h.app.visited = Default::default();
     run(&mut h, "library.source", json!({"kind": "picks"}));
@@ -213,14 +212,13 @@ fn back_to_only_a_deleted_local_folder_stays_where_it_was() {
     settle(&mut h);
     assert_eq!(h.app.session.source, LibrarySource::Picks);
     assert!(!h.app.visited.can_go(false) && !h.app.visited.can_go(true));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A folder left before its reader resolved it is asked for again as it was then: its spelling may name another one.
 #[test]
 fn back_asks_for_a_folder_that_was_not_resolved_the_same_way_again() {
     let mut h = demo();
-    let (base, [near, far]) = local("asked");
+    let (_base, [near, far]) = local();
     let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
     crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
     run(&mut h, "library.browse", json!({"path": given}));
@@ -230,7 +228,6 @@ fn back_asks_for_a_folder_that_was_not_resolved_the_same_way_again() {
     assert_eq!(h.app.scan.as_ref().and_then(|scan| scan.unresolved()), Some(given.as_str()));
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
     settle(&mut h);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The reader can find another folder than the spelling says (`link/..` on Unix). Only the visit it reads for takes
@@ -238,7 +235,7 @@ fn back_asks_for_a_folder_that_was_not_resolved_the_same_way_again() {
 #[test]
 fn a_folder_found_under_another_name_leaves_earlier_visits_alone() {
     let mut h = demo();
-    let (base, [near, far]) = local("renamed");
+    let (_base, [near, far]) = local();
     browse(&mut h, &near);
     run(&mut h, "library.source", json!({"kind": "picks"}));
     let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
@@ -257,14 +254,13 @@ fn a_folder_found_under_another_name_leaves_earlier_visits_alone() {
     assert_eq!(shown(&h).as_ref(), Some(&near));
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
     settle(&mut h);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Another path of the same spelling replaces a folder that wasn't resolved yet: its visit is of the path asked for last.
 #[test]
 fn a_folder_asked_for_by_another_path_is_another_visit() {
     let mut h = demo();
-    let (base, [near, _]) = local("replaced");
+    let (_base, [near, _]) = local();
     let through = |sub: &str| std::path::Path::new(&near).join(sub).join("..").to_string_lossy().into_owned();
     let (first, second) = (through("sub"), through("other"));
     std::fs::create_dir_all(std::path::Path::new(&near).join("other")).unwrap();
@@ -282,7 +278,6 @@ fn a_folder_asked_for_by_another_path_is_another_visit() {
     assert_eq!(asked(&h).as_ref(), Some(&first), "the first one wasn't");
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != first && *p != near);
     settle(&mut h);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A folder that isn't there under the path it was asked for by doesn't take an earlier visit to the folder of that
@@ -290,7 +285,7 @@ fn a_folder_asked_for_by_another_path_is_another_visit() {
 #[test]
 fn a_folder_that_is_gone_leaves_the_one_spelled_like_it() {
     let mut h = demo();
-    let (base, [near, _]) = local("spelled");
+    let (_base, [near, _]) = local();
     let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
     browse(&mut h, &near);
     crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
@@ -304,14 +299,35 @@ fn a_folder_that_is_gone_leaves_the_one_spelled_like_it() {
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
     settle(&mut h);
     assert_eq!(shown(&h).as_ref(), Some(&near));
-    let _ = std::fs::remove_dir_all(&base);
+    // (the visit that failed is spelled the same: it was left, not shown)
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(shown(&h), None, "the place before the earlier visit");
+}
+
+/// A folder that couldn't be read is asked for by its own path again, also from a visit to another view of it.
+#[test]
+fn a_folder_that_was_not_read_is_asked_for_again_from_another_view() {
+    let mut h = demo();
+    let (_base, [near, _]) = local();
+    let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    let reader = crate::import::scan_by_hand(&mut h.app, true);
+    reader.send(crate::import::ScanEnd::Stopped { probes: Default::default(), failed: true }).unwrap();
+    settle(&mut h);
+    run(&mut h, "view.map", json!({}));
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(h.app.scan.as_ref().and_then(|scan| scan.unresolved()), Some(given.as_str()));
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
 }
 
 /// A folder that can't be looked at may still be there: it stays on show, with the error.
 #[test]
 fn back_to_a_folder_that_cannot_be_reached_says_so() {
     let mut h = demo();
-    let (base, [near, _]) = local("unreachable");
+    let (_base, [near, _]) = local();
     // (no disk takes a name this long, which is another error than a missing folder's)
     let refused = std::path::Path::new(&near).join("x".repeat(300)).to_string_lossy().into_owned();
     browse(&mut h, &near);
@@ -325,14 +341,13 @@ fn back_to_a_folder_that_cannot_be_reached_says_so() {
     press(&mut h, "back");
     settle(&mut h);
     assert_eq!(shown(&h).as_ref(), Some(&near));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// While its folder is still being resolved, going back from Detail to the grid stays with the photo stepped to.
 #[test]
 fn back_within_a_folder_being_resolved_keeps_the_photo_stepped_to() {
     let mut h = demo();
-    let (base, [near, _]) = local("stepped");
+    let (_base, [near, _]) = local();
     let folder = std::path::Path::new(&near);
     for (name, blue) in [("one.jpg", 90), ("two.jpg", 200)] {
         let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, blue, 255]);
@@ -353,5 +368,4 @@ fn back_within_a_folder_being_resolved_keeps_the_photo_stepped_to() {
     assert_eq!(active(&h), photos[1]);
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
     settle(&mut h);
-    let _ = std::fs::remove_dir_all(&base);
 }

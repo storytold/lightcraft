@@ -77,10 +77,15 @@ fn asked_now(app: &LightcraftApp) -> Option<Option<&str>> {
 }
 
 impl Visit {
-    fn of(app: &mut LightcraftApp) -> Self {
-        let asked = asked_now(app);
-        let (reading, asked) = (asked.is_some(), asked.flatten().map(str::to_owned));
-        let mut visit = Self { place: Place::of(app), selection: Selection::default(), unselected: false, compared: None, reading, asked };
+    /// What is on show, after `left` was. A folder whose reader gave up is still only told by the path it was asked for,
+    /// in whichever view.
+    fn of(app: &mut LightcraftApp, left: Option<&Self>) -> Self {
+        let place = Place::of(app);
+        let (reading, asked) = match asked_now(app) {
+            Some(asked) => (true, asked.map(str::to_owned)),
+            None => (false, left.filter(|left| left.place.same_source(&place)).and_then(|left| left.asked.clone())),
+        };
+        let mut visit = Self { place, selection: Selection::default(), unselected: false, compared: None, reading, asked };
         visit.keep(app);
         visit
     }
@@ -171,7 +176,8 @@ pub(crate) fn note(app: &mut LightcraftApp) {
         }
         _ => {
             visited.opening = None;
-            let left = visited.now.replace(Visit::of(app));
+            let left = visited.now.take();
+            visited.now = Some(Visit::of(app, left.as_ref()));
             // Escape from a photo to the grid it was opened from goes back, too: the way there isn't kept twice
             let returned = left.as_ref().is_some_and(|left| {
                 left.place.same_source(&here) && left.place.depth() > here.depth() && visited.back.last().is_some_and(|last| last.place == here)
@@ -241,10 +247,11 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
             crate::panels::slideshow::end(app);
         }
         open_view(app, &visit);
-        let now = Visit::of(app);
+        let left = app.visited.now.take();
+        let now = Visit::of(app, left.as_ref());
         app.visited.opening = now.reading.then_some(forward);
-        let left = app.visited.now.replace(now).filter(|_| keep);
-        app.visited.side(!forward).extend(left);
+        app.visited.now = Some(now);
+        app.visited.side(!forward).extend(left.filter(|_| keep));
         let (back, forward) = (app.visited.back.len(), app.visited.forward.len());
         return Ok(json!({"source": app.session.source, "view": app.ui.view, "back": back, "forward": forward}));
     }
