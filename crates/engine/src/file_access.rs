@@ -364,13 +364,26 @@ pub fn check_read(path: impl AsRef<Path>) -> Result<(), String> {
 /// library the operator chose is open): a file that is not the library's own, such as a LUT or
 /// profile the library names elsewhere, is no more the operator's choice than any other path.
 pub(crate) fn check_read_process(path: impl AsRef<Path>) -> Result<(), String> {
-    effective_roots().map_or(Ok(()), |r| r.check(path, Access::Read))
+    check_process(path.as_ref(), Access::Read)
 }
 
 /// May `path` be written here? In an unconfined operator-library open, the process's write root
 /// still applies to files that are not library stores, such as photo sidecars.
 pub(crate) fn check_write_process(path: impl AsRef<Path>) -> Result<(), String> {
-    effective_roots().map_or(Ok(()), |r| r.check(path, Access::Write))
+    check_process(path.as_ref(), Access::Write)
+}
+
+/// Check `path` against process roots and any narrower confined thread scope without weakening either.
+fn check_process(path: &Path, access: Access) -> Result<(), String> {
+    let scope = SCOPE.with(|s| s.borrow().clone());
+    let process = PROCESS.get().cloned();
+    if let Some(effective) = effective_roots_from(scope.clone(), process) {
+        effective.check(path, access)?;
+    }
+    if let Some(Scope::Confined(r)) = scope {
+        r.check(path, access)?;
+    }
+    Ok(())
 }
 
 /// The roots that judge a path that is not the operator's own choice: this thread's, or the process's when this thread is
@@ -576,7 +589,8 @@ impl AutomationRoots {
             return false;
         }
         let mut at = PathBuf::new();
-        for component in path.components() {
+        let mut rest = path.components();
+        while let Some(component) = rest.next() {
             at.push(component);
             if !matches!(component, Component::Normal(_)) || !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
                 continue;
@@ -590,14 +604,37 @@ impl AutomationRoots {
             if !target.is_absolute() && (target.has_root() || matches!(target.components().next(), Some(Component::Prefix(_)))) {
                 return true;
             }
-            // a relative target is read from the folder the link stands in
-            let target = if target.is_relative() { at.parent().map_or(target.clone(), |folder| folder.join(&target)) } else { target };
-            if self.prefix_is_refused(&target) || self.link_leads_to_network(&target, hops - 1) {
+            // a relative target is read from the folder the link stands in; fold `..` so later links follow Windows semantics
+            let target =
+                if target.is_relative() { fold_link_path(&at.parent().map_or(target.clone(), |folder| folder.join(&target))) } else { target };
+            if self.prefix_is_refused(&target) {
                 return true;
             }
+            let mut next = target;
+            next.extend(rest);
+            return self.link_leads_to_network(&next, hops - 1);
         }
         false
     }
+}
+
+/// Resolve `.` and `..` segments lexically on a candidate link target path without touching the disk.
+fn fold_link_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(component),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// How many links in a row are read for a target; a longer chain is refused.

@@ -277,7 +277,7 @@ impl MergeJob {
                     if !progress(0.0, "Reading photos") {
                         return Err("cancelled".into());
                     }
-                    PhotoSize::from_header(&(self.read)(path)?)
+                    PhotoSize::from_header(&self.roots.run(|| (self.read)(path))?)
                 }
             });
         }

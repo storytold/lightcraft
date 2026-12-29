@@ -823,14 +823,10 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
     let files: Vec<PathBuf> = s.lut_profiles.iter().filter(|x| ids.contains(&x.id)).filter_map(|x| library_file(s, x)).collect();
     let dir = profiles_dir(s);
-    let mut stayed = Vec::new();
+    // Validate confinement before forgetting profiles or saving prefs, matching `profile.deleteCamera`.
     if let Some(d) = &dir {
         for f in &files {
-            // (a refusal keeps the profile; a file that can't be removed does not)
-            match super::dcp_profiles::remove_profile(s, d, f).map_err(|e| bad("profile.deleteImported", format!("{}: {e}", f.display())))? {
-                Ok(()) => {}
-                Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
-            }
+            super::dcp_profiles::write_allowed(s, Some(d), f).map_err(|e| bad("profile.deleteImported", format!("{}: {e}", f.display())))?;
         }
     }
     s.lut_profiles.retain(|x| !ids.contains(&x.id));
@@ -842,6 +838,19 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     })?;
     for id in ids {
         s.media.imported_profiles.remove(id);
+    }
+    let mut stayed = Vec::new();
+    if let Some(d) = &dir {
+        for f in &files {
+            if s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) || s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path()) {
+                continue;
+            }
+            match super::dcp_profiles::remove_profile(s, d, f) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+                Err(e) => stayed.push(json!([f.display().to_string(), e])),
+            }
+        }
     }
     Ok(stayed)
 }

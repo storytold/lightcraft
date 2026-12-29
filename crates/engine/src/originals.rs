@@ -236,9 +236,6 @@ impl OriginalGuard {
         }
         let mut out: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
         for (folder, entries) in by_folder {
-            if crate::file_access::check_read(folder).is_err() {
-                continue;
-            }
             let listed = std::fs::read_dir(folder).and_then(|listing| {
                 let mut links = std::collections::HashSet::new();
                 for e in listing {
@@ -262,9 +259,6 @@ impl OriginalGuard {
                     None => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
                 };
                 if !is_link {
-                    continue;
-                }
-                if !crate::file_access::may_probe(p) {
                     continue;
                 }
                 let Some(resolved) = std::fs::canonicalize(p).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) else {

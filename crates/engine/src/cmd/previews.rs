@@ -2367,13 +2367,14 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         .collect();
     let task = s.activity.smart_refresh();
     let folder = FolderEpoch::capture(s);
+    let custom = s.smart_previews_dir.is_some();
     // (the refresh reads originals and writes proxies: under the roots of the session that started it)
     let roots = crate::file_access::handoff();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
         .spawn(move || {
             let _task = task;
-            roots.run(|| refresh_stale(&dir, jobs, &folder));
+            roots.run(|| refresh_stale(&dir, custom, jobs, &folder));
         })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
         .ok()
@@ -2381,7 +2382,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
+fn refresh_stale(dir: &Path, custom: bool, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
     // Capture the LensDB identity that this scan must still match before marking it checked.
     let (generation, lens_key) = {
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2409,7 +2410,7 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
         }
     }
     // (the markers are writes of their own, also when no proxy needed any)
-    if is_link(dir) && crate::file_access::check_write_container(dir).is_err() {
+    if (custom || is_link(dir)) && crate::file_access::check_write_container(dir).is_err() {
         return;
     }
     let _locks = folder.lock();
@@ -2468,6 +2469,14 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         .transpose()?;
     let whites = s.smart_whites.clone();
     let gate = whites.try_publication()?;
+    // the new place must work before anything moves; there is no fallback to another drive
+    // (the library's own default folder is the operator's choice; any other place is judged by the roots,
+    // including when it names the current folder through an alias)
+    if custom.is_some() {
+        crate::file_access::check_write(&new_dir).map_err(|e| bad(C, e))?;
+    } else if is_link(&new_dir) {
+        crate::file_access::check_write_container(&new_dir).map_err(|e| bad(C, e))?;
+    }
     // The folder in use by another name that the system recognises (a link, letter case, `..`):
     // nothing to move, only the name is saved. Other names (a share under another host name) go
     // through migrate, which never removes a preview that is its own destination (issue #6896). Only
@@ -2484,13 +2493,6 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
         r["handled"] = json!(0);
         r["failed"] = json!([]);
         return Ok(r);
-    }
-    // the new place must work before anything moves; there is no fallback to another drive
-    // (the library's own default folder is the operator's choice; any other place is judged by the roots)
-    if custom.is_some() {
-        crate::file_access::check_write(&new_dir).map_err(|e| bad(C, e))?;
-    } else if is_link(&new_dir) {
-        crate::file_access::check_write_container(&new_dir).map_err(|e| bad(C, e))?;
     }
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
@@ -3409,6 +3411,7 @@ mod smart_provenance_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Verify that a runtime lens DB reload during smart-preview decode preserves destinations and invalidates the scan marker.
     #[test]
     fn runtime_lens_reload_during_smart_decode_preserves_destinations_and_scan_marker() {
         const CHILD: &str = "LIGHTCRAFT_TEST_SMART_RELOAD_CHILD";
@@ -3483,7 +3486,7 @@ mod smart_provenance_tests {
                 crate::lens_profiles::reload();
                 std::fs::write(&target, &old).unwrap();
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![job(&dir, &photo, source, ages)], &super::FolderEpoch::default());
+                super::refresh_stale(&dir, false, vec![job(&dir, &photo, source, ages)], &super::FolderEpoch::default());
                 assert_eq!(std::fs::read(&target).unwrap(), old);
                 assert!(!crate::smart::look_checked(&dir));
 
@@ -3491,7 +3494,7 @@ mod smart_provenance_tests {
                 let pixels = image.clone();
                 session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((pixels.clone(), Default::default()))));
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                super::refresh_stale(&dir, vec![job(&dir, &photo, source, ages)], &super::FolderEpoch::default());
+                super::refresh_stale(&dir, false, vec![job(&dir, &photo, source, ages)], &super::FolderEpoch::default());
                 assert!(!crate::smart::is_stale_for(&target, true, true));
                 assert!(crate::smart::look_checked(&dir));
                 // Reset the marker before the next race attempt.
@@ -3525,6 +3528,7 @@ mod smart_provenance_tests {
         let second_source = session.media.origin_ref_of(&second_photo, SourceLevel::Preview.max_edge());
         super::refresh_stale(
             &dir,
+            false,
             vec![job(&dir, &first_photo, first_source, ages), job(&dir, &second_photo, second_source.clone(), ages)],
             &super::FolderEpoch::default(),
         );
@@ -3537,7 +3541,7 @@ mod smart_provenance_tests {
         assert_eq!(crate::lens_profiles::cache_key(), key_a);
         assert!(crate::smart::is_stale_for(&second, true, true));
         assert!(!crate::smart::look_checked(&dir), "the aborted scan must invalidate A's old folder marker");
-        super::refresh_stale(&dir, vec![job(&dir, &second_photo, second_source, ages)], &super::FolderEpoch::default());
+        super::refresh_stale(&dir, false, vec![job(&dir, &second_photo, second_source, ages)], &super::FolderEpoch::default());
         assert!(!crate::smart::is_stale_for(&second, true, true));
         assert!(crate::smart::look_checked(&dir), "a stable scan makes the folder current again");
     }
@@ -3652,7 +3656,7 @@ mod smart_provenance_tests {
         build_entered.recv_timeout(WAIT).expect("the build is decoding");
         let scan = {
             let (dir, job) = (dir.clone(), job(&dir, &photo, scan_source, ages));
-            std::thread::spawn(move || super::refresh_stale(&dir, vec![job], &super::FolderEpoch::default()))
+            std::thread::spawn(move || super::refresh_stale(&dir, false, vec![job], &super::FolderEpoch::default()))
         };
         scan_entered.recv_timeout(WAIT).expect("the scan is decoding the same proxy");
 
@@ -3677,7 +3681,7 @@ mod smart_provenance_tests {
         let scan_source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
         let scan = {
             let (dir, job) = (dir.clone(), job(&dir, &photo, scan_source, ages));
-            std::thread::spawn(move || super::refresh_stale(&dir, vec![job], &super::FolderEpoch::default()))
+            std::thread::spawn(move || super::refresh_stale(&dir, false, vec![job], &super::FolderEpoch::default()))
         };
         scan_entered.recv_timeout(WAIT).expect("the scan is decoding");
         let build = {

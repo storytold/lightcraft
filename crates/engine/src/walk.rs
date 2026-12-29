@@ -404,6 +404,7 @@ fn walk(
     let mut out = Walked::default();
     // (nothing about a root the roots refuse is asked of the disk, not even where it leads)
     if crate::file_access::check_read(root).is_err() {
+        out.unreadable = out.unreadable.saturating_add(1);
         return out;
     }
     // canonical folders reached through a link, so a link loop is walked at most once
@@ -421,6 +422,7 @@ fn walk(
             continue;
         }
         if crate::file_access::check_read(&path).is_err() {
+            out.unreadable = out.unreadable.saturating_add(1);
             continue;
         }
         if library.as_ref().is_some_and(|l| l.keeps_out(&path)) {

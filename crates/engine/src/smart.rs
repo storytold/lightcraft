@@ -971,6 +971,10 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         let Some(name) = a.file_name().and_then(|n| n.to_str()).map(|n| a.with_file_name(without_aside(n).0)) else {
             continue;
         };
+        if let Err(err) = crate::file_access::check_write(&a).and_then(|()| crate::file_access::check_write(&name)) {
+            failed.push(format!("{}: {err}", a.display()));
+            continue;
+        }
         // a file that isn't ours stays, whatever its name, and is reported ([`held`])
         let back = match held(&a) {
             Ok(Held::Free) => continue, // gone meanwhile (another session recovered it)

@@ -1053,6 +1053,8 @@ mod tests {
                     "trash_job.rs::disk_of",
                     // Windows handle identity helper used inside `walk`, which checks read roots
                     "walk.rs::same_entry",
+                    // internal anti-overwrite safety guard protecting catalogued originals (returns no paths or contents)
+                    "originals.rs::resolve_symlinks",
                 ];
                 if LIBRARY_OR_PRIVATE.contains(&qualified.as_str()) {
                     continue;
