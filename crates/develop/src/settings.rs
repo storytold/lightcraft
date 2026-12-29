@@ -1557,7 +1557,8 @@ impl Geometry {
 pub struct Crop {
     pub geometry: CropGeometry,
     /// Locked aspect (w × 100, h × 100); None = free. "Original" is the photo's own size as
-    /// oriented ([`Crop::original_aspect`]).
+    /// oriented ([`Crop::original_aspect`]). A ratio given as that same pair is stored reduced, 3:2
+    /// as (3, 2) ([`Crop::fixed_aspect`]), so it isn't taken for the Original lock.
     pub aspect: Option<(u32, u32)>,
     pub flip_h: bool,
     pub flip_v: bool,
@@ -1567,6 +1568,23 @@ impl Crop {
     /// The "Original" aspect lock of a `w × h` photo (as oriented): its own size, in hundredths.
     pub fn original_aspect(w: f64, h: f64) -> (u32, u32) {
         ((w * 100.0) as u32, (h * 100.0) as u32)
+    }
+
+    /// The ratio `aspect` as a fixed lock on a `w × h` photo (as oriented): reduced when it is the pair
+    /// of the photo's "Original" lock, in either orientation. An Original pair is two multiples of 100,
+    /// so a reduced one is no photo's Original.
+    pub fn fixed_aspect(aspect: (u32, u32), w: f64, h: f64) -> (u32, u32) {
+        if aspect == Self::original_aspect(w, h) || aspect == Self::original_aspect(h, w) { Self::reduced_aspect(aspect) } else { aspect }
+    }
+
+    /// `(w, h)` divided by its greatest common divisor.
+    pub fn reduced_aspect((w, h): (u32, u32)) -> (u32, u32) {
+        let (mut gcd, mut rest) = (w, h);
+        while rest != 0 {
+            (gcd, rest) = (rest, gcd % rest);
+        }
+        let gcd = gcd.max(1);
+        (w / gcd, h / gcd)
     }
 
     /// This crop, made on a photo `from` (w, h, as oriented) in size, for a photo of size `to`
@@ -1584,7 +1602,8 @@ impl Crop {
             Some(a) if valid(from) && valid(to) && a == Self::original_aspect(from.1, from.0) => {
                 (RefitShape::TurnedPhoto, Some(Self::original_aspect(to.1, to.0)))
             }
-            Some(_) => (RefitShape::Locked, self.aspect),
+            // (not the new photo's Original lock either, whatever its size)
+            Some(a) => (RefitShape::Locked, Some(Self::fixed_aspect(a, to.0, to.1))),
         };
         Crop { geometry: self.geometry.refit(from, to, shape), aspect, ..*self }
     }

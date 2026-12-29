@@ -26,11 +26,12 @@ fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> 
 }
 
 /// Whether the saved ratio `a` is the lock `(w, h)` (width × 100, height × 100, as `crop.aspect` stores it) once
-/// rounded to hundredths, in either orientation.
+/// rounded to hundredths, in either orientation, or that pair reduced, as a ratio of the photo's own size is stored
+/// ([`lightcraft_develop::Crop::fixed_aspect`]).
 fn rounds_to(a: &CustomAspect, (w, h): (u32, u32)) -> bool {
-    let hundredths = |v: f64| (v * 100.0).round();
-    let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
-    (x, y) == (f64::from(w), f64::from(h)) || (x, y) == (f64::from(h), f64::from(w))
+    let hundredths = |v: f64| (v * 100.0).round() as u32;
+    let saved = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
+    [saved, lightcraft_develop::Crop::reduced_aspect(saved)].iter().any(|&(x, y)| (x, y) == (w, h) || (y, x) == (w, h))
 }
 
 /// The aspect ratio picked last in the menu ([`crate::state::UiState::crop_aspect_picked`]) while the crop is locked to

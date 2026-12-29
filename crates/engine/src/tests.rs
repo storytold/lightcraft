@@ -1702,6 +1702,57 @@ fn pasted_crop_keeps_an_explicit_aspect_lock_that_crops_nothing() {
     assert_eq!((d.crop.geometry.rect, d.crop.aspect), (lightcraft_geom::Rect::UNIT, Some((400_000, 600_000))), "Original: the whole portrait");
 }
 
+/// Review of #3056: a ratio given in numbers is a fixed one also when they are the photo's own size. It
+/// stays that ratio on a photo of another shape, also carried on from a photo of exactly that size.
+#[test]
+fn a_ratio_of_a_photos_own_size_stays_that_ratio_on_another_shape() {
+    for via in ["develop.paste", "develop.sync", "develop.autoSync"] {
+        for through_middle in [false, true] {
+            for as_text in [false, true] {
+                let mut s = demo();
+                let (a, _, tall) = photos_by_shape(&mut s);
+                let (w, h) = s.catalog.photo(a).map(|p| (p.width, p.height)).unwrap();
+                // half the size of `a`: the ratio is another photo's own size, not its own
+                let small = lightcraft_catalog::PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
+                let source = lightcraft_catalog::Source::File { path: "small.jpg".into() };
+                let photo = lightcraft_catalog::Photo::new(small, source, "small.jpg", "JPEG", w / 2, h / 2, "");
+                s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                let route = if through_middle { vec![small, a, tall] } else { vec![a, tall] };
+                let ratio = if as_text { json!(format!("{w}x{h}")) } else { json!([w, h]) };
+
+                let auto = via == "develop.autoSync";
+                s.execute(
+                    "library.select",
+                    &json!({"ids": if auto { vec![route[0].0, route[1].0] } else { vec![route[0].0] }, "active": route[0].0}),
+                )
+                .unwrap();
+                if auto {
+                    s.execute(via, &json!({"on": true})).unwrap();
+                }
+                s.execute("crop.aspect", &json!({"aspect": ratio})).unwrap();
+                if auto {
+                    s.execute(via, &json!({"on": false})).unwrap();
+                }
+                for hop in route.windows(2).skip(usize::from(auto)) {
+                    s.execute("library.select", &json!({"ids": [hop[0].0]})).unwrap();
+                    if via == "develop.sync" {
+                        s.execute("library.select", &json!({"ids": [hop[0].0, hop[1].0], "active": hop[0].0})).unwrap();
+                        s.execute(via, &json!({"groups": ["crop"]})).unwrap();
+                    } else {
+                        s.execute("develop.copy", &json!({})).unwrap();
+                        s.execute("develop.paste", &json!({"ids": [hop[1].0], "groups": ["crop"]})).unwrap();
+                    }
+                }
+                let case = format!("{via}, {ratio}, through a photo of that size: {through_middle}");
+                let own = f64::from(w) / f64::from(h);
+                let (lw, lh) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+                assert!((f64::from(lw) / f64::from(lh) - own).abs() < 1e-9, "{case}: locked to {lw}:{lh}");
+                assert!((crop_px(&s, tall).aspect() - own).abs() < 1e-6, "{case}: {:?}", crop_px(&s, tall));
+            }
+        }
+    }
+}
+
 /// The Crop group carries the orientation: the target's shape is the one it has after the paste. A
 /// crop from a landscape photo turned upright lands as it is on another landscape photo (turned
 /// upright by the same paste), not refitted to the target's old landscape shape.

@@ -1673,6 +1673,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         Ok(())
                     });
                 }
+                // a ratio given in numbers is a fixed one, also when they are the photo's own size
+                let given = |x: f64, y: f64| aspect_tuple("crop.aspect", x, y).map(|a| lightcraft_develop::Crop::fixed_aspect(a, w, h));
                 let aspect = match p.get("aspect") {
                     Some(Value::String(a)) if a == "toggle" => None,
                     Some(Value::String(a)) if a == "free" => None,
@@ -1681,10 +1683,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         let (x, y) = a.split_once('x').ok_or_else(|| bad("crop.aspect", "use WxH"))?;
                         let (x, y): (f64, f64) =
                             (x.parse().map_err(|_| bad("crop.aspect", "bad number"))?, y.parse().map_err(|_| bad("crop.aspect", "bad number"))?);
-                        Some(aspect_tuple("crop.aspect", x, y)?)
+                        Some(given(x, y)?)
                     }
                     Some(v @ Value::Array(_)) => match numbers(Some(v)).as_deref() {
-                        Some(&[x, y]) => Some(aspect_tuple("crop.aspect", x, y)?),
+                        Some(&[x, y]) => Some(given(x, y)?),
                         _ => return Err(bad("crop.aspect", "use [w, h] with two numbers")),
                     },
                     _ => return Err(bad("crop.aspect", "missing aspect")),
