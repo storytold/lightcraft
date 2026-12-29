@@ -92,7 +92,13 @@ pub(crate) fn try_write(folder: &OpenedFolder, log: &Path, asked: &std::sync::We
         .and_then(|()| crate::fault::check(folder.path(), crate::fault::Step::Sync))
         .and_then(|()| file.sync_all());
     discard_staging(folder, &tmp, &file);
-    written
+    written?;
+    // (on Windows it goes as the handle closes)
+    drop(file);
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        return Err(io::Error::other(format!("{} can't be removed again", tmp.display())));
+    }
+    Ok(())
 }
 
 /// A new file in `dir` under a name of its own: one that exists, whoever made it, is never opened or removed.

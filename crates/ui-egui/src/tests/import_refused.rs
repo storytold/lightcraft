@@ -251,6 +251,8 @@ struct HeldUpgrade {
     log_released: Arc<AtomicBool>,
     /// That replacement fails then.
     log_fails: Arc<AtomicBool>,
+    /// The question whether the folder takes writes is answered with an error.
+    refuses: Arc<AtomicBool>,
 }
 
 impl HeldUpgrade {
@@ -261,8 +263,8 @@ impl HeldUpgrade {
         let old = format!(r#"{{"format":"lightcraft-catalog","version":26,"seq":0,"catalog":{}}}"#, Catalog::new().to_snapshot()).into_bytes();
         files.set("catalog.snap", old.clone());
         let (waits, released, log_waits, log_released) = (flag(false), flag(false), flag(false), flag(false));
-        let log_fails = flag(false);
-        (HeldUpgrade { files, background: false, fails: flag(fails), waits, released, log_waits, log_released, log_fails }, old)
+        let (log_fails, refuses) = (flag(false), flag(false));
+        (HeldUpgrade { files, background: false, fails: flag(fails), waits, released, log_waits, log_released, log_fails, refuses }, old)
     }
 
     /// Say so in `waits`, and wait for `released`.
@@ -312,6 +314,12 @@ impl Store for HeldUpgrade {
     }
     fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
         self.files.truncate(name, len)
+    }
+    fn check_writes(&mut self) -> WriteCheck {
+        let (answer, check) = WriteCheck::new();
+        let refuses = self.refuses.load(Ordering::SeqCst);
+        answer.send(if refuses { Err(std::io::Error::other("disk full")) } else { Ok(()) }).unwrap();
+        check
     }
     fn background_writer(&self) -> Option<Box<dyn Store>> {
         Some(Box::new(HeldUpgrade { background: true, ..self.clone() }))
@@ -522,6 +530,41 @@ fn a_copy_waits_for_the_reset_of_an_upgrade_that_it_did_not_start() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A copy refused while the library is still being upgraded says so once that is done: until then its row stays and no
+/// other library is opened, which would hold the window until the drive answers (review of #6905).
+#[test]
+fn a_refused_copy_keeps_the_upgrade_under_way_in_the_list_and_the_library_open() {
+    let dir = card("copy-upgrade-refused", 2);
+    let (store, _) = HeldUpgrade::new(false);
+    store.released.store(true, Ordering::SeqCst);
+    let mut h = review(&dir, Box::new(store.clone()), true);
+    if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+        opts.copy = true;
+        opts.destination = dir.join("copies").to_string_lossy().into_owned();
+        opts.dng = true;
+    }
+    h.app.session.compact_soon();
+    assert!(h.step_until(T, |_| store.log_waits.load(Ordering::SeqCst)), "the log is being reset");
+    store.refuses.store(true, Ordering::SeqCst);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..5 {
+        h.step();
+    }
+    let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "import").expect("the upgrade is in the activity list");
+    assert!(!row.cancellable && row.label.contains("library"), "{row:?}");
+    let open = json!({"command": "app.openLibrary", "params": {"path": dir.join("other").to_string_lossy()}});
+    let r = h.request("engine.execute", open, T);
+    assert!(r["error"].to_string().contains("before switching libraries"), "{r}");
+    assert!(h.app.ui.dialog.is_none(), "the review isn't back yet");
+    store.log_released.store(true, Ordering::SeqCst);
+    assert!(h.step_until(SETTLE, |h| h.app.ui.dialog.is_some()), "the review is back");
+    let toast = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("disk full"), "{toast}");
+    assert_eq!((h.app.import.is_some(), dir.join("copies").exists(), h.app.session.catalog.len()), (false, false, 0));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.

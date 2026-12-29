@@ -122,12 +122,17 @@ struct CopyCheck {
     writes: Option<lightcraft_catalog::WriteCheck>,
     opts: lightcraft_engine::import::ImportOptions,
     upgrading: bool,
+    /// Why the copy can't start, while an upgrade of the library is still under way.
+    refused: Option<String>,
     review: Box<ImportDialog>,
 }
 
 impl CopyCheck {
     /// The outcome, once there is one (never waits for the drive).
     fn poll(&mut self, session: &mut lightcraft_engine::Session) -> Option<Result<(), String>> {
+        if let Some(why) = self.refused.take() {
+            return Some(Err(why));
+        }
         if let Some(writes) = &self.writes {
             // (an upgrade that ends before the drive answers still tells whether it went through)
             self.upgrading |= session.upgrade_under_way_for(&self.opts);
@@ -491,7 +496,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
-    task.check = check.map(|writes| CopyCheck { writes: Some(writes), opts, upgrading: false, review: Box::new(d.clone()) });
+    task.check = check.map(|writes| CopyCheck { writes: Some(writes), opts, upgrading: false, refused: None, review: Box::new(d.clone()) });
     app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))
@@ -509,6 +514,25 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
     Ok(json!({"importing": total}))
 }
 
+/// The import looks at `check` again in a moment, and has its row in the activity list until then.
+fn wait_for_check(app: &mut LightcraftApp, ctx: &egui::Context, mut task: ImportTask, check: CopyCheck) {
+    let start = || app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(Default::default()));
+    task.guard.get_or_insert_with(start);
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    task.check = Some(check);
+    app.import = Some(task);
+}
+
+/// An import that won't start stays until the library's upgrade is done, and with it its row and what an import refuses
+/// (`can_switch_library`): a switch would wait for the drive on the window's thread.
+fn stay_for_upgrade(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask, check: CopyCheck) {
+    wait_for_check(app, ctx, task, check);
+    if let Some(guard) = app.import.as_ref().and_then(|task| task.guard.as_ref()) {
+        guard.label("Updating the library to the current format");
+        guard.set_cancellable(false);
+    }
+}
+
 /// Advance the import in progress (called every frame): start its worker, then add the batches it
 /// has readied to the catalog.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -517,28 +541,21 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         // (before the answer: both can have come since the last frame)
         if task.guard.as_ref().is_some_and(|g| g.is_cancelled()) {
             task.cancelled = true;
-            // The library's upgrade goes on. The import stays until it is done, and with it its row and what an import
-            // refuses (`can_switch_library`): a switch would wait for the drive on the window's thread.
             if app.session.upgrade_under_way() {
-                if let Some(guard) = &task.guard {
-                    guard.label("Updating the library to the current format");
-                    guard.set_cancellable(false);
-                }
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                task.check = Some(check);
-                app.import = Some(task);
-                return;
+                stay_for_upgrade(app, ctx, task, check);
+            } else {
+                finish(app, ctx, task);
             }
-            finish(app, ctx, task);
             return;
         }
         match check.poll(&mut app.session) {
             None => {
-                let start = || app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(Default::default()));
-                task.guard.get_or_insert_with(start);
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                task.check = Some(check);
-                app.import = Some(task);
+                wait_for_check(app, ctx, task, check);
+                return;
+            }
+            Some(Err(e)) if app.session.upgrade_under_way() => {
+                check.refused = Some(e);
+                stay_for_upgrade(app, ctx, task, check);
                 return;
             }
             Some(Err(e)) => {
