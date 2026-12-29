@@ -1665,7 +1665,8 @@ fn write_smart(dir: &Path, path: &Path, bytes: &[u8], lens_key: u64) -> std::res
     // to another folder never redirects the proxy out of the preview folder.
     let shard = lightcraft_catalog::safe_file::PinnedFolder::open_shard(dir, parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
-    lightcraft_catalog::safe_file::write_atomic(&shard.entry(name), bytes).map_err(|e| format!("{}: {}", path.display(), shard.explain(e.to_string())))
+    lightcraft_catalog::safe_file::write_atomic(&shard.entry(name), bytes)
+        .map_err(|e| format!("{}: {}", path.display(), shard.explain(e.to_string())))
 }
 
 /// [`write_smart`] for a proxy built from its original: the catalog also learns that original's as-shot white balance
