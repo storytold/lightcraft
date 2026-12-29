@@ -197,9 +197,17 @@ pub fn holds_disks(path: &str) -> bool {
     if !place(path).is_some_and(|p| p.mount == "/") {
         return false;
     }
-    // a path as deep below it as a disk's own folders go would be on a disk of its own
-    let below = format!("{}/x/x/x/x/x", path.trim_end_matches(['/', '\\']));
-    place(&below).is_some_and(|p| p.mount != "/")
+    // Names that would put a path below it on a disk of its own. Most mount layouts take any
+    // name (`x`); a few have fixed names after the start (`gvfs`, `media`, `user`, `Servers`), so
+    // each place such a layout can be entered from (`/run`, `/run/user`, `/run/user/<uid>`,
+    // `/Network`…) needs its own tail.
+    const TAILS: [&str; 6] = ["x/x/x/x/x", "media/x/x/x", "user/x/gvfs/x/x", "x/gvfs/x/x", "gvfs/x/x", "Servers/x/x"];
+    let base = path.trim_end_matches(['/', '\\']);
+    // the startup disk's own root is a disk root, which the callers refuse on its own
+    if base.is_empty() {
+        return false;
+    }
+    TAILS.iter().any(|tail| place(&format!("{base}/{tail}")).is_some_and(|p| p.mount != "/"))
 }
 
 /// A folder named by its last two names (`photos/travel`), so two folders called `travel` are
