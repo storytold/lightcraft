@@ -2912,6 +2912,35 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An Auto Sync drag open on the active photo is committed before any copy is rendered, so the recipient that is listed
+/// first gets a copy of the look it has now: a second Edit In of it renders the same bytes (the copy already there).
+#[test]
+fn external_edit_commits_an_auto_sync_drag_before_the_first_copy() {
+    let dir = temp_dir("extedit-sync-drag");
+    let mut s = Session::new().with_fs();
+    let mut import = |name: &str, seed: u8| {
+        let src = dir.join(name);
+        write_png(&src, seed);
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.active().unwrap()
+    };
+    let source = import("source.png", 9);
+    let recipient = import("recipient.png", 40);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [recipient.0, source.0], "active": source.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let r = s.execute("photo.editExternal", &json!({"ids": [recipient.0, source.0]})).unwrap();
+    assert!(s.interaction.is_none(), "the drag is committed");
+    assert_eq!(s.develop_of(recipient).unwrap().light.exposure, 1.0, "Auto Sync carried it");
+    let first = r["copies"][0]["id"].as_u64().unwrap();
+    assert_eq!(r["copies"][0]["original"].as_u64(), Some(recipient.0));
+    let again = s.execute("photo.editExternal", &json!({"ids": [recipient.0]})).unwrap();
+    assert_eq!(again["id"].as_u64(), Some(first), "the first copy already holds the recipient's look: {again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
 /// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
 /// replacing the first.

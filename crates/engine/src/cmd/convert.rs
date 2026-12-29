@@ -587,6 +587,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
+    // other photos of the selection, and a copy made before would hold the look they no longer have.
+    s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
     let mut copies = Vec::new();
     // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
     // so they are the result, with the photos that got none (#6116)
@@ -1418,6 +1421,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();
+        q.history_exports.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {
