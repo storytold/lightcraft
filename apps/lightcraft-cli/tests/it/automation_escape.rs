@@ -316,8 +316,9 @@ fn leaks(reply: &Value, sent: &[String]) -> bool {
     let reply = reply.to_string();
     // what the caller itself sent comes back in a reply that records it (the journal lists the params of earlier calls):
     // that is its own words, not what the roots keep from it
-    // (compared without backslashes and quotes: a reply that holds JSON as text escapes a Windows path again and again)
-    let plain = |t: &str| t.replace(['\\', '"'], "");
+    // (compared without path separators and quotes: a reply that holds JSON as text escapes a Windows path again and again,
+    // and `std::path::absolute` normalizes `/` to `\`)
+    let plain = |t: &str| t.replace(['\\', '/', '"'], "");
     let mut asked: Vec<String> = sent.iter().map(|t| plain(t)).collect();
     // (the longest first: a folder's path inside a file's would leave the rest of the file's name behind)
     asked.sort_by_key(|a| std::cmp::Reverse(a.len()));

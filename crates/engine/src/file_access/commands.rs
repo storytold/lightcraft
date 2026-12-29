@@ -970,7 +970,7 @@ mod tests {
     /// File access outside the checks is accounted for.
     #[test]
     fn file_access_outside_the_checks_is_accounted_for() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let src = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         sources(&src, &mut files);
         let mut unchecked = Vec::new();
