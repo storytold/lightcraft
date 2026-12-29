@@ -102,7 +102,9 @@ fn wide_steps_reuse_their_destinations_until_the_view_changes() {
     }
     assert_eq!(s.visible_position_scans - scans, 1);
     s.narrow = None;
-    assert!(s.execute("library.state", &json!({})).unwrap()["activePosition"].is_u64());
+    let (_, ids) = s.visible_shared();
+    let at = ids.iter().position(|id| Some(*id) == s.active()).unwrap() + 1;
+    assert_eq!(s.execute("library.state", &json!({})).unwrap()["activePosition"], at, "its place in the whole view");
 }
 
 /// One edit at random: most touch a photo or a few (what it is rated, flagged, keyworded, developed; when it was

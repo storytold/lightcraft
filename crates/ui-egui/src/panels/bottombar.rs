@@ -241,7 +241,9 @@ fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from:
     }
     let tip = crate::i18n::tr("Position of the active photo in this view");
     let target = crate::panels::detail::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip_in_name(tip);
-    crate::panels::detail::host::target(ui, "active-position", rect, target);
+    let shown = crate::panels::detail::host::target(ui, "active-position", rect, target);
+    // the arrow keys change the photo wherever the focus is, and nothing else says so
+    crate::widgets::announce_live(&shown.response);
     crate::widgets::register(ui, "activePosition", rect);
 }
 
@@ -968,6 +970,30 @@ mod tests {
             app.session.selection = Default::default();
             assert_eq!(counted(&mut app), None, "{view:?}: no active photo");
         }
+    }
+
+    /// Going to the next photo moves no focus, so the count is what tells a screen reader of it.
+    #[test]
+    fn the_photo_count_is_announced_when_the_photo_changes() {
+        let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let mut h = crate::headless::Headless::new(app, [1500.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let mut count = |command: &str| {
+            h.app.run(command, json!({})).unwrap();
+            assert!(h.settle(std::time::Duration::from_secs(20)));
+            let at = h.app.run("library.state", json!({})).unwrap()["activePosition"].to_string();
+            let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+            let named = |n: &egui::accesskit::Node| n.label().or(n.value()).is_some_and(|name| name.starts_with(&format!("{at} / ")));
+            let (id, node) = tree.nodes.iter().find(|(_, n)| named(n)).unwrap_or_else(|| {
+                let names: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value())).collect();
+                panic!("nothing says {at}: {names:?}")
+            });
+            assert_eq!(node.live(), Some(egui::accesskit::Live::Polite), "{node:?}");
+            (*id, at)
+        };
+        let (first, second) = (count("library.next"), count("library.next"));
+        assert_eq!(first.0, second.0, "one region whose text changes");
+        assert_ne!(first.1, second.1);
     }
 
     #[test]
