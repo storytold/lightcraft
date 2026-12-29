@@ -2290,12 +2290,10 @@ impl LightroomApply {
             }
             let mut notes = Vec::new();
             // A later metadata-only row can keep an earlier edit, even across batches.
-            let custom_kelvin = if restored || reset {
-                None
-            } else {
-                inherited_kelvin.or_else(|| kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().flatten())
-            }
-            .filter(|wb| *wb == p.develop.wb);
+            let custom_kelvin = (!restored && !reset)
+                .then(|| inherited_kelvin.or_else(|| kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().flatten()))
+                .flatten()
+                .filter(|wb| *wb == p.develop.wb);
             let mut merge = RowMerge { now: &now, kept: &mut kept, custom_kelvin, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
@@ -2354,11 +2352,9 @@ impl LightroomApply {
                 row.develop.clone_from(&p.develop);
                 row.edited.clone_from(&p.edited);
             }
-            if self.copy_masters.contains(&src.source_id) {
-                let custom_kelvin = kelvin_rows.get(&p.id).copied().flatten();
-                copy_master_states.insert(src.source_id, CopyMaster { photo: p.clone(), custom_kelvin });
-            }
-            let earlier = if self.copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
+            let copy_master = self.copy_masters.contains(&src.source_id);
+            keep_copy_master(&mut copy_master_states, copy_master, src.source_id, &p, &kelvin_rows);
+            let earlier = if copy_master || repeated { planned.insert(photo_id, p.clone()) } else { None };
             if let Some(stored) = s.catalog.photo(p.id).cloned() {
                 // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
                 // (its ops come before this row's), else the stored record. Every before/after comparison below goes
@@ -2472,6 +2468,19 @@ impl LightroomApply {
 struct CopyMaster {
     photo: Photo,
     custom_kelvin: Option<lightcraft_develop::WhiteBalance>,
+}
+
+fn keep_copy_master(
+    snapshots: &mut HashMap<i64, CopyMaster>,
+    copy_master: bool,
+    source_id: i64,
+    photo: &Photo,
+    kelvin_rows: &HashMap<PhotoId, Option<lightcraft_develop::WhiteBalance>>,
+) {
+    if copy_master {
+        let custom_kelvin = kelvin_rows.get(&photo.id).copied().flatten();
+        snapshots.insert(source_id, CopyMaster { photo: photo.clone(), custom_kelvin });
+    }
 }
 
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
