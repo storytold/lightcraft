@@ -72,7 +72,7 @@ impl Catalog {
     pub fn group_ops(&mut self, top: PhotoId, members: &[PhotoId], collapsed: bool) -> Option<Op> {
         let mut order: Vec<PhotoId> = Vec::new();
         // sets, not a search of the lists: a selection can be the whole library (CWE-407)
-        let mut seen = HashSet::new();
+        let mut seen = crate::DedupSet::new();
         let mut push = |order: &mut Vec<PhotoId>, p: PhotoId| {
             if self.photos.contains_key(&p) && seen.insert(p) {
                 order.push(p);
@@ -83,7 +83,7 @@ impl Catalog {
             push(&mut order, *m);
         }
         let mut touched: Vec<StackId> = Vec::new();
-        let mut seen_stacks = HashSet::new();
+        let mut seen_stacks = crate::DedupSet::new();
         for p in &order {
             if let Some(s) = self.stack_of(*p)
                 && seen_stacks.insert(s.id)
@@ -575,8 +575,7 @@ mod tests {
         assert_eq!(iso_seconds("garbage"), None);
     }
 
-    /// Stacking a large selection that already holds many stacks brings every photo in once, in
-    /// order, without a search of those gathered so far per photo (#2566, CWE-407).
+    /// A large selection keeps photo and stack deduplication linear in the candidates visited.
     #[test]
     fn a_large_group_is_gathered_once_each_in_order() {
         const N: usize = 200_000;
@@ -594,16 +593,17 @@ mod tests {
         c.apply(Op::Batch { ops: pairs.collect() }).unwrap();
         let picked: Vec<PhotoId> = ids.iter().copied().step_by(2).collect();
         let members = [picked.clone(), picked.clone()].concat();
-        let started = std::time::Instant::now();
+        let photo_work = crate::tests::dedup::key_work::<PhotoId>();
+        let stack_work = crate::tests::dedup::key_work::<StackId>();
         let op = c.group_ops(picked[0], &members, false).unwrap();
-        let took = started.elapsed();
+        crate::tests::dedup::assert_work::<PhotoId>(photo_work, 1 + members.len() + ids.len());
+        crate::tests::dedup::assert_work::<StackId>(stack_work, picked.len());
         c.apply(op).unwrap();
         assert_eq!(c.stacks().count(), 1);
         let photos = &c.stack_of(picked[0]).unwrap().photos;
         assert_eq!(photos.len(), N);
         assert_eq!(photos[..picked.len()], picked[..], "the picked photos first, in order");
         assert!(photos[picked.len()..].iter().eq(ids.iter().skip(1).step_by(2)), "then the rest of their stacks, in order");
-        assert!(took < std::time::Duration::from_secs(5), "{N} photos took {took:?}");
     }
 
     #[test]

@@ -799,7 +799,7 @@ impl Photo {
         let mut out: Vec<&str> = Vec::new();
         // the names kept so far, lowered: a search of `out` per face was quadratic in the faces a
         // sidecar names (CWE-407)
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::DedupSet::new();
         for r in self.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
             let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
             if seen.insert(name.to_lowercase()) {

@@ -1073,7 +1073,7 @@ impl Catalog {
         let prepared = filter.prepare(self);
         crate::gathering(|| {
             for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = crate::DedupSet::new();
                 for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                     let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
                     let key = name.to_lowercase();

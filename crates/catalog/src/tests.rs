@@ -1,3 +1,5 @@
+pub(crate) mod dedup;
+
 use std::sync::Arc;
 
 use lightcraft_develop::DevelopSettings;
@@ -662,7 +664,7 @@ fn folder_identity_ignores_spelling() {
 }
 
 /// A sidecar can name tens of thousands of faces on one photo: each name is still kept once, as
-/// first seen and in order, without a search of those kept so far per face (#2566, CWE-407).
+/// first seen and in order, with linear key work.
 #[test]
 fn many_named_faces_are_gathered_once_each_in_order() {
     use lightcraft_meta::{Rect, Region, RegionKind};
@@ -674,16 +676,14 @@ fn many_named_faces_are_gathered_once_each_in_order() {
     p.meta.regions.push(face(" PERSON 7 ".into()));
     p.meta.regions.push(face("Zoë".into()));
     p.meta.regions.push(face("ZOË".into()));
-    let started = std::time::Instant::now();
+    let before = dedup::key_work::<String>();
     let people = p.people();
-    let took = started.elapsed();
+    dedup::assert_work::<String>(before, p.meta.regions.len());
     assert_eq!(people.len(), N + 1);
     assert_eq!((people[0], people[7], people[N]), ("Person 0", "Person 7", "Zoë"));
-    assert!(took < std::time::Duration::from_secs(10), "{N} names took {took:?}");
 }
 
-/// The People view counts a photo once per person, also when it names very many faces, without a
-/// search of the photo's names so far per face (#2566, CWE-407).
+/// The People view counts a photo once per person, with linear deduplication work in its faces.
 #[test]
 fn many_named_faces_count_once_per_photo_in_the_people_view() {
     use lightcraft_meta::{Rect, Region, RegionKind};
@@ -693,13 +693,13 @@ fn many_named_faces_count_once_per_photo_in_the_people_view() {
     let mut c = Catalog::new();
     let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
     p.meta.regions = (0..N).chain([7]).map(face).collect();
+    let faces = p.meta.regions.len();
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    let started = std::time::Instant::now();
+    let before = dedup::key_work::<String>();
     let people = c.people();
-    let took = started.elapsed();
+    dedup::assert_work::<String>(before, faces);
     assert_eq!(people.len(), N);
     assert!(people.iter().all(|p| p.count == 1), "a name given twice on one photo counts once");
-    assert!(took < std::time::Duration::from_secs(5), "{N} names took {took:?}");
 }
 
 /// People come from named *face* regions: counted once per photo, case-insensitive, most photos
