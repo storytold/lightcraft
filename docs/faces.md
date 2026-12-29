@@ -249,7 +249,7 @@ suggest names for the ones you have not:
   the match is strong *and* clearly ahead of the next person: it is better to leave a face unnamed than to name it wrongly.
   Naming a face also makes it one of the faces the others are compared with, so the suggestions improve as you go.
 - A face the detector missed (a profile, a covered face) gets a box by hand: Photo ▸ Metadata ▸ **Add Face Box**, or the
-  loupe's right-click menu, puts a box in the middle of the photo. Drag the box onto the face and resize it with its
+  loupe's right-click menu, puts a box in the middle of the photo, or of its crop. Drag the box onto the face and resize it with its
   handles; once it has been moved or resized, its name box opens (or click its label to name it where it is). Adding the
   box, each move and the name are separate undo steps.
 - Faces come from the names other apps wrote into your photos (read from XMP), from Photo ▸ Metadata ▸ Detect Faces, or both. A face is

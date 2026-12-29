@@ -763,6 +763,48 @@ fn adding_face_boxes_in_a_row_puts_each_in_a_spot_of_its_own() {
     }
 }
 
+/// On a cropped photo each new box goes where the loupe shows it, also when the photo is turned, flipped or
+/// straightened: a box outside the crop could not be moved onto a face.
+#[test]
+fn added_face_boxes_are_inside_the_crop() {
+    use lightcraft_catalog::Op;
+    use lightcraft_geom::{CropGeometry, Orientation, Point, Rect};
+    let (mut h, id) = loupe_without_face_boxes();
+    let t = Duration::from_secs(10);
+    let left = Rect::new(0.0, 0.0, 0.25, 1.0);
+    let corner = Rect::new(0.55, 0.15, 0.85, 0.4);
+    for (rect, angle, orientation, flip_h) in [
+        (left, 0.0, Orientation::Normal, false),
+        (left, 0.0, Orientation::Rotate90, true),
+        (corner, 20.0, Orientation::Normal, false),
+        (corner, -35.0, Orientation::Rotate270, false),
+    ] {
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions.clear();
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let mut d = (*h.app.session.develop_of(id).unwrap()).clone();
+        d.crop.geometry = CropGeometry { rect, angle };
+        d.crop.flip_h = flip_h;
+        d.orientation = orientation;
+        h.app.session.set_develop(id, d, "setup").unwrap();
+        // (more than fit in one row)
+        for _ in 0..40 {
+            let r = h.request("engine.execute", json!({"command": "photo.addFaceBox", "params": {}}), t);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        let shown =
+            lightcraft_pipeline::geometry::Frame::new(photo.width as usize, photo.height as usize, &photo.develop, true).norm_to_out(1000, 1000);
+        assert_eq!(photo.meta.regions.len(), 40);
+        for r in &photo.meta.regions {
+            for c in orientation.map_norm_rect(r.rect).corners() {
+                let p = shown.apply(Point::new(c.x, c.y));
+                assert!((-0.01..=1000.01).contains(&p.x) && (-0.01..=1000.01).contains(&p.y), "{angle}° {orientation:?}: {:?} at {p:?}", r.rect);
+            }
+        }
+    }
+}
+
 /// A face the detector missed: Add Face Box puts a box inside the photo, shown with the face boxes on, and no name
 /// box opens until the box has been put on a face.
 #[test]

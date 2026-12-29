@@ -98,8 +98,30 @@ fn remove_brush(app: &mut LightcraftApp) {
     }
 }
 
-/// `photo.addFaceBox {id?}`: a face the detector missed gets a box by hand. A square box, a fifth of the photo's
-/// short edge, goes in the middle of photo `id`, else the active photo (through `faces.add`, one undo step); the
+/// The part of the photo the loupe shows, as a box on the upright photo (where face regions live): the crop or, when
+/// that is straightened, the largest upright box of its shape that fits in it around its middle.
+fn visible_area(photo: &lightcraft_catalog::Photo) -> lightcraft_geom::Rect {
+    use lightcraft_geom::{Point, Rect};
+    let frame = lightcraft_pipeline::geometry::Frame::with_lens(
+        photo.width.max(1) as usize,
+        photo.height.max(1) as usize,
+        &photo.develop,
+        true,
+        photo.embedded_lens.as_deref(),
+    );
+    let [a, b, c, d] = frame.crop_quad_norm().map(|p| Point::new(p.x * frame.ow, p.y * frame.oh));
+    // the crop's sides, and the upright bounds of the crop as it is turned
+    let (w, h) = ((b.x - a.x).hypot(b.y - a.y), (d.x - a.x).hypot(d.y - a.y));
+    let (bound_w, bound_h) = ((b.x - a.x).abs() + (d.x - a.x).abs(), (b.y - a.y).abs() + (d.y - a.y).abs());
+    let k = (w / bound_w).min(h / bound_h);
+    let area = Rect::from_center(Point::new((a.x + c.x) / 2.0 / frame.ow, (a.y + c.y) / 2.0 / frame.oh), w * k / frame.ow, h * k / frame.oh);
+    let area = photo.develop.orientation.inverse().map_norm_rect(area).intersect(&Rect::UNIT);
+    // (a crop that leaves nothing of the photo to see)
+    if area.width() > 0.0 && area.height() > 0.0 { area } else { Rect::UNIT }
+}
+
+/// `photo.addFaceBox {id?}`: a face the detector missed gets a box by hand. A square box, a fifth of the short edge
+/// of the visible area, goes in its middle on photo `id`, else the active photo (through `faces.add`, one undo step); the
 /// loupe shows it with the face boxes on, ready to be moved and resized onto the face, with its name box open. A
 /// photo other than the active one is selected once the box is added, so the loupe shows it and its name box; when it
 /// can't be selected the box is taken back. A refused box changes nothing.
@@ -113,10 +135,11 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let photo = app.session.catalog.photo(id).ok_or_else(|| format!("{C}: no such photo"))?;
     // regions live on the upright photo, so its pixel size gives the box its shape
     let (w, h) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
-    let side = w.min(h) / 5.0;
+    let area = visible_area(photo);
+    let side = (area.width() * w).min(area.height() * h) / 5.0;
     let (bw, bh) = (side / w, side / h);
     // in the middle, or, when a face box is already there (one added and not yet moved), the first spot no face box
-    // has, row by row across the photo from the middle, a quarter box apart (round within the photo): `faces.add`
+    // has, row by row across the visible area from the middle, a quarter box apart (round within it): `faces.add`
     // refuses a second face with the same box
     let taken = |x: f64, y: f64| {
         let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
@@ -128,12 +151,13 @@ fn add_face_box(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
                 && near(r.rect.y1, y + bh)
         })
     };
-    let (x0, y0) = (0.5 - bw / 2.0, 0.5 - bh / 2.0);
-    // the spots along one side: as many quarter boxes as fit in the room the box has there
-    let spots = |room: f64, step: f64| (0..((room / step).ceil().max(1.0) as u32)).map(move |k| f64::from(k) * step);
-    let (room_x, room_y) = ((1.0 - bw).max(f64::EPSILON), (1.0 - bh).max(f64::EPSILON));
-    let (x, y) = spots(room_y, bh / 4.0)
-        .flat_map(|dy| spots(room_x, bw / 4.0).map(move |dx| ((x0 + dx).rem_euclid(room_x), (y0 + dy).rem_euclid(room_y))))
+    // the spots along one side of the area: as many quarter boxes as fit in the room the box has there
+    let spots = |from: f64, len: f64, size: f64| {
+        let (room, step) = ((len - size).max(f64::EPSILON), size / 4.0);
+        (0..((room / step).ceil().max(1.0) as u32)).map(move |k| from + (room / 2.0 + f64::from(k) * step).rem_euclid(room))
+    };
+    let (x, y) = spots(area.y0, area.height(), bh)
+        .flat_map(|y| spots(area.x0, area.width(), bw).map(move |x| (x, y)))
         .find(|&(x, y)| !taken(x, y))
         .ok_or_else(|| format!("{C}: there is no free spot for another face box; move or remove one first"))?;
     // add first: a refused box leaves the selection as it was
