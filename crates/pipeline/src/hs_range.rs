@@ -319,7 +319,7 @@ pub(crate) struct HighlightCurve {
 
 impl HighlightCurve {
     /// The curve in a frame whose range is `span` stops wide.
-    fn of(span: f32) -> HighlightCurve {
+    pub(crate) fn of(span: f32) -> HighlightCurve {
         let span = span.clamp(0.1, H_SPAN_MAX);
         HighlightCurve { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
     }

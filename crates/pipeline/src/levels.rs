@@ -62,20 +62,23 @@ const REACH_SOFT: f64 = 0.05;
 pub struct FrameTones {
     /// Per pixel its own tone (the mean of the three channels, not clipped at white), and its base layer, which Highlights reads.
     px: Vec<[f32; 2]>,
+    /// The width of the photo's range, which sets how strong Highlights is on these tones.
+    span: f32,
 }
 
 impl FrameTones {
-    pub(crate) fn of(tones: &Plane, base: &Plane) -> FrameTones {
-        FrameTones { px: tones.data.iter().zip(&base.data).filter(|(t, b)| t.is_finite() && b.is_finite()).map(|(&t, &b)| [t, b]).collect() }
+    pub(crate) fn of(tones: &Plane, base: &Plane, span: f32) -> FrameTones {
+        FrameTones { px: tones.data.iter().zip(&base.data).filter(|(t, b)| t.is_finite() && b.is_finite()).map(|(&t, &b)| [t, b]).collect(), span }
     }
 
-    /// How bright the tones reach after Exposure (`ev` stops), Highlights (−1..1, by `curve`) and the base curve's own
+    /// How bright the tones reach after Exposure (`ev` stops), Highlights (−1..1) and the base curve's own
     /// offset ([`curve_ev`], which Highlights does not see), as the cube root of the scene's light; `None` without pixels.
     ///
     /// The bound [`TONE_HI`] is the photo's own: it moves up with a tone that Exposure or Highlights brightens. If it did not,
     /// a bright sky pushed past it would fall onto one tone and all but stop to count, and Whites would jump to the strength
     /// it has on a dark photo.
-    pub(crate) fn reach(&self, ev: f32, highlights: f32, curve: &HighlightCurve, curve_ev: f32) -> Option<f32> {
+    pub(crate) fn reach(&self, ev: f32, highlights: f32, curve_ev: f32) -> Option<f32> {
+        let curve = HighlightCurve::of(self.span);
         reach(self.px.iter().map(|&[tone, base]| {
             let pushed = ev + curve.apply(highlights, base + ev);
             (tone + curve_ev + pushed).min(TONE_HI + pushed.max(0.0))
@@ -290,12 +293,11 @@ mod tests {
     fn exposure_and_highlights_move_the_reach() {
         let px: Vec<f32> = ramp(-7.0, 2.0, 20_000).collect();
         let plane = Plane { width: px.len(), height: 1, data: px };
-        let tones = FrameTones::of(&plane, &plane);
-        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 1.9, photo_span: None, light: None, tones: None }.highlight_curve();
-        let at = |ev: f32, highlights: f32| tones.reach(ev, highlights, &curve, 0.0).unwrap();
+        let tones = FrameTones::of(&plane, &plane, 9.1);
+        let at = |ev: f32, highlights: f32| tones.reach(ev, highlights, 0.0).unwrap();
         assert!(at(-1.0, 0.0) < at(0.0, 0.0) - 0.1 && at(0.0, -1.0) < at(0.0, 0.0) - 0.05);
         let none = Plane { width: 1, height: 1, data: vec![f32::NAN] };
-        assert!(FrameTones::of(&none, &none).reach(0.0, 0.0, &curve, 0.0).is_none());
+        assert!(FrameTones::of(&none, &none, 9.1).reach(0.0, 0.0, 0.0).is_none());
     }
 
     #[test]
@@ -303,9 +305,8 @@ mod tests {
         // a dark foreground below a bright sky
         let px: Vec<f32> = ramp(-8.0, -2.0, 14_000).chain(ramp(2.0, 2.4, 12_000)).collect();
         let plane = Plane { width: px.len(), height: 1, data: px };
-        let tones = FrameTones::of(&plane, &plane);
-        let curve = crate::hs_range::FrameRange { lo: -6.8, hi: 2.3, photo_span: None, light: None, tones: None }.highlight_curve();
-        let gain = |ev: f32, highlights: f32| white_gain(100.0, tones.reach(ev, highlights, &curve, 0.35).unwrap().into());
+        let tones = FrameTones::of(&plane, &plane, 9.1);
+        let gain = |ev: f32, highlights: f32| white_gain(100.0, tones.reach(ev, highlights, 0.35).unwrap().into());
         for other in [-0.6, 0.0, 0.6, 1.0] {
             let exposure: Vec<f64> = (-20..=50).map(|i| gain(i as f32 / 10.0, other)).collect();
             let highlights: Vec<f64> = (-20..=20).map(|i| gain(other, i as f32 / 20.0)).collect();
@@ -317,7 +318,7 @@ mod tests {
         let far = |hi: f32| {
             let px: Vec<f32> = ramp(-4.0, 3.0, 9_000).chain(ramp(3.6, hi, 1_000)).collect();
             let plane = Plane { width: px.len(), height: 1, data: px };
-            FrameTones::of(&plane, &plane).reach(0.0, 0.0, &curve, 0.0)
+            FrameTones::of(&plane, &plane, 9.1).reach(0.0, 0.0, 0.0)
         };
         assert_eq!(far(4.0), far(6.0));
     }
@@ -328,13 +329,11 @@ mod tests {
         let groups = |n: usize, second: f32| {
             let px: Vec<f32> = [(-4.0, 20_000 - 2 * n), (1.9, n), (second, n)].into_iter().flat_map(|(t, n)| std::iter::repeat_n(t, n)).collect();
             let plane = Plane { width: px.len(), height: 1, data: px };
-            FrameTones::of(&plane, &plane)
+            FrameTones::of(&plane, &plane, 9.1)
         };
-        let curve = crate::hs_range::FrameRange { lo: -4.0, hi: 1.9, photo_span: None, light: None, tones: None }.highlight_curve();
         for (n, second) in [(50, 1.906), (30, 1.906), (10, 1.92), (100, 1.92), (500, 1.906)] {
             let tones = groups(n, second);
-            let out: Vec<f32> =
-                (-100..=100).map(|i| whites(100.0, tones.reach(i as f32 / 100.0, 0.0, &curve, 0.0).unwrap(), 1024).eval(0.2)).collect();
+            let out: Vec<f32> = (-100..=100).map(|i| whites(100.0, tones.reach(i as f32 / 100.0, 0.0, 0.0).unwrap(), 1024).eval(0.2)).collect();
             let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             assert!(step < 0.01, "{n} at {second}: {step}");
         }

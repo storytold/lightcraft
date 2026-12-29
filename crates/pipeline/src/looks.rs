@@ -956,7 +956,7 @@ mod tests {
                 crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None },
             )
             .unwrap();
-            range.tones.as_ref().unwrap().reach(0.0, 0.0, &range.highlight_curve(), 0.0).unwrap()
+            range.tones.as_ref().unwrap().reach(0.0, 0.0, 0.0).unwrap()
         };
         let grey = decoded.map(|c| [mean(c); 3]);
         assert!((reach(&decoded) - reach(&grey)).abs() < 0.01, "the reach: {} and {}", reach(&decoded), reach(&grey));
@@ -1000,7 +1000,7 @@ mod tests {
             let frame = crate::frame_for(&src, &info, &s, true);
             let of = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None };
             let range = crate::local::frame_range((&src).into(), &info, &s, of).unwrap();
-            let reach = range.tones.as_ref().unwrap().reach(0.0, 0.0, &range.highlight_curve(), 0.0).unwrap();
+            let reach = range.tones.as_ref().unwrap().reach(0.0, 0.0, 0.0).unwrap();
             let curve = crate::levels::whites(60.0, reach, 4096);
             let (plain, got) = (rgba(&src, &info, &edit(amount, 0.0)), rgba(&src, &info, &s));
             assert!(worst(&plain, &got) > 5, "{amount}: Whites lifts");
@@ -1062,6 +1062,22 @@ mod tests {
             let (none, at_zero) = (rgba(decoded, look_info, &start), rgba(decoded, look_info, &zero));
             assert!(worst(&none, &want) <= 1, "{what}, no look: {} levels apart", worst(&none, &want));
             assert!(worst(&at_zero, &want) <= 1, "{what}, amount 0: {} levels apart", worst(&at_zero, &want));
+        }
+        // Whites follows the photo's tones after Highlights, so what that makes of the blue light reaches a grey far from it
+        // (review on #6879). The blue itself is not compared: Highlights reads it as it did before V43.
+        // (as large as the render the tones are read from, so that no edge is mixed before the starting colour is complete)
+        let lamps = |x: usize, y: usize| if x >= 140 { [0.03, 0.18, 0.90] } else { [0.004 * (1.0 + y as f32 / 32.0); 3] };
+        let (decoded, plain, plain_info, look_info) = &decodes(&lightcraft_raster::Rgb32f::from_fn(200, 128, lamps));
+        let edit = |id: &str, amount: f64| {
+            let mut s = bare(id, amount);
+            (s.light.exposure, s.light.highlights, s.light.whites) = (2.0, -100.0, 100.0);
+            s
+        };
+        let greys = |img: Vec<u8>| [(20, 20), (60, 70), (100, 110)].map(|(x, y): (usize, usize)| img[4 * (y * 200 + x)]);
+        let want = greys(rgba(plain, plain_info, &edit("lc.color", 100.0)));
+        for (id, amount) in [("lc.color", 100.0), ("look:test/start", 0.0)] {
+            let got = greys(rgba(decoded, look_info, &edit(id, amount)));
+            assert!(worst(&got, &want) <= 1, "Whites after Highlights, {id}: {got:?}, not {want:?}");
         }
         unregister("look:test/start");
     }

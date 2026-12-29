@@ -785,10 +785,17 @@ fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of
     // (Whites' tones are those before Dehaze, see docs/levels.md; Exposure compresses no raw)
     let tones = whites.then(|| {
         let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
-        let img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w.max(1), h.max(1))));
-        let base = layer_at(&img.map(log_lum), frame.px_per_long(w.max(1)));
-        let mean = |c| log_mean(starting.as_ref().map_or(c, |s| s.apply(c)));
-        Arc::new(crate::levels::FrameTones::of(&img.map(mean), &base))
+        let mut small = prepared(Rgb32f::clone(&frame_proxy(src, frame, w.max(1), h.max(1))));
+        // (Highlights moves these tones by their base layer and by the photo's range, so both are the completed colour's: review
+        // on #6879)
+        let mut span = range.hi - range.lo;
+        if let Some(starting) = &starting {
+            small = small.map(|c| starting.apply(c));
+            let whole = layer(&img.map(|c| log_lum(starting.apply(c))));
+            span = crate::hs_range::FrameRange::of(&whole.data, 0.0).map_or(span, |r| r.hi - r.lo);
+        }
+        let base = layer_at(&small.map(log_lum), frame.px_per_long(w.max(1)));
+        Arc::new(crate::levels::FrameTones::of(&small.map(log_mean), &base, span))
     });
     Some(crate::hs_range::FrameRange { light: light.flatten(), tones, ..range })
 }

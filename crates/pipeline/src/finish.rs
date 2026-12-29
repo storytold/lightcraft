@@ -688,10 +688,7 @@ impl FinishParams {
         let hl = if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 };
         let whites_follow = crate::levels::whites_follow(s, info);
         let hs_range = hs_range.filter(|_| whites_follow || crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev));
-        let reach = hs_range
-            .as_ref()
-            .filter(|_| whites_follow)
-            .and_then(|r| r.tones.as_ref()?.reach(ev, hl, &r.photo_highlight_curve(), crate::levels::curve_ev(s, info)));
+        let reach = hs_range.as_ref().filter(|_| whites_follow).and_then(|r| r.tones.as_ref()?.reach(ev, hl, crate::levels::curve_ev(s, info)));
         let vibrance = crate::vibrance_stage::VibranceStage::new(s, info, look.is_some());
         let mut ops = ColorOps::new(s);
         if vibrance.is_some() {
