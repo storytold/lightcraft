@@ -69,15 +69,26 @@ struct Visit {
     asked: Option<String>,
 }
 
+/// While the reader of the Local folder on show hasn't resolved it: its [`Visit::asked`].
+fn asked_now(app: &LightcraftApp) -> Option<Option<&str>> {
+    let browse = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder)?;
+    let asked = app.scan.as_ref()?.unresolved()?;
+    Some(Some(asked).filter(|asked| browse.path != *asked))
+}
+
 impl Visit {
     fn of(app: &mut LightcraftApp) -> Self {
-        let place = Place::of(app);
-        let unresolved = place.browse.as_ref().zip(app.scan.as_ref().and_then(crate::import::ScanTask::unresolved));
-        let reading = unresolved.is_some();
-        let asked = unresolved.filter(|(browse, asked)| browse.path != *asked).map(|(_, asked)| asked.to_owned());
-        let mut visit = Self { place, selection: Selection::default(), unselected: false, compared: None, reading, asked };
+        let asked = asked_now(app);
+        let (reading, asked) = (asked.is_some(), asked.flatten().map(str::to_owned));
+        let mut visit = Self { place: Place::of(app), selection: Selection::default(), unselected: false, compared: None, reading, asked };
         visit.keep(app);
         visit
+    }
+
+    /// Whether the visit's source is on show. Two folders spelled the same that aren't resolved are one only when they
+    /// were asked for by the same path.
+    fn shows_source(&self, app: &LightcraftApp) -> bool {
+        self.place.same_source(&Place::of(app)) && self.asked.as_deref() == asked_now(app).flatten()
     }
 
     /// Note what is selected now.
@@ -152,8 +163,12 @@ pub(crate) fn note(app: &mut LightcraftApp) {
     }
     let here = Place::of(app);
     let mut visited = std::mem::take(&mut app.visited);
+    let asked = asked_now(app);
     match visited.now.as_mut() {
-        Some(now) if now.place == here => now.keep(app),
+        Some(now) if now.place == here && asked.is_none_or(|asked| asked == now.asked.as_deref()) => {
+            now.reading |= asked.is_some();
+            now.keep(app);
+        }
         _ => {
             visited.opening = None;
             let left = visited.now.replace(Visit::of(app));
@@ -210,7 +225,7 @@ pub(crate) fn pass_over(app: &mut LightcraftApp) -> bool {
 fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, String> {
     while let Some(visit) = app.visited.side(forward).pop() {
         // (what lay between is gone)
-        if visit.asked.is_none() && visit.place == Place::of(app) {
+        if visit.shows_source(app) && visit.place == Place::of(app) {
             continue;
         }
         match open_source(app, &visit) {
@@ -240,7 +255,7 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
 /// selection stays: the photo stepped to in Detail is the active one in the grid.
 fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
     let place = &visit.place;
-    let same = visit.asked.is_none() && place.same_source(&Place::of(app));
+    let same = visit.shows_source(app);
     if !same {
         let source = |kind: &str| json!({"kind": kind});
         let params = match place.source {

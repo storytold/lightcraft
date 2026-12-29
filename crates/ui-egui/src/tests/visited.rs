@@ -246,6 +246,7 @@ fn a_folder_found_under_another_name_leaves_earlier_visits_alone() {
     run(&mut h, "library.browse", json!({"path": given}));
     assert_eq!(shown(&h).as_ref(), Some(&near), "as spelled meanwhile");
     // (as `poll_scan` does when the folder is resolved)
+    h.app.scan.as_mut().unwrap().resolved = None;
     h.app.visited.found(&far);
     h.app.session.browse.as_mut().unwrap().path = far.clone();
     h.step();
@@ -254,6 +255,59 @@ fn a_folder_found_under_another_name_leaves_earlier_visits_alone() {
     assert_eq!(h.app.session.source, LibrarySource::Picks);
     run(&mut h, "view.historyBack", json!({}));
     assert_eq!(shown(&h).as_ref(), Some(&near));
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Another path of the same spelling replaces a folder that wasn't resolved yet: its visit is of the path asked for last.
+#[test]
+fn a_folder_asked_for_by_another_path_is_another_visit() {
+    let mut h = demo();
+    let (base, [near, _]) = local("replaced");
+    let through = |sub: &str| std::path::Path::new(&near).join(sub).join("..").to_string_lossy().into_owned();
+    let (first, second) = (through("sub"), through("other"));
+    std::fs::create_dir_all(std::path::Path::new(&near).join("other")).unwrap();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(first.clone());
+    run(&mut h, "library.browse", json!({"path": first}));
+    browse(&mut h, &second);
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    let asked = |h: &Headless| h.app.scan.as_ref().and_then(|scan| scan.unresolved()).map(str::to_owned);
+    // (held as well, or it may be found before it is looked at here)
+    crate::import::HELD_RESOLVES.lock().unwrap().push(near.clone());
+
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(asked(&h).as_ref(), Some(&near), "the second one was found");
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(asked(&h).as_ref(), Some(&first), "the first one wasn't");
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != first && *p != near);
+    settle(&mut h);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// While its folder is still being resolved, going back from Detail to the grid stays with the photo stepped to.
+#[test]
+fn back_within_a_folder_being_resolved_keeps_the_photo_stepped_to() {
+    let mut h = demo();
+    let (base, [near, _]) = local("stepped");
+    let folder = std::path::Path::new(&near);
+    for (name, blue) in [("one.jpg", 90), ("two.jpg", 200)] {
+        let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, blue, 255]);
+        std::fs::write(folder.join(name), lightcraft_engine::export::encode_image(&image, &Default::default()).unwrap()).unwrap();
+    }
+    run(&mut h, "view.photoGrid", json!({}));
+    browse(&mut h, &near);
+    let given = folder.join("sub").join("..").to_string_lossy().into_owned();
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    let photos: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
+    run(&mut h, "library.select", json!({"ids": [photos[0]]}));
+    run(&mut h, "view.detail", json!({}));
+    run(&mut h, "library.select", json!({"ids": [photos[1]]}));
+
+    run(&mut h, "view.historyBack", json!({}));
+    assert!(h.app.ui.view.is_grid());
+    assert_eq!(active(&h), photos[1]);
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
     settle(&mut h);
     let _ = std::fs::remove_dir_all(&base);

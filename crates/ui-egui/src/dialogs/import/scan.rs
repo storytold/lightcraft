@@ -21,7 +21,7 @@ pub struct ScanTask {
     guard: lightcraft_engine::activity::TaskGuard,
     /// Browsing: the path asked for, and the folder as the worker resolved it, once it has. The view shows it as given
     /// until then (resolving reads the disk, which a stalled network mount can block: never on this thread).
-    resolved: Option<(String, std::sync::mpsc::Receiver<String>)>,
+    pub(crate) resolved: Option<(String, std::sync::mpsc::Receiver<String>)>,
 }
 
 /// What a scan's worker sends back. Every way it ends sends one, so the probes of earlier scans that
@@ -364,7 +364,9 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     collect_stopped(app, ctx);
     let Some(task) = app.scan.as_mut() else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    // the worker resolved the browsed folder: the view takes its spelling (before its listing, sent after it)
+    // (asked first: with the listing here, the folder's own spelling, which the worker sends before it, is here too)
+    let end = task.rx.try_recv();
+    // the worker resolved the browsed folder: the view takes its spelling before its listing
     if let Some(root) = task.resolved.as_ref().and_then(|(_, r)| r.try_recv().ok()) {
         task.resolved = None;
         app.visited.found(&root);
@@ -374,7 +376,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     }
     let Some(task) = app.scan.as_ref() else { return };
-    let end = match task.rx.try_recv() {
+    let end = match end {
         Ok(o) => o,
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             if task.guard.is_cancelled() {
