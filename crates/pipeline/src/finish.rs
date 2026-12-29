@@ -551,9 +551,9 @@ pub struct FinishParams {
     /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
     /// process V42 global Shadows does too, and from V43 Whites reads the photo's tones here.
     pub hs_range: Option<crate::hs_range::FrameRange>,
-    /// Process V43 with Whites above 0 on a raw: how bright the photo's tones reach, which its strength follows
-    /// ([`crate::levels::FrameTones::reach`]).
-    pub reach: Option<f32>,
+    /// Process V43 with Whites above 0 on a raw: its strength on this photo, which follows how bright the photo's
+    /// tones reach ([`crate::levels::FrameTones::reach`], [`crate::levels::held_gain`]).
+    pub white_gain: Option<f64>,
     /// Process V43's Blacks above 0 on a raw, on the scene right before the tone map.
     pub blacks: Option<crate::levels::BlacksLift>,
     pub clar: f32,
@@ -684,11 +684,13 @@ impl FinishParams {
         let to_out = space.from_working();
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
-        let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
+        let default_curve = crate::default_tone::for_source(s, info).is_some();
+        let rgb_tone = profile_rgb || default_curve;
         let hl = if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 };
         let whites_follow = crate::levels::whites_follow(s, info);
         let hs_range = hs_range.filter(|_| whites_follow || crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev));
         let reach = hs_range.as_ref().filter(|_| whites_follow).and_then(|r| r.tones.as_ref()?.reach(ev, hl, crate::levels::curve_ev(s, info)));
+        let white_gain = reach.map(|reach| crate::levels::held_gain(s.light.whites, reach, ev, default_curve));
         let vibrance = crate::vibrance_stage::VibranceStage::new(s, info, look.is_some());
         let mut ops = ColorOps::new(s);
         if vibrance.is_some() {
@@ -727,7 +729,7 @@ impl FinishParams {
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
-            curve_stage: curve_stage_for(s, proraw.is_some(), reach),
+            curve_stage: curve_stage_for(s, proraw.is_some(), white_gain),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             mask_points: if crate::is_bw(s) {
                 Vec::new()
@@ -747,7 +749,7 @@ impl FinishParams {
             hl,
             sh: if proraw.is_some() { 0.0 } else { tone_slider(s.light.shadows, SHADOWS_EASE, s.process.process()) },
             hs_range,
-            reach,
+            white_gain,
             blacks: crate::levels::BlacksLift::new(s, info),
             proraw,
             lr_hs,
@@ -1048,14 +1050,14 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
 
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
 /// on ProRAW (`proraw`) the stage keeps only the curves. The render and the curve editor's input sample
-/// ([`crate::curve_input`]) both build it here, so Whites applies once in each. `reach`: [`FinishParams::reach`].
-pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, reach: Option<f32>) -> Option<crate::curve_stage::CurveStage> {
+/// ([`crate::curve_input`]) both build it here, so Whites applies once in each. `white_gain`: [`FinishParams::white_gain`].
+pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool, white_gain: Option<f64>) -> Option<crate::curve_stage::CurveStage> {
     if proraw && s.light.whites != 0.0 {
         let mut no_whites = s.clone();
         no_whites.light.whites = 0.0;
         crate::curve_stage::CurveStage::for_photo(&no_whites, None)
     } else {
-        crate::curve_stage::CurveStage::for_photo(s, reach)
+        crate::curve_stage::CurveStage::for_photo(s, white_gain)
     }
 }
 

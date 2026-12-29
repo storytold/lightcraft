@@ -148,10 +148,34 @@ fn white_gain(amount: f64, reach: f64) -> f64 {
     (1.0 - strength * (amount / 100.0).clamp(0.0, 1.0).powf(WHITES_POW)).max(WHITE_MIN).powi(-2)
 }
 
-/// Whites at `amount` (0..100) on sRGB-encoded linear ProPhoto values, for a photo whose tones reach `reach`: the gain sets
-/// in from the dark tones up, and a shoulder brings the result back to white. Black and white stay where they are.
-pub(crate) fn whites(amount: f64, reach: f32, entries: usize) -> Lut1 {
-    let gain = white_gain(amount, f64::from(reach));
+/// The gain's logarithm changes by at most this much per stop of Exposure ([`held_gain`]), below and above 0. Each base curve
+/// brightens a tone by its own amount per stop: these hold on the default one, where they were measured ...
+const GAIN_PER_EV: [f64; 2] = [0.7, 0.5];
+/// ... and this one on every other, down to the flat generic curve.
+const GAIN_PER_EV_FLAT: f64 = 0.35;
+/// The steps from Exposure 0 to its value in [`held_gain`].
+const HELD_STEPS: u32 = 64;
+
+/// [`white_gain`] for a photo whose tones reach `reach` with Exposure at `ev` stops.
+///
+/// On a dark, flat photo the gain would fall faster than Exposure brightens a tone, and more Exposure would darken it (review
+/// on #6879). So on the way from Exposure 0, where the gain is the rule's own, it changes by at most [`GAIN_PER_EV`], or
+/// [`GAIN_PER_EV_FLAT`] without the default curve (`default_curve`). A stop
+/// moves the reach by a third of a stop, the cube root it is measured in.
+pub(crate) fn held_gain(amount: f64, reach: f32, ev: f32, default_curve: bool) -> f64 {
+    let [below, above] = if default_curve { GAIN_PER_EV } else { [GAIN_PER_EV_FLAT; 2] };
+    let (reach, ev) = (f64::from(reach), f64::from(ev));
+    let rule = |at: f64| white_gain(amount, reach * ((at - ev) / 3.0).exp2());
+    let most = (if ev > 0.0 { above } else { below } * ev / f64::from(HELD_STEPS)).exp();
+    (1..=HELD_STEPS).fold(rule(0.0), |gain, i| {
+        let (rule, held) = (rule(ev * f64::from(i) / f64::from(HELD_STEPS)), gain / most);
+        if ev > 0.0 { rule.max(held) } else { rule.min(held) }
+    })
+}
+
+/// Whites with this gain ([`held_gain`]) on sRGB-encoded linear ProPhoto values: the gain sets in from the dark tones up, and
+/// a shoulder brings the result back to white. Black and white stay where they are.
+pub(crate) fn whites(gain: f64, entries: usize) -> Lut1 {
     let onset = 0.36 * gain.powf(-1.351);
     // the shoulder's softness; near a gain of 1 it is a corner at white
     let soft = 0.136 * (gain - 1.0).powf(0.581) + 1e-4;
@@ -244,7 +268,7 @@ mod tests {
             (0.9, 50.0, [0.0506, 0.2074, 0.4225, 0.6402, 0.8585]),
             (0.9, 100.0, [0.0524, 0.2336, 0.4983, 0.7667, 0.9668]),
         ] {
-            let curve = whites(amount, x, 1024);
+            let curve = whites(white_gain(amount, x), 1024);
             for (e, want) in [0.05, 0.2, 0.4, 0.6, 0.8].into_iter().zip(want) {
                 near(curve.eval(e), want, &format!("Whites {amount} at reach {x}, {e}"));
             }
@@ -271,7 +295,7 @@ mod tests {
     #[test]
     fn whites_works_harder_the_less_far_the_tones_reach_and_never_swaps_two() {
         for amount in [1.0, 10.0, 50.0, 100.0] {
-            let curves: Vec<Lut1> = [0.0, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3].map(|x| whites(amount, x, 1024)).into();
+            let curves: Vec<Lut1> = [0.0, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3].map(|x| whites(white_gain(amount, x), 1024)).into();
             for c in &curves {
                 assert!(c.v.windows(2).all(|w| w[0] <= w[1]) && c.eval(0.0) == 0.0 && c.eval(1.0) == 1.0, "{amount}");
             }
@@ -333,7 +357,9 @@ mod tests {
         };
         for (n, second) in [(50, 1.906), (30, 1.906), (10, 1.92), (100, 1.92), (500, 1.906)] {
             let tones = groups(n, second);
-            let out: Vec<f32> = (-100..=100).map(|i| whites(100.0, tones.reach(i as f32 / 100.0, 0.0, 0.0).unwrap(), 1024).eval(0.2)).collect();
+            let out: Vec<f32> = (-100..=100)
+                .map(|i| whites(held_gain(100.0, tones.reach(i as f32 / 100.0, 0.0, 0.0).unwrap(), i as f32 / 100.0, true), 1024).eval(0.2))
+                .collect();
             let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             assert!(step < 0.01, "{n} at {second}: {step}");
         }

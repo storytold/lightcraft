@@ -40,6 +40,11 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
    with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1; a reach outside these two
    counts as the nearer one.
+
+   On a dark, flat photo that gain falls faster than Exposure brightens a tone, so more Exposure would darken it. Lightroom does
+   not do that. So on the way from Exposure 0, where the gain is the rule's own, its logarithm changes by at most 0.5 per stop
+   above 0 and 0.7 below (`levels::held_gain`). On the way the reach is taken to move by a third of a stop per stop. On a raw
+   without the default base curve the limit is 0.35 on both sides: the generic curve is flatter, so a tone gains less from a stop.
 3. **The curve** (`levels::whites`) on sRGB-encoded linear ProPhoto values, in the place of V18's curve, before the parametric and
    point curves. A value `e` is multiplied by up to `g`, less the darker it is, and a shoulder brings the result back. The
    curve is scaled so that black stays black and white stays white. It acts on each channel alone, not hue-preserving as
@@ -110,6 +115,9 @@ three of five closer and the others worse by up to 1.0.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
   measured. Where it takes hold the rest of the slider does nothing: from about +80 up in the darkest photos.
+- The limits per stop of Exposure are the loosest of a few tried on drawn pictures and on the five photos with Exposure that did
+  not visibly darken a tone. Those photos were part of the fit, and no fresh ones were left to check them. 0.35 for the other base
+  curves comes from drawn pictures alone.
 - The bound of 3.5 was the best of four in the fit, on photos without other edits. A large area that is brighter than that by
   itself counts as one tone until Exposure or Highlights spreads its tones below the bound. Whites can then act much more gently
   from one step to the next.
@@ -132,6 +140,7 @@ three of five closer and the others worse by up to 1.0.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | patch | More Exposure no longer darkens a tone at Whites above 0: the gain changes by a limited amount per stop (review on #6879) |
 | 2026-12-29 | patch | Whites reads the small picture that Shadows does, and how strong Highlights is from it too (review on #6879) |
 | 2026-12-28 | patch | The reach is an average without bins, and previews and exports read it from the same small picture (review on #6879) |
 | 2026-12-27 | patch | Process 43, above main's 37 and Shadows' 42; first claimed as 33, with the same rules (review on #6877) |

@@ -95,7 +95,7 @@ fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
 fn whites_treats_each_channel_like_a_grey() {
     let mut s = on(Process::V43, 75.0, 0.0);
     s.curve.refine_saturation = 40.0;
-    let stage = crate::curve_stage::CurveStage::for_photo(&s, Some(0.5)).unwrap();
+    let stage = crate::curve_stage::CurveStage::for_photo(&s, Some(2.5)).unwrap();
     let (to, from) = crate::light_v3::prophoto_matrices();
     let mul = |m: &[[f32; 3]; 3], d: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2]) };
     let through = |pro: [f32; 3]| mul(&to, stage.apply(mul(&from, pro)));
@@ -149,6 +149,84 @@ fn crop_and_window_keep_whites(highlights: f64, shadows: f64) {
             level(&part, i),
             level(&cropped, i)
         );
+    }
+}
+
+/// The gain map a camera stored lies on the whole photo, also where a cropped render reads its tones from the picture that every
+/// source of a raw shares (review on #6879).
+#[test]
+fn a_gain_map_leaves_whites_as_it_is_in_a_crop() {
+    let metering = Some(std::sync::Arc::new(Rgb32f::from_fn(384, 24, |x, _| [0.18 * [-5.0f32, -4.0, -3.0, -2.0][x / 96].exp2(); 3])));
+    let src = Rgb32f::from_fn(W, H, |x, _| [0.18 * [-5.0f32, -4.0, -3.0, -2.0][x / 250].exp2(); 3]);
+    // eight times brighter at the right end than at the left one
+    let map = lightcraft_raw::gaintable::GainTableMap {
+        points_v: 1,
+        points_h: 2,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        points_n: 1,
+        weights: [0.0; 5],
+        gamma: 1.0,
+        gains: vec![1.0, 8.0],
+    };
+    let placement = lightcraft_raw::gaintable::SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal };
+    let local_tone = Some(std::sync::Arc::new(crate::local_tone::LocalTone { map, placement }));
+    let info = SourceInfo { metering, local_tone, ..raws()[0].1.clone() };
+    let mut s = on(Process::V43, 100.0, 0.0);
+    let plain = shot(&src, &info, &s);
+    s.profile.camera_local_tone = true;
+    // (the crops first, each on its own copy of the shared picture, so that no render finds the measure of another one)
+    let crops = [0, 6].map(|first| {
+        let x = f64::from(first) / 10.0;
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(x, 0.0, x + 0.4, 1.0);
+        let info = SourceInfo { metering: info.metering.as_deref().cloned().map(std::sync::Arc::new), ..info.clone() };
+        (first as usize, render(&src, &info, &s, &RenderRequest::fit(400, H)).image)
+    });
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
+    let whole = shot(&src, &info, &s);
+    // (at the left end the map changes nothing but the strength of Whites)
+    assert!(level(&whole, 0) < level(&plain, 0) - 5.0, "{} {}", level(&whole, 0), level(&plain, 0));
+    for (first, cropped) in crops {
+        for i in 0..4 {
+            let (got, want) = (level(&cropped, i), level(&whole, first + i));
+            assert!((got - want).abs() < 0.5, "crop from step {first}, step {i}: {got}, not {want}");
+        }
+    }
+}
+
+/// More Exposure never darkens a grey by more than a level, however dark and flat the photo is (review on #6879).
+#[test]
+fn a_grey_never_darkens_as_exposure_rises() {
+    for (dark, bright) in [(0.012, 0.09), (0.03, 0.18), (0.004, 0.05), (0.012, 0.9)] {
+        for ramp in [false, true] {
+            let src = Rgb32f::from_fn(200, 100, |x, _| {
+                let at = if x < 20 {
+                    0.0
+                } else if ramp {
+                    (x - 20) as f32 / 180.0
+                } else {
+                    1.0
+                };
+                [dark * (bright / dark as f32).powf(at); 3]
+            });
+            for (name, info) in raws() {
+                for (process, whites) in [(Process::V43, 100.0), (Process::V43, 50.0), (Process::V43, 0.0), (Process::V42, 100.0)] {
+                    let mut s = on(process, whites, 0.0);
+                    s.detail.sharpen_amount = 0.0;
+                    let levels: Vec<[u8; 4]> = (-6..=6)
+                        .map(|half_stops| {
+                            s.light.exposure = f64::from(half_stops) / 2.0;
+                            let img = render(&src, &info, &s, &RenderRequest::fit(200, 100)).image;
+                            [8, 60, 120, 190].map(|x| img.get(x, 50)[1])
+                        })
+                        .collect();
+                    let darker = levels.windows(2).find(|w| w[0].iter().zip(&w[1]).any(|(&before, &after)| before > after.saturating_add(1)));
+                    assert!(darker.is_none(), "{name}, {process:?}, Whites {whites}, {dark} to {bright}, ramp {ramp}: {darker:?}");
+                }
+            }
+        }
     }
 }
 

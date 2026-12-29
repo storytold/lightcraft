@@ -235,9 +235,9 @@ impl CurveStage {
         Self::for_photo(s, None)
     }
 
-    /// [`Self::new`] with Whites above 0 as on a photo whose tones reach `reach` (process V43,
-    /// [`crate::finish::FinishParams::reach`]).
-    pub(crate) fn for_photo(s: &DevelopSettings, reach: Option<f32>) -> Option<CurveStage> {
+    /// [`Self::new`] with Whites above 0 at the photo's own strength (process V43,
+    /// [`crate::finish::FinishParams::white_gain`]).
+    pub(crate) fn for_photo(s: &DevelopSettings, white_gain: Option<f64>) -> Option<CurveStage> {
         if s.process.process() < Process::V18 {
             return None;
         }
@@ -245,7 +245,7 @@ impl CurveStage {
         let parametric_on = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
         let master = !ToneCurve::point_curve_is_identity(&c.master);
         let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
-        let photo_whites = reach.filter(|_| s.light.whites > 0.0).map(|reach| crate::levels::whites(s.light.whites, reach, N));
+        let photo_whites = white_gain.filter(|_| s.light.whites > 0.0).map(|gain| crate::levels::whites(gain, N));
         let w = if photo_whites.is_some() { None } else { whites(s.light.whites) };
         if w.is_none() && photo_whites.is_none() && !parametric_on && !master && !chans.iter().any(|b| *b) {
             return None;
