@@ -209,10 +209,16 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     Some(pill)
 }
 
-/// The room [`active_position`] takes: that of the last photo's, so stepping through the photos moves nothing.
+/// The room [`active_position`] takes: enough for any photo of the view (a digit can be wider than another), so stepping
+/// through the photos moves nothing.
 fn count_size(app: &mut LightcraftApp, ui: &egui::Ui) -> egui::Vec2 {
-    let total = app.session.visible_shared().1.len();
-    ui.painter().layout_no_wrap(format!("{total} / {total}"), Tokens::role(ui, TypeRole::Label), egui::Color32::WHITE).size()
+    let total = app.session.visible_shared().1.len().to_string();
+    let font = Tokens::role(ui, TypeRole::Label);
+    let size = |digit: u8| {
+        let widest = char::from(digit).to_string().repeat(total.len());
+        ui.painter().layout_no_wrap(format!("{widest} / {total}"), font.clone(), egui::Color32::WHITE).size()
+    };
+    (b'0'..=b'9').map(size).fold(egui::Vec2::ZERO, egui::Vec2::max)
 }
 
 /// "612 / 1807": which photo of the view the active one is, in the order the Sort button beside it sets. Shown
@@ -913,14 +919,17 @@ mod tests {
         assert_eq!(h.get_by_label("Second Window").accesskit_node().description().as_deref(), Some(shortcut.as_str()));
     }
 
-    /// The bar of `app` at `width`: its controls, and the texts it paints.
-    fn shown(app: &mut LightcraftApp, width: f32) -> (Vec<(String, Rect)>, Vec<String>) {
+    /// The bar of `app` at `width`: its controls, and the texts it paints with their widths.
+    fn shown(app: &mut LightcraftApp, width: f32) -> (Vec<(String, Rect)>, Vec<(String, f32)>) {
         let mut view = HeadlessView::new();
         for frame in 0..3 {
             crate::widgets::take_registry(&view.ctx);
             view.run(HeadlessView::raw_input(vec2(width, 100.0), 1.0, f64::from(frame) / 60.0, vec![]), |ui| show(app, ui));
         }
-        let texts = view.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None });
+        let texts = view
+            .shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.galley.size().x)) } else { None });
         let texts = texts.collect();
         (crate::widgets::take_registry(&view.ctx), texts)
     }
@@ -932,7 +941,7 @@ mod tests {
             app.ui.view = view;
             let ids = app.session.visible().to_vec();
             let total = ids.len();
-            let counted = |app: &mut LightcraftApp| shown(app, 1400.0).1.into_iter().find(|text| text.contains(" / "));
+            let counted = |app: &mut LightcraftApp| shown(app, 1400.0).1.into_iter().map(|(text, _)| text).find(|text| text.contains(" / "));
             app.run("library.select", json!({"ids": [ids[2].0]})).unwrap();
             assert_eq!(counted(&mut app), Some(format!("3 / {total}")), "{view:?}");
             app.run("library.next", json!({})).unwrap();
@@ -944,6 +953,18 @@ mod tests {
             assert_ne!(at, 4, "the order changed");
             assert_eq!(counted(&mut app), Some(format!("{at} / {total}")), "{view:?}: another order");
             assert_eq!(app.run("library.state", json!({})).unwrap()["activePosition"], at, "scripts read the same number");
+            // what screen readers and the pointer find covers the text of every photo ("10 / 11" is wider than "11 / 11")
+            let eleven: Vec<u64> = ids[..11].iter().map(|id| id.0).collect();
+            app.run("library.select", json!({"ids": eleven})).unwrap();
+            let album = app.run("album.create", json!({"name": "Eleven", "addSelected": true})).unwrap()["id"].clone();
+            app.run("library.source", json!({"kind": "album", "id": album})).unwrap();
+            for id in app.session.visible().to_vec() {
+                app.session.selection = lightcraft_engine::Selection::single(id);
+                let (controls, texts) = shown(&mut app, 1400.0);
+                let (_, target) = controls.iter().find(|(id, _)| id == "activePosition").unwrap();
+                let (text, width) = texts.iter().find(|(text, _)| text.contains(" / ")).unwrap();
+                assert!(target.width() >= *width, "{view:?}: {text} is {width} wide in {target:?}");
+            }
             app.session.selection = Default::default();
             assert_eq!(counted(&mut app), None, "{view:?}: no active photo");
         }
@@ -965,6 +986,7 @@ mod tests {
                 let mut controls = place(&mut app, lightcraft_engine::Selection::single(first));
                 let Some(at) = controls.iter().position(|(id, _)| id == "activePosition") else {
                     without += 1;
+                    assert_eq!(controls, bare, "{view:?} at {width}: the controls stay where they are without the count");
                     continue;
                 };
                 with += 1;
