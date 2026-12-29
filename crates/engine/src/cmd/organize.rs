@@ -196,32 +196,41 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
             }
         ),
-        cmd!(
-            "stack.group",
-            "Group into Stack",
-            ["Photo", "Stack"],
-            Some("Cmd+G"),
-            "{ids?, top?: photoId (default: the active photo), collapsed?: bool (default true)} — stacks the photos are already in are merged",
-            has_selection,
-            |s, p| {
-                let targets = s.targets(p)?;
-                let top = p
-                    .get("top")
-                    .and_then(Value::as_u64)
-                    .map(PhotoId)
-                    .or(s.selection.active.filter(|a| targets.contains(a)))
-                    .or(targets.first().copied())
-                    .ok_or_else(|| bad("stack.group", "no photos"))?;
-                let op = s
-                    .catalog
-                    .group_ops(top, &targets, bool_or(p, "collapsed", true))
-                    .ok_or_else(|| bad("stack.group", "select at least two photos"))?;
-                s.commit("Group into Stack", op)?;
-                let st = s.catalog.stack_of(top).map(|st| (st.id.0, st.photos.len())).unwrap_or_default();
-                s.selection = Selection::single(top);
-                Ok(json!({"stack": st.0, "count": st.1}))
-            }
-        ),
+        // the photos a call names are grouped whatever is selected: Edit In stacks its copy on the original it names,
+        // with the selection left as the person had it (#4609)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "stack.group",
+                "Group into Stack",
+                ["Photo", "Stack"],
+                Some("Cmd+G"),
+                "{ids?, top?: photoId (default: the active photo), collapsed?: bool (default true)} — the photos `ids` names (whatever is selected) or the selection; stacks the photos are already in are merged",
+                has_selection,
+                |s, p| {
+                    let targets = s.targets(p)?;
+                    if targets.is_empty() {
+                        // `ids: []` names no photo: with nothing selected it is refused by the selection rule, as a call naming none
+                        has_selection(s).map_err(|why| crate::EngineError::Disabled("stack.group".to_string(), why))?;
+                    }
+                    let top = p
+                        .get("top")
+                        .and_then(Value::as_u64)
+                        .map(PhotoId)
+                        .or(s.selection.active.filter(|a| targets.contains(a)))
+                        .or(targets.first().copied())
+                        .ok_or_else(|| bad("stack.group", "no photos"))?;
+                    let op = s
+                        .catalog
+                        .group_ops(top, &targets, bool_or(p, "collapsed", true))
+                        .ok_or_else(|| bad("stack.group", "select at least two photos"))?;
+                    s.commit("Group into Stack", op)?;
+                    let st = s.catalog.stack_of(top).map(|st| (st.id.0, st.photos.len())).unwrap_or_default();
+                    s.selection = Selection::single(top);
+                    Ok(json!({"stack": st.0, "count": st.1}))
+                }
+            )
+        },
         cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
             let ops = s.catalog.ungroup_ops(&s.targets(p)?);
             Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))

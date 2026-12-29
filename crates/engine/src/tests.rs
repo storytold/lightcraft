@@ -2061,6 +2061,28 @@ fn paste_from_previous_and_copy_paste_metadata() {
     assert_eq!(s.catalog.photo(ids[2]).unwrap().meta.creator, "Me");
 }
 
+/// The photos a call names are grouped with nothing selected (#4609: Edit In stacks its copy on the original it names while
+/// the person's selection is left alone); a call that names no photo, or an empty list, is still refused by the selection rule,
+/// and named photos that don't make two are refused without a stack.
+#[test]
+fn grouping_named_photos_needs_no_selection() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    s.selection = Default::default();
+    let stacks = s.catalog.stacks().count();
+    let none = s.execute("stack.group", &json!({})).unwrap_err();
+    assert!(matches!(none, crate::EngineError::Disabled(..)), "{none}");
+    let empty = s.execute("stack.group", &json!({"ids": []})).unwrap_err();
+    assert!(matches!(empty, crate::EngineError::Disabled(..)), "an empty list is no photo: {empty}");
+    for ids in [json!([ids[0].0]), json!([ids[0].0, 999_999])] {
+        assert!(s.execute("stack.group", &json!({"ids": ids})).is_err(), "{ids}: fewer than two photos");
+    }
+    assert_eq!(s.catalog.stacks().count(), stacks, "no stack made by a refused call");
+    s.execute("stack.group", &json!({"ids": [ids[0].0, ids[1].0], "top": ids[1].0, "collapsed": false})).expect("the named photos are grouped");
+    let st = s.catalog.stack_of(ids[0]).expect("stacked");
+    assert_eq!((st.top(), st.photos.contains(&ids[0]), st.collapsed, st.photos.contains(&ids[2])), (ids[1], true, false, false));
+}
+
 #[test]
 fn stacks_move_and_split() {
     let mut s = demo();

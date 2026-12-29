@@ -3055,6 +3055,48 @@ fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4609: an Edit In of a named photo with nothing selected (the app's Edit In that waited for its editor while the person
+/// cleared the selection) that finds its unchanged copy hidden in the stack, or restores it from Recently Deleted, still puts
+/// that copy on top of an open stack, with `select: false` (the selection stays empty) and without it.
+#[test]
+fn external_edit_again_of_a_named_photo_stacks_the_copy_with_nothing_selected() {
+    for (trashed, select) in [(false, Some(false)), (false, None), (true, Some(false)), (true, None)] {
+        let dir = temp_dir(&format!("extedit-named-again-{trashed}-{select:?}"));
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let copy = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+        if trashed {
+            s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
+            std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+            assert!(s.catalog.stack_of(copy).is_none(), "a trashed copy leaves its stack");
+        } else {
+            s.execute("stack.group", &json!({"ids": [orig.0, copy.0], "top": orig.0, "collapsed": true})).unwrap();
+        }
+        s.selection = Default::default();
+        let mut call = json!({"ids": [orig.0]});
+        if let Some(select) = select {
+            call["select"] = json!(select);
+        }
+        let again = s.execute("photo.editExternal", &call).expect("Edit In of the named photo");
+        let case = format!("trashed {trashed}, select {select:?}: {again}");
+        assert_eq!(again["id"].as_u64(), Some(copy.0), "{case}: the same copy");
+        assert_eq!(again["stacked"], true, "{case}");
+        assert!(again.get("warning").is_none(), "{case}");
+        let st = s.catalog.stack_of(copy).expect("stacked");
+        assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (copy, false, true), "{case}");
+        if select == Some(false) {
+            assert_eq!(s.selection, crate::Selection::default(), "{case}: the selection stays empty");
+        } else {
+            assert_eq!(s.selection.active, Some(copy), "{case}: the copy is selected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Review of #3628: same bytes alone don't make another photo this photo's edit copy. An unrelated photo that holds the
 /// render is not handed to the editor or stacked; the command fails and leaves no stray file.
 #[test]
