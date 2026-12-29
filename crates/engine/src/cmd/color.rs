@@ -70,8 +70,7 @@ fn color_sample(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput) -> 
 /// [`color_sample`] with the photo's settings changed by `prepare`.
 fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput, prepare: impl FnOnce(&mut DevelopSettings)) -> Result<[f32; 3]> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-    let src = if input == ColorInput::Grading { s.corrected_source_now(id, SourceLevel::Thumb) } else { s.source_now(id, SourceLevel::Thumb) }
-        .map_err(|e| bad(c, e))?;
+    let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     prepare(&mut d);
     let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
@@ -80,7 +79,12 @@ fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput
 
 /// The photo's colour (OkLCh) entering Color Grading at `(x, y)`, including any active source corrections.
 pub(super) fn grading_sample(s: &mut Session, c: &str, x: f64, y: f64) -> Result<[f32; 3]> {
-    color_sample_with(s, c, x, y, ColorInput::Grading, sample_in_color)
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let src = s.corrected_source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    sample_in_color(&mut d);
+    let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
+    lightcraft_pipeline::colorops::sample_grading(&src, &s.source_info(id), &d, pos).map_err(|e| bad(c, e))
 }
 
 /// The colour (OkLCh) a new Point Color sample of mask `mask` sees at `(x, y)`: the colour entering the mask's stage,

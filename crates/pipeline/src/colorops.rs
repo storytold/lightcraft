@@ -29,8 +29,6 @@ pub enum ColorInput {
     /// A new Point Color entry follows any existing entries.
     Point,
     Bw,
-    /// Input to Color Grading with the photo sampled in color.
-    Grading,
     /// The masks' own Point Color: after the photo's colour tools, and the Point Color the masks in the settings hold.
     MaskPoint,
 }
@@ -44,8 +42,38 @@ pub fn sample(
     pos: lightcraft_geom::Point,
     input: ColorInput,
 ) -> Result<[f32; 3], String> {
+    sample_target(src, info, settings, pos, Target::Color(input))
+}
+
+/// [`sample`] for the colour entering Color Grading: the photo's other colour tools applied, any grading of the settings
+/// or of a profile's look and any black & white conversion left out.
+pub fn sample_grading(
+    src: &lightcraft_raster::Rgb32f,
+    info: &crate::SourceInfo,
+    settings: &DevelopSettings,
+    pos: lightcraft_geom::Point,
+) -> Result<[f32; 3], String> {
+    sample_target(src, info, settings, pos, Target::Grading)
+}
+
+/// What [`sample_target`] reads: a public [`ColorInput`], or the input to Color Grading.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Color(ColorInput),
+    Grading,
+}
+
+fn sample_target(
+    src: &lightcraft_raster::Rgb32f,
+    info: &crate::SourceInfo,
+    settings: &DevelopSettings,
+    pos: lightcraft_geom::Point,
+    target: Target,
+) -> Result<[f32; 3], String> {
     use crate::finish::{FinishParams, FinishParamsInput, Stop, finish_with};
     use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    let color = |input: ColorInput| target == Target::Color(input);
+    let mask_point = color(ColorInput::MaskPoint);
     let req = crate::RenderRequest::fit(384, 384);
     let effective = settings.effective();
     let rendition = crate::settings_for(&effective, &req);
@@ -68,19 +96,24 @@ pub fn sample(
     // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
     let ops = &mut fp.ops.ops;
     ops.bw = None;
-    if input != ColorInput::MaskPoint {
+    if !mask_point {
         ops.grading = None;
     }
-    if input == ColorInput::Point {
+    if color(ColorInput::Point) {
         ops.vibrance = 0.;
         ops.saturation = 0.;
     }
     // V18's Colour Grading acts after every target except a mask's Point Color
-    if input != ColorInput::MaskPoint {
+    if !mask_point {
         fp.ops.measured_grading = None;
     }
-    let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
+    let stop = match target {
+        Target::Color(input) => Stop::Color(input),
+        Target::Grading => Stop::Grading,
+    };
+    let pixels = finish_with(&p, &fp, false, stop, |_, _, rgb| rgb);
     let q = plan.frame.norm_to_out(w, h).apply(pos);
+    let bw = color(ColorInput::Bw);
     let mut lab = [0.; 3];
     let mut direction = [0.; 2];
     for dy in -1..=1 {
@@ -88,7 +121,7 @@ pub fn sample(
             let x = (q.x.floor() + dx as f64).clamp(0., (w - 1) as f64) as usize;
             let y = (q.y.floor() + dy as f64).clamp(0., (h - 1) as f64) as usize;
             let value = pixels[y * w + x];
-            let v = if input == ColorInput::Bw {
+            let v = if bw {
                 // The B&W stop carries OkLCh, including hue at zero chroma.
                 let [l, c, h] = value;
                 let (sin, cos) = h.sin_cos();
@@ -106,7 +139,7 @@ pub fn sample(
     let mut lch = lab_to_lch(lab);
     // Keep the usual chroma-weighted mean whenever it has a direction.
     // For an entirely desaturated patch use the circular mean of the hues.
-    if input == ColorInput::Bw && lch[1] == 0.0 {
+    if bw && lch[1] == 0.0 {
         lch[2] = direction[1].atan2(direction[0]);
     }
     Ok(lch)
@@ -379,13 +412,13 @@ mod tests {
             .set("test:grading-look", crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
         for process in [Process::V17, Process::V18] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
-            let plain = sample(&src, &info, &s, pos, ColorInput::Grading).unwrap();
+            let plain = sample_grading(&src, &info, &s, pos).unwrap();
             assert!(plain[1] > 0.0);
             s.profile.id = "test:grading-look".into();
             let resolved = crate::profiles::effective(&s, &info);
             assert_eq!(resolved.treatment, lightcraft_develop::Treatment::Bw);
             assert!(resolved.grading.global.sat > 0.0);
-            assert_eq!(sample(&src, &info, &s, pos, ColorInput::Grading).unwrap(), plain);
+            assert_eq!(sample_grading(&src, &info, &s, pos).unwrap(), plain);
         }
     }
 

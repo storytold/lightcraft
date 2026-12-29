@@ -1028,19 +1028,24 @@ pub(crate) enum Stop {
     Output,
     Curve,
     Color(crate::colorops::ColorInput),
+    /// The colour entering Color Grading, after the photo's other colour tools.
+    Grading,
 }
 
-/// What a colour probe ([`Stop::Color`]) reads at the photo's colour tools, for the colour `d` that enters them; `None` for
+/// What a colour probe ([`Stop::Color`] or [`Stop::Grading`]) reads at the photo's colour tools, for the colour `d` that enters them; `None` for
 /// a render, and for a mask's Point Color, read further down.
 fn color_probe(stop: Stop, ops: &ColorOps, d: [f32; 3], l_sat: f32, l_hue: f32) -> Option<[f32; 3]> {
     use crate::colorops::ColorInput;
-    let Stop::Color(input) = stop else { return None };
+    let input = match stop {
+        Stop::Color(input) => input,
+        Stop::Grading => return Some(ops.apply(d, l_sat, l_hue)),
+        Stop::Output | Stop::Curve => return None,
+    };
     match input {
         ColorInput::Mixer => Some(d),
         ColorInput::Point => Some(ops.apply(d, 0.0, 0.0)),
         // The B&W probe needs the band angle even at zero chroma.
         ColorInput::Bw => Some(ops.bw_input(d, l_sat, l_hue)),
-        ColorInput::Grading => Some(ops.apply(d, l_sat, l_hue)),
         ColorInput::MaskPoint => None,
     }
 }
