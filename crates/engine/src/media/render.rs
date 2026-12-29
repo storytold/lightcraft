@@ -86,6 +86,13 @@ pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
 /// The requested size and (when different) the largest one.
 type ThumbKeys = (Hash128, Option<Hash128>);
 
+/// Additional current keys the grid can try before an earlier version.
+pub(super) struct LargerThumb {
+    pub original: Option<Hash128>,
+    pub smart: Option<Hash128>,
+    pub embedded: Hash128,
+}
+
 /// What a grid thumbnail job needs to leave an online-only original unread ([`RenderJob::cache_only`]).
 #[derive(Clone)]
 pub struct CacheOnly {
@@ -94,6 +101,8 @@ pub struct CacheOnly {
     /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
     /// job for a smaller size whose own picture is not kept.
     pub larger: Option<Hash128>,
+    /// Grid only, largest first. Excludes the render already covered by `larger`.
+    pub(super) grid_larger: Option<Arc<[LargerThumb]>>,
     /// Grid only: the last two render versions for this edit and source, newest first.
     /// The vignette and reflection changes each invalidated the cache.
     pub previous: Option<[ThumbKeys; 2]>,
@@ -110,6 +119,14 @@ impl CacheOnly {
         let larger = |key| fit_cached(cache.get(key)?.as_ref(), edge, edge);
         if let Some(image) = self.larger.and_then(larger) {
             return Some((image, QuickSource::Cached));
+        }
+        if let Some(keys) = &self.grid_larger {
+            if let Some(image) = keys.iter().find_map(|k| k.original.and_then(larger).or_else(|| k.smart.and_then(larger))) {
+                return Some((image, QuickSource::Cached));
+            }
+            if camera && let Some(image) = keys.iter().find_map(|k| larger(k.embedded)) {
+                return Some((image, QuickSource::Embedded));
+            }
         }
         let read = |(key, large): ThumbKeys| cache.get(key).map(Arc::unwrap_or_clone).or_else(|| large.and_then(larger));
         self.previous?.into_iter().enumerate().find_map(|(i, own)| {

@@ -308,6 +308,22 @@ impl crate::Session {
             super::render::CacheOnly {
                 check: self.media.online_only,
                 larger: larger(RENDER_CACHE_VERSION),
+                grid_larger: (b.grid && b.edge < largest).then(|| {
+                    THUMB_SIZES
+                        .into_iter()
+                        .rev()
+                        .take_while(|&edge| edge > b.edge)
+                        .map(|edge| {
+                            let original = thumb_key(edge, RENDER_CACHE_VERSION, decoder);
+                            let camera = if camera_decoder == decoder { original } else { thumb_key(edge, RENDER_CACHE_VERSION, camera_decoder) };
+                            super::render::LargerThumb {
+                                original: (edge != largest || smart_wb != 0).then_some(original),
+                                smart: (edge != largest && smart_wb != 0).then(|| Self::with_smart_wb(original, smart_wb)),
+                                embedded: embedded_thumb_key(camera),
+                            }
+                        })
+                        .collect()
+                }),
                 // Keep #7278's invalidation of pre-fix sensor pixels even for a provisional image.
                 previous: b.grid.then(|| versions.map(|version| (key_for(b.edge, version), larger(version)))),
                 previous_original: (b.grid && smart_wb != 0).then(|| originals(decoder)),

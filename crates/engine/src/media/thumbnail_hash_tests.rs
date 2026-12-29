@@ -1101,6 +1101,18 @@ fn previous_camera_jpeg_answers_only_the_quick_grid_job() {
     }
     let job = s.thumb_job(id, 512).unwrap();
     assert_eq!(s.quick_thumb_job(&job).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+    let small = s.grid_thumb_job(id, 256).unwrap();
+    for (edge, colour) in [(384, [20, 200, 30, 255]), (512, [20, 30, 200, 255])] {
+        let large = s.grid_thumb_job(id, edge).unwrap();
+        let current = s.quick_thumb_job(&large).unwrap().embedded_cache.unwrap().1;
+        cache.put(current, Arc::new(Rgba8 { width: edge, height: edge / 2, data: vec![colour; edge * (edge / 2)] }));
+        let answer = s.quick_thumb_job(&small).unwrap().run();
+        assert_eq!(answer.quick, Some(QuickSource::Embedded));
+        let image = answer.rendered.unwrap().image;
+        assert_eq!(image.width, 256);
+        assert_eq!(image.data[0], colour);
+    }
+    assert_eq!(small.run().rendered.err().as_deref(), Some(ONLINE_ONLY), "the sensor job cannot use a camera JPEG");
     cache.put(old, tile);
     assert_eq!(s.grid_thumb_job(id, 512).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY), "the old sensor render stays invalid");
 }
@@ -1119,7 +1131,8 @@ fn previous_original_survives_a_smart_preview_route_to_a_returned_placeholder() 
     s.media.preview_loader = Some(Arc::new(|_, _| panic!("the placeholder was opened")));
     s.media.online_only = |path| path.is_file();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
-    let old = s.grid_thumb_job(id, 512).unwrap().cache_only.unwrap().previous.unwrap()[0].0;
+    let original = s.grid_thumb_job(id, 512).unwrap();
+    let old = original.cache_only.unwrap().previous.unwrap()[0].0;
     let proxies = dir.join("previews");
     let proxy = crate::smart::PreviewPath::new(&proxies, s.catalog.photo(id).unwrap());
     std::fs::create_dir_all(proxy.write_path().parent().unwrap()).unwrap();
@@ -1137,6 +1150,14 @@ fn previous_original_survives_a_smart_preview_route_to_a_returned_placeholder() 
     }
     let salted = job.cache_only.as_ref().unwrap().previous.unwrap()[0].1.unwrap();
     s.media.rendered.put(salted, tile([0, 220, 0, 255]));
-    let pixel = job.run().rendered.unwrap().image.data[0];
+    let pixel = job.clone().run().rendered.unwrap().image.data[0];
     assert!(pixel[1] > pixel[0], "the proxy's own previous render wins");
+
+    s.media.rendered.put(original.cache.unwrap().1, tile([0, 0, 220, 255]));
+    for r in [s.quick_thumb_job(&job).unwrap().run(), job.run()] {
+        assert_ne!(r.quick, Some(QuickSource::Previous));
+        let image = r.rendered.unwrap().image;
+        assert_eq!(image.width, 256);
+        assert_eq!(image.data[0], [0, 0, 220, 255]);
+    }
 }
