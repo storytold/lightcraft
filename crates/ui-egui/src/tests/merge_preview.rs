@@ -209,17 +209,12 @@ fn started(h: &mut Headless) -> (bool, Option<f64>) {
     started
 }
 
-/// Merge in the dialog, and what it [`started`]: read in the frame that answers, before a frame after it can
-/// find the merge done already.
+/// Merge in the dialog, and what it [`started`]: confirmed as its button and `ui.dialog.confirm` do, but with
+/// no frame before the task is read, as any frame can find the merge done already.
 fn confirmed(h: &mut Headless) -> (bool, Option<f64>) {
-    let rx = h.send("ui.dialog.confirm", json!({})).unwrap();
-    let r = (0..100).find_map(|_| {
-        h.step();
-        rx.try_recv().ok()
-    });
-    let r = r.expect("Merge answers");
-    assert_eq!(r["result"]["started"], true, "{r}");
-    assert!(h.app.ui.dialog.is_none(), "the merge runs in the background");
+    let mut dialog = h.app.ui.dialog.take().expect("the dialog is open");
+    let r = crate::dialogs::confirm_open_dialog(&mut h.app, &mut dialog).unwrap();
+    assert_eq!(r["started"], true, "{r}");
     started(h)
 }
 
@@ -256,6 +251,12 @@ fn a_panorama_made_smaller_for_memory_is_agreed_to_before_it_merges() {
 
     crate::merge::start_last(&mut h.app, "merge.panorama").unwrap();
     assert_eq!(started(&mut h), (false, None), "Merge with Last Settings: never under 40 MP, and no size agreed to");
+
+    reopen(&mut h);
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["result"]["started"], true, "{r}");
+    assert!(h.app.ui.dialog.is_none(), "the merge runs in the background");
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none()));
     let _ = std::fs::remove_dir_all(dir);
 }
 
