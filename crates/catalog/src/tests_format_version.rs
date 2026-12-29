@@ -1,7 +1,9 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{
+    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record, has_history_provenance,
+};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 use lightcraft_geom::Point;
@@ -528,7 +530,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false, control: None } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -728,7 +730,7 @@ fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     let shaped = Arc::new(settings.clone());
     settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
     let pinned = Arc::new(settings);
-    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start, control: None } };
     let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
     let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
     let ops = [
@@ -965,6 +967,7 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
+            Op::SetHistoryExports { .. } => 40,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -983,6 +986,7 @@ fn op_variants_are_versioned() {
         Op::SetAlbumPhotoOrder { id: album, order: Vec::new() },
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
+        Op::SetHistoryExports { id, serials: Vec::new() },
     ];
     let mut versions = Vec::new();
     for op in &added {
@@ -1074,6 +1078,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
+        40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1259,12 +1264,61 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     assert_eq!(photo.meta, meta);
 }
 
+/// History control IDs and export boundaries don't wait for the upgrade: while it is deferred they are left out
+/// of what is appended, so the edits around them are still saved, and the live catalog keeps them.
+#[test]
+fn history_provenance_is_left_out_while_the_upgrade_is_deferred() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(37, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let id = catalog.photos().next().unwrap().id;
+    let settings = Arc::new(DevelopSettings::default());
+    let control = Some(HistoryControl { id: "light.exposure".into(), serial: 7 });
+    let step = HistoryStep { label: "Exposure".into(), settings, start: false, control };
+    let new_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(new_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.history = vec![step.clone()];
+    added.history_exports = vec![7];
+    let mut ops = vec![
+        Op::PushHistory { id, step: step.clone() },
+        Op::SetHistory { id, history: vec![step.clone()] },
+        Op::SetHistoryExports { id, serials: vec![7] },
+        Op::Batch { ops: vec![Op::SetHistoryExports { id, serials: vec![7] }, Op::AddPhoto { photo: Box::new(added) }] },
+        Op::SetRating { id, rating: 5 },
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    assert!(!journal.needs_snapshot_for(&ops), "provenance doesn't ask for a snapshot");
+    journal.omit_deferred_history_provenance(&mut ops);
+    assert_eq!(ops.len(), 5, "the queue keeps its length");
+    assert!(!ops.iter().any(has_history_provenance));
+    journal.append(&ops).unwrap();
+    drop(journal);
+    assert_eq!(snapshot_version(&files), 37, "nothing was upgraded");
+    assert!(!String::from_utf8(files.get(LOG).unwrap()).unwrap().contains("light.exposure"));
+    assert!(catalog.photo(id).unwrap().history.iter().any(|step| step.control.is_some()), "the live catalog keeps its provenance");
+
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.rating, 5, "the edit after the provenance is saved");
+    assert!(photo.history.iter().all(|step| step.control.is_none()));
+    assert!(photo.history_exports.is_empty());
+    let added = reopened.photo(new_id).unwrap();
+    assert!(added.history_exports.is_empty() && added.history.iter().all(|step| step.control.is_none()));
+}
+
 #[test]
 fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     let settings = Arc::new(DevelopSettings { infrared: true, ..DevelopSettings::default() });
-    let step = HistoryStep { label: "Infrared".into(), settings, start: false };
+    let step = HistoryStep { label: "Infrared".into(), settings, start: false, control: None };
     let op = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
@@ -1312,7 +1366,7 @@ fn mask_effects_wait_for_a_durable_upgrade() {
     let id = base.photos().next().unwrap().id;
     let before = files.get(LOG);
     for settings in mask_effect_settings() {
-        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false };
+        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false, control: None };
         for op in [
             Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None },
             Op::PushHistory { id, step: step.clone() },
@@ -1333,7 +1387,7 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     for settings in mask_effect_settings() {
-        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false } }] };
+        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false, control: None } }] };
         let mut edited = base.clone();
         edited.apply(op.clone()).unwrap();
         for version in [30, 32] {
@@ -1372,7 +1426,7 @@ fn mask_curves_wait_for_the_snapshot_upgrade_and_replay() {
     let mut curved = plain.clone();
     curved.masks[0].curve = mask_curve();
     let edit = |settings| Op::SetDevelop { id, settings: Arc::new(settings), label: "Curve".into(), edited: None };
-    let step = HistoryStep { label: "Curve".into(), settings: Arc::new(curved.clone()), start: false };
+    let step = HistoryStep { label: "Curve".into(), settings: Arc::new(curved.clone()), start: false, control: None };
     let change = Op::Batch { ops: vec![edit(curved), Op::PushHistory { id, step }] };
 
     let before = files.get(LOG);
@@ -1401,7 +1455,7 @@ fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
     let previous = MASK_CURVE_FORMAT_VERSION - 1;
     let mask = Mask { id: 1, curve: mask_curve(), ..Default::default() };
     let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
-    let op = Op::PushHistory { id, step: HistoryStep { label: "Curve".into(), settings, start: false } };
+    let op = Op::PushHistory { id, step: HistoryStep { label: "Curve".into(), settings, start: false, control: None } };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
 
@@ -1824,7 +1878,7 @@ fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
     let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
     let seq = journal.seq();
     let id = catalog.photos().next().unwrap().id;
-    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true, control: None };
     let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     catalog.apply(marked.clone()).unwrap();
     journal.append(std::slice::from_ref(&marked)).unwrap();

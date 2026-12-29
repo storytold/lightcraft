@@ -1246,7 +1246,7 @@ mod cache_tests {
             let mut s = (*cat.photo(PhotoId(id)).unwrap().develop).clone();
             f(&mut s);
             let settings = std::sync::Arc::new(s);
-            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone(), start: false };
+            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone(), start: false, control: None };
             let set = Op::SetDevelop { id: PhotoId(id), settings, label: "Edit".into(), edited: Some(now.into()) };
             cat.apply(Op::Batch { ops: vec![set, Op::PushHistory { id: PhotoId(id), step }] }).unwrap();
         };
