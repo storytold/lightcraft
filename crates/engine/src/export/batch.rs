@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
 /// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
 /// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
-/// were already there. So are two names that differ only in letter case or Unicode form where
+/// were already there. That holds too when a sidecar of the first fails after its image was written. So are two names that differ only in letter case or Unicode form where
 /// `disk` says they are one file (`Sunset.jpg` and `sunset.jpg` on a disk that doesn't tell case
 /// apart, a composed and a decomposed `Café.jpg` on APFS). A
 /// path that is a catalogued original (or its sidecar) is refused whatever the policy.
@@ -35,6 +35,44 @@ pub fn run_batch(
 ) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
     run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
+}
+
+pub struct PublishedBatch {
+    pub files: Result<Vec<serde_json::Value>, String>,
+    /// Looks that were actually published, even when a later file failed or the batch was cancelled.
+    pub history: Vec<super::HistoryExport>,
+}
+
+/// Run a catalog export and return the successful publications for the owning session to record.
+pub fn run_batch_with_history(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    disk: Disk<'_>,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+) -> PublishedBatch {
+    // by position, not photo: a batch may name a photo twice, each time as another look
+    let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
+    let lanes = export_parallelism(items.len());
+    let mut placer = Placer::new(o, to, write, disk, stop_on_error);
+    let files = run_batch_with(items, &mut placer, progress, lanes);
+    let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
+    PublishedBatch { files, history }
+}
+
+/// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however
+/// many photos it reports (issue #5413). `None` when a photo was exported or skipped.
+pub fn all_failed(files: &[serde_json::Value]) -> Option<String> {
+    let [first, _, ..] = files else { return None };
+    if files.iter().any(|f| f.get("error").is_none()) {
+        return None;
+    }
+    let (file, error) = (first["file"].as_str().unwrap_or_default(), first["error"].as_str().unwrap_or_default());
+    // (most errors already start with the file)
+    let first = if error.contains(file) { error.to_string() } else { format!("{file}: {error}") };
+    Some(format!("every photo of the export failed ({}); the first: {first}", files.len()))
 }
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
