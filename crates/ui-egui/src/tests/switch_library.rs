@@ -583,3 +583,29 @@ fn a_successful_command_open_wins_over_an_older_waiting_one() {
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_pending_open_and_new_library_wait_for_jpeg_export() {
+    let dir = temp("switch-jpeg");
+    let other = dir.join("other");
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.services.pick_folder = Some(Box::new(|| None));
+    let mut h = crate::headless::Headless::new(app, [1200.0, 760.0], 1.0);
+    let params = json!({"path":other});
+    crate::menus::menubar::run_item(&mut h.app, "app.openLibrary", params.clone()).unwrap();
+    assert!(h.app.opening_library.is_some());
+    let id = h.app.session.catalog.photos().next().unwrap().id.0;
+    let request = json!({"format":"jpeg","path":dir,"ids":[id],"size":64});
+    let export = lightcraft_engine::slideshow_export::prepare(&mut h.app.session, &request).unwrap();
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| h.app.opening_library.is_none()));
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("JPEG")));
+    assert!(!crate::menus::ui_enabled(&h.app, "app.openLibrary"));
+    assert!(h.app.run("app.newLibrary", params.clone()).is_err());
+    assert!(!other.exists());
+    drop(export);
+    assert!(crate::menus::ui_enabled(&h.app, "app.openLibrary"));
+    h.app.run("app.newLibrary", params).unwrap();
+    assert!(other.is_dir());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}

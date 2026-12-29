@@ -791,8 +791,11 @@ impl ExportRun {
 }
 
 /// Run `prepared` to the end, recording progress and the outcome in `run` (and the row).
-pub fn run_to_end(prepared: Prepared, run: &ExportRun, task: &crate::activity::TaskGuard) {
+pub fn run_to_end(mut prepared: Prepared, run: &ExportRun, task: &crate::activity::TaskGuard) {
     let handle = task.handle();
+    if let Some(owners) = &mut prepared.owners {
+        owners.task = Some(handle.clone());
+    }
     let progress = |done: u64, total: u64, detail: &str| {
         run.done.store(done, Ordering::Relaxed);
         run.total.store(total, Ordering::Relaxed);

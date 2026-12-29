@@ -1220,6 +1220,8 @@ pub struct Session {
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// File changes a JPEG sequence can make between probing an Add and committing it.
     slideshow_revision: Arc<std::sync::RwLock<u64>>,
+    /// Each prepared JPEG sequence holds the current library until it can no longer touch files.
+    jpeg_exports: Arc<()>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -1483,6 +1485,7 @@ impl Session {
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             slideshow_revision: Arc::default(),
+            jpeg_exports: Arc::default(),
             folder_changes: None,
             sync_frames: Default::default(),
             folder_scans: Default::default(),

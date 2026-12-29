@@ -463,6 +463,10 @@ impl Slide {
     fn discard(staging: &Staging, path: &Path, mark: &FileMark, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         let slot = path.with_extension("discard");
         let moved = take(staging, path, &slot, mark, Take::Private).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(test)]
+        if let Some(hook) = tests::DURING_DISCARD.take() {
+            hook();
+        }
         check(&slot).map_err(|e| format!("{e}. Check the saved file: {}", slot.display()))?;
         if !moved.verifies(&slot) {
             return Err(format!("{} changed during cleanup", slot.display()));
@@ -588,6 +592,8 @@ impl Staging {
 // Use the same ownership stream as duplicate import cleanup. Keep the original
 // snapshot as well: removing a photo or undoing an import cannot free its file.
 pub(super) struct Owners {
+    _library: std::sync::Arc<()>,
+    pub(super) task: Option<crate::activity::TaskHandle>,
     session: std::sync::Weak<std::sync::Mutex<()>>,
     revision: std::sync::Arc<std::sync::RwLock<u64>>,
     changes: std::sync::mpsc::Receiver<(lightcraft_catalog::PhotoId, Option<String>)>,
@@ -600,7 +606,13 @@ impl Owners {
         }
         let (send, changes) = std::sync::mpsc::channel();
         s.cleanup_changes.push(send);
-        Self { session: std::sync::Arc::downgrade(&s.cleanup_identity), revision: s.slideshow_revision.clone(), changes }
+        Self {
+            _library: s.jpeg_exports.clone(),
+            task: None,
+            session: std::sync::Arc::downgrade(&s.cleanup_identity),
+            revision: s.slideshow_revision.clone(),
+            changes,
+        }
     }
 
     // Drain under the session claim and keep it through this one slide's file
@@ -788,7 +800,14 @@ impl Sequence {
         let result = if moved.get() {
             Err("Slideshow folder moved during export".into())
         } else {
-            result.and_then(|()| self.check_dir()).and_then(|()| if cancelled() { Err(CANCELLED.into()) } else { Ok(()) })
+            result.and_then(|()| self.check_dir()).and_then(|()| {
+                // Close the activity gate before the last check. An accepted cancel still rolls
+                // back every slide. Once we discard backups, rollback is no longer possible.
+                if let Some(task) = self.owners.as_ref().and_then(|owners| owners.task.as_ref()) {
+                    task.set_cancellable(false);
+                }
+                if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
+            })
         };
         if let Err(mut error) = result {
             for index in (0..self.slides.len()).rev() {
@@ -1082,6 +1101,90 @@ mod tests {
                 assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&old).to_string()));
             }
         }
+    }
+
+    #[test]
+    fn library_switch_waits_for_jpeg_rollback() {
+        use serde_json::json;
+        let root = Scratch::claim("jpeg-switch");
+        let target = root.0.join("slide.jpg");
+        let other = root.0.join("other");
+        crate::tests_xmp::write_jpeg(&target, None);
+        let before = fs::read(&target).unwrap();
+        {
+            let mut s = crate::Session::new();
+            s.open_library(&other, false).unwrap();
+            s.execute("library.import", &json!({"paths":[target],"mode":"add"})).unwrap();
+            assert!(s.catalog.photos().any(|p| p.library_file().is_some_and(|f| safe_file::same_file(Path::new(f), &target))));
+            s.close_library().unwrap();
+        }
+        let mut s = crate::Session::new();
+        s.open_library(root.0.join("first"), true).unwrap();
+        let id = s.catalog.photos().next().unwrap().id.0;
+        let request = json!({"format":"jpeg","path":root.0,"ids":[id],"size":64});
+        let mut prepared = crate::slideshow_export::prepare(&mut s, &request).unwrap();
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.owners = prepared.owners.take();
+        seq.stage(target.clone(), b"published").unwrap();
+        let generation = s.library_generation();
+        let new = root.0.join("new");
+        assert!(s.open_library(&new, false).is_err());
+        assert!(!new.exists());
+        let stores = crate::library::LibraryStores {
+            dir: new,
+            catalog: Box::new(lightcraft_catalog::MemStore::new()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        assert!(s.open_library_in(stores, false).is_err());
+        let session = std::cell::RefCell::new(s);
+        let refused = std::cell::Cell::new(false);
+        let cancel = || {
+            if fs::read(&target).is_ok_and(|bytes| bytes == b"published") {
+                refused.set(session.borrow_mut().switch_library(&other).is_err());
+                return true;
+            }
+            false
+        };
+        let result = seq.publish(&mut prepared.guard, cancel, &mut vec![]);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert!(fs::read(&target).unwrap() == before);
+        let mut s = session.into_inner();
+        assert!(refused.get(), "the active library adopted the published file before rollback replaced it");
+        assert_eq!(s.library_generation(), generation);
+        s.switch_library(&other).unwrap();
+        assert!(s.catalog.photos().any(|p| p.library_file().is_some_and(|f| safe_file::same_file(Path::new(f), &target))));
+    }
+
+    thread_local! {
+        pub(super) static DURING_DISCARD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn jpeg_backup_disposal_refuses_cancellation() {
+        use serde_json::json;
+        let root = Scratch::claim("jpeg-dispose");
+        let mut s = crate::Session::with_demo();
+        let id = s.catalog.photos().next().unwrap().id.0;
+        let target = root.0.join("Trip-001.jpg");
+        fs::write(&target, b"before").unwrap();
+        let activity = s.activity.clone();
+        let checked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = checked.clone();
+        DURING_DISCARD.set(Some(Box::new(move || {
+            let row = activity.list().into_iter().find(|r| r.kind == "export").unwrap();
+            let cancel = activity.cancel(row.id);
+            let all = activity.cancel_all();
+            done.set(!row.cancellable && cancel.is_err() && all == 0);
+        })));
+        let request = json!({"format":"jpeg","path":root.0,"name":"Trip","ids":[id],"size":64,"wait":true});
+        let result = s.execute("slideshow.export", &request).unwrap();
+        assert_eq!(result["slides"], 1);
+        assert!(fs::read(target).unwrap().starts_with(&[0xff, 0xd8]));
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        let status = s.execute("slideshow.exportStatus", &json!({})).unwrap();
+        assert_eq!(status["cancelled"], false, "{status}");
+        assert!(checked.get(), "a task discarding backups must reject cancellation");
     }
 
     #[test]
