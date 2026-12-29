@@ -466,7 +466,16 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
     // through a link: the import knows a staged file for a photo's own by its stored path, and would move this one away
     // from it. That shot is read again, into a place of its own.
     let mut originals: HashMap<(String, u64, String), PathBuf> = HashMap::new();
-    for e in used.iter().filter(|e| e.camera == camera && known.named(&joined(dir, &e.path))) {
+    for e in used.iter().filter(|e| e.camera == camera) {
+        // (the caller asks too, and drops what there is)
+        if cancel.load(Ordering::Relaxed) {
+            return (Vec::new(), 0);
+        }
+        #[cfg(test)]
+        tests::looked_up(cancel);
+        if !known.named(&joined(dir, &e.path)) {
+            continue;
+        }
         let below = e.path.split_once('/').filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, below)| below);
         for path in [Some(e.path.as_str()), below].into_iter().flatten() {
             originals.insert((path.to_string(), e.size, e.created.clone()), joined(dir, &e.path));
@@ -479,7 +488,6 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
     let mut shots: HashMap<_, usize> = HashMap::new();
     let mut next: HashMap<String, u32> = HashMap::new();
     for f in files {
-        // (the caller asks too, and drops what there is)
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -534,6 +542,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     }
     let manifest = read_manifest(dir);
     let used: Vec<&StagedFile> = manifest.values().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
+    go_on()?;
     let (mut wanted, copies) = place(dir, camera, new, known, &used, &cancel);
     out.copies = copies;
     // a ✕ while a slow drive was asked about the library's photos: not every answer is in
@@ -1317,7 +1326,8 @@ mod tests {
     }
 
     thread_local! {
-        /// How often [`Known::in_use`] was asked, and the time it is to set `cancel` at.
+        /// How often it was asked whether a library photo uses a file ([`Known::in_use`], and [`Known::named`] in
+        /// [`place`]), and the time it is to set `cancel` at.
         static LOOKUPS: std::cell::Cell<(usize, Option<usize>)> = const { std::cell::Cell::new((0, None)) };
     }
 
@@ -1338,21 +1348,27 @@ mod tests {
         // A was deleted from the staging folder: its record is one the rebuild asks about
         std::fs::remove_file(staged_path(&dir, &shot("A.RAF").0)).unwrap();
         let cam = fake(vec![shot("B.RAF"), shot("C.RAF"), shot("D.RAF"), shot("E.RAF")]);
-        let mut at = 1;
-        loop {
-            LOOKUPS.set((0, Some(at)));
-            let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default());
-            let (asked, _) = LOOKUPS.replace((0, None));
-            if asked < at {
-                r.unwrap();
-                break;
+        // (also with B and C library photos' files by now: their records are then asked about by the stored paths too)
+        let mut used = Known::default();
+        ["B.RAF", "C.RAF"].iter().for_each(|n| used.uses(&staged_path(&dir, &shot(n).0)));
+        for (known, passes) in [(Known::default(), 10), (used, 5)] {
+            let mut at = 1;
+            loop {
+                LOOKUPS.set((0, Some(at)));
+                let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default());
+                let (asked, _) = LOOKUPS.replace((0, None));
+                if asked < at {
+                    r.unwrap();
+                    break;
+                }
+                assert_eq!(r, Err(Error::Cancelled));
+                assert_eq!(asked, at, "asked on after the cancel");
+                assert!(cam.reads.lock().unwrap().is_empty());
+                at += 1;
             }
-            assert_eq!(r, Err(Error::Cancelled));
-            assert_eq!(asked, at, "asked on after the cancel");
-            assert!(cam.reads.lock().unwrap().is_empty());
-            at += 1;
+            assert!(at > passes, "every pass was cancelled in: {at}");
+            cam.reads.lock().unwrap().clear();
         }
-        assert!(at > 10, "every pass was cancelled in: {at}");
     }
 
     #[test]
