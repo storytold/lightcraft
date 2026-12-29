@@ -383,6 +383,17 @@ pub struct HistoryStep {
     /// an ordinary step, trimmed like the others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start: bool,
+    /// The control's stable string ID (such as `light.exposure`) and the serial of this occurrence,
+    /// supplied by the command that made this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<HistoryControl>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryControl {
+    pub id: String,
+    /// Identity of this occurrence, independent of the snapshot's settings and index.
+    pub serial: u64,
 }
 
 /// The file as it was when a native import read its raw headers without hashing the whole file.
@@ -430,6 +441,9 @@ pub struct Photo {
     /// them. `None` (and catalogs written before the cursor existed) = the latest step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_cursor: Option<usize>,
+    /// Recent exported control step serials. Kept independently of edit undo/redo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_exports: Vec<u64>,
     /// In "Recently Deleted".
     #[serde(default)]
     pub deleted: bool,
@@ -638,6 +652,7 @@ impl Photo {
             versions: Vec::new(),
             history: Vec::new(),
             history_cursor: None,
+            history_exports: Vec::new(),
             deleted: false,
             deleted_at: None,
             local: false,
