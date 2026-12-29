@@ -495,6 +495,8 @@
 ### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
 - If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
   photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
+- The same goes for a folder's metadata read in the background: a photo read before such a change is left as it is
+  (issue #7271).
 
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
@@ -528,6 +530,11 @@
 - An Apple ProRAW photo taken upright got its **Camera Local Tone Mapping** in the wrong places since 0.22.0: one side
   too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
   crop of its own. The previews of photos that use it are made again (issue #7278).
+
+### Choosing an aspect that crops nothing leaves other photos' crops alone
+- With Auto Sync on, choosing the **Original** crop aspect on an uncropped 6048 × 4024 photo no longer resets the crops
+  of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
+  rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the

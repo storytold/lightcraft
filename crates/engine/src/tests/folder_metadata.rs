@@ -636,3 +636,20 @@ fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
     assert_eq!(f.rating("one.png"), 4, "read by the naming in force when it ran: {r}");
 }
+
+/// A photo the job has read when the naming changes was read from a sidecar that isn't its own any more: it is left as
+/// it is, and the photos read afterwards follow the new naming (#7271).
+#[test]
+fn a_paced_read_drops_what_it_read_before_the_sidecar_naming_changed() {
+    let mut f = Fixture::new("bg-read-naming-later");
+    sidecars_of_both_names(&mut f);
+    f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    pump_photos(&mut f, 1);
+    f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    let r = pump_until_done(&mut f, 1000);
+    assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (2, 1), "{r}");
+    let dropped = PhotoId(r["result"]["failed"][0]["id"].as_u64().unwrap());
+    let ratings = |read: bool| f.s.catalog.photos().filter(|p| (p.id != dropped) == read).map(|p| p.rating).collect::<Vec<_>>();
+    assert_eq!(ratings(false), [1], "the photo read before the change keeps its rating: {r}");
+    assert_eq!(ratings(true).iter().filter(|r| **r == 4).count(), 2, "the others were read by the new naming: {r}");
+}
