@@ -135,7 +135,8 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
 // "Folders" (drawn in `show`): where on disk the library's photos were imported from, with photo counts (see
 // `lightcraft_catalog::folders`). A click makes that folder the source, like an album or a Local
 // folder: its photos and those of the folders inside it fill the grid. The triangle opens a
-// level. Only folders holding imported photos are listed; every folder on disk is under Local.
+// level. Only folders holding imported photos, and the ones made with New Folder on Disk…, are listed;
+// every folder on disk is under Local.
 
 /// Whenever the shown folder changes (a click, an agent, a rename or its undo), open the rows
 /// above it so it is on screen; folding one by hand afterwards sticks until the choice changes.
@@ -314,8 +315,7 @@ pub(crate) fn moved_text(n: u64, name: &str) -> String {
     }
 }
 
-/// What `folder.create` of the folder at `path` inside `parent` says when it succeeds: the folder
-/// is on disk now, but it has no photos, so the Folders list may not show it yet.
+/// What `folder.create` of the folder at `path` inside `parent` says when it succeeds.
 pub(crate) fn created_text(path: &str, parent: &str) -> String {
     let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |f| f.to_string_lossy().to_string());
     crate::i18n::tr_format!("Created folder “{name}” in “{parent}”", name = name, parent = lightcraft_catalog::folders::folder_label(parent))
@@ -408,7 +408,8 @@ fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str
 
 /// The node Synchronize Folder… of a Local folder `path` works on, with the name its dialog shows:
 /// the Folders row for that very folder, else (a folder above rows) the folder itself, as a folder
-/// holding other folders. `None` when no library photo lies in `path` or inside it. Reads the
+/// holding other folders. `None` when no library photo lies in `path` or inside it and `path` is
+/// not itself a Folders row (a folder made through LightCraft stays a row while empty). Reads the
 /// cached Folders tree only; the disk is not touched.
 fn library_node_for(tree: &[FolderNode], path: &str) -> Option<(FolderNode, String)> {
     use lightcraft_catalog::query::folder_within;
@@ -418,7 +419,8 @@ fn library_node_for(tree: &[FolderNode], path: &str) -> Option<(FolderNode, Stri
     fn any_inside(tree: &[FolderNode], path: &str) -> bool {
         tree.iter().any(|n| (n.count > 0 && folder_within(&n.path, path)) || any_inside(&n.children, path))
     }
-    if let Some(n) = exact(tree, path).filter(|n| n.count > 0) {
+    // (a row with no photo is a folder made through LightCraft, or one above it: the scan finds what was put in it)
+    if let Some(n) = exact(tree, path) {
         return Some((n.clone(), lightcraft_catalog::folders::folder_label(&n.path)));
     }
     if !any_inside(tree, path) {
