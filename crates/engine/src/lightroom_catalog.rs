@@ -1833,7 +1833,7 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
 struct RowMerge<'a> {
     now: &'a str,
     kept: &'a mut bool,
-    custom_kelvin: bool,
+    custom_kelvin: Option<lightcraft_develop::WhiteBalance>,
     warnings: &'a mut Vec<String>,
     notes: &'a mut Vec<String>,
 }
@@ -1870,12 +1870,17 @@ fn apply_row_xmp(
     let key = (crate::crs::Target::for_photo(p), stored_frame);
     match sidecar.get(key, || CatalogPacket::parse(src, key)) {
         Ok(packet) => {
-            match &packet.data.develop {
-                Some(crate::sidecar::DevelopPatch::Partial(partial)) if partial.get("wb").is_some() => *applied = custom_kelvin(partial),
-                Some(crate::sidecar::DevelopPatch::Full(_)) => *applied = false,
-                _ => {}
-            }
+            // An untouched packet contributes metadata only. A partial edit can
+            // change one channel and keep the other from an earlier catalog row.
+            let supplies_pair =
+                !src.untouched && matches!(&packet.data.develop, Some(crate::sidecar::DevelopPatch::Partial(partial)) if custom_kelvin(partial));
+            let replaces = !src.untouched && matches!(&packet.data.develop, Some(crate::sidecar::DevelopPatch::Full(_)));
             let (merged, xmp_notes) = merge_catalog_xmp(p, packet.data, shape, &s.lut_profiles, now);
+            let wb = p.develop.wb;
+            *applied = (wb.mode == lightcraft_develop::WbMode::Custom
+                && wb.scale == lightcraft_develop::WbScale::Kelvin
+                && (supplies_pair || (!replaces && applied.is_some())))
+            .then_some(wb);
             notes.extend(xmp_notes);
             **kept = crate::presets::still_kept(**kept, &before, &p.develop.profile, merged.kept_own_profile);
             true
@@ -1896,7 +1901,6 @@ fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, set
             notes.extend(unknown.into_iter().filter(|n| n.starts_with("Crop (")));
         }
         Ok(MappedSettings { partial, unknown, preserve_crop }) => {
-            *applied = custom_kelvin(&partial);
             // Parsed develop text is authoritative for its mapped settings. Start those at
             // camera defaults after applying XMP, which also carries metadata and spots.
             let base = at_text_defaults(p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
@@ -1904,6 +1908,7 @@ fn apply_row_settings(s: &crate::Session, p: &mut Photo, src: &CatalogPhoto, set
             let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
             **kept = crate::presets::still_kept(**kept, &p.develop.profile, &next.profile, fitted);
             p.develop = Arc::new(next);
+            *applied = custom_kelvin(&partial).then_some(p.develop.wb);
             p.edited = Some((*now).to_owned());
             notes.extend(unknown);
         }
@@ -2022,7 +2027,7 @@ struct RowResults {
     preserved: HashSet<PhotoId>,
     in_trash: HashSet<PhotoId>,
     kept_own_profile: HashMap<PhotoId, bool>,
-    custom_kelvin: HashMap<PhotoId, bool>,
+    custom_kelvin: HashMap<PhotoId, Option<lightcraft_develop::WhiteBalance>>,
     unmapped: BTreeMap<i64, Vec<String>>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
@@ -2282,10 +2287,12 @@ impl LightroomApply {
             }
             let mut notes = Vec::new();
             // A later metadata-only row can keep an earlier edit, even across batches.
-            let custom_kelvin = repeated
-                && !src.untouched
-                && !restored
-                && kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().unwrap_or(false);
+            let custom_kelvin = kelvin_rows
+                .get(&p.id)
+                .or_else(|| self.rows.custom_kelvin.get(&p.id))
+                .copied()
+                .flatten()
+                .filter(|wb| !restored && !reset && *wb == p.develop.wb);
             let mut merge = RowMerge { now: &now, kept: &mut kept, custom_kelvin, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
@@ -2310,7 +2317,7 @@ impl LightroomApply {
                 if let Some(settings) = mapped.settings.take() {
                     apply_row_settings(s, &mut p, src, settings, &mut merge);
                 }
-                if repeated || merge.custom_kelvin {
+                if repeated || merge.custom_kelvin.is_some() {
                     kelvin_rows.insert(p.id, merge.custom_kelvin);
                 }
                 note_unmapped(&mut unmapped, src.source_id, notes);
@@ -2410,7 +2417,14 @@ impl LightroomApply {
             self.data.warnings.extend(warnings);
         }
         let kept_own_profile = self.rows.kept_own_profile.values().filter(|k| **k).count();
-        let affected = self.rows.custom_kelvin.values().filter(|k| **k).count();
+        // A user may have changed the photo since its last batch was committed.
+        let affected = self
+            .rows
+            .custom_kelvin
+            .iter()
+            .filter_map(|(&id, &wb)| wb.map(|wb| (id, wb)))
+            .filter(|&(id, wb)| s.catalog.photo(id).is_some_and(|p| p.develop.wb == wb))
+            .count();
         if affected > 0 {
             // The import dialog shows only the first eight warnings.
             let photos = if affected == 1 { "raw photo" } else { "raw photos" };
