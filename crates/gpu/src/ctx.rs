@@ -1542,9 +1542,12 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
 
         let _lock = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((device, queue, info)) = test_device() else {
-            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
-            return;
+        let (device, queue, info) = match test_device() {
+            Ok(device) => device,
+            Err(why) => {
+                lightcraft_testkit::skip!(Gpu, "{why}");
+                return;
+            }
         };
         let full = device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size);
         if full <= 12 << 20 {
@@ -1571,27 +1574,27 @@ mod tests {
         assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
     }
 
-    /// A device as eframe makes the window's (the adapter's own limits).
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
-        let backends = crate::backend::compute_backends()?;
+    /// A device as eframe makes the window's (the adapter's own limits), or why there is none.
+    fn test_device() -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), String> {
+        let backends = crate::backend::compute_backends().ok_or("no GPU backend to use")?;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends;
         desc.backend_options = crate::backend::backend_options();
         let (_instance, adapter) = crate::backend::instance_and_adapter(desc, |instance| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())
         })
-        .ok()?;
+        .map_err(|e| format!("no GPU adapter ({e})"))?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            return None;
+            return Err("software adapter".to_owned());
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("test window"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
-        .ok()?;
-        Some((device, queue, info))
+        .map_err(|e| format!("no GPU device ({e})"))?;
+        Ok((device, queue, info))
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
