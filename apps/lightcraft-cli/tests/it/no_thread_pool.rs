@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 /// Address space for the CLI, in KiB: room for it and the few threads of an MCP session, not for a pool
 /// of 64. A limit on the number of threads would not hold for root, which some CI containers run as.
 const ADDRESS_SPACE_KIB: &str = "6291456";
+/// Stack of each pool thread: rayon sets none of its own, so the standard library's `RUST_MIN_STACK` applies.
 const STACK_BYTES: &str = "268435456";
 
 /// The CLI with `args`, in a process whose rayon pool can't start.
