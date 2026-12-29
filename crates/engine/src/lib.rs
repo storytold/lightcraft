@@ -2576,15 +2576,14 @@ impl Session {
             Ok(r) => r,
             Err(err) => {
                 let rest = self.rest_of_partial_step(&mut e, &err);
-                let kept = |id: &PhotoId| rest.is_some() && left_alone.contains(id);
-                let to_write = dragged.into_iter().filter(|id| !kept(id)).collect();
+                let left_alone = if rest.is_some() { left_alone } else { HashSet::new() };
                 match rest {
                     Some(rest) => self.undo.push(rest),
                     None => self.redo.push(e),
                 }
                 // (the command writes no sidecar when it fails, so the drag's is written here. The step is back on its
                 // stack by now: a sidecar it could not move is moved before a new one would take its place)
-                self.auto_write_dragged(to_write);
+                self.auto_write_dragged(dragged, &left_alone);
                 return Err(err);
             }
         };
@@ -2592,7 +2591,7 @@ impl Session {
         // (nor when the step leaves the sidecars alone, when its files are still to go to the Trash, or when there is no
         // command. After the step, so that a photo whose shared sidecar the step gave to another one writes its own)
         if e.leave_sidecars || self.skip_auto_write || self.depth == 0 {
-            self.auto_write_dragged(dragged.into_iter().filter(|id| !left_alone.contains(id)).collect());
+            self.auto_write_dragged(dragged, &left_alone);
         }
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);

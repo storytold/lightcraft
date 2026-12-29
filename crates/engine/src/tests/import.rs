@@ -1788,6 +1788,48 @@ fn a_drag_ended_by_locating_a_photo_again_leaves_its_unread_sidecar() {
     }
 }
 
+/// Two records can be of one file, and so have one sidecar. A drag of the one doesn't write into the packet that locating
+/// the other again leaves unread, however the file's path is spelled.
+#[test]
+fn a_drag_ended_by_locating_a_photo_again_leaves_the_sidecar_another_record_shares() {
+    for respelled in [false, true] {
+        let (dir, mut s, imported) = never_read_photo(&format!("redo-relink-shared-{respelled}"), None);
+        let found = dir.join("found/a.png");
+        write_png_with_exposure(&found, 8, None);
+        let mut second = found.clone();
+        if respelled {
+            second = dir.join("FOUND/A.PNG");
+            if !second.is_file() {
+                // (a volume that tells the cases apart)
+                let _ = std::fs::remove_dir_all(dir);
+                continue;
+            }
+        }
+        let r = s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+        let second_id = PhotoId(r["imported"][0].as_u64().unwrap());
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+        s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let sidecar = dir.join("found/a.png.xmp");
+        assert!(!sidecar.exists());
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+        std::fs::write(&sidecar, xmp).unwrap();
+        s.execute("library.select", &json!({"ids": [second_id.0]})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.5})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.develop_of(second_id).unwrap().light.exposure, 2.5, "the drag's edit is kept");
+        let photo = s.catalog.photo(imported.id).unwrap();
+        assert!(matches!(&photo.source, lightcraft_catalog::Source::File { path } if Path::new(path) == found), "located again");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), xmp, "respelled: {respelled}");
+        // an edit of its own is still written there
+        s.execute("library.select", &json!({"ids": [second_id.0]})).unwrap();
+        s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+        assert_ne!(std::fs::read_to_string(&sidecar).unwrap(), xmp, "respelled: {respelled}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// An import that ran while the photo was located still folds its own steps into one: one Undo takes them all
 /// back and leaves the photo located. A photo edited before it was located keeps that order.
 #[test]

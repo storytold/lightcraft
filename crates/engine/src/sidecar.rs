@@ -2179,7 +2179,8 @@ impl Session {
         self.save_sidecar_with(id, &StemOwners::among(&self.catalog, &[id]))
     }
 
-    pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+    /// The sidecar a save of photo `id` writes: the one it has, else the one its naming gives it.
+    fn sidecar_to_write(&mut self, id: PhotoId, owners: &StemOwners) -> Result<PathBuf> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
@@ -2211,7 +2212,11 @@ impl Session {
         use crate::rename::MoveFs;
         let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
         let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
-        let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
+        Ok(listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred))
+    }
+
+    pub(crate) fn save_sidecar_with(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+        let path = self.sidecar_to_write(id, owners)?;
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
@@ -2390,11 +2395,26 @@ impl Session {
         ids
     }
 
-    /// Auto-write for a drag that a Redo ended: the sidecars of the photos `ids`, which the drag changed.
-    pub(crate) fn auto_write_dragged(&mut self, ids: Vec<PhotoId>) {
-        if self.xmp.auto_write {
-            self.auto_write_sidecar_ids(ids);
+    /// Auto-write for a drag that a Redo ended: the sidecars of the photos `ids`, which the drag changed. Those of the
+    /// photos `left_alone` stay as they are, whichever photo of the library would write them: two records can be of
+    /// one file.
+    pub(crate) fn auto_write_dragged(&mut self, mut ids: Vec<PhotoId>, left_alone: &HashSet<PhotoId>) {
+        if !self.xmp.auto_write {
+            return;
         }
+        ids.retain(|id| !left_alone.contains(id));
+        if !ids.is_empty() && !left_alone.is_empty() {
+            let everyone: Vec<PhotoId> = ids.iter().chain(left_alone).copied().collect();
+            let owners = StemOwners::among(&self.catalog, &everyone);
+            // (links resolved and spelled as on disk, so one packet is known by any path to it)
+            let on_disk = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+            // (a photo without a sidecar of its own to write, or whose original is gone, has none to keep)
+            let kept: HashSet<PathBuf> =
+                left_alone.iter().filter_map(|id| self.sidecar_to_write(*id, &owners).ok()).filter(|path| path.is_file()).map(on_disk).collect();
+            // (one that can't be worked out is left to the write, which says why and keeps it for a retry)
+            ids.retain(|id| self.sidecar_to_write(*id, &owners).map_or(true, |path| !kept.contains(&on_disk(path))));
+        }
+        self.auto_write_sidecar_ids(ids);
     }
 
     /// Cancellation and an unchanged drag make no new log entry. The earlier
