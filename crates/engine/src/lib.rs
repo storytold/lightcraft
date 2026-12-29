@@ -797,6 +797,10 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// Set by a command that saved the library's preferences and answers with what each of its files did (a profile or
+    /// preset import): whether they are saved is said as `notSaved` in its result, made when the command ends, after the
+    /// save's retry in [`Session::persist`], so a retry that lands leaves no stale `notSaved`; consumed when the command ends.
+    pub(crate) prefs_not_saved_in_result: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -1159,6 +1163,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            prefs_not_saved_in_result: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1524,6 +1529,7 @@ impl Session {
             self.reconcile_view();
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
+        let prefs_in_result = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_in_result);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1544,6 +1550,13 @@ impl Session {
                     _ => return Err(e),
                 }
             }
+        }
+        // the preferences as they stand after the last attempt of this command (its own save, then persist's retry)
+        if prefs_in_result
+            && let Ok(Value::Object(o)) = &mut r
+            && let Some(e) = self.library.as_ref().and_then(|lib| lib.prefs_unsaved())
+        {
+            o.insert("notSaved".into(), Value::from(e));
         }
         r
     }

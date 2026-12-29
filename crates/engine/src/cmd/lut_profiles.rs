@@ -751,12 +751,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // session's either way)
     crate::profile_refs::refresh(s);
     // one save for the whole batch (a failed save leaves the saved profiles and their copies as they were)
-    let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
     // the batch is this session's: a save that fails (retried until it lands) is said beside what each file did
-    if let Err(e) = s.save_prefs() {
-        out["notSaved"] = json!(e.to_string());
-    }
-    Ok(out)
+    s.save_prefs_said_in_result();
+    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 
 /// A required text parameter: trimmed and not empty.

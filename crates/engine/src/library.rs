@@ -447,6 +447,10 @@ impl Library {
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
+    /// Why `prefs.json` isn't saved, while a write of it is still pending (retried by [`Session::persist`]).
+    pub(crate) fn prefs_unsaved(&self) -> Option<String> {
+        self.prefs_error.clone()
+    }
     #[cfg(test)]
     pub(crate) fn journal_mut(&mut self) -> &mut Journal {
         &mut self.journal
@@ -2029,6 +2033,15 @@ impl Session {
             }
         }
         saved
+    }
+
+    /// Save the library preferences for a command whose result says whether they are saved: the result's `notSaved`
+    /// is made when the command ends, from the preferences as they stand after [`Session::persist`] retried them.
+    pub(crate) fn save_prefs_said_in_result(&mut self) {
+        if let Err(e) = self.save_prefs() {
+            log::warn!("library: {e} (retried when the command ends)");
+        }
+        self.prefs_not_saved_in_result = true;
     }
 
     /// Save the library preferences (no-op for in-memory sessions).

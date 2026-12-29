@@ -350,7 +350,8 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
-`profile.import` and `preset.import` add `notSaved` when the library's preferences can't be saved: the batch is in
+`profile.import` and `preset.import` add `notSaved` when the library's preferences are still unsaved as the command
+ends (after the save is retried once it has run): the batch is in
 the session, and its rows say what became of each file (the save is retried until it lands).
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed

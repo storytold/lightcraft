@@ -113,8 +113,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let (effects, dividers, effects_changed) = mef::add_found(s, effects, group.as_deref(), dry);
     // one save point, after the whole batch (issue #5769): the profiles and effects are saved together. The batch is
     // this session's: a save that fails (retried until it lands) is said beside what each file did
-    let not_saved = if added.changed || effects_changed { s.save_prefs().err().map(|e| e.to_string()) } else { None };
-    let mut out = json!({
+    if added.changed || effects_changed {
+        s.save_prefs_said_in_result();
+    }
+    Ok(json!({
         "imported": imported,
         "skipped": skipped,
         "failed": failed,
@@ -122,11 +124,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         "effectDividers": dividers,
         "lookProfiles": added.rows,
         "lookProfilesSkipped": added.skipped,
-    });
-    if let Some(e) = not_saved {
-        out["notSaved"] = json!(e);
-    }
-    Ok(out)
+    }))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {

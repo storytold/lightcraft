@@ -3867,3 +3867,82 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A store whose `prefs.json` write fails a given number of times (a disk that fills, then frees), the rest in memory;
+/// `landed` counts the `prefs.json` writes that went through.
+struct PrefsFailTimes {
+    files: lightcraft_catalog::MemStore,
+    failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    landed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl lightcraft_catalog::Store for PrefsFailTimes {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if name == "prefs.json" {
+            let left = self.failures.load(SeqCst);
+            if left > 0 {
+                self.failures.store(left - 1, SeqCst);
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.landed.fetch_add(1, SeqCst);
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "prefs-fail-times".into()
+    }
+}
+
+/// #5769 review: an import's `notSaved` is the preferences as they stand when the command ends, after the retry that
+/// follows every command. A save that fails once and lands on that retry leaves no `notSaved` (a runner of several
+/// commands would stop at a step that was saved); one that fails on the retry too still says so.
+#[test]
+fn an_import_says_not_saved_only_when_the_retry_after_it_failed_too() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let src = temp_dir("prefsonce");
+    let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let landed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let files = PrefsFailTimes { files: lightcraft_catalog::MemStore::new(), failures: failures.clone(), landed: landed.clone() };
+    let stores = crate::library::LibraryStores {
+        dir: "prefs-fail-times".into(),
+        catalog: Box::new(lightcraft_catalog::MemStore::new()),
+        files: Box::new(files),
+        on_disk: false,
+    };
+    let mut s = Session::new();
+    s.open_library_in(stores, false).unwrap();
+    let mut n = 0;
+    for cmd in ["profile.import", "preset.import"] {
+        // (failures, whether the save is still pending when the command ends)
+        for (fail, unsaved) in [(1, false), (2, true), (usize::MAX, true)] {
+            n += 1;
+            let file = write(
+                &src,
+                &format!("p{n}.xmp"),
+                &look_xmp(&format!("once {n}"), Some("Once"), &format!("A1B2C3D4E5F60718293A4B5C6D7E8F{n:02}"), SETTINGS, None),
+            );
+            failures.store(fail, SeqCst);
+            let before = landed.load(SeqCst);
+            let r = s.execute(cmd, &json!({"paths": [file]})).unwrap();
+            let rows = if cmd == "profile.import" { &r["imported"] } else { &r["lookProfiles"] };
+            assert_eq!(rows.as_array().map(Vec::len), Some(1), "{cmd} {fail}: imported either way: {r}");
+            assert_eq!(landed.load(SeqCst) > before, !unsaved, "{cmd} {fail}: the retry's outcome: {r}");
+            assert_eq!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), unsaved, "{cmd} {fail}: {r}");
+            // a disk that frees again: the next command saves what was pending
+            failures.store(0, SeqCst);
+            s.execute("catalog.stats", &json!({})).unwrap();
+            assert!(s.library.as_ref().unwrap().prefs_unsaved().is_none(), "{cmd} {fail}: saved after");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}

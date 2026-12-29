@@ -1467,3 +1467,81 @@ fn a_batch_counts_an_import_whose_preferences_were_not_saved_as_failed() {
     assert!(!r.is_error && v["imported"].as_array().is_some_and(|rows| rows.len() == 1) && v["notSaved"].is_string(), "{v}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A library store whose `prefs.json` write fails a given number of times (a disk that fills, then frees).
+struct PrefsFailTimes {
+    files: lightcraft_engine::catalog::MemStore,
+    failures: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl lightcraft_engine::catalog::Store for PrefsFailTimes {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.failures.load(SeqCst);
+        if name == "prefs.json" && left > 0 {
+            self.failures.store(left - 1, SeqCst);
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "prefs-fail-times".into()
+    }
+}
+
+/// #5769 review: a batch with stop_on_error goes on past an import whose preferences save failed once and landed on
+/// the retry after the command (its answer has no `notSaved`), and stops at one whose retry failed too.
+#[test]
+fn a_batch_goes_on_past_an_import_whose_save_landed_on_the_retry() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let src = std::env::temp_dir().join(format!("lc-mcp-import-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).unwrap();
+    let mut cube = String::from("LUT_3D_SIZE 2\n");
+    for i in 0..8 {
+        cube.push_str(&format!("{} {} {}\n", i & 1, (i >> 1) & 1, (i >> 2) & 1));
+    }
+    let failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "prefs-fail-times".into(),
+        catalog: Box::new(lightcraft_engine::catalog::MemStore::new()),
+        files: Box::new(PrefsFailTimes { files: lightcraft_engine::catalog::MemStore::new(), failures: failures.clone() }),
+        on_disk: false,
+    };
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library_in(stores, false).unwrap();
+    let mut b = Headless::new(session);
+    let mut n = 0;
+    for id in ["profile.import", "preset.import"] {
+        // (failures, whether the batch stops at the import)
+        for (fail, stops) in [(1, false), (usize::MAX, true)] {
+            n += 1;
+            let look = src.join(format!("retry{n}.xmp"));
+            std::fs::write(&look, format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look" crs:Name="Retry {n}" crs:UUID="0A1B2C3D4E5F60718293A4B5C6D7E8{n:02}" crs:Contrast2012="+20"/></rdf:RDF></x:xmpmeta>"#
+            )).unwrap();
+            let cube_file = src.join(format!("retry{n}.cube"));
+            std::fs::write(&cube_file, &cube).unwrap();
+            let path = if id == "profile.import" { &cube_file } else { &look };
+            failures.store(fail, SeqCst);
+            let steps = json!([{"id": id, "params": {"paths": [path.to_string_lossy()]}}, {"id": "catalog.stats"}]);
+            let r = call_tool(&mut b, "command_batch", &json!({"steps": steps, "stop_on_error": true}));
+            let v = r.structured.clone().expect("counts");
+            assert_eq!(r.is_error, stops, "{id} {fail}: {v}");
+            assert_eq!(v["results"].as_array().map(Vec::len), Some(if stops { 1 } else { 2 }), "{id} {fail}: {v}");
+            assert_eq!(v["results"][0]["ok"], true, "{id} {fail}: {v}");
+            assert_eq!(v["results"][0]["result"]["notSaved"].is_string(), stops, "{id} {fail}: {v}");
+            failures.store(0, SeqCst);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
