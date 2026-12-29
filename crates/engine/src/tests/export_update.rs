@@ -289,12 +289,16 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
     assert_ne!(std::fs::read(&path).unwrap(), before);
     assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
 
-    // away for good, it is exported from the Smart Preview once
-    s.media.clear_sources();
-    std::fs::remove_file(&source).unwrap();
-    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [None]);
-    let (files, rendered) = export(&mut s, &ids, &out, json!({}));
-    assert_eq!((reasons(&files), rendered), (vec![Some("upToDate")], 0));
+    // gone without the library knowing yet, it is exported from the Smart Preview once
+    for (reason, rendered) in [(None, 1), (Some("upToDate"), 0)] {
+        std::fs::write(&source, picture(200, "jpeg")).unwrap();
+        s.media.clear_sources();
+        let items = prepare_batch(&mut s, &ids, &options).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
+        assert_eq!((reasons(&batch.files.unwrap()), batch.written.len()), (vec![reason], rendered));
+        s.record_written_exports(batch.written);
+    }
 }
 
 /// The logo is read at its path without the spaces around it, so that is the file whose changes count.
