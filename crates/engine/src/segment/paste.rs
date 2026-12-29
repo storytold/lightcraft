@@ -77,7 +77,17 @@ impl Session {
 
     /// Writes the paste `paste` of `partial` (readied by [`Session::paste_prepare`], which found `copied_ai` AI
     /// selections in it, and measured): one undo step, or a pending paste while the AI selections are recomputed.
-    pub(crate) fn paste_commit(&mut self, paste: crate::cmd::PasteItems, partial: &Value, copied_ai: usize, label: &str) -> Result<Value> {
+    /// `journal` is the command and the call that make this paste again ([`crate::cmd::paste::PasteRun::call`]): a
+    /// pending paste is journaled as that call when it writes, not by the command that asked for it, and not at all
+    /// when it is cancelled or fails.
+    pub(crate) fn paste_commit(
+        &mut self,
+        paste: crate::cmd::PasteItems,
+        partial: &Value,
+        copied_ai: usize,
+        label: &str,
+        journal: Option<(&'static str, Value)>,
+    ) -> Result<Value> {
         let supplied = crate::Supplied::of_partial(partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || paste.settings.is_empty() {
@@ -114,6 +124,8 @@ impl Session {
             pending.profiles = paste.profiles;
             let targets = pending.targets.len();
             if self.segmenter.background {
+                pending.journal = journal;
+                self.journal_later = true;
                 let task = pending.task.id();
                 // Do not jump ahead of jobs waiting between the previous completion and the next poll.
                 let queued = self.segmenter.paste.is_some() || !self.segmenter.paste_queue.is_empty();
@@ -142,7 +154,10 @@ impl Session {
             Ok(crate::cmd::pasted(changed, &listed))
         }
         #[cfg(not(feature = "sam"))]
-        Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        {
+            let _ = journal;
+            Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        }
     }
 
     #[cfg(feature = "sam")]
@@ -280,6 +295,8 @@ pub(super) struct Pending {
     /// The camera profiles the paste's scans were read with, when it read any ([`crate::cmd::PasteItems::profiles`]):
     /// the measurement and the Auto it worked out are not written after they changed.
     profiles: Option<u64>,
+    /// The command and call journaled when the paste writes ([`Session::paste_commit`]).
+    journal: Option<(&'static str, Value)>,
     #[cfg(test)]
     targets_checked: std::cell::Cell<usize>,
 }
@@ -352,6 +369,7 @@ impl Pending {
             auto_wb: Vec::new(),
             rewinds: s.rewinds(),
             profiles: None,
+            journal: None,
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
         })
@@ -572,8 +590,13 @@ impl Session {
             self.segmenter.paste = Some(pending);
         } else {
             let log_start = self.pending_log.len();
+            let journal = pending.journal.take();
             match pending.finish(self) {
                 Ok(changed) => {
+                    // (journaled here, where its undo step is: after the edits that committed while it computed)
+                    if let Some((id, call)) = journal {
+                        self.record_call(id, call);
+                    }
                     polled.changed |= changed > 0;
                     if self.xmp.auto_write {
                         self.auto_write_sidecars_since(log_start);

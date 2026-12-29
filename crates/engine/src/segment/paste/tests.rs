@@ -1111,3 +1111,83 @@ fn a_profile_imported_between_two_selections_gets_its_own_answers() {
     assert_eq!(run(&mut s, None), 1, "only the first selection was made on the old version");
     assert_eq!(run(&mut s, None), 0, "both are known now");
 }
+
+/// A paste whose AI masks are recomputed in the background is journaled when it commits, as the call that names its
+/// photos, after an edit that committed while it computed; one cancelled while it computes is not journaled at all.
+/// Replaying the journal pastes the same settings. Both as the command asks it and as the app writes a paste that
+/// measured a conversion first ([`crate::cmd::paste::PasteRun::call`]).
+#[cfg(feature = "sam")]
+#[test]
+fn a_pending_ai_mask_paste_is_journaled_when_it_commits_and_never_when_cancelled() {
+    let model = DamagedModel::new();
+    let session = |measured: bool| {
+        let mut s = Session::with_demo();
+        let source = s.active().unwrap();
+        let others: Vec<_> = s.catalog.photos().filter(|p| p.id != source).take(2).map(|p| p.id).collect();
+        let (target, blocker) = (others[0], others[1]);
+        s.set_develop(source, settings(), "Source").unwrap();
+        let groups = if measured {
+            s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+            json!(["light", "masks", "convertNegative"])
+        } else {
+            json!(["light", "masks"])
+        };
+        s.execute("develop.copy", &json!({ "groups": groups })).unwrap();
+        s.segmenter.dir = Some(model.0.clone());
+        s.segmenter.background = true;
+        // (an earlier paste still computing: the one asked here waits in the queue, where the test answers it)
+        s.segmenter.paste = Some(completed_paste(&s, &[blocker]));
+        (s, source, target)
+    };
+    let paste = |s: &mut Session, target: PhotoId, measured: bool| {
+        let p = json!({"ids": [target.0]});
+        let out = if measured {
+            let plan = crate::cmd::paste::PastePlan::new(s, "develop.paste", &p).unwrap();
+            assert_eq!(plan.frames(), 1);
+            let run = plan.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+            let call = run.call();
+            s.execute_call("develop.paste", &call, |s| run.apply(s)).unwrap()
+        } else {
+            s.execute("develop.paste", &p).unwrap()
+        };
+        assert_eq!(out["pending"], true, "{out}");
+    };
+    let pastes = |s: &Session| s.journal.iter().filter(|(c, _)| c == "develop.paste").count();
+    for measured in [false, true] {
+        // cancelled while its masks are computed: nothing written, nothing journaled
+        let (mut s, _, target) = session(measured);
+        let before = s.develop_of(target).unwrap();
+        paste(&mut s, target, measured);
+        assert_eq!(pastes(&s), 0, "measured {measured}: journaled before it wrote");
+        s.activity.cancel(s.segmenter.paste_queue.back().unwrap().task.id()).unwrap();
+        s.segment_poll();
+        s.segment_poll();
+        assert!(!s.segmenter.busy());
+        assert_eq!(s.develop_of(target).unwrap(), before);
+        assert_eq!(pastes(&s), 0, "measured {measured}: a cancelled paste is journaled");
+
+        // an unrelated edit commits while the masks are computed: it comes first in the journal
+        let (mut s, source, target) = session(measured);
+        let start = s.journal.len();
+        paste(&mut s, target, measured);
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.9}})).unwrap();
+        assert!(s.segment_poll().changed, "the earlier paste commits");
+        complete(s.segmenter.paste_queue.front_mut().unwrap());
+        assert!(s.segment_poll().changed, "measured {measured}: the paste commits");
+        let calls: Vec<_> = s.journal[start..].iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(calls, ["develop.set", "develop.paste"], "measured {measured}");
+        let (_, call) = s.journal.last().unwrap();
+        assert_eq!(call["ids"], json!([target.0]), "measured {measured}: the call names its photos");
+
+        // replayed in order, the journal pastes the same settings
+        let (mut r, _, _) = session(measured);
+        for (c, p) in &s.journal[start..] {
+            r.execute(c, p).unwrap();
+        }
+        assert!(r.segment_poll().changed);
+        complete(r.segmenter.paste_queue.front_mut().unwrap());
+        assert!(r.segment_poll().changed);
+        assert_eq!(r.develop_of(target).unwrap(), s.develop_of(target).unwrap(), "measured {measured}");
+        assert_eq!(r.develop_of(source).unwrap(), s.develop_of(source).unwrap(), "measured {measured}");
+    }
+}

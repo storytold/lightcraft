@@ -904,6 +904,9 @@ pub struct Session {
     pub profile_recent: Vec<String>,
     /// Executed commands (actions / debugging / replay).
     pub journal: Vec<(String, Value)>,
+    /// The command running now left its write for later and journals it then (an AI-mask paste whose masks are
+    /// computed in the background): [`Session::run_command`] does not journal it when it returns.
+    journal_later: bool,
     /// Ops applied since the last `drain_log` (for persistence).
     pending_log: Vec<Op>,
     pub media: media::MediaCache,
@@ -1225,6 +1228,7 @@ impl Session {
             profile_favorites: Vec::new(),
             profile_recent: Vec::new(),
             journal: Vec::new(),
+            journal_later: false,
             pending_log: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
@@ -1546,9 +1550,11 @@ impl Session {
                 self.auto_version(left);
             }
         }
+        let later = self.depth == 0 && std::mem::take(&mut self.journal_later);
         if r.is_ok()
             && let Some(params) = journal
             && self.depth == 0
+            && !later
         {
             self.record_call(id, params.clone());
         }

@@ -7,8 +7,8 @@
 //! nothing; a photo that can't be measured (its scan doesn't read, or has no tonal range) converts from the preset's
 //! levels, as in place, and is listed in `notMeasured`.
 //!
-//! A paste written later than it was asked for is journaled when it is written, in the order of the undo steps, as the
-//! call [`PasteRun::call`]: the asked call with its photos (`ids`) and the photo its settings come from (`from`) named,
+//! A paste written later than it was asked for (its scans measured on a worker, or its AI masks computed in the
+//! background) is journaled when it is written, in the order of the undo steps, as the call [`PasteRun::call`]: the asked call with its photos (`ids`) and the photo its settings come from (`from`) named,
 //! so that a replay pastes onto the same photos from the same one. The write is refused unless that call, planned
 //! against the session at the write, plans the same paste ([`What`]): a replay of the journal then writes what the
 //! paste wrote.
@@ -274,7 +274,7 @@ impl PasteRun {
         // (an AI-mask paste writes later: it checks the profiles again then)
         items.profiles = measured.profiled().then(|| unchanged.profiles());
         measured.fill(s, &mut items);
-        let mut out = s.paste_commit(items, &partial, copied_ai, &label)?;
+        let mut out = s.paste_commit(items, &partial, copied_ai, &label, call.map(|(_, call)| (command, call)))?;
         if let Some(prev) = from {
             out["from"] = json!(prev.0);
         }
