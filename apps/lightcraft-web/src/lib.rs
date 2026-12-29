@@ -106,15 +106,23 @@ mod notices {
             }
             if ui.toast.is_some() && ui.toast != self.shown {
                 // An app toast can replace the composed text or append to it.
-                // Keep only the app's contribution when it appends.
+                // Keep only the app's contribution when it appends, and keep the
+                // action already on screen: the app's text is built on top of it.
+                let live = self.action.take().filter(|(_, end, _)| now <= *end);
                 self.action = ui.toast.take().and_then(|(text, end, label)| {
                     let appended = self.shown.as_ref().and_then(|(shown, _, _)| text.strip_prefix(shown));
-                    let text = match appended {
-                        Some("") => return None,
-                        Some(suffix) if suffix.starts_with(' ') => suffix.trim_start().to_owned(),
-                        _ => text,
-                    };
-                    (!text.trim().is_empty()).then_some((text, end, label))
+                    match appended {
+                        Some(suffix) if suffix.is_empty() || suffix.starts_with(' ') => {
+                            let suffix = suffix.trim();
+                            match live {
+                                Some((old, old_end, old_label)) if suffix.is_empty() => Some((old, old_end.max(end), old_label)),
+                                Some((old, old_end, old_label)) => Some((format!("{old} {suffix}"), old_end.max(end), old_label.or(label))),
+                                None => (!suffix.is_empty()).then(|| (suffix.to_owned(), end, label)),
+                            }
+                        }
+                        Some(_) => Some((text, end, label)),
+                        None => (!text.trim().is_empty()).then_some((text, end, label)),
+                    }
                 });
             } else if ui.toast == self.shown && empty && self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
                 return;
@@ -235,6 +243,33 @@ mod notices {
                 visible.show(Notices::default(), &mut ui, deadline + 1.0);
                 assert_eq!(ui.toast.as_ref().map(|(text, ..)| text.as_str()), (!action.is_empty()).then_some(action));
             }
+        }
+
+        #[test]
+        fn an_action_already_on_screen_survives_an_append_or_a_repeat() {
+            let mut ui = UiState::default();
+            let mut visible = VisibleNotices::default();
+            let mut pending = Notices::default();
+            pending.refuse("large.jpg");
+            ui.toast = Some(("Imported one".into(), 20.0, None));
+            visible.show(pending, &mut ui, 1.0);
+            let (shown, deadline, _) = ui.toast.clone().unwrap();
+
+            // The app appends a sentence to the toast on screen.
+            ui.toast = Some((format!("{shown} Mask limit reached"), 30.0, None));
+            visible.show(Notices::default(), &mut ui, 2.0);
+            let (text, until, _) = ui.toast.clone().unwrap();
+            assert_eq!(text.matches("large.jpg").count(), 1);
+            assert!(text.ends_with("Imported one Mask limit reached"));
+            assert_eq!(until, deadline);
+
+            // It repeats the sentence: the text stays and the deadline moves.
+            ui.toast = Some((text.clone(), 40.0, None));
+            visible.show(Notices::default(), &mut ui, 3.0);
+            assert_eq!(ui.toast.as_ref().unwrap().0, text);
+            visible.show(Notices::default(), &mut ui, deadline + 1.0);
+            assert_eq!(ui.toast.as_ref().unwrap().0, "Imported one Mask limit reached");
+            assert_eq!(ui.toast.as_ref().unwrap().1, 40.0);
         }
 
         #[test]
