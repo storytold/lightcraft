@@ -1586,7 +1586,7 @@ mod tests {
         .map_err(|e| format!("no GPU adapter ({e})"))?;
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(format!("software adapter ({})", info.name));
+            return Err("software adapter".to_owned());
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("test window"),
