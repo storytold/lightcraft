@@ -686,15 +686,18 @@ fn slide(
     let column = |u: usize| -> Vec<f32> {
         (lo..hi).filter_map(|c| img.luma.get(if flat { c * img.w + u } else { u * img.w + c }).copied()).filter(|l| l.is_finite()).collect()
     };
-    // bare light beside either edge of the picture's band: the line is past the film's end, or part of
-    // it is (a white part of the picture has dark film beside it)
+    // bare light both beside the picture's band and in it: past the film's end (a white picture has
+    // dark film beside it; an end that cuts only the film beside the picture leaves the picture whole)
     let past = |u: usize| {
         [(near, first), (far, second)].iter().any(|&(s, h)| {
             let v: Vec<f32> = inside(h).filter_map(|t| img.luma.get(win.at(s, u, t, img.w)).copied()).filter(|l| l.is_finite()).collect();
             quantile(&v, 0.5) > 0.85 * light
         })
     };
-    let lit = |u: usize| quantile(&column(u), 0.75) > level && !past(u);
+    let lit = |u: usize| {
+        let v = column(u);
+        quantile(&v, 0.75) > level && !(past(u) && quantile(&v, 0.9) > 0.85 * light)
+    };
     let (a, b) = if flat { (x0, x1) } else { (y0, y1) };
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for u in (a..b).filter(|&u| lit(u)) {
@@ -1210,6 +1213,21 @@ mod tests {
                 },
             );
         assert_finds(&scan, SLIDE);
+    }
+
+    #[test]
+    fn a_film_end_that_misses_the_picture_does_not_cut_it() {
+        let half = [0.37, 0.24, 0.63, 0.76];
+        let scan = render(|x, u, v| {
+            if (0.07..0.93).contains(&v) && u >= 0.53 + 4.0 * (v - 0.20) {
+                [1.0; 3]
+            } else if inside(half, u, v) {
+                [0.25; 3]
+            } else {
+                slide_sample(x, u, v, &[])
+            }
+        });
+        assert_finds(&scan, half);
     }
 
     #[test]
