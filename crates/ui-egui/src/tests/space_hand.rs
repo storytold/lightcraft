@@ -2165,6 +2165,38 @@ fn leaving_the_photo_after_a_hand_notch_preserves_its_anchor_and_spends_the_tap(
 }
 
 #[test]
+fn a_hand_turn_discards_a_sidebar_notch_only_in_the_same_batch() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    let run = |mixed: bool| {
+        let mut h = over_brush();
+        let at = h.app.canvas_rect.unwrap().center() + egui::vec2(60., 30.);
+        let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+        let size = h.app.ui.remove_size;
+        let notch = scroll(-1., Move, Wheel);
+        space(&mut h, "down");
+        h.events.extend([PointerMoved(at), scroll(1., Move, Wheel), PointerMoved(sidebar)]);
+        if mixed {
+            h.events.push(notch.clone());
+        }
+        h.events.push(space_key(false));
+        h.step();
+        assert!(!h.view.ctx.input(|i| i.raw.events.contains(&notch)));
+        for _ in 0..20 {
+            h.step();
+        }
+        let view = (h.app.ui.zoom, h.app.ui.pan);
+        h.events.push(notch.clone());
+        h.step();
+        assert!(h.view.ctx.input(|i| i.raw.events.contains(&notch)));
+        assert_eq!(h.app.ui.remove_size, size);
+        view
+    };
+    let photo_only = run(false);
+    assert!(matches!(photo_only.0, Zoom::Percent(z) if z > 200.));
+    assert_eq!(run(true), photo_only);
+}
+
+#[test]
 fn a_complete_swipe_in_the_notch_frame_still_pans_the_photo() {
     use egui::{
         MouseWheelSource::{Trackpad, Wheel},

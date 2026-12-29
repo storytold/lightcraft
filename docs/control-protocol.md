@@ -253,6 +253,11 @@ a captured turn after Space-up, its position takes precedence for the combined
 adjustment. The Navigator is excluded. A turn over a panel cannot transfer to
 the photo when the pointer returns in the same frame during a Space hold or
 transition. Such a turn is discarded and does not count as navigation for a tap.
+If the hand zooms the photo and the wheel also turns over a side panel in the
+same input batch, the photo takes priority. The panel turn is discarded because
+the two turns would otherwise be added together. The zoom stays anchored at the
+photo turn, even if Space is released over the panel. The panel receives wheel
+turns normally again in the next batch.
 If the active photo changes or the user switches between Remove and Masking
 before the tool can apply the adjustment, the adjustment is discarded. Remove also discards a captured
 adjustment if another edit has changed the photo's develop settings since the
