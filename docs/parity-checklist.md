@@ -834,6 +834,7 @@ GPU equivalence covers V18, V26 and V28 in SDR and HDR.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | minor | LRC-LIB-CATALOG-IMPORT: a Custom white balance on an edited raw developed relative to its as-shot look is shifted from the as-shot white in the photo's history (or its master's for a virtual copy), read record by record past the table size limit (#510); status and counts unchanged |
 | 2026-12-28 | minor | LRC-DEV-HISTORY, LR-VER-HISTORY: Compress History in the History row menu and `history.compress` keep the last edit per control (catalog format 40, #7307). Statuses unchanged. |
 | 2026-12-28 | minor | LR-MASK-CURVE (new, ✅): a local Curve per mask, the Tone Curve's editor in the mask's adjustments (RGB / Red / Green / Blue, presets shared with the Tone Curve), rendered on the CPU and the GPU; the curve commands take `mask`, `mask.sectionEnabled` takes `curve`; a mask's Curve follows the overlay rules of its sliders; catalog format 38 (`Mask.curve`, issue #1932) |
 | 2026-12-27 | patch | LR-EDIT-COLOR-GRADING: Alt/Option-drag on Blending previews the wheels that have a tint at saturation 100; releasing Alt restores the real colours during the same drag (#6526). Status and counts unchanged. |
