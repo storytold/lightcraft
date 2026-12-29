@@ -1815,8 +1815,15 @@ fn a_packet_appearing_during_the_move_rolls_the_photo_back() {
     let fs = FakeFs::new(false, &[("/a.jpg", "image"), ("/a.xmp", "original")]);
     fs.appear_after_rename.replace(Some(("/b.xmp".into(), b"other".to_vec())));
     let moves = [("/a.jpg".into(), "/b.jpg".into())];
-    let error = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Stem))
-        .unwrap_err();
+    let error = move_all_guarded(
+        &fs,
+        &moves,
+        &StemShares::new(),
+        &DestinationOwners::default(),
+        &HashSet::new(),
+        OccupiedPackets::Refuse(SidecarNaming::Stem),
+    )
+    .unwrap_err();
     assert!(error.message.contains("b.xmp"));
     assert_eq!(fs.listing(), [("/a.jpg".into(), "image".into()), ("/a.xmp".into(), "original".into()), ("/b.xmp".into(), "other".into())]);
 }
@@ -1850,10 +1857,36 @@ fn full_naming_never_advises_removing_another_photos_packet() {
         s.execute("library.select", &serde_json::json!({"ids":ids,"active":1})).unwrap();
         let error = s.execute("photo.rename", &serde_json::json!({"ids":ids,"template":if batch {"c"} else {"b"}})).unwrap_err().to_string();
         assert!(error.contains(if batch { "Two selected photos" } else { "b.xmp" }), "{error}");
+        if !batch {
+            assert!(error.contains("b.cr3") && error.contains("b.cr3.xmp"), "{error}");
+        }
         assert!(!error.contains("safe place"), "{error}");
         assert_eq!(files_under(&root), before);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
+    let fs = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits")]);
+    let moves = [("/a.jpg".into(), "/b.jpg".into())];
+    let mut shares = StemShares::new();
+    shares.insert(share_key("/a.jpg", "/b.jpg"), StemShare::Owner);
+    let owners = DestinationOwners { displaces: HashMap::new(), stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/b.cr3".into())]) };
+    let error = move_all_guarded(&fs, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+        .unwrap_err()
+        .message;
+    assert!(error.contains("b.cr3") && error.contains("b.cr3.xmp") && error.contains("/b.xmp") && error.contains("/a.xmp"), "{error}");
+    assert!(!error.contains("safe place"), "{error}");
+
+    // When the owner already has its `<file>.xmp`, don't advise renaming the stem sidecar over it.
+    let fs_with_full = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.cr3.xmp", "full")]);
+    let error_full =
+        move_all_guarded(&fs_with_full, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_full.contains("safe place") && error_full.contains("/b.xmp"), "{error_full}");
+    assert!(!error_full.contains("rename /b.xmp to b.cr3.xmp"), "{error_full}");
 }
 
 #[test]
@@ -2161,9 +2194,15 @@ fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeare
         let mut s = Session::new();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &from)) }).unwrap();
         let moves = [(from, to.clone())];
-        let completed =
-            move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Stem))
-                .unwrap();
+        let completed = move_all_guarded(
+            &fs,
+            &moves,
+            &StemShares::new(),
+            &DestinationOwners::default(),
+            &HashSet::new(),
+            OccupiedPackets::Refuse(SidecarNaming::Stem),
+        )
+        .unwrap();
         let path = Path::new("p").join(packet);
         if missing {
             fs.remove_file(&path).unwrap();

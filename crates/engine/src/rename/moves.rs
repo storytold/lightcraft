@@ -496,7 +496,7 @@ fn move_recorded(
                 && !fs.same_file(&m.from, &m.to)
                 && !matches!((fs.packet_version(&m.from), fs.packet_version(&m.to)), (Ok(a), Ok(b)) if a == b)
             {
-                failure = Some((left_behind_message(to, &m.from, &m.to, false, g.fixed_destination), None));
+                failure = Some((left_behind_message(to, &m.from, &m.to, false, g.fixed_destination, None), None));
                 break;
             }
             continue;
@@ -717,7 +717,17 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
 /// Move files in tests without checking for packets they would leave behind.
 #[cfg(test)]
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
-    move_all_guarded(fs, moves, shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::Leave).map(|_| ())
+    move_all_guarded(fs, moves, shares, &DestinationOwners::default(), &HashSet::new(), OccupiedPackets::Leave).map(|_| ())
+}
+
+/// The library's staying owners at the destinations of a batch of moves.
+#[derive(Default)]
+pub(crate) struct DestinationOwners {
+    /// Arriving file path -> staying library file whose stem sidecar it would take (Stem naming).
+    pub(crate) displaces: HashMap<String, String>,
+    /// Destination stem key (`crate::sidecar::stem_key`) -> highest-ranked staying library file
+    /// of that stem (including when the library file outranks the arriving one).
+    pub(crate) stem_owners: HashMap<String, String>,
 }
 
 /// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
@@ -739,11 +749,43 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
     format!("{message} It belongs to {name}. Rename {packet} to {name}.xmp without replacing any file, then try again.")
 }
 
+/// If `there` is the stem sidecar of a staying library photo in `stem_owners`, return that photo
+/// when it is safe to advise renaming `there` to `<owner>.xmp` (matching [`sidecar_conflict`]).
+fn staying_stem_owner<'a>(
+    fs: &dyn MoveFs,
+    moves: &[(String, String)],
+    to: &str,
+    there: &Path,
+    stem_owners: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let owner = stem_owners.get(&crate::sidecar::stem_key(to))?.as_str();
+    let there_key = folded_path(&there.to_string_lossy());
+    if !sidecars(owner).into_iter().any(|(sc, kind, _)| kind == SidecarNaming::Stem && folded_path(&sc.to_string_lossy()) == there_key) {
+        return None;
+    }
+    let own = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: false, region_frame: Default::default() };
+    if moves.iter().any(|(from, _)| crate::sidecar::same_stem(from, to))
+        || Path::new(owner).extension().is_none()
+        || own.candidates(owner).any(|p| fs.exists(&p))
+    {
+        return None;
+    }
+    Some(owner)
+}
+
 /// The message for a move that would leave `packet` behind, because `there` is taken. Undo and redo have fixed
 /// destinations (`fixed_destination`): they can't be asked for another name or folder, only for the way out of the file
-/// that is in the way.
-fn left_behind_message(to: &str, packet: &Path, there: &Path, delivered: bool, fixed_destination: bool) -> String {
+/// that is in the way. When `owner` is set, `there` is the stem sidecar of that staying library photo and should be
+/// renamed to `<owner>.xmp` rather than moved away.
+fn left_behind_message(to: &str, packet: &Path, there: &Path, delivered: bool, fixed_destination: bool, owner: Option<&str>) -> String {
     let (packet, there) = (packet.display(), there.display());
+    if !delivered && let Some(owner) = owner {
+        let name = Path::new(owner).file_name().unwrap_or_default().to_string_lossy();
+        let next = if fixed_destination { "then try Undo or Redo again." } else { "or choose a different name or folder." };
+        return format!(
+            "Moving to {to} would conflict with {name}'s XMP sidecar at {there}. To keep {packet}, rename {there} to {name}.xmp without replacing any file, {next}"
+        );
+    }
     match (delivered, fixed_destination) {
         (true, false) => format!("Two selected photos need the same XMP sidecar name {there}. Choose different names or separate folders."),
         (true, true) => format!(
@@ -782,7 +824,7 @@ pub(crate) fn move_all_guarded<'a>(
     disk: &dyn MoveFs,
     moves: &'a [(String, String)],
     shares: &StemShares,
-    displaces: &HashMap<String, String>,
+    owners: &DestinationOwners,
     arrives_owning: &HashSet<(String, String)>,
     occupied: OccupiedPackets,
 ) -> std::result::Result<Vec<CompletedMove<'a>>, BatchMoveError> {
@@ -829,7 +871,7 @@ pub(crate) fn move_all_guarded<'a>(
                 // Arriving first can make a departing photo copy its stem packet for the new sibling. A packet
                 // with the same path that the departing photo treats as its full-name packet still moves.
                 let stem = crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem);
-                if displaces.contains_key(&m.1) || departing_stems.contains(&folded_path(&stem.to_string_lossy())) {
+                if owners.displaces.contains_key(&m.1) || departing_stems.contains(&folded_path(&stem.to_string_lossy())) {
                     names.push(stem);
                 }
                 wanted.insert(m.0.as_str(), names);
@@ -859,7 +901,7 @@ pub(crate) fn move_all_guarded<'a>(
             fixed_destination: matches!(occupied, OccupiedPackets::RefuseUnlessCopied(_)),
             ..Default::default()
         };
-        let conflict = if let Some(owner) = displaces.get(&m.1)
+        let conflict = if let Some(owner) = owners.displaces.get(&m.1)
             && !crate::sidecar::same_stem(&m.0, &m.1)
             && let Some(packet) = packet_path(fs, &m.1, SidecarNaming::Stem)
             && !is_copy_of_own_packet(disk, &m.0, &packet)
@@ -873,7 +915,8 @@ pub(crate) fn move_all_guarded<'a>(
                 Conflict::Takes(packet, owner) => sidecar_conflict(disk, moves, &m.1, &packet, owner),
                 Conflict::Leaves(packet, there) => {
                     let installed = delivered.contains_key(&folded_path(&there.to_string_lossy()));
-                    left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination)
+                    let owner = (!installed).then(|| staying_stem_owner(disk, moves, &m.1, &there, &owners.stem_owners)).flatten();
+                    left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination, owner)
                 }
             };
             Err(MoveError { message, moved: false, pending_sidecars: Vec::new() })
