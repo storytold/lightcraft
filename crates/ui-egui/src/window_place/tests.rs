@@ -819,11 +819,10 @@ fn first_window_at(screen: [f32; 2], frame: [f32; 2], at: Option<[f32; 2]>) -> [
     told.iter().rev().find_map(|c| if let egui::ViewportCommand::InnerSize(v) = c { Some([v.x, v.y]) } else { None }).unwrap_or(built)
 }
 
-/// A first window the system put lower than the top of its screen is fitted from where it is: on a 1366 × 768 screen
-/// with a 48-point taskbar and a 32-point title bar, one whose outer top is 40 points down ends at the taskbar, not 40
-/// points into it, and its right edge stays on the screen; one at the screen's origin, one the system doesn't place
-/// (Wayland), and one on a screen that doesn't start at the desktop's origin (negative, or a second screen) are fitted
-/// as before (review of #6963).
+/// A first window the system put lower than the top of its screen is fitted from where it is, downwards only: on a
+/// 1366 × 768 screen with a 48-point taskbar and a 32-point title bar, one whose outer top is 40 points down ends at
+/// the taskbar, not 40 points into it. Across, and for one the system doesn't place (Wayland), one placed above the
+/// screen (negative) or too low to be on it, the screen-only estimate stands (review of #6963).
 #[test]
 fn a_first_window_is_fitted_from_where_it_is() {
     let screen = [1366.0_f32, 768.0];
@@ -832,28 +831,56 @@ fn a_first_window_is_fitted_from_where_it_is() {
     let estimated = first_window_at(screen, frame, None);
     assert_eq!(estimated, first_window(screen, 1.0), "nothing said: as before");
     // (the frame measured, not taken for the estimate's: a taller title bar is counted too)
-    for (at, frame) in [[0.0, 0.0], [40.0, 40.0], [8.0, 120.0]].into_iter().flat_map(|at| [(at, frame), (at, [2.0, 37.0])]) {
+    for (at, frame) in [[0.0, 0.0], [40.0, 40.0], [8.0, 26.0]].into_iter().flat_map(|at| [(at, frame), (at, [2.0, 37.0])]) {
         let fit = first_window_at(screen, frame, Some(at));
-        // its outer bottom at the taskbar (and not short of it by more than a rounding), its outer right on the screen
+        // its outer bottom at the taskbar (and not short of it by more than a rounding); across as estimated
         let bottom = at[1] + frame[1] + fit[1];
         assert!(bottom <= usable_bottom + SAME_WITHIN && bottom >= usable_bottom - SAME_WITHIN, "{at:?} {frame:?}: {fit:?} ends at {bottom}");
-        assert!(at[0] + frame[0] + fit[0] <= screen[0] + SAME_WITHIN, "{at:?}: {fit:?} past the right edge");
-        assert!(fit[0] <= screen[0] && fit[1] <= screen[1], "{at:?}: {fit:?} larger than the window was built");
-        assert!(fit[1] >= MIN_SIZE[1] && fit[0] >= MIN_SIZE[0], "{at:?}: {fit:?} below the minimum");
+        assert_eq!(fit[0], estimated[0], "{at:?} {frame:?}: across is the estimate");
     }
-    assert!(same(first_window_at(screen, frame, Some([0.0, 0.0])), estimated), "at the origin: as the estimate");
-    // a screen to the left of or above the first (negative), or past it (a second screen): its origin unknown
-    for at in [[-1300.0, 40.0], [40.0, -700.0], [1366.0 + 40.0, 40.0], [40.0, 768.0 + 40.0]] {
+    // (a place left of the desktop's origin is a place across, which isn't read: down still counts)
+    assert_eq!(first_window_at(screen, frame, Some([-1300.0, 40.0])), first_window_at(screen, frame, Some([40.0, 40.0])));
+    // above the screen, or too low for the smallest height below it: the estimate
+    for at in [[40.0, -700.0], [0.0, 150.0], [0.0, 400.0], [40.0, 768.0 + 40.0]] {
         assert_eq!(first_window_at(screen, frame, Some(at)), estimated, "{at:?}");
     }
-    // a place too low for the room down keeps the smallest size (the window isn't moved: its title bar stays where
-    // the system put it)
-    let low = first_window_at(screen, frame, Some([0.0, 400.0]));
-    assert!((low[1] - MIN_SIZE[1]).abs() <= SAME_WITHIN, "{low:?}");
     // a screen with room for the default keeps it when the window is placed high enough, and fits it when it isn't
     assert_eq!(first_window_at([1920.0, 1080.0], frame, Some([0.0, 0.0])), DEFAULT_SIZE);
     let lower = first_window_at([1920.0, 1080.0], frame, Some([20.0, 26.0]));
     assert!(same(lower, [DEFAULT_SIZE[0], 1080.0 - taskbar - frame[1] - 26.0]), "{lower:?}");
+}
+
+/// A first start on a second screen beside, above or below a 1920 × 1080 one at the desktop's origin (wider or
+/// narrower, at 100, 150 and 200 %) never opens smaller than the screen-only estimate, except by what the place the
+/// system gave it on a screen aligned with the first one's top really leaves down (review of #6963, w5).
+#[test]
+fn a_first_window_on_a_second_screen_is_not_misread() {
+    let first = [1920.0_f32, 1080.0];
+    let frame = [16.0_f32, 39.0];
+    for pixels in [[2560.0_f32, 1440.0], [3840.0, 2160.0], [1366.0, 768.0]] {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let screen = [pixels[0] / scale, pixels[1] / scale];
+            let estimated = first_window_at(screen, frame, None);
+            // (a cascaded window's outer top left corner, in the second screen's points, as egui reports it)
+            let right = [first[0] / scale + 17.0, 26.0];
+            let left = [-screen[0] + 17.0, 26.0];
+            for at in [right, left] {
+                let fit = first_window_at(screen, frame, Some(at));
+                let needs = screen[1] - at[1] - frame[1] - 48.0;
+                assert_eq!(fit[0], estimated[0], "{screen:?} at {at:?}: narrower than estimated");
+                assert!(
+                    fit[1] + SAME_WITHIN >= estimated[1].min(needs).max(MIN_SIZE[1]).min(screen[1]),
+                    "{screen:?} at {at:?}: {fit:?} < {estimated:?}"
+                );
+                assert!(fit[1] <= estimated[1] + SAME_WITHIN, "{screen:?} at {at:?}: {fit:?} > {estimated:?}");
+            }
+            let above = [17.0, -screen[1] + 26.0];
+            let below = [17.0, first[1] / scale + 26.0];
+            for at in [above, below] {
+                assert_eq!(first_window_at(screen, frame, Some(at)), estimated, "{screen:?} at {at:?}");
+            }
+        }
+    }
 }
 
 /// A slow first paint (the first usable pass after the show at 5.1 s) uses up none of the waits that follow it: a
