@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use lightcraft_recycle::Error;
+
 use crate::trash::{Bin, BinError, SystemBin};
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
@@ -88,6 +90,62 @@ fn a_file_goes_to_the_recycle_bin_and_comes_back() {
     assert_eq!(std::fs::read_to_string(&photo).unwrap(), "first");
     SystemBin.put_back(&second, &folder.0.join("2.nef")).unwrap();
     assert!(kept_for(&first).is_empty() && kept_for(&second).is_empty(), "no note of a file that isn't there");
+}
+
+/// A sync program can put another file at the path after LightCraft looked at the photo's file and before the shell does:
+/// the shell would take that one for it.
+#[test]
+fn a_file_put_in_the_place_of_the_one_meant_is_not_recycled() {
+    let folder = Folder::new("replaced");
+    let (photo, aside) = (folder.file("1.nef", "photo"), folder.0.join("aside.nef"));
+    let said = lightcraft_recycle::recycle_through(&photo, |name, before| {
+        std::fs::rename(&photo, &aside).unwrap();
+        folder.file("1.nef", "another");
+        lightcraft_recycle::on_its_thread(name, before)
+    });
+    if said == Err(Error::NoBin) {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+        return;
+    }
+    folder.1.borrow_mut().extend(said.clone().ok());
+    assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "another");
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
+}
+
+/// What the shell says is held against the file that was at the path when it was asked. (The shell's part is played here,
+/// with nothing put in the bin.)
+#[test]
+fn only_the_file_meant_counts_as_recycled() {
+    let folder = Folder::new("said");
+    let [photo, other, aside, moved] = ["1.nef", "2.nef", "aside.nef", "moved.nef"].map(|name| folder.0.join(name));
+    let recycle = |replaced: bool, taken: bool, says_where: bool| {
+        folder.file("1.nef", "photo");
+        folder.file("2.nef", "another");
+        lightcraft_recycle::recycle_through(&photo, |name, _| {
+            if replaced {
+                std::fs::rename(name, &aside).unwrap();
+                std::fs::rename(&other, name).unwrap();
+            }
+            if taken {
+                std::fs::rename(name, &moved).unwrap();
+            }
+            Ok(says_where.then(|| moved.clone()))
+        })
+    };
+    let itself = recycle(false, true, true);
+    if itself == Err(Error::NoBin) {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+        return;
+    }
+    assert_eq!(itself, Ok(moved.clone()));
+    let another = recycle(true, true, true);
+    assert!(matches!(another, Err(Error::Lost(_))), "another file was moved: {another:?}");
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), "another", "it stays where the shell put it");
+    let nowhere = recycle(true, false, false);
+    assert!(matches!(nowhere, Err(Error::Lost(_))), "another file has its name: {nowhere:?}");
+    let stayed = recycle(false, false, false);
+    assert!(matches!(stayed, Err(Error::Failed(_))), "it is still there: {stayed:?}");
 }
 
 /// The shell deletes a file that is larger than the bin for good, saying it went well.

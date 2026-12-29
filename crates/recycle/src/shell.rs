@@ -77,13 +77,17 @@ impl Drop for Com {
 /// What the shell said about the one file.
 #[derive(Default)]
 struct Said {
+    /// The number of the file meant, from before the shell looked at its path.
+    before: Option<FileNumber>,
+    /// Another file was at the path when the shell was about to move it, and it was stopped.
+    replaced: bool,
     /// It was about to delete the file for good, and was stopped.
     not_the_bin: bool,
     /// How the move ended, and the file's new place.
     moved: Option<(HRESULT, Option<PathBuf>)>,
 }
 
-/// Follows the operation: lets it go on only when the file goes to the Recycle Bin.
+/// Follows the operation: lets it go on only when the file meant goes to the Recycle Bin.
 struct Watch(Arc<Mutex<Said>>);
 
 implement_decl! {
@@ -91,11 +95,17 @@ implement_decl! {
 }
 
 impl IFileOperationProgressSink_Impl for Watch_Impl {
-    fn PreDeleteItem(&self, flags: u32, _item: Ref<IShellItem>) -> Result<()> {
-        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Result<()> {
+        let to_the_bin = flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
+        let before = self.0.lock().unwrap_or_else(PoisonError::into_inner).before;
+        // (the last time the shell asks: a sync program can have put another file at the path since `before`)
+        let replaced = item.as_ref().and_then(path_of).is_some_and(|at| crate::is_another(&at, before));
+        if to_the_bin && !replaced {
             return Ok(());
         }
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).not_the_bin = true;
+        let mut said = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        said.not_the_bin = !to_the_bin;
+        said.replaced = replaced;
         // (an error here cancels the operation before the file is touched)
         Err(E_ABORT.into())
     }
@@ -162,11 +172,15 @@ fn path_of(item: &IShellItem) -> Option<PathBuf> {
     }
 }
 
-/// Moves the file at `path` (absolute, no `\\?\`) to the Recycle Bin. Called on a thread of its own.
-pub(crate) fn recycle(path: &Path) -> std::result::Result<Option<PathBuf>, Error> {
-    let said = Arc::new(Mutex::new(Said::default()));
+/// Moves the file at `path` (absolute, no `\\?\`) to the Recycle Bin, unless it is not the one with the number `before`
+/// any more. Called on a thread of its own.
+pub(crate) fn recycle(path: &Path, before: Option<FileNumber>) -> std::result::Result<Option<PathBuf>, Error> {
+    let said = Arc::new(Mutex::new(Said { before, ..Default::default() }));
     let ran = run(path, &said);
     let said = std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner));
+    if said.replaced {
+        return Err(Error::Replaced("another file was just put in its place, so nothing was moved".into()));
+    }
     if said.not_the_bin {
         return Err(Error::NoBin);
     }

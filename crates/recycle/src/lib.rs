@@ -23,15 +23,18 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Why a file did not go to the Recycle Bin. It is where it was, unless it is [`Error::Lost`].
+/// Why a file did not go to the Recycle Bin. It is where it was, unless it is [`Error::Lost`] or [`Error::Replaced`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no Recycle Bin for the disk: Windows could only delete its files for good.
     NoBin,
     /// Anything else, as a sentence for the person.
     Failed(String),
-    /// The file is gone from its folder, and Windows did not say where it is: a sentence for the person.
+    /// The file is gone from its folder, and Windows did not say where it is, or moved another one put in its place: a
+    /// sentence for the person.
     Lost(String),
+    /// Another program put another file in its place, and nothing was moved: a sentence for the person.
+    Replaced(String),
 }
 
 /// (It is not [`Error::NoBin`], as the bin takes the disk's other files.)
@@ -43,6 +46,13 @@ const QUESTION_CHECK: Duration = Duration::from_millis(200);
 /// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. Without a
 /// file there it is an error, whatever Windows says: it calls a file deleted for good a success too.
 pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
+    recycle_through(path, on_its_thread)
+}
+
+/// [`recycle`], with the shell's part given: `ask` gets the file's name and its number. (For tests, which put another file
+/// at the path before the shell takes it, or answer for the shell.)
+#[doc(hidden)]
+pub fn recycle_through(path: &Path, ask: impl FnOnce(&Path, Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error>) -> Result<PathBuf, Error> {
     let name = shell_name(path)?;
     let size = std::fs::symlink_metadata(verbatim(&name)).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?.len();
     let folder = real_folder(name.parent().unwrap_or(&name));
@@ -55,7 +65,12 @@ pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
         _ => {}
     }
     let before = shell::file_id(&verbatim(&name));
-    outcome(path, on_its_thread(&name), || still_there(&name, before))
+    outcome(path, ask(&name, before), before, || still_there(&name, before))
+}
+
+/// Whether the file at `path` is certainly not the one that had the number `before`.
+fn is_another(path: &Path, before: Option<shell::FileNumber>) -> bool {
+    before.zip(shell::file_id(&verbatim(path))).is_some_and(|(was, is)| was != is)
 }
 
 /// Whether the file that was at `name` as `before` ([`shell::file_id`]) still is. `None`: something is there, or the
@@ -69,11 +84,18 @@ fn still_there(name: &Path, before: Option<shell::FileNumber>) -> Option<bool> {
     before.zip(shell::file_id(&name)).map(|(was, is)| was == is)
 }
 
-/// What became of the file at `path`, from what the shell said of it and whether it is `still_there`.
-fn outcome(path: &Path, said: Result<Option<PathBuf>, Error>, still_there: impl FnOnce() -> Option<bool>) -> Result<PathBuf, Error> {
+/// What became of the file that was at `path` as `before`, from what the shell said of it and whether it is `still_there`.
+fn outcome(
+    path: &Path,
+    said: Result<Option<PathBuf>, Error>,
+    before: Option<shell::FileNumber>,
+    still_there: impl FnOnce() -> Option<bool>,
+) -> Result<PathBuf, Error> {
     let failed = |why: &str| Err(Error::Failed(format!("{}: {why}", path.display())));
     let lost = |why: &str| Err(Error::Lost(format!("{}: {why}. Look for it in the Recycle Bin", path.display())));
     match said {
+        // (a file keeps its number on its way to the bin, which is on the same disk)
+        Ok(Some(at)) if is_another(&at, before) => lost("another file was put in its place, and Windows moved that one"),
         // (that another file has its old name by now changes nothing)
         Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
         Ok(_) => match still_there() {
@@ -83,18 +105,21 @@ fn outcome(path: &Path, said: Result<Option<PathBuf>, Error>, still_there: impl 
         },
         Err(Error::Failed(why)) if still_there() == Some(false) => lost(&why),
         Err(Error::Failed(why)) => failed(&why),
+        Err(Error::Replaced(why)) => Err(Error::Replaced(format!("{}: {why}", path.display()))),
         Err(e) => Err(e),
     }
 }
 
 /// The shell's part, on a thread of its own: it wants a single-threaded apartment, and the caller's
-/// thread may be in another one. Any question the shell asks there is answered with No.
-fn on_its_thread(name: &Path) -> Result<Option<PathBuf>, Error> {
+/// thread may be in another one. Any question the shell asks there is answered with No. Another file than the one with the
+/// number `before` is left where it is.
+#[doc(hidden)]
+pub fn on_its_thread(name: &Path, before: Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error> {
     let (say, said) = mpsc::channel();
     let name = name.to_path_buf();
     let work = move || {
         // (the receiver waits below until this is said)
-        let _ = say.send(shell::recycle(&name));
+        let _ = say.send(shell::recycle(&name, before));
     };
     let thread = std::thread::Builder::new().name("recycle".into()).spawn(work).map_err(|e| Error::Failed(e.to_string()))?;
     loop {
@@ -203,7 +228,7 @@ mod tests {
         assert!(before.is_some(), "the disk of {} tells files apart", dir.display());
         let answers = [Ok(None), Ok(Some(dir.join("nowhere"))), Err(Error::Failed("the shell's reason".into()))];
         let lost = |before: Option<shell::FileNumber>| -> Vec<bool> {
-            answers.iter().map(|said| matches!(outcome(&file, said.clone(), || still_there(&file, before)), Err(Error::Lost(_)))).collect()
+            answers.iter().map(|said| matches!(outcome(&file, said.clone(), before, || still_there(&file, before)), Err(Error::Lost(_)))).collect()
         };
         assert_eq!(lost(before), [false; 3], "it is still there");
         assert_eq!(lost(None), [true, true, false], "it can't be told");
