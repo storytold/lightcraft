@@ -49,6 +49,37 @@ fn sliders(h: &Headless, part: &str) -> usize {
 }
 
 #[test]
+fn monochrome_tools_keep_white_balance_and_channel_mixing_and_preserve_colour_edits() {
+    let mut h = mixer();
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "develop.set", json!({"values":{"color.vibrance":31,"color.saturation":-17}}));
+    let before = run(&mut h, "develop.get", json!({}));
+    let both = |h: &Headless, shown: bool| {
+        for slider in ["slider:color.vibrance", "slider:color.saturation"] {
+            assert_eq!(has(h, slider), shown, "{slider}");
+        }
+    };
+    both(&h, true);
+    run(&mut h, "develop.treatment", json!({"bw":true}));
+    h.settle(SETTLE);
+    both(&h, false);
+    assert!(has(&h, "slider:wb.temp") || has(&h, "slider:wb.tempRel"));
+    assert!(h.app.widgets.iter().any(|(id, _)| id.starts_with("slider:bw.")));
+    let advanced =
+        |h: &Headless| h.view.accesskit.as_ref().unwrap().nodes.iter().find(|(_, n)| n.label() == Some("Advanced Mix")).unwrap().1.is_expanded();
+    assert_eq!(advanced(&h), Some(false));
+    click(&mut h, "flyout:bwConversion");
+    h.settle(SETTLE);
+    assert_eq!(advanced(&h), Some(true));
+    both(&h, true);
+    run(&mut h, "develop.treatment", json!({"bw":false}));
+    h.settle(SETTLE);
+    assert!(!has(&h, "flyout:bwConversion"));
+    both(&h, true);
+    assert_eq!(run(&mut h, "develop.get", json!({}))["color"], before["color"]);
+}
+
+#[test]
 fn hsl_is_the_default_with_eight_sliders_per_group() {
     let mut h = mixer();
     for id in ["button:mixerTab-mixer", "button:mixerTab-point", "button:mixerAdjust-hsl", "button:mixerAdjust-color"] {

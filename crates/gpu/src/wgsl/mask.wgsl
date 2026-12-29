@@ -12,7 +12,10 @@ fn pos(x: u32, y: u32) -> vec2<f32> {
 //   0 linear: a.xy, d.xy, |d|²         1 radial: centre.xy, cos, sin, rx, ry, feather, invert
 //   2 luminance range: lo, hi, lo feather, hi feather, ev
 //   3 colour range: tol, gain, sample count (OkLab triples in aux)
-//   4 brush: stroke count (stroke records + dabs in aux)
+//   4 brush: stroke count (stroke records + dabs in aux), go on from what `c` holds (P[11]), and
+//     for a stroke split over several dispatches (alone in aux) P[12]: bit 0 = not its first part
+//     (go on from its build-up and edge, two words a pixel in `alpha`), bit 1 = not its last (leave
+//     them there and `c` as it is). Every caller pushes all three words.
 // `masks::chromaticity` of pixel i.
 fn chroma_at(i: u32) -> vec3<f32> {
     let c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
@@ -28,6 +31,16 @@ fn auto_similarity(l: f32, ch: vec3<f32>, rl: f32, rch: vec3<f32>) -> f32 {
 
 @compute @workgroup_size(16, 16)
 fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
+    shape_impl(g, false);
+}
+
+// Separate entry points keep the dab stride constant in the inner loop.
+@compute @workgroup_size(16, 16)
+fn shape_pressure(@builtin(global_invocation_id) g: vec3<u32>) {
+    shape_impl(g, true);
+}
+
+fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
     let w = pu(0u);
     let h = pu(1u);
     if (g.x >= w || g.y >= h) {
@@ -77,30 +90,47 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, density, erase, bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
+        if (pu(11u) != 0u) {
+            v = c[i];
+        }
+        let stride = select(3u, 5u, varying_pressure);
         for (var k = 0u; k < pu(10u); k++) {
-            let o = 13u * k;
-            let auto_mask = aux[o + 11u] != 0.0;
-            let by_stroke = aux[o + 12u] != 0.0;
-            if (px < aux[o + 7u] || py < aux[o + 8u] || px > aux[o + 9u] || py > aux[o + 10u]) {
+            let o = 12u * k;
+            let auto_mask = aux[o + 10u] != 0.0;
+            let by_stroke = aux[o + 11u] != 0.0;
+            if (px < aux[o + 6u] || py < aux[o + 7u] || px > aux[o + 8u] || py > aux[o + 9u]) {
                 continue;
             }
             let off = u32(aux[o]);
             let cnt = u32(aux[o + 1u]);
-            let r = aux[o + 2u];
-            let hard = aux[o + 3u];
+            let stroke_r = aux[o + 2u];
+            let stroke_hard = aux[o + 3u];
             var keep = 1.0;
             var edge = 0.0;
-            for (var j = 0u; j < cnt; j++) {
-                // dab record: centre x, y and the flow it adds (the stroke's before process V15)
-                let dx = px - aux[off + 3u * j];
-                let dy = py - aux[off + 3u * j + 1u];
-                let flow = aux[off + 3u * j + 2u];
+            if ((pu(12u) & 1u) != 0u) {
+                keep = alpha[2u * i];
+                edge = alpha[2u * i + 1u];
+            }
+            for (var dab = 0u; dab < cnt; dab++) {
+                // dab record: centre x, y, flow, and (with varying pressure) radius and hard core
+                let j = off + stride * dab;
+                let x = aux[j];
+                let y = aux[j + 1u];
+                let dx = px - x;
+                let dy = py - y;
+                let flow = aux[j + 2u];
+                var r = stroke_r;
+                var hard = stroke_hard;
+                if (varying_pressure) {
+                    r = aux[j + 3u];
+                    hard = aux[j + 4u];
+                }
                 let dd = sqrt(dx * dx + dy * dy);
                 if (dd > r) {
                     continue;
@@ -111,8 +141,8 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 }
                 var sim = 1.0;
                 if (auto_mask) {
-                    let rx = min(u32(max(floor(aux[off + 3u * j]), 0.0)), w - 1u);
-                    let ry = min(u32(max(floor(aux[off + 3u * j + 1u]), 0.0)), h - 1u);
+                    let rx = min(u32(max(floor(x), 0.0)), w - 1u);
+                    let ry = min(u32(max(floor(y), 0.0)), h - 1u);
                     let ri = ry * w + rx;
                     sim = auto_similarity(lp, chp, log_l[ri], chroma_at(ri));
                 }
@@ -127,12 +157,17 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                     keep *= 1.0 - a * sim * flow;
                 }
             }
-            var sa = min(1.0 - keep, aux[o + 5u]);
+            if ((pu(12u) & 2u) != 0u) {
+                alpha[2u * i] = keep;
+                alpha[2u * i + 1u] = edge;
+                continue;
+            }
+            var sa = min(1.0 - keep, aux[o + 4u]);
             if (by_stroke) {
                 // masks::stroke_coverage
-                sa = min((1.0 - keep) * edge, aux[o + 5u]);
+                sa = min((1.0 - keep) * edge, aux[o + 4u]);
             }
-            if (aux[o + 6u] != 0.0) {
+            if (aux[o + 5u] != 0.0) {
                 v = v * (1.0 - sa);
             } else {
                 v = max(v, sa);

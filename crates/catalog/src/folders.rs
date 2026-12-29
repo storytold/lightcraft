@@ -292,8 +292,9 @@ impl Catalog {
                 l.own += n;
             }
         }
-        let mut tree: Vec<FolderNode> = roots.iter().filter_map(|k| build(k, &levels, &self.folder_records)).collect();
-        sort(&mut tree);
+        let order = craft_i18n::Collator::new("und");
+        let mut tree: Vec<FolderNode> = roots.iter().filter_map(|k| build(k, &levels, &self.folder_records, &order)).collect();
+        sort(&mut tree, &order);
         // a folder that holds another disk's mount covers that disk's photos too
         let mounts: Vec<String> = tree.iter().filter(|v| v.path != "/").map(|v| v.path.clone()).collect();
         mark_selectable(&mut tree, &mounts);
@@ -302,10 +303,10 @@ impl Catalog {
 }
 
 /// The node for `key` with everything below it (at most [`MAX_DEPTH`] deep).
-fn build(key: &str, levels: &HashMap<String, Level>, records: &BTreeMap<String, FolderRecord>) -> Option<FolderNode> {
+fn build(key: &str, levels: &HashMap<String, Level>, records: &BTreeMap<String, FolderRecord>, order: &craft_i18n::Collator) -> Option<FolderNode> {
     let l = levels.get(key)?;
-    let mut children: Vec<FolderNode> = l.children.iter().filter_map(|k| build(k, levels, records)).collect();
-    sort(&mut children);
+    let mut children: Vec<FolderNode> = l.children.iter().filter_map(|k| build(k, levels, records, order)).collect();
+    sort(&mut children, order);
     let count = l.own + children.iter().map(|c| c.count).sum::<usize>();
     Some(FolderNode {
         name: l.name.clone(),
@@ -326,6 +327,9 @@ fn mark_selectable(nodes: &mut [FolderNode], mounts: &[String]) {
     }
 }
 
-fn sort(v: &mut [FolderNode]) {
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+/// Names in the Unicode root order, as people read them: an accented letter beside its plain one (`C`, `Č`, `D`),
+/// any case, and runs of digits by value (`Trip 2` before `Trip 10`). Code points put every accented first letter
+/// after `z` (#6157).
+fn sort(v: &mut [FolderNode], order: &craft_i18n::Collator) {
+    order.sort_by_key(v, |n| &n.name);
 }

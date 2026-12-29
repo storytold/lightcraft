@@ -19,8 +19,11 @@ lightcraft-geom = { workspace = true }
 lightcraft-color = { workspace = true }
 lightcraft-raster = { workspace = true }
 lightcraft-develop = { workspace = true }
+lightcraft-film = { workspace = true }
 lightcraft-raw = { workspace = true }
 lightcraft-inpaint = { workspace = true }
+miniz_oxide = { workspace = true }
+sha2 = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 

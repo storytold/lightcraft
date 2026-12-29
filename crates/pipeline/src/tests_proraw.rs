@@ -13,7 +13,7 @@ use crate::{DeepSamples, OutputDepth, PixelWindow, RenderRequest, SourceInfo, re
 
 /// A ProRAW-like curve: the same curve at 32 knots on luminance (the camera-curve path every
 /// process before V17 takes) and at 128 knots for Lightroom's chain.
-fn proraw_info() -> SourceInfo {
+pub(crate) fn proraw_info() -> SourceInfo {
     let f = |x: f32| (x.powf(0.6) * 0.98).min(0.9995);
     let at = |i: usize, n: usize| 2f32.powf(-12.0 + 12.0 * i as f32 / (n - 1) as f32);
     let camera = CameraTone::new(std::array::from_fn(|i| [at(i, 32), f(at(i, 32))])).unwrap();
@@ -73,6 +73,18 @@ fn v17_renders_everything_else_as_v16() {
     for info in [SourceInfo::default(), raw, camera] {
         assert!(deep(&info, &edited(Process::V16)) == deep(&info, &edited(Process::V17)), "{info:?}");
     }
+}
+
+/// V18's curve stage leaves Whites to the ProRAW chain, which applies it itself: Whites alone renders a ProRAW
+/// photo as on V17, where a second Whites would brighten it again.
+#[test]
+fn v18_leaves_proraw_whites_to_the_chain() {
+    let info = proraw_info();
+    let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+    controls::set(&mut s, "light.whites", 40.0);
+    let at = |p: Process| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+    assert!(at(Process::V18) == at(Process::V17), "Whites applies once");
+    assert!(at(Process::V17) != deep(&info, &DevelopSettings { process: Process::V17.version(), ..DevelopSettings::for_raw(5200.0, 4.0) }));
 }
 
 #[test]
@@ -151,6 +163,60 @@ fn proraw_window_neighbourhood_has_the_camera_local_tone() {
     let mut s = DevelopSettings::default();
     s.profile.camera_local_tone = true;
     window_matches_the_whole_render(&info, s);
+}
+
+/// The camera's gain belongs to a place on the sensor: a photo the camera held upright, or one cropped inside its
+/// active area, gets the gains of the same places as the unturned one does (#7278).
+#[test]
+fn the_camera_local_tone_follows_the_way_the_camera_was_held() {
+    use lightcraft_geom::Orientation;
+    use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
+    // (another gain in each corner)
+    let map = GainTableMap {
+        points_v: 2,
+        points_h: 2,
+        points_n: 1,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [0.0; 5],
+        gamma: 1.0,
+        gains: vec![1.0, 3.0, 5.0, 7.0],
+    };
+    let mut s = DevelopSettings::default();
+    s.profile.camera_local_tone = true;
+    let crop = [0.1, 0.3, 0.6, 0.5];
+    let toned = |rect, orientation, w, h| {
+        let placement = SourcePlacement { rect, orientation };
+        let local_tone = Some(Arc::new(crate::local_tone::LocalTone { map: map.clone(), placement }));
+        let info = SourceInfo { local_tone, ..proraw_info() };
+        let mut img = Rgb32f::filled(w, h, [0.1; 3]);
+        let frame = crate::frame_for(&img, &info, &s, true);
+        crate::local_tone::apply_in(&mut img, &info, &s, &frame);
+        img
+    };
+    let (w, h) = (60, 40);
+    let unturned = toned(crop, Orientation::Normal, w, h);
+    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].map(|(x, y)| unturned.data[y * w + x][0]);
+    assert!(corners.windows(2).all(|c| c[1] > c[0] * 1.05), "{corners:?}");
+    // the whole active area, at the scale at which the crop is 60 by 40 pixels of it
+    let whole = toned([0.0, 0.0, 1.0, 1.0], Orientation::Normal, 100, 80);
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        let (a, b) = (unturned.data[y * w + x][0], whole.data[(y + 24) * 100 + x + 10][0]);
+        assert!((a - b).abs() < 1e-3, "the crop at {x}, {y}: {a} and {b}");
+    }
+    for orientation in (1..=8).map(Orientation::from_exif) {
+        let swapped = orientation.swaps_axes();
+        let (tw, th) = if swapped { (h, w) } else { (w, h) };
+        let turned = toned(crop, orientation, tw, th);
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let (u, v) = orientation.map((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64, 1.0, 1.0);
+            let at = (v * th as f64) as usize * tw + (u * tw as f64) as usize;
+            let (a, b) = (unturned.data[y * w + x][0], turned.data[at][0]);
+            assert!((a - b).abs() < 1e-3, "{orientation:?} at {x}, {y}: {a} and {b}");
+        }
+    }
 }
 
 fn window_matches_the_whole_render(info: &SourceInfo, mut s: DevelopSettings) {

@@ -31,10 +31,12 @@ fn spots_select_move_edit_refresh_and_delete() {
     // a remove spot gets a resolved source (a pin to show) and is selected
     let r = s.execute("spot.add", &json!({"points": [[0.4, 0.5]], "size": 0.02})).unwrap();
     assert_eq!(r["index"], 0);
+    assert_eq!(r["sourceResolved"], true);
     assert_eq!(s.active_spot, Some(0));
     let src0 = spots(&s)[0].source_offset.expect("automatic source resolved");
     assert!(src0.x.hypot(src0.y) > 0.02, "the source is outside the spot: {src0:?}");
-    s.execute("spot.add", &json!({"mode": "clone", "points": [[0.7, 0.3]], "source": [0.1, 0.0]})).unwrap();
+    let r = s.execute("spot.add", &json!({"mode": "clone", "points": [[0.7, 0.3]], "source": [0.1, 0.0]})).unwrap();
+    assert_eq!(r["sourceResolved"], true);
     assert_eq!(s.active_spot, Some(1));
     assert_eq!(s.execute("library.state", &json!({})).unwrap()["activeSpot"], 1);
     // select
@@ -73,10 +75,80 @@ fn spots_select_move_edit_refresh_and_delete() {
     assert_eq!(s.active_spot, None);
 }
 
+/// A spot command that names its photo with `id` edits that photo, whatever is active, so a script's spots no longer
+/// land on a photo the user clicked between two calls (#5834). The active photo's spots and selected spot stay as
+/// they were.
+#[test]
+fn spot_commands_act_on_the_photo_id_names_whatever_is_active() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    let (a, b) = (vis[0], vis[1]);
+    s.selection = crate::Selection::single(b);
+    s.execute("spot.add", &json!({"points": [[0.2, 0.2]], "source": [0.05, 0.0]})).unwrap();
+    let on = |s: &Session, id| s.develop_of(id).unwrap().spots.clone();
+    let (b_spots, b_selected) = (on(&s, b), s.active_spot);
+    assert_eq!((b_spots.len(), b_selected), (1, Some(0)));
+
+    let r = s.execute("spot.add", &json!({"id": a.0, "mode": "heal", "points": [[0.4, 0.5]], "size": 0.02})).unwrap();
+    assert_eq!((&r["index"], &r["sourceResolved"]), (&json!(0), &json!(true)));
+    assert_eq!(on(&s, a).len(), 1, "the spot is on the named photo");
+    assert!(on(&s, a)[0].source_offset.is_some(), "with its automatic source");
+    assert!(s.execute("spot.update", &json!({"id": a.0, "size": 0.03})).is_err(), "the selected spot is the active photo's");
+    s.execute("spot.update", &json!({"id": a.0, "index": 0, "size": 0.03})).unwrap();
+    assert_eq!(on(&s, a)[0].size, 0.03);
+    let source = on(&s, a)[0].source_offset;
+    s.execute("spot.refreshSource", &json!({"id": a.0, "index": 0})).unwrap();
+    assert_ne!(on(&s, a)[0].source_offset, source);
+    assert!(s.execute("spot.select", &json!({"id": a.0, "index": 0})).is_err(), "only the active photo's spots are selected");
+    assert_eq!((on(&s, b), s.active_spot, s.active()), (b_spots.clone(), b_selected, Some(b)), "the active photo is untouched");
+    s.execute("spot.delete", &json!({"id": a.0, "index": 0})).unwrap();
+    assert!(on(&s, a).is_empty());
+    // a spot without a source is saved and said on a named photo too, and a fill needs none
+    let r = s.execute("spot.add", &json!({"id": a.0, "points": [[-1.0, 0.5]]})).unwrap();
+    assert_eq!((&r["index"], &r["sourceResolved"], on(&s, a)[0].source_offset), (&json!(0), &json!(false), None));
+    let r = s.execute("spot.add", &json!({"id": a.0, "mode": "fill", "points": [[0.4, 0.5]]})).unwrap();
+    assert_eq!((&r["index"], r.get("sourceResolved")), (&json!(1), None));
+    assert_eq!((on(&s, b), s.active_spot), (b_spots, b_selected));
+    for _ in 0..2 {
+        s.execute("spot.delete", &json!({"id": a.0, "index": 0})).unwrap();
+    }
+
+    // with no active photo, a named one is still edited; an unknown one is refused
+    s.selection = Default::default();
+    s.execute("spot.add", &json!({"id": a.0, "points": [[0.4, 0.5]], "source": [0.05, 0.0]})).unwrap();
+    assert_eq!(on(&s, a).len(), 1);
+    assert!(s.execute("spot.add", &json!({"id": u64::MAX, "points": [[0.4, 0.5]]})).is_err());
+
+    // `ids` names photos for other commands; here it is refused rather than falling back to the active photo
+    s.selection = crate::Selection::single(b);
+    let before = (on(&s, a), on(&s, b), s.active_spot);
+    for (command, params) in [
+        ("spot.add", json!({"ids": [a.0], "points": [[0.4, 0.5]], "source": [0.05, 0.0]})),
+        ("spot.update", json!({"ids": [a.0], "index": 0, "size": 0.03})),
+        ("spot.refreshSource", json!({"ids": [a.0], "index": 0})),
+        ("spot.delete", json!({"ids": [a.0], "index": 0})),
+        ("spot.select", json!({"ids": [a.0], "index": 0})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} with `ids` is refused");
+    }
+    assert_eq!((on(&s, a), on(&s, b), s.active_spot), before);
+}
+
+#[test]
+fn adding_a_spot_without_a_fixed_source_reports_it_and_saves_the_spot() {
+    let mut s = Session::with_demo();
+    let r = s.execute("spot.add", &json!({"points": [[-1.0, 0.5]]})).unwrap();
+    assert_eq!(r["index"], 0);
+    assert_eq!(r["sourceResolved"], false);
+    assert_eq!(s.active_spot, Some(0));
+    assert!(spots(&s)[0].source_offset.is_none());
+}
+
 #[test]
 fn a_content_aware_spot_has_no_source() {
     let mut s = Session::with_demo();
-    s.execute("spot.add", &json!({"mode": "fill", "points": [[0.4, 0.5]], "size": 0.03})).unwrap();
+    let r = s.execute("spot.add", &json!({"mode": "fill", "points": [[0.4, 0.5]], "size": 0.03})).unwrap();
+    assert!(r.get("sourceResolved").is_none());
     let sp = &spots(&s)[0];
     assert_eq!((sp.mode, sp.source_offset), (lightcraft_develop::SpotMode::Fill, None));
     assert_eq!(serde_json::to_value(sp).unwrap()["mode"], "fill");
@@ -320,6 +392,31 @@ fn mask_and_spot_targets_preserve_explicit_defaults_and_selection_clearing() {
     // An omitted mask still creates a brush mask when no mask is selected.
     s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]]})).unwrap();
     assert_eq!(s.develop_of(s.active().unwrap()).unwrap().masks.len(), 3);
+}
+
+/// Deleting a mask other than the selected one (the Masks list's right-click ▸ Delete Mask passes its id) moved the
+/// selection onto the last mask; only deleting the selected mask moves it.
+#[test]
+fn deleting_another_mask_keeps_the_selection() {
+    let mut s = Session::with_demo();
+    for _ in 0..5 {
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let ids: Vec<u32> = s.develop_of(s.active().unwrap()).unwrap().masks.iter().map(|m| m.id).collect();
+    let &[a, b, c, d, e] = ids.as_slice() else { panic!("five masks: {ids:?}") };
+    assert_eq!(s.active_mask, Some(e));
+    s.execute("mask.delete", &json!({"id": a})).unwrap();
+    assert_eq!(s.active_mask, Some(e), "the selected last mask stays selected");
+    s.execute("mask.select", &json!({"id": b})).unwrap();
+    s.execute("mask.delete", &json!({"id": d})).unwrap();
+    assert_eq!(s.active_mask, Some(b), "the selected first mask stays selected");
+    s.execute("mask.select", &json!({"id": null})).unwrap();
+    s.execute("mask.delete", &json!({"id": c})).unwrap();
+    assert_eq!(s.active_mask, None, "no selection stays no selection");
+    // deleting the selected mask still selects the last one left
+    s.execute("mask.select", &json!({"id": b})).unwrap();
+    s.execute("mask.delete", &json!({})).unwrap();
+    assert_eq!(s.active_mask, Some(e));
 }
 
 /// A brushed stroke recorded a point per frame (issue #2359): stationary repeats and points closer than a

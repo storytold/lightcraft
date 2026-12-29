@@ -1,6 +1,6 @@
 //! Actual installed Export Size input. No file IO, writers, export/preview workers or app logic loop.
 use crate::LightcraftApp;
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 use crate::state::Dialog;
 use egui::{Event, Key, Modifiers, PointerButton, Rect};
 use lightcraft_engine::export::{ExportOptions, Resize, ResizeMode as R};
@@ -223,7 +223,7 @@ fn export_size_missing_mode_transitions_keep_defaults_precision_and_dimensions_h
     assert_eq!(r.params()["resize"], json!({"mode":"dimensions","value":1537.0,"height":919,"dontEnlarge":true}));
     r.choose(R::Megapixels);
     assert_eq!((r.size().1.value, r.size().1.height), (12.0, 919));
-    r.edit("sliderValue:export.sizeMp", "12.5");
+    r.edit("sliderValue:export.sizeMp", &typed_decimal("12.5"));
     assert_eq!(r.params()["resize"], json!({"mode":"megapixels","value":12.5,"height":919,"dontEnlarge":true}));
     r.choose(R::Percent);
     assert_eq!((r.size().1.value, r.size().1.height), (50.0, 919));
@@ -343,4 +343,18 @@ fn export_album_warning_does_not_move_the_rows_below() {
     // not yet `{album}`, so no warning
     let before = top_with("{albu");
     assert_eq!(top_with("{album}"), before);
+}
+
+/// Remove Location Info set for a rendered format still applies after a switch to Original or DNG
+/// (an original whose file holds a location is refused): the switch stays in view to turn off.
+#[test]
+fn export_remove_location_stays_in_view_for_originals() {
+    let mut r = Review::new();
+    for format in [lightcraft_engine::export::ExportFormat::Original, lightcraft_engine::export::ExportFormat::Dng] {
+        let Some(Dialog::Export { opts, .. }) = &mut r.app.ui.dialog else { panic!("not Export") };
+        (opts.format, opts.remove_location) = (format, true);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.rects.iter().any(|(name, _)| name == "check:exportRemoveLocation"), "{format:?}: the setting that applies is shown");
+    }
 }
