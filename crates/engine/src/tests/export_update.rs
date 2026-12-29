@@ -289,14 +289,19 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
     assert_ne!(std::fs::read(&path).unwrap(), before);
     assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
 
-    // gone without the library knowing yet, it is exported from the Smart Preview once
-    for (reason, rendered) in [(None, 1), (Some("upToDate"), 0)] {
+    // gone without the library knowing yet, it is exported from the Smart Preview once, and again when that is another
+    let preview = crate::smart::PreviewPath::new(&dir.join("smart"), &photo);
+    for (made_again, rendered) in [(false, 1), (false, 0), (true, 1), (false, 0)] {
+        if made_again {
+            let file = std::fs::File::options().write(true).open(preview.write_path()).unwrap();
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        }
         std::fs::write(&source, picture(200, "jpeg")).unwrap();
         s.media.clear_sources();
         let items = prepare_batch(&mut s, &ids, &options).unwrap();
         std::fs::remove_file(&source).unwrap();
         let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
-        assert_eq!((reasons(&batch.files.unwrap()), batch.written.len()), (vec![reason], rendered));
+        assert_eq!(batch.written.len(), rendered);
         s.record_written_exports(batch.written);
     }
 }

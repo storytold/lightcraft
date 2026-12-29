@@ -119,6 +119,17 @@ impl RenderWork {
         }
     }
 
+    /// The Smart Preview files the photo can be read from, when it has its pixels from one.
+    fn smart_previews(&self) -> Vec<std::path::PathBuf> {
+        use crate::media::SourceRef;
+        let preview = match self.original.as_deref().unwrap_or(&self.job.source) {
+            SourceRef::Smart { path, .. } => Some(path),
+            SourceRef::File { fallback, .. } => fallback.as_ref(),
+            _ => None,
+        };
+        preview.map_or_else(Vec::new, |preview| preview.load_candidates().map(|(path, _)| path).collect())
+    }
+
     /// Return the encoder with its rendered pixels so a batch can release its GPU slot.
     /// `before_develop` runs after the source is loaded and right before the develop step
     /// ([`crate::media::RenderJob::run_staged`]).
@@ -630,7 +641,7 @@ impl PreparedExport {
                     read(logo);
                 }
                 // (an offline original is rendered from its Smart Preview, also when it is back since this was prepared)
-                match w.job.source.in_memory() {
+                let proxy = match w.job.source.in_memory() {
                     Some(s) => s.from_proxy,
                     None => match &w.job.source {
                         crate::media::SourceRef::Smart { .. } => true,
@@ -638,7 +649,12 @@ impl PreparedExport {
                         crate::media::SourceRef::File { fallback, .. } => fallback.is_some() && original.is_none(),
                         _ => false,
                     },
+                };
+                // (one made again since the export has other pixels)
+                for preview in if proxy { w.smart_previews() } else { Vec::new() } {
+                    read(&preview.to_string_lossy());
                 }
+                proxy
             }
             Work::File { path, .. } => {
                 read(path);
