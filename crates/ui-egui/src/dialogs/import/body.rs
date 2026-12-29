@@ -396,11 +396,12 @@ fn filter_row(app: &LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         let (shown, found) = (d.shown().len(), d.candidates.len());
         let r = ui.label(egui::RichText::new(tr_format!("{shown} of {found} shown", shown = shown, found = found)).color(t.text));
         // (it changes away from the menu that was used)
-        ui.ctx().accesskit_node_builder(r.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        crate::widgets::announce_live(&r);
         register(ui, "label:importShown", r.rect);
         let hidden = d.hidden_selected_count();
         if hidden > 0 {
             let r = ui.label(egui::RichText::new(tr_format!("{hidden} selected but hidden: still imported", hidden = hidden)).color(t.caution));
+            crate::widgets::announce_live(&r);
             register(ui, "label:importHiddenSelected", r.rect);
             if button(ui, "importUncheckHidden", tr("Uncheck Hidden"), false).clicked() {
                 d.uncheck_hidden();

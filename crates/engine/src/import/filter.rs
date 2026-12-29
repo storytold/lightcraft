@@ -109,7 +109,8 @@ fn packet_label(xmp: &str) -> Option<String> {
 
 /// Read the colour label of each file `out` lists from what an import of it would read: its embedded XMP and its XMP
 /// sidecar, whose label wins. Several files at once; the ones not reached once `cancel` is set have no label. A file
-/// the library knows by path keeps its photo's, and a browsed one is looked at for its lock.
+/// the library knows by path keeps its photo's, also a deleted one that can be restored, and a browsed one is looked at
+/// for its lock.
 pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate::sidecar::SidecarNaming, cancel: &std::sync::atomic::AtomicBool) {
     // (the web has no files to look at)
     if cfg!(target_arch = "wasm32") {
@@ -129,6 +130,9 @@ pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate:
             let locked = c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
             return (locked, c.label);
         };
+        if c.duplicate.as_deref() == Some("path") {
+            return (info.locked, c.label);
+        }
         let by_hand = Path::new(&c.path).parent().is_some_and(|dir| picked_from.contains(dir));
         let listed = if by_hand { &picked } else { &out.listed };
         let sidecar = listed.find_for_import(&stems, naming, &c.path).and_then(|f| crate::sidecar::read_import_sidecar(&f));

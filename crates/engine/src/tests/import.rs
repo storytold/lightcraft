@@ -10488,6 +10488,12 @@ fn an_import_review_filters_by_type_label_and_lock() {
         let p = s.catalog.photos().find(|p| p.file_name == c["name"].as_str().unwrap()).unwrap();
         assert_eq!(c.get("label").cloned().unwrap_or(Value::Null), json!(p.label), "{c}");
     }
+    // a deleted photo is restored with the label it has in the library, not the file's
+    let id = s.catalog.photos().find(|p| p.file_name == "embedded.png").unwrap().id;
+    s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["green"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder, json!({"labels": ["red"]})), ["plain.png"]);
     lock("plain.png", false);
     let _ = std::fs::remove_dir_all(src);
 }
