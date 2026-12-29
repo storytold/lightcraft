@@ -296,9 +296,20 @@ pub enum Launch {
 }
 
 /// What to open at launch: `--library` (`flag`), else `$LIGHTCRAFT_LIBRARY` (`env`), else with
-/// *Ask me* the list, else the library last opened, else `default` (the default location).
+/// *Ask me* the list, else the library last opened, else `default()` (the default location).
 /// `settings` is `None` without a settings file; `memory` (`--memory`) never asks.
-pub fn launch_plan(memory: bool, flag: Option<PathBuf>, env: Option<PathBuf>, settings: Option<&AppSettings>, default: Option<PathBuf>) -> Launch {
+///
+/// `default` is called only when nothing else names the library: finding the default location
+/// can look in a folder on a share that doesn't answer (`lightcraft_engine::library::default_dir`).
+/// The library last opened is always `remembered`, wherever it is: one missing is reported, never
+/// made anew, even in the default location (issues #3239, #6044).
+pub fn launch_plan(
+    memory: bool,
+    flag: Option<PathBuf>,
+    env: Option<PathBuf>,
+    settings: Option<&AppSettings>,
+    default: impl FnOnce() -> Option<PathBuf>,
+) -> Launch {
     if memory {
         return Launch::Open { dir: None, alt_asks: false, remembered: false };
     }
@@ -308,10 +319,24 @@ pub fn launch_plan(memory: bool, flag: Option<PathBuf>, env: Option<PathBuf>, se
     if settings.is_some_and(|s| s.at_launch == LaunchLibrary::Ask) {
         return Launch::Ask;
     }
-    let last = settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from);
-    // the default location is made when it's missing (first launch); a remembered library isn't
-    let remembered = last.as_ref().is_some_and(|l| default.as_ref() != Some(l));
-    Launch::Open { dir: last.or(default), alt_asks: true, remembered }
+    match settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()) {
+        Some(last) => Launch::Open { dir: Some(PathBuf::from(last)), alt_asks: true, remembered: true },
+        // the default location is made when it's missing (first launch)
+        None => Launch::Open { dir: default(), alt_asks: true, remembered: false },
+    }
+}
+
+/// After the launch opened the library `opened` (a folder on disk) from the default location, it
+/// becomes the library last opened, as Open Library makes one: the default location follows the
+/// desktop's Pictures folder, which can name another folder next time, and the photos and edits
+/// stay in this one (issue #6044). Nothing changes when `--library`, `$LIGHTCRAFT_LIBRARY` or the
+/// settings named the library.
+pub fn remember_default_library(settings: &mut AppSettings, launch: &Launch, opened: &str) {
+    let from_default = matches!(launch, Launch::Open { dir: Some(_), alt_asks: true, remembered: false });
+    if from_default && settings.library_path.is_empty() && !opened.is_empty() {
+        crate::panels::settings::remember_library(&mut settings.recent_libraries, opened);
+        settings.library_path = opened.to_string();
+    }
 }
 
 /// One library in the launch window's list.
@@ -821,6 +846,18 @@ pub fn blocks_file_drops(app: &LightcraftApp) -> bool {
     true
 }
 
+/// Whether a queued open must wait. The launch chooser itself can receive files to hold.
+pub fn blocks_queued_import(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    use craft::ui::runtime::overlay::{OpenFilter, any_open};
+    blocks_file_drops(app)
+        || crate::library_open::blocks_input(app)
+        || super::notices::blocks_input(app)
+        || !app.pending_picks.is_empty()
+        || app.ui.dialog.is_some()
+        || app.lightroom.is_some()
+        || (!holds_drops(app) && any_open(ctx, OpenFilter::Modal))
+}
+
 /// Photos dropped on the window while no library is open (the launch list, or the window of a
 /// library that failed to open): kept with the command line's files and imported once a library
 /// opens, instead of going into the session the next library replaces. Gives the photos back when
@@ -845,10 +882,7 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
     };
     match app.run("app.openLibrary", params) {
         Ok(serde_json::Value::Null) => {} // folder dialog cancelled
-        Ok(_) => {
-            let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-            app.waiting_import.files.extend(files);
-        }
+        Ok(_) => library_opened(app),
         Err(e) => {
             // A failed switch leaves the library behind the launch list open.
             let generation = app.session.library.as_ref().map(|_| app.session.library_generation());
@@ -877,6 +911,14 @@ fn open(app: &mut LightcraftApp, path: Option<String>) {
             }
         }
     }
+}
+
+/// A library is open: the problem is over, and the files that waited for one (the command line's, drops) are this
+/// library's, however it was opened. A switch says so at once, not on the next frame: another one asked for before that
+/// would take them along ([`crate::panels::settings::can_switch_library`]).
+pub(crate) fn library_opened(app: &mut LightcraftApp) {
+    let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
+    app.waiting_import.files.extend(files);
 }
 
 /// Import the files that waited for a library, in the background like files dropped on the window
@@ -908,10 +950,7 @@ pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
         && app.session.library.is_some()
         && p.chooser.as_ref().and_then(|c| c.over) != Some(app.session.library_generation())
     {
-        // files from the command line go into the library opened another way (New Library…,
-        // File ▸ Open Library…), as through the window's own buttons
-        let files = app.library_problem.take().map(|p| p.pending_import).unwrap_or_default();
-        app.waiting_import.files.extend(files);
+        library_opened(app);
     }
     let batch_in_flight = app.synthetic_in_flight;
     alt_at_launch(app, ctx);

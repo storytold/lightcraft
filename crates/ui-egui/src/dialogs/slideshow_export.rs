@@ -120,10 +120,16 @@ fn slideshow_counts(app: &mut LightcraftApp) -> (usize, usize, f64) {
     (photos, photos + titles, photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0))
 }
 
+/// A running time as `m:ss`, rounded once to whole seconds: seconds rounded on their own can read ":60".
+fn m_ss(seconds: f64) -> String {
+    let total = seconds.round() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 /// "N photos in view · M slides · m:ss".
 fn slideshow_summary(app: &mut LightcraftApp) -> String {
     let (photos, slides, seconds) = slideshow_counts(app);
-    let time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64);
+    let time = m_ss(seconds);
     crate::i18n::tr_format!(
         "{n} photo{} in view · {slides} slide{} · {time}",
         crate::i18n::plural_s(photos),
@@ -249,6 +255,12 @@ mod tests {
         app.services = services;
         app.session.execute("slideshow.playback", &json!({"slideDuration": 1, "fadeDuration": 0.5})).unwrap();
         (files, app, asked)
+    }
+
+    /// 17 photos at 3.5 s play for 59.5 s, which is a minute, not "0:60".
+    #[test]
+    fn a_running_time_just_under_a_minute_rounds_to_the_next() {
+        assert_eq!([59.4, 59.5, 119.6].map(m_ss), ["0:59", "1:00", "2:00"]);
     }
 
     fn run_dialog(h: &mut crate::headless::Headless) -> Value {

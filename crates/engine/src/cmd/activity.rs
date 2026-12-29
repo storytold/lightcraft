@@ -26,12 +26,14 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "activity.cancel";
                 let (cancelled, warned) = if p.get("all").and_then(Value::as_bool) == Some(true) {
-                    let cancelled = s.activity.cancel_all();
+                    let cancelled = s.cancel_all_tasks();
                     let stop_failed_to_save = s.record_prep_cancellation().is_some();
                     (cancelled, cancelled > 0 && stop_failed_to_save)
                 } else {
                     let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(C, "id or all"))?;
                     s.activity.cancel(id).map_err(|e| bad(C, e))?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    s.cancel_follow_up(id);
                     (1, s.record_prep_cancellation() == Some(id))
                 };
                 let mut result = json!({"cancelled": cancelled});

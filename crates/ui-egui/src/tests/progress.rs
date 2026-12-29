@@ -81,10 +81,10 @@ fn an_unknown_total_is_an_indeterminate_bar_not_an_empty_one() {
 #[test]
 fn a_bar_is_progress_with_a_value_and_reachable_by_its_id() {
     let (nodes, ids, _) = frames(Vec::new(), |ui| {
-        Progress::new(Some(0.42)).label("Making the denoised picture… 42%").widget("denoise:progress").show(ui);
+        Progress::new(Some(0.42)).label("Denoising… 42%").widget("denoise:progress").show(ui);
     });
     let bar = nodes.iter().find(|n| n.role == "ProgressIndicator").unwrap_or_else(|| panic!("no progress node: {nodes:?}"));
-    assert_eq!(bar.label, "Making the denoised picture… 42%");
+    assert_eq!(bar.label, "Denoising… 42%");
     assert_eq!(bar.value, Some(42.0));
     assert!(ids.iter().any(|(id, r)| id == "denoise:progress" && r.width() > 0.0), "{ids:?}");
 }

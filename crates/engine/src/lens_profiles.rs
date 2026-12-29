@@ -208,7 +208,7 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
 }
 
 /// Bump when a file could gain a missing profile or part of one. A different database also retries those files.
-const LOOKUP_RULES: u32 = 4;
+const LOOKUP_RULES: u32 = 5;
 
 /// Stamp for a file read against `db` that gave no profile or only a partial one
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
@@ -295,8 +295,12 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 /// re-expressed after `orientation`. Without a lens name, a fixed-lens camera's own mount may identify it: by the
 /// lens specification's focal range, or as the mount's only profile when the file has no specification (or one with
 /// an unknown value).
-/// `None` without a database, focal length or unambiguous matching profile.
+/// `None` without a database, for a merged panorama (whose source frames were already corrected before stitching,
+/// issue #7059), without a focal length, or without an unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
+    if m.merged_panorama {
+        return None;
+    }
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
@@ -315,7 +319,7 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
             None => db.find_built_in_lens("", camera?)?,
         },
     };
-    let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm);
+    let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm, m.lens_model.as_deref().unwrap_or_default());
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot)?;
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
@@ -326,12 +330,28 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
 /// Super 35 mode, or switched there by an APS-C lens) records a larger 35 mm equivalent than its own crop factor
 /// gives; the frame's corners are then nearer the optical axis, so that crop wins. Within 10 % of the body's, the
 /// difference is the tag's whole-millimetre rounding and the body's value stands.
-fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>) -> Option<f64> {
+///
+/// Canon's files record no 35 mm equivalent, but its full-frame bodies always crop for a `lens` made for APS-C, so
+/// the lens name says it (issue #7048).
+fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>, lens: &str) -> Option<f64> {
     let frame = focal_35mm.map(|f35| f35 / focal).filter(|c| c.is_finite() && (0.1..=20.0).contains(c));
-    match (camera, frame) {
+    let by_lens = || (camera.is_some() && canon_aps_c_lens(lens)).then_some(CANON_APS_C_CROP);
+    match (camera, frame.or_else(by_lens)) {
         (Some(body), Some(frame)) if frame > body * 1.1 => Some(frame),
         (body, frame) => body.or(frame),
     }
+}
+
+/// The crop factor of Canon's APS-C frame.
+const CANON_APS_C_CROP: f64 = 1.6;
+
+/// Whether `lens` is one of Canon's EF-S or RF-S lenses, as files ("EF-S55-250mm f/4-5.6 IS STM") and databases
+/// ("Canon EF-S 55-250mm f/4-5.6 IS STM") write them.
+fn canon_aps_c_lens(lens: &str) -> bool {
+    lens.split_whitespace().any(|word| {
+        let mount = word.get(..4).is_some_and(|m| m.eq_ignore_ascii_case("EF-S") || m.eq_ignore_ascii_case("RF-S"));
+        mount && word.chars().nth(4).is_none_or(|c| c.is_ascii_digit())
+    })
 }
 
 /// [`crate::files::embedded_lens`], else the database profile ([`lookup`]) for a raw with metadata `meta`.
@@ -366,32 +386,125 @@ fn made_for(l: &lightcraft_lensdb::Profile, mount: &str) -> bool {
     l.mounts.iter().any(|lm| lm.eq_ignore_ascii_case(mount))
 }
 
+/// How the lenses of [`choices`] are ordered (Settings ▸ General ▸ Lens profiles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LensOrder {
+    /// By the name shown, as written.
+    #[default]
+    Name,
+    /// By the lens maker, then the shortest focal length, then the name: a maker's older and newer names for one
+    /// family ("Zoom-Nikkor", "Nikkor") are then listed close together.
+    MakerFocal,
+}
+
+impl LensOrder {
+    /// The order the command parameter `order` names ("name" | "maker").
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(Self::Name),
+            "maker" => Some(Self::MakerFocal),
+            _ => None,
+        }
+    }
+}
+
 /// The profiles a photo taken with the camera `make` / `camera` can be given by hand (issue #1049), by
-/// [`display_name`], sorted, once each: the lenses that fit the camera's mount (its own, and the ones lensfun lists as
-/// compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and has
-/// lenses for them, else every lens.
-pub fn choices(db: &LensDb, make: &str, camera: &str) -> Vec<String> {
+/// [`display_name`], once each, in `order`: the lenses that fit the camera's mount (its own, and the ones lensfun
+/// lists as compatible with it: EF lenses on an EF-S body, adapted M42 lenses) when the database knows the camera and
+/// has lenses for them, else every lens.
+pub fn choices(db: &LensDb, make: &str, camera: &str, order: LensOrder) -> Vec<String> {
     let mounts = mounts_of(db, make, camera);
     let fits = |l: &&lightcraft_lensdb::Profile| mounts.as_ref().is_none_or(|ms| ms.iter().any(|m| made_for(l, m)));
-    let mut names: Vec<String> = db.lenses.iter().filter(fits).filter_map(display_name).collect();
-    if names.is_empty() && mounts.is_some() {
-        names = db.lenses.iter().filter_map(display_name).collect();
+    let mut lenses: Vec<&lightcraft_lensdb::Profile> = db.lenses.iter().filter(fits).collect();
+    if lenses.is_empty() && mounts.is_some() {
+        lenses = db.lenses.iter().collect();
     }
-    names.sort_by_key(|n| n.to_lowercase());
-    names.dedup();
-    names
+    let mut named: Vec<(&lightcraft_lensdb::Profile, String)> = lenses.into_iter().filter_map(|l| Some((l, display_name(l)?))).collect();
+    let names: Vec<String> = match order {
+        LensOrder::Name => {
+            named.sort_by_key(|(_, n)| n.to_lowercase());
+            named.into_iter().map(|(_, n)| n).collect()
+        }
+        // (each lens's key is built once, not at every comparison; a lens none of whose names states a focal length
+        // sorts after its maker's others)
+        LensOrder::MakerFocal => {
+            let mut keyed: Vec<((String, f64, String), String)> =
+                named.into_iter().map(|(l, n)| ((l.maker.to_lowercase(), focal_of(l, &n).unwrap_or(f64::INFINITY), n.to_lowercase()), n)).collect();
+            keyed.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            keyed.into_iter().map(|(_, n)| n).collect()
+        }
+    };
+    // (one entry per name, whichever order: the same name under two makers must not appear twice)
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(|n| seen.insert(n.clone())).collect()
+}
+
+/// The shortest focal length a lens profile states: its displayed name's, else the first of the other names it goes
+/// by that states one (lensfun lists "LUMIX G VARIO 35-100/F2.8" with the alternate "LUMIX G VARIO 35-100mm"); when
+/// none says it with "mm", the slash notation of those names ([`slash_focal`]).
+fn focal_of(l: &lightcraft_lensdb::Profile, shown: &str) -> Option<f64> {
+    short_focal(shown)
+        .or_else(|| l.models.iter().find_map(|m| short_focal(m)))
+        .or_else(|| slash_focal(shown))
+        .or_else(|| l.models.iter().find_map(|m| slash_focal(m)))
+}
+
+/// The focal length of a lens name that writes it without "mm" beside the aperture, around a "/" ("2.8/12" → 12,
+/// "50/1.4" → 50, "35-100/F2.8" → 35, "2,8/21" → 21): the larger side is the focal length (a range gives its start),
+/// the smaller the aperture. A "/" with no number before it ("f/2.8") gives none.
+fn slash_focal(name: &str) -> Option<f64> {
+    // (a decimal comma between digits is a point)
+    let chars: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let lower: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let digit = |j: Option<usize>| j.and_then(|j| chars.get(j)).is_some_and(char::is_ascii_digit);
+            if c == ',' && digit(i.checked_sub(1)) && digit(Some(i + 1)) { '.' } else { c }
+        })
+        .collect();
+    lower.match_indices('/').find_map(|(at, _)| {
+        let (left_long, rest) = number_before(&lower[..at])?;
+        let left_short = rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).map_or(left_long, |(s, _)| s.min(left_long));
+        // (the second side may be written "F2.8", and may be a range: "F2.8-4.0")
+        let after = lower[at + 1..].trim_start();
+        let after = after.strip_prefix('f').unwrap_or(after).trim_start();
+        let (right_short, tail) = number_after(after)?;
+        let right_long =
+            tail.trim_start().strip_prefix(['-', '–']).and_then(|t| number_after(t.trim_start())).map_or(right_short, |(l, _)| l.max(right_short));
+        Some(if left_long >= right_long { left_short } else { right_short })
+    })
+}
+
+/// The number `s` starts with and what comes after it.
+fn number_after(s: &str) -> Option<(f64, &str)> {
+    let end = s.char_indices().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(s.len(), |(i, _)| i);
+    s[..end].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[end..]))
+}
+
+/// The number before the first "mm" of a lens name that states a focal length or range: its shortest focal length
+/// ("24-70mm f/2.8" → 24, "50 mm f/1.4" → 50).
+fn short_focal(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    lower.match_indices("mm").find_map(|(at, _)| {
+        let (long, rest) = number_before(&lower[..at])?;
+        // (a range's start, when there is one)
+        Some(rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).map_or(long, |(short, _)| short.min(long)))
+    })
+}
+
+/// The number `s` ends with (spaces after it aside) and what comes before it.
+fn number_before(s: &str) -> Option<(f64, &str)> {
+    let s = s.trim_end();
+    // (just past the last character that is no part of the number, which may be more than one byte long)
+    let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
+    s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
 }
 
 /// Whether the lens name `model` states a focal range ("18-55mm", "70 - 200 mm"), not one focal length: an aperture
 /// range ("f/3.5-5.6") is not one.
 fn names_a_zoom(model: &str) -> bool {
-    /// The number `s` ends with (spaces after it aside) and what comes before it.
-    fn number_before(s: &str) -> Option<(f64, &str)> {
-        let s = s.trim_end();
-        // (just past the last character that is no part of the number, which may be more than one byte long)
-        let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
-        s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
-    }
     let lower = model.to_ascii_lowercase();
     lower.match_indices("mm").any(|(at, _)| {
         number_before(&lower[..at])
@@ -408,6 +521,8 @@ pub struct ChosenFor<'a> {
     pub focal: Option<f64>,
     /// Its 35 mm equivalent, when the file records it: a full-frame body shooting a crop says so this way.
     pub focal_35mm: Option<f64>,
+    /// The lens the file names, if any: a full-frame Canon body crops for an APS-C lens without recording it otherwise.
+    pub lens: &'a str,
     pub aperture: Option<f64>,
     /// The unoriented, default-cropped image's `w × h`.
     pub size: (f64, f64),
@@ -418,7 +533,7 @@ pub struct ChosenFor<'a> {
 /// and marked [`LensSource::Chosen`] (issue #1049). A photo without a focal length takes a prime's (a profile
 /// calibrated at one focal length). `Err` says why there is none.
 pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedLens, String> {
-    let ChosenFor { camera: (make, camera), focal, focal_35mm, aperture, size: (w, h), orientation } = *shot;
+    let ChosenFor { camera: (make, camera), focal, focal_35mm, lens: file_lens, aperture, size: (w, h), orientation } = *shot;
     let cam = camera_of(db, make, camera);
     // the profile [`choices`] listed under this name: the one for the camera's own mount, else for a mount that fits
     // it (in lensfun's order), else any
@@ -450,8 +565,8 @@ pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedL
             first
         }
     };
-    // a full-frame body shooting a crop says so by its 35 mm equivalent focal length
-    let crop = frame_crop_factor(cam.and_then(|c| c.crop_factor), focal, focal_35mm);
+    // a full-frame body shooting a crop says so by its 35 mm equivalent focal length or its lens
+    let crop = frame_crop_factor(cam.and_then(|c| c.crop_factor), focal, focal_35mm, file_lens);
     let shot = Shot { focal, aperture, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot).ok_or_else(|| format!("{name} gives no correction for this photo"))?;
     Ok(EmbeddedLens { source: LensSource::Chosen, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
@@ -642,6 +757,7 @@ mod tests {
         }
         let wrongly_named = lightcraft_meta::Metadata { lens_model: Some("Unknown 1000mm".into()), ..meta() };
         assert!(at(&db, &wrongly_named).is_none(), "unmatched lens name does not fall back");
+        assert!(profile_name(&db, "Testcam TC-1", "Unknown 1000mm").is_none());
     }
 
     #[test]
@@ -659,6 +775,32 @@ mod tests {
         assert!(lookup(&db, &lightcraft_meta::Metadata { focal_length: None, ..meta() }, 6000.0, 4000.0, Orientation::Normal).is_none());
         let other = lightcraft_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..meta() };
         assert!(lookup(&db, &other, 6000.0, 4000.0, Orientation::Normal).is_none());
+    }
+
+    /// A panorama merged in Lightroom already had its source frames lens-corrected, so it must not
+    /// receive a database lens profile on top (#7059).
+    #[test]
+    fn merged_panorama_skips_database_lookup() {
+        let db = LensDb::parse(DB).unwrap();
+        let base = meta();
+        let expected = lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal).expect("non-panorama gets database profile");
+        assert_eq!(expected.source, LensSource::Database);
+
+        let packet = |attr: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" {attr}/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let with_xmp = |xml: &str| {
+            let mut m = base.clone();
+            m.fill_missing(&lightcraft_meta::parse_xmp(xml).unwrap().metadata);
+            m
+        };
+
+        assert!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="True""#)), 6000.0, 4000.0, Orientation::Normal).is_none());
+        assert_eq!(lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="False""#)), 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet("")), 6000.0, 4000.0, Orientation::Normal), Some(expected));
     }
 
     /// A Nikon DSLR raw names no lens, only its specification (maker note `0x0084`): it is looked up by the name
@@ -826,8 +968,58 @@ mod tests {
         for f35 in [Some(70.0), Some(71.0), None] {
             assert_eq!(lookup(&db, &m(f35), 8640.0, 5760.0, Orientation::Normal).unwrap(), at(1.0, 8640.0, 5760.0), "{f35:?}");
         }
-        assert_eq!(frame_crop_factor(None, 70.0, Some(105.0)), Some(1.5), "no body in the database: the 35 mm equivalent's");
-        assert_eq!(frame_crop_factor(Some(1.0), 0.0, Some(105.0)), Some(1.0), "a hostile focal length is ignored");
+        assert_eq!(frame_crop_factor(None, 70.0, Some(105.0), ""), Some(1.5), "no body in the database: the 35 mm equivalent's");
+        assert_eq!(frame_crop_factor(Some(1.0), 0.0, Some(105.0), ""), Some(1.0), "a hostile focal length is ignored");
+    }
+
+    /// A full-frame Canon body crops for an EF-S or RF-S lens and records no 35 mm equivalent: the profile is applied
+    /// at the crop's size, for the automatic lookup and a profile chosen by hand alike. A full-frame lens on the same
+    /// body keeps the body's crop factor, also when its profile was measured on an APS-C body (issue #7048).
+    #[test]
+    fn a_canon_aps_c_lens_on_a_full_frame_body_uses_the_crops_factor() {
+        let calibration = r#"<cropfactor>1.611</cropfactor><calibration>
+            <vignetting model="pa" focal="135" aperture="7.1" distance="1000" k1="0.0778" k2="-0.3676" k3="-0.0283" />
+          </calibration>"#;
+        let db = LensDb::parse(&format!(
+            r#"<lensdatabase>
+              <mount><name>Canon RF</name><compat>Canon EF</compat><compat>Canon EF-S</compat></mount>
+              <camera><maker>Canon</maker><model>Canon EOS RP</model><mount>Canon RF</mount><cropfactor>1</cropfactor></camera>
+              <lens><maker>Canon</maker><model>Canon EF-S 55-250mm f/4-5.6 IS STM</model><mount>Canon EF-S</mount>{calibration}</lens>
+              <lens><maker>Canon</maker><model>Canon EF 70-300mm f/4-5.6L IS USM</model><mount>Canon EF</mount>{calibration}</lens>
+            </lensdatabase>"#
+        ))
+        .unwrap();
+        let at = |lens: usize, crop: f64| {
+            let shot = Shot { focal: 135.0, aperture: Some(7.1), distance: None, crop_factor: Some(crop), width: 3888.0, height: 2592.0 };
+            db.lenses[lens].correction(&shot).and_then(|l| l.vignette).unwrap()
+        };
+        for (file_lens, profile, crop) in [("EF-S55-250mm f/4-5.6 IS STM", 0, CANON_APS_C_CROP), ("EF70-300mm f/4-5.6L IS USM", 1, 1.0)] {
+            let m = lightcraft_meta::Metadata {
+                make: Some("Canon".into()),
+                model: Some("Canon EOS RP".into()),
+                lens_model: Some(file_lens.into()),
+                focal_length: Some(135.0),
+                f_number: Some(7.1),
+                ..Default::default()
+            };
+            let found = lookup(&db, &m, 3888.0, 2592.0, Orientation::Normal).unwrap_or_else(|| panic!("{file_lens} is in the database"));
+            assert_eq!(found.vignette, Some(at(profile, crop)), "{file_lens}");
+            let shot = ChosenFor {
+                camera: ("Canon", "Canon EOS RP"),
+                focal: Some(135.0),
+                focal_35mm: None,
+                lens: file_lens,
+                aperture: Some(7.1),
+                size: (3888.0, 2592.0),
+                orientation: Orientation::Normal,
+            };
+            let picked = chosen(&db, &db.lenses[profile].models[0], &shot).unwrap();
+            assert_eq!(picked.vignette, found.vignette, "{file_lens}, chosen by hand");
+        }
+        let crop = |camera: f64, f35: Option<f64>, lens: &str| frame_crop_factor(Some(camera), 18.0, f35, lens);
+        assert_eq!(crop(1.0, None, "RF-S18-45mm F4.5-6.3 IS STM"), Some(CANON_APS_C_CROP));
+        assert_eq!(crop(1.622, None, "RF-S18-45mm F4.5-6.3 IS STM"), Some(1.622), "an APS-C body keeps its own");
+        assert_eq!(crop(1.0, Some(18.0), "EF-S18-55mm f/3.5-5.6"), Some(1.0), "a recorded 35 mm equivalent decides");
     }
 
     #[test]
@@ -894,6 +1086,33 @@ mod tests {
     fn lens_database_summary_child() {
         crate::logging::install("lightcraft");
         let _ = database();
+    }
+
+    /// A profile that stretches the corners past the frame (made-up PTLens coefficients shaped like the
+    /// Tamron 17-70 B070 profile of issue #3547, on a portrait raw) is zoomed in to fill the frame: the photo
+    /// reaches every edge pixel without the crop shrinking, at a preview's size as at the original's.
+    #[test]
+    fn a_stretching_profile_fills_the_frame_without_a_crop() {
+        const STRETCH: &str = r#"<lensdatabase>
+          <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>
+          <lens><maker>Testcam</maker><model>Testcam 17-70mm f/2.8</model><mount>T</mount><cropfactor>1.5</cropfactor>
+            <calibration><distortion model="ptlens" focal="70" a="0.005" b="0.003" c="0.003" /></calibration>
+          </lens></lensdatabase>"#;
+        let db = LensDb::parse(STRETCH).unwrap();
+        let m = lightcraft_meta::Metadata { lens_model: Some("17-70mm F2.8".into()), focal_length: Some(70.0), ..meta() };
+        let mut s = lightcraft_develop::DevelopSettings::default();
+        s.optics.lens_profile = true;
+        for (w, h) in [(6000usize, 4000usize), (600, 400)] {
+            // the profile is expressed for the unrotated sensor image, then turned upright
+            let lens = lookup(&db, &m, w as f64, h as f64, Orientation::Rotate90).unwrap();
+            let (ow, oh) = (h, w);
+            let framed = lightcraft_pipeline::geometry::Frame::with_lens(ow, oh, &s, true, Some(&lens));
+            assert_eq!(framed.crop.rect, lightcraft_geom::Rect::UNIT, "{w}×{h}: the crop had to shrink to hide a blank border");
+            let warp = framed.warp.unwrap();
+            let edge = (0..ow).flat_map(|x| [(x, 0), (x, oh - 1)]).chain((0..oh).flat_map(|y| [(0, y), (ow - 1, y)]));
+            let blank = edge.filter(|&(x, y)| !warp.covers(&lightcraft_geom::Affine::IDENTITY, x, y)).count();
+            assert_eq!(blank, 0, "{w}×{h}: {blank} edge pixels show no photo");
+        }
     }
 
     /// A synthetic grid recorded through the profile's barrel distortion comes out of the pipeline's geometry

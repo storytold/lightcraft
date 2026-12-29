@@ -97,7 +97,7 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
 }
 
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
-/// A profile already imported (same name, camera and bytes) is not added twice.
+/// A profile already imported (same camera and bytes, whatever it is named now) is not added twice.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
@@ -124,12 +124,26 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let profile = loaded.profile.clone();
         let stem = f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Camera Profile".into());
         let name = if profile.name.trim().is_empty() { stem.clone() } else { profile.name.trim().to_string() };
-        // the same profile imported again: keep the one there is
+        // the same profile imported again: keep the one there is, also when it was renamed since (the camera and
+        // the file's bytes tell, not the name the user can change; each copy of the camera's that is as long is read,
+        // as what was loaded from it may be stale: its file missing when the library opened and restored since, or
+        // changed. With no library on disk there is no copy, the file is the user's own and may hold another profile
+        // by now: what was loaded from it tells, and the file only when nothing was)
+        let same_bytes = |file: &str| {
+            std::fs::metadata(file).is_ok_and(|m| m.len() == bytes.len() as u64)
+                && lightcraft_raw::dcp::read_dcp(Path::new(file)).is_ok_and(|b| b == bytes)
+        };
         let same = s.dcp_profiles.iter().find(|p| {
-            p.name == name && p.camera_model == profile.camera_model && lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).is_ok_and(|b| b == bytes)
+            p.camera_model == profile.camera_model
+                && match s.media.camera_profiles.get(&p.id) {
+                    Some(there) if dir.is_none() => there.fingerprint == loaded.fingerprint,
+                    _ => same_bytes(&p.file),
+                }
         });
         if let Some(p) = same {
             imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "existing": true}));
+            // what its copy holds now is what renders from now on (one not loaded, or loaded from other bytes)
+            s.media.camera_profiles.insert(p.id.clone(), loaded);
             continue;
         }
         // (the file name keeps profiles with the same ProfileName apart, e.g. per-body copies)
@@ -160,32 +174,47 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     Ok((imported, failed))
 }
 
+/// The library's copy of `entry`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in
+/// it is never the library's copy (it could lead out of the folder), and neither is a file outside it (the user's own).
+fn library_file(s: &Session, entry: &DcpEntry) -> Option<PathBuf> {
+    let dir = profiles_dir(s)?;
+    let file = Path::new(&entry.file);
+    (file != dir && file.starts_with(&dir) && !file.components().any(|c| c == std::path::Component::ParentDir)).then(|| file.to_path_buf())
+}
+
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.deleteCamera";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id"))?.to_string();
     let Some(i) = s.dcp_profiles.iter().position(|x| x.id == id) else {
         return Err(bad(C, format!("no imported camera profile `{id}`")));
     };
-    // the library's copy goes first; a file outside the library is the user's and stays. A copy that can't be
-    // removed (in use, no access) keeps the profile, so the library never holds a file it no longer lists. A path
-    // with `..` in it is never the library's copy (it could lead out of the profiles folder).
-    if let Some(d) = profiles_dir(s)
-        && let Some(entry) = s.dcp_profiles.get(i)
-        && Path::new(&entry.file).starts_with(&d)
-        && !Path::new(&entry.file).components().any(|c| c == std::path::Component::ParentDir)
-    {
-        match std::fs::remove_file(&entry.file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(bad(C, format!("could not delete {}: {e}", entry.file))),
-        }
-    }
+    // Forget the profile and save the prefs before touching its library copy, so a failed save leaves the profile
+    // and its file intact. A file outside the library is the user's and stays; a copy that can't be removed
+    // afterwards (in use, no access) stays behind and is returned in `failed` as `[file, reason]`, matching
+    // `profile.deleteImported` for LUT profiles.
+    let file = library_file(s, &s.dcp_profiles[i]);
+    let before = s.dcp_profiles.clone();
+    let (favorites, recent) = (s.profile_favorites.clone(), s.profile_recent.clone());
     s.dcp_profiles.remove(i);
-    s.media.camera_profiles.remove(&id);
     s.profile_favorites.retain(|f| f != &id);
     s.profile_recent.retain(|f| f != &id);
-    s.save_prefs()?;
-    Ok(json!({"deleted": id}))
+    s.save_prefs_or_undo(|s| {
+        s.dcp_profiles = before;
+        (s.profile_favorites, s.profile_recent) = (favorites, recent);
+    })?;
+    s.media.camera_profiles.remove(&id);
+    let mut stayed = Vec::new();
+    if let Some(f) = file
+        && !s.dcp_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
+        && !s.lut_profiles.iter().any(|x| Path::new(&x.file) == f.as_path())
+    {
+        match std::fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => stayed.push(json!([f.display().to_string(), e.to_string()])),
+        }
+    }
+    Ok(json!({"deleted": id, "failed": stayed}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -204,7 +233,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Imported Camera Profile",
             [],
             None,
-            "{id: dcp:…} — photos using it develop with their file's own colour again",
+            "{id: dcp:…} — photos using it develop with their file's own colour again → {deleted, failed: [[file, reason]]} (failed: a copy that could not be removed)",
             always,
             delete
         ),

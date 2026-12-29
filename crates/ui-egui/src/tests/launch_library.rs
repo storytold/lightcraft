@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
-use crate::panels::library_problem::{ALT_SECONDS, Launch, LibraryProblem, launch_plan};
+use crate::panels::library_problem::{ALT_SECONDS, Launch, LibraryProblem, launch_plan, remember_default_library};
 use crate::state::{AppSettings, LaunchLibrary};
 use crate::{LightcraftApp, Services};
 
@@ -50,9 +50,15 @@ fn path(s: &str) -> Option<PathBuf> {
     Some(PathBuf::from(s))
 }
 
+/// [`launch_plan`] with `default` as the default location.
+fn plan(memory: bool, flag: Option<PathBuf>, env: Option<PathBuf>, settings: Option<&AppSettings>, default: Option<PathBuf>) -> Launch {
+    launch_plan(memory, flag, env, settings, || default)
+}
+
 /// `--library`, then `LIGHTCRAFT_LIBRARY`, then the setting; `--memory` never asks. Only the
 /// library remembered in Settings is `remembered` (issue #3239: a missing one is reported, not
-/// made anew), and not when it is the default location.
+/// made anew), also when it is the default location (issue #6044: a saved library that is moved,
+/// or on storage that isn't connected, is never replaced by an empty one).
 #[test]
 fn the_launch_plan_puts_the_flag_and_the_variable_before_the_setting() {
     let ask = AppSettings { at_launch: LaunchLibrary::Ask, library_path: "/last".into(), ..AppSettings::default() };
@@ -62,23 +68,80 @@ fn the_launch_plan_puts_the_flag_and_the_variable_before_the_setting() {
     let open = |dir: &str, alt_asks, remembered| Launch::Open { dir: path(dir), alt_asks, remembered };
     // --library, then LIGHTCRAFT_LIBRARY, whatever the setting says; neither asks on Alt
     for s in [None, Some(&ask), Some(&last)] {
-        assert_eq!(launch_plan(false, path("/flag"), path("/env"), s, path("/default")), open("/flag", false, false));
-        assert_eq!(launch_plan(false, None, path("/env"), s, path("/default")), open("/env", false, false));
+        assert_eq!(plan(false, path("/flag"), path("/env"), s, path("/default")), open("/flag", false, false));
+        assert_eq!(plan(false, None, path("/env"), s, path("/default")), open("/env", false, false));
     }
     // Ask me asks, with or without a recent list
-    assert_eq!(launch_plan(false, None, None, Some(&ask), path("/default")), Launch::Ask);
+    assert_eq!(plan(false, None, None, Some(&ask), path("/default")), Launch::Ask);
     let ask_empty = AppSettings { at_launch: LaunchLibrary::Ask, ..AppSettings::default() };
-    assert_eq!(launch_plan(false, None, None, Some(&ask_empty), None), Launch::Ask);
+    assert_eq!(plan(false, None, None, Some(&ask_empty), None), Launch::Ask);
     // Open the last library: the last one, else the default place; Alt can still ask
-    assert_eq!(launch_plan(false, None, None, Some(&last), path("/default")), open("/last", true, true));
-    assert_eq!(launch_plan(false, None, None, Some(&last), None), open("/last", true, true));
-    assert_eq!(launch_plan(false, None, None, Some(&at_default), path("/default")), open("/default", true, false));
-    assert_eq!(launch_plan(false, None, None, Some(&fresh), path("/default")), open("/default", true, false));
-    assert_eq!(launch_plan(false, None, None, None, path("/default")), open("/default", true, false));
-    assert_eq!(launch_plan(false, None, None, None, None), Launch::Open { dir: None, alt_asks: true, remembered: false });
+    assert_eq!(plan(false, None, None, Some(&last), path("/default")), open("/last", true, true));
+    assert_eq!(plan(false, None, None, Some(&last), None), open("/last", true, true));
+    assert_eq!(plan(false, None, None, Some(&at_default), path("/default")), open("/default", true, true));
+    assert_eq!(plan(false, None, None, Some(&fresh), path("/default")), open("/default", true, false));
+    assert_eq!(plan(false, None, None, None, path("/default")), open("/default", true, false));
+    assert_eq!(plan(false, None, None, None, None), Launch::Open { dir: None, alt_asks: true, remembered: false });
     // --memory never asks and opens no folder
-    assert_eq!(launch_plan(true, None, None, Some(&ask), path("/default")), Launch::Open { dir: None, alt_asks: false, remembered: false });
-    assert_eq!(launch_plan(true, path("/flag"), None, Some(&last), None), Launch::Open { dir: None, alt_asks: false, remembered: false });
+    assert_eq!(plan(true, None, None, Some(&ask), path("/default")), Launch::Open { dir: None, alt_asks: false, remembered: false });
+    assert_eq!(plan(true, path("/flag"), None, Some(&last), None), Launch::Open { dir: None, alt_asks: false, remembered: false });
+}
+
+/// The default location is looked for only when nothing else names the library: it can look in a
+/// folder on a share that doesn't answer, and `--memory`, `--library`, `LIGHTCRAFT_LIBRARY`, Ask me
+/// and the library last opened don't wait for it.
+#[test]
+fn the_launch_plan_looks_for_the_default_location_only_when_it_opens_it() {
+    let looked = std::cell::Cell::new(false);
+    let default = || {
+        looked.set(true);
+        path("/default")
+    };
+    let ask = AppSettings { at_launch: LaunchLibrary::Ask, ..AppSettings::default() };
+    let last = AppSettings { library_path: "/last".into(), ..AppSettings::default() };
+    let launches = [
+        launch_plan(true, None, None, None, default),
+        launch_plan(false, path("/flag"), None, None, default),
+        launch_plan(false, None, path("/env"), None, default),
+        launch_plan(false, None, None, Some(&ask), default),
+        launch_plan(false, None, None, Some(&last), default),
+    ];
+    assert!(!looked.get(), "{launches:?}");
+    assert_eq!(launch_plan(false, None, None, None, default), Launch::Open { dir: path("/default"), alt_asks: true, remembered: false });
+    assert!(looked.get());
+}
+
+/// Issue #6044: the default location follows the desktop's Pictures folder. A library first opened
+/// there becomes the one last opened, so it keeps opening after the Pictures folder points
+/// somewhere else, or stays where it is: either way it is `remembered`, so one that is missing
+/// (moved, or on a drive not connected) is reported instead of made anew, empty. A library named
+/// by `--library` or the variable is not remembered this way.
+#[test]
+fn a_library_opened_from_the_default_location_keeps_opening_when_the_pictures_folder_moves() {
+    let first = PathBuf::from("/home/example/Afbeeldingen/LightCraft Library");
+    let moved = PathBuf::from("/home/example/Bilder/LightCraft Library");
+    let mut settings = AppSettings::default();
+    // first launch: nothing remembered, the library is made in the desktop's Pictures folder
+    let launch = launch_plan(false, None, None, Some(&settings), || Some(first.clone()));
+    assert_eq!(launch, Launch::Open { dir: Some(first.clone()), alt_asks: true, remembered: false });
+    remember_default_library(&mut settings, &launch, &first.to_string_lossy());
+    assert!(settings.recent_libraries.contains(&first.to_string_lossy().into_owned()), "{settings:?}");
+    // second launch, after the Pictures folder moved: the same library, not a new one in Bilder
+    let again = launch_plan(false, None, None, Some(&settings), || Some(moved.clone()));
+    assert_eq!(again, Launch::Open { dir: Some(first.clone()), alt_asks: true, remembered: true });
+    // and with the Pictures folder unchanged: still the saved library, still not made anew if missing
+    let same = launch_plan(false, None, None, Some(&settings), || Some(first.clone()));
+    assert_eq!(same, Launch::Open { dir: Some(first.clone()), alt_asks: true, remembered: true });
+
+    for named in [
+        launch_plan(false, path("/flag"), None, None, || Some(first.clone())),
+        launch_plan(false, None, path("/env"), None, || Some(first.clone())),
+        launch_plan(true, None, None, None, || Some(first.clone())),
+    ] {
+        let mut fresh = AppSettings::default();
+        remember_default_library(&mut fresh, &named, "/flag");
+        assert!(fresh.library_path.is_empty() && fresh.recent_libraries.is_empty(), "{named:?}: {fresh:?}");
+    }
 }
 
 /// Each listed library is checked when the window opens; the last one opened is selected.
@@ -94,7 +157,7 @@ fn the_list_checks_each_library_and_selects_the_last_one() {
     let (gone, plain, file) =
         (dir.join("Gone").to_string_lossy().into_owned(), plain.to_string_lossy().into_owned(), file.to_string_lossy().into_owned());
     // another program has it open: listing doesn't take locks, so it is found when opened
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held_path), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held_path), "another LightCraft");
 
     let mut settings = AppSettings {
         recent_libraries: vec![gone.clone(), held_path.clone(), a.clone(), plain.clone(), file.clone(), b.clone()],
@@ -177,7 +240,7 @@ fn listing_the_libraries_leaves_every_folder_byte_identical() {
         let _ = std::fs::remove_file(fresh.join(f));
     }
     std::fs::create_dir_all(dir.join("Plain")).unwrap();
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held_path), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held_path), "another LightCraft");
     let recent = vec![free.clone(), fresh_path.clone(), held_path.clone(), dir.join("Plain").to_string_lossy().into_owned()];
     let before = snapshot(&dir);
     // (mtime granularity: a write in the same instant would still change contents or add files)
@@ -270,7 +333,7 @@ fn return_opens_the_selected_library_and_a_failure_says_why() {
     let mut h = asking(vec![a.clone(), b.clone()], &b, None);
     assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1));
     // another program takes Beta after the window opened: Open says so and keeps the window
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&b), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&b), "another LightCraft");
     h.request("ui.key", json!({"key": "Enter"}), T);
     settle(&mut h);
     assert!(h.app.session.library.is_none());
@@ -826,7 +889,7 @@ fn a_failed_open_or_an_unreadable_catalog_doesnt_mark_a_library_missing() {
     assert!(h.step_until(T, answered));
     assert_eq!(h.app.recent_checks.exists(&held), Some(true));
     // another program has it: Open from the launch window fails
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held), "another LightCraft");
     settle(&mut h);
     let r = h.request("ui.clickWidget", json!({"id": "button:libraryOpen"}), T);
     assert_eq!(r["ok"], true, "{r} {:?}", h.app.widgets.iter().map(|(w, _)| w.clone()).filter(|w| w.contains("library")).collect::<Vec<_>>());
