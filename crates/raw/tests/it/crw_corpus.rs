@@ -9,10 +9,12 @@
 //! white level follows these bodies' low-ISO clip near 4000), so they are only checked for sanity.
 
 use lightcraft_raw::{RawData, RawError, decode};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn corpus() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 fn fnv1a(samples: &[u16]) -> u64 {
