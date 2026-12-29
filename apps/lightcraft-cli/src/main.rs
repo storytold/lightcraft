@@ -245,8 +245,9 @@ fn main() -> ExitCode {
 }
 
 /// Start rayon's global pool, so its threads show as `lc-rayon-N` in a thread dump (#3071). Each
-/// subcommand calls this once its arguments are read and before anything uses rayon. Work a running
-/// app does (`--connect`) needs no pool here, so it goes on where the pool's threads can't start.
+/// subcommand that works on photos calls this once its arguments are read and before anything uses
+/// rayon. Work a running app does (`--connect`), `commands` and `controls` need no pool here, so they
+/// go on where the pool's threads can't start.
 fn start_pool() -> Result<(), String> {
     lightcraft_engine::threads::start_global_pool().map_err(|e| format!("could not start: {e}"))
 }
@@ -1164,7 +1165,6 @@ fn snapshot(args: &[String]) -> Result<(), String> {
 }
 
 fn commands(args: &[String]) -> Result<(), String> {
-    start_pool()?;
     let mut h = Headless::demo();
     let mut cmds = h.call("engine.commands", json!({}))?;
     // Listed by id so each family (`photo.*`, `mask.*`, …) reads together; the registry keeps its own order.
@@ -1192,7 +1192,6 @@ fn commands(args: &[String]) -> Result<(), String> {
 }
 
 fn controls(args: &[String]) -> Result<(), String> {
-    start_pool()?;
     let mut s = Session::new();
     let v = s.execute("develop.controls", &json!({})).map_err(|e| e.to_string())?;
     let mut out = std::io::stdout().lock();

@@ -1,5 +1,6 @@
 //! Where rayon's worker threads can't start (a container's or a user's thread limit), a session that
-//! only talks to a running app works, and work done in this process says why it can't run.
+//! only talks to a running app and the lists of commands and controls work, and work on photos in this
+//! process says why it can't run.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -110,6 +111,20 @@ fn a_running_app_is_reached_without_a_thread_pool() {
     let r = mcp.tool("render_photo", json!({"id": 1, "format": "jpeg"}));
     assert!(says_why(&r), "a picture converted here: {r}");
     mcp.end();
+}
+
+#[test]
+fn commands_and_controls_are_listed_without_a_thread_pool() {
+    if !can_limit() {
+        lightcraft_testkit::skip!(System, "`ulimit -v` can't set the address space limit that keeps rayon's threads from starting");
+        return;
+    }
+    for list in ["commands", "controls"] {
+        let out = cli(&[list, "--json"]).output().unwrap();
+        assert!(out.status.success(), "{list}: {}", String::from_utf8_lossy(&out.stderr));
+        let items: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(items.as_array().is_some_and(|i| !i.is_empty()), "{list}: {items}");
+    }
 }
 
 /// The session without a window is asked for again after it failed: the second answer is the first
