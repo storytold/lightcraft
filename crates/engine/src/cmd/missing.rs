@@ -379,6 +379,20 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     } else {
+        // A virtual copy has its original's content facts. At another file that can't be read they are not its own:
+        // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
+        let moved = !matches!(&ph.source, Source::File { path } if *path == abs);
+        if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
+            ops.push(Op::SetContent {
+                id,
+                width: ph.width,
+                height: ph.height,
+                file_size: 0,
+                content_hash: None,
+                preview_only: ph.preview_only.clone(),
+                preview_checked: ph.content_stamp().to_owned(),
+            });
+        }
         ops.extend(convert::forget_fuji_recipe_op(ph));
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.

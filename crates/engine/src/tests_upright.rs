@@ -809,6 +809,31 @@ fn a_virtual_copy_relinked_to_another_file_keeps_its_own_upright() {
     }
 }
 
+/// The same for a copy relinked to a file that can't be read: the content on record was the original's.
+#[test]
+fn a_virtual_copy_relinked_to_an_unreadable_file_keeps_its_own_upright() {
+    let src = temp_dir("upright-relinked-unreadable");
+    let mut s = Session::new().with_fs();
+    let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+    let other = src.join("other.jpg");
+    std::fs::write(&other, b"not a picture").unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id": copy.0, "path": other.to_string_lossy()})).unwrap();
+    let set = |h: Homography| json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}});
+    let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+    s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("develop.merge", &set(own)).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.merge", &set(moved)).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    let got = dev(&s, copy).geometry;
+    assert!(same(got.upright_transform, own), "{got:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A crop paste carries the source's rotation: the target's own Upright correction turns with it.
 #[test]
 fn a_crop_paste_that_turns_the_photo_turns_its_upright() {
