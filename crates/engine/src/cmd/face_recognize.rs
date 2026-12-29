@@ -1499,7 +1499,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ignore Faces",
             [],
             None,
-            "{faces: [{photo, index, rect, reviewToken}], ignored?: boolean (default true)} → {changed, ignored} — ignore or restore 1..100000 reviewed faces atomically. Pass rows from faces.unnamed, faces.person or faces.ignored with their opaque reviewToken and catalog rect, not the display crop. Duplicate identities count once; already-desired states succeed without an undo step. Stale or invalid targets reject the whole batch, even when two records share a box. After a sidecar refresh, reload the face list before submitting or retrying selections; region indices may have changed. Changes are one catalog-only undo step; originals and sidecars stay untouched. Requires catalog format 41; older libraries upgrade on open. Restore large libraries in page-sized batches from faces.ignored",
+            "{faces: [{photo, index, rect, reviewToken}], ignored?: boolean (default true)} → {changed, ignored} — ignore or restore 1..100000 reviewed faces atomically. Pass rows from faces.unnamed, faces.person or faces.ignored with their opaque reviewToken and catalog rect, not the display crop. Duplicate identities count once; already-desired states succeed without an undo step. Stale or invalid targets reject the whole batch, even when two records share a box. After a sidecar refresh, reload the face list before submitting or retrying selections; region indices may have changed. Changes are one catalog-only undo step; originals and sidecars stay untouched. Requires catalog format 42; older libraries upgrade on open. Restore large libraries in page-sized batches from faces.ignored",
             super::always,
             ignore_faces
         ),
