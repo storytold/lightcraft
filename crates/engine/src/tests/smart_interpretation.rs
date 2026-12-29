@@ -1339,7 +1339,19 @@ fn unhashed_photo_carries_smart_preview_across_rename_relink_and_undo() {
     assert_eq!(std::fs::read(&moved_preview).unwrap(), bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw, "relinked header-probed photo keeps offline Smart Preview");
 
+    // Remove the previous key's proxy before undoing so undo genuinely exercises carrying back.
+    std::fs::remove_file(&renamed_preview).unwrap();
+    assert!(!renamed_preview.exists());
     x.s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), renamed_preview);
-    assert!(x.offline_source().unwrap().info.unwrap().raw, "undo retains offline Smart Preview");
+    assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "undo carries offline Smart Preview back");
+
+    // Likewise remove the destination key's proxy before redoing to exercise redo-side carry.
+    std::fs::remove_file(&moved_preview).unwrap();
+    assert!(!moved_preview.exists());
+    x.s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), moved_preview);
+    assert_eq!(std::fs::read(&moved_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "redo carries offline Smart Preview forward");
 }
