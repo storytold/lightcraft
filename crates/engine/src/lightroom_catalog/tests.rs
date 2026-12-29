@@ -1671,35 +1671,43 @@ fn an_untouched_repeat_keeps_a_library_photos_catalog_balance_unless_reset() {
 }
 
 #[test]
-fn a_user_white_balance_edit_between_batches_removes_the_catalog_warning() {
-    let mut s = crate::Session::new();
-    let mut data = custom_wb_catalog();
-    let src = &mut data.photos[0];
-    src.path = "/missing/test.DNG".into();
-    src.image.insert("fileFormat".into(), json!("DNG"));
-    let mut twin = src.clone();
-    twin.source_id = 3;
-    twin.uuid = "metadata-only".into();
-    twin.settings.clear();
-    twin.xmp.clear();
-    data.photos.push(twin);
-    let photos = std::mem::take(&mut data.photos);
-    let mut import = LightroomApply::new(data, &photos, true, ImportIndex::default());
-    for (i, src) in photos.into_iter().enumerate() {
-        let missing = HashSet::from([key(&src.path)]);
-        let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
-        let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
-        import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
-        if i == 0 {
-            let id = import.rows.ids[&1];
-            let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
-            assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Custom);
-            d.wb = lightcraft_develop::WhiteBalance::default();
-            s.commit("As Shot", Op::SetDevelop { id, settings: Arc::new(d), label: "As Shot".into(), edited: None }).unwrap();
+fn a_user_white_balance_edit_before_the_report_removes_the_catalog_warning() {
+    // With no later row only finish can notice the edit. With a repeat,
+    // the later batch must not reattach the first row's warning.
+    for repeat in [false, true] {
+        let mut s = crate::Session::new();
+        let mut rows = custom_wb_catalog();
+        let src = &mut rows.photos[0];
+        src.path = "/missing/test.DNG".into();
+        src.image.insert("fileFormat".into(), json!("DNG"));
+        if repeat {
+            let mut twin = src.clone();
+            twin.source_id = 3;
+            twin.uuid = "metadata-only".into();
+            twin.settings.clear();
+            twin.xmp.clear();
+            rows.photos.push(twin);
         }
+        let photos = std::mem::take(&mut rows.photos);
+        let mut import = LightroomApply::new(rows, &photos, true, ImportIndex::default());
+        for (i, src) in photos.into_iter().enumerate() {
+            let missing = HashSet::from([key(&src.path)]);
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+            import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            if i == 0 {
+                let id = import.rows.ids[&1];
+                let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+                assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Custom);
+                d.wb = lightcraft_develop::WhiteBalance::default();
+                s.commit("As Shot", Op::SetDevelop { id, settings: Arc::new(d), label: "As Shot".into(), edited: None }).unwrap();
+            }
+        }
+        let report = import.finish(&mut s, true, None, 0).unwrap();
+        let id = import.rows.ids[&1];
+        assert_eq!(s.catalog.photo(id).unwrap().develop.wb.mode, lightcraft_develop::WbMode::AsShot);
+        assert!(warnings_naming(&report, "Custom white balance").is_empty(), "repeat={repeat}: {report}");
     }
-    let report = import.finish(&mut s, true, None, 0).unwrap();
-    assert!(warnings_naming(&report, "Custom white balance").is_empty(), "{report}");
 }
 
 #[test]
