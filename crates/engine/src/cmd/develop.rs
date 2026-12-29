@@ -418,12 +418,14 @@ fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
 /// extreme (beyond 20:1) shapes, which would give an empty or unusable crop.
 pub(crate) fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let ratio = x / y;
+    let limit = lightcraft_geom::MAX_RATIO * (1.0 + 1e-9);
     if !(x.is_finite()
         && y.is_finite()
         && x > 0.0
         && y > 0.0
         && ratio.is_finite()
-        && (1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&ratio))
+        // with slack for the division: 0.01 / 0.2, the lock (1, 20) in numbers, comes out just under 1/20
+        && (1.0 / limit..=limit).contains(&ratio))
     {
         return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
     }

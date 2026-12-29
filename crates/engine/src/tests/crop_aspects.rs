@@ -218,6 +218,21 @@ fn rounded_ratios_and_hidden_flags_are_checked() {
     assert_eq!(s.crop_aspects.hidden, ["4x5"]);
 }
 
+/// CodeRabbit on #3148: a lock is remembered as its pair in numbers. 1:20 on a photo of that shape is stored as
+/// (1, 20), and 0.01 / 0.2 is a little less than 1/20 as a float: it must still be taken back.
+#[test]
+fn a_lock_on_the_20_to_1_limit_can_be_given_back_in_numbers() {
+    let mut s = Session::with_demo();
+    for n in 1..=200_u32 {
+        let (short, long) = (f64::from(n) / 100.0, f64::from(20 * n) / 100.0);
+        for pair in [[short, long], [long, short]] {
+            s.execute("crop.aspect", &json!({"aspect": pair})).unwrap_or_else(|e| panic!("{pair:?}: {e}"));
+        }
+        let over = [short, f64::from(20 * n + 1) / 100.0];
+        assert!(s.execute("crop.aspect", &json!({"aspect": over})).is_err(), "{over:?} is over the limit");
+    }
+}
+
 /// A saved ratio that doesn't read (a hand-edited ui.json) is left out; the other ratios, and
 /// the rest of the settings, still load.
 #[test]
