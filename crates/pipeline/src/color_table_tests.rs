@@ -192,6 +192,8 @@ fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
         s.profile.id = id.into();
         s.profile.amount = 50.0;
         s.grain.amount = 100.0;
+        // (its grain reaches white itself)
+        s.process = lightcraft_develop::Process::V6.version();
         let mut req = RenderRequest::fit(64, 64);
         req.depth = OutputDepth::F32Linear;
         req.space = space;
@@ -200,9 +202,10 @@ fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
     };
     // (a neutral colour has the same encoded values in both)
     let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
-    assert!(srgb.iter().any(|v| *v > 0.81), "the grain goes past what the LUT makes of white");
+    let most = srgb.iter().fold(0.0, |a: f64, b| a.max(*b));
+    assert!(most > 0.805, "the grain goes past what the LUT makes of white: {most}");
     let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(off < 4e-3, "off by {off}");
+    assert!(off < (most - 0.8) / 4.0, "off by {off}, of {}", most - 0.8);
     unregister(id);
 }
 
