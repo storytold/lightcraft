@@ -1057,7 +1057,7 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
 /// matrices, and every tag the raw passes through. The stored file's header is read first, and the raw and its file's
 /// bytes are dropped before the reference is decoded.
 fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
-    let Some(copy) = lightcraft_raw::probe_info(dng_bytes).ok().filter(|copy| copy.format == lightcraft_raw::RawFormat::Dng) else {
+    let Some(copy) = lightcraft_raw::probe_layout(dng_bytes).ok().filter(|copy| copy.format == lightcraft_raw::RawFormat::Dng) else {
         return false;
     };
     let recorded_white = !source.color.wb_estimated

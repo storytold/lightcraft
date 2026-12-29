@@ -72,7 +72,8 @@ new one.
 
 The layout probe (`lightcraft_raw::probe_layout`) reads a raw's headers
 without the estimate, for callers that need only its size or
-orientation (Synchronize Folder, merge planning), so they never decode
+orientation (Synchronize Folder's orientation and frame reads, merge
+planning, the check of a stored Copy as DNG), so they never decode
 the samples for a white they don't read.
 
 Which raws record no white takes their original to tell, so every raw's

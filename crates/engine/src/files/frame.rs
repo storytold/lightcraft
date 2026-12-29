@@ -69,7 +69,7 @@ fn read_ranges(reader: &mut (impl Read + Seek), bytes: &mut [u8], loaded: &mut R
 
 fn frame_bytes(bytes: &[u8]) -> Result<ProbeInfo, String> {
     let (mut width, mut height, orientation) = if lightcraft_raw::probe(bytes).is_some() {
-        match lightcraft_raw::probe_info(bytes).map_err(|e| super::probe::preview_reason(bytes, e)) {
+        match raw_frame(bytes) {
             Ok(raw) => {
                 let (w, h) = raw.developed_size();
                 (w.max(1) as u32, h.max(1) as u32, raw.orientation)
@@ -88,6 +88,13 @@ fn frame_bytes(bytes: &[u8]) -> Result<ProbeInfo, String> {
         std::mem::swap(&mut width, &mut height);
     }
     Ok(ProbeInfo { width, height, frame_orientation: Some(orientation), ..Default::default() })
+}
+
+/// What a raw's headers say of its frame. A geometry read takes the layout probe: the white balance a raw that records
+/// none would have estimated from its samples is no part of its size or orientation, and the buffer here may hold its
+/// headers only.
+fn raw_frame(bytes: &[u8]) -> Result<lightcraft_raw::RawInfo, Result<String, String>> {
+    lightcraft_raw::probe_layout(bytes).map_err(|e| super::probe::preview_reason(bytes, e))
 }
 
 #[cfg(test)]
@@ -109,6 +116,40 @@ mod tests {
         assert_eq!(frame.stored_frame(), whole.stored_frame());
         assert!(frame.content_hash.is_none());
         assert!(read < file.len() as u64 / 4, "read {read} of {} bytes", file.len());
+    }
+
+    /// Review of #5558: a raw that records no white and has no colour matrix has its white balance estimated from its
+    /// samples by the full header probe. A geometry read has no use for it: its raw probe decodes no samples, and the
+    /// sparse read of such a raw (its samples left unread) still gives its size and orientation.
+    #[test]
+    fn a_raw_eligible_for_a_white_estimate_frames_without_decoding_its_samples() {
+        let mut seed = 7u32;
+        let (w, h) = (1000usize, 800usize);
+        let pixels = (0..w * h)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // a cast the estimate can find: red and blue lower than green
+                let gain = [0.45, 1.0, 1.0, 0.6][(i / w) % 2 * 2 + i % 2];
+                (256.0 + gain * f64::from((seed >> 16) & 0x1fff)) as u16
+            })
+            .collect();
+        let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", pixels, None, Default::default())).unwrap();
+        raw.color = lightcraft_raw::ColorData::default();
+        raw.wb_multipliers = None;
+        raw.orientation = Orientation::Rotate90;
+        let file = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+        let estimated = lightcraft_raw::probe_info(&file).unwrap();
+        assert!(estimated.color.wb_estimated && estimated.wb_multipliers.is_some(), "the header probe estimates a white for this raw");
+
+        let frame = raw_frame(&file).unwrap();
+        assert!(!frame.color.wb_estimated && frame.wb_multipliers.is_none(), "the geometry read decoded the samples");
+        assert_eq!((frame.developed_size(), frame.orientation), (estimated.developed_size(), Orientation::Rotate90));
+
+        let (sparse, read) = read_frame(&mut std::io::Cursor::new(&file), file.len() as u64).unwrap();
+        assert!(read < file.len() as u64 / 4, "read {read} of {} bytes", file.len());
+        let (dw, dh) = estimated.developed_size();
+        assert_eq!((sparse.width, sparse.height), (dh as u32, dw as u32), "turned a quarter, the frame swaps its sides");
+        assert_eq!(sparse.frame_orientation, Some(Orientation::Rotate90));
     }
 
     /// A photo whose path became a FIFO with no writer is an error, not a wait for one. Probed on a thread, so that a
