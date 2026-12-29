@@ -93,19 +93,19 @@ again with our own profile it comes out the same, so every score stands as it wa
 
 | | Lightroom's own change | V42 | V43 | Photos that gain |
 |---|---|---|---|---|
-| Whites +50 | 4.56 | 2.51 | 0.74 | 21 of 26 |
-| Whites +100 | 21.35 | 13.14 | 2.47 | 21 of 26 |
+| Whites +50 | 4.56 | 2.51 | 0.75 | 21 of 26 |
+| Whites +100 | 21.35 | 13.14 | 2.52 | 21 of 26 |
 | Blacks +50 | 3.15 | 1.29 | 0.51 | 22 of 26 |
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
 With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V42 → V43: Whites
-+100 at Exposure +1 8.29 → 1.97 and at Exposure −1 19.54 → 2.41 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
++100 at Exposure +1 8.29 → 1.88 and at Exposure −1 19.54 → 2.26 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
 three of five closer and the others worse by up to 1.0.
 
 ## Limits
 
 - Whites gets worse on 5 of the 26 photos, by up to 2.0: ones V42's fixed curve happened to fit. The largest error left at +100
-  is 6.4; under V42 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
+  is 6.8; under V42 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
 - Whites acts before the parametric and point curves, and Blacks after Shadows. Neither order was measured for amounts above 0.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
@@ -116,10 +116,10 @@ three of five closer and the others worse by up to 1.0.
 - The reach can lie in a gap between two groups of tones, such as a dark street and its lamps. It then depends on how many
   different tones the lamps have, and moves faster with Highlights than on other photos, but without a jump.
 - The small picture that the tones are read from is binned, also for an export. On one of the five photos with other sliders,
-  Whites +100 at Exposure −1 is 2.1 further from Lightroom than when it was read from the demosaiced photo, and too dark. It is
-  still much closer than V42. Over the 26 photos the two are even.
-- Offline smart previews are measured on their own pixels, and so are thumbnails: of a DNG with smaller copies of its raw image
-  on one of these, and of a raw that can't be binned on a simpler demosaic. Whites can differ a little there.
+  Whites +100 at Exposure −1 is 1.0 further from Lightroom than when it was read from the demosaiced photo. It is still much
+  closer than V42.
+- Offline smart previews are measured on their own pixels, and two kinds of thumbnails only come close to their exports
+  ([hs-range.md](hs-range.md)). Whites can differ a little there.
 - Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
   with Lightroom. Measured after Dehaze, the reach (then a single point at 85 %) hardly changed on three of four drawn cloudscapes, but
   on the fourth it jumped by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
@@ -132,6 +132,7 @@ three of five closer and the others worse by up to 1.0.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-29 | patch | Whites reads the small picture that Shadows does, and how strong Highlights is from it too (review on #6879) |
 | 2026-12-28 | patch | The reach is an average without bins, and previews and exports read it from the same small picture (review on #6879) |
 | 2026-12-27 | patch | Process 43, above main's 37 and Shadows' 42; first claimed as 33, with the same rules (review on #6877) |
 | 2026-12-26 | patch | Where the rules apply, who measured and fitted it, and why Dehaze is left out of the reach (review on #6877) |
