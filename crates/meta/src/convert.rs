@@ -78,6 +78,7 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         focus: m.focus.map(focus_from_craft),
         fuji_recipe: m.fuji_recipe,
         film: Default::default(),
+        merged_panorama: false,
     }
 }
 
@@ -141,7 +142,9 @@ pub(crate) fn xmp_from_craft(d: craft_metadata::XmpData) -> XmpData {
         scan_make: lc("scanMake"),
         scan_lens_make: lc("scanLensMake"),
     };
+    let merged_panorama = d.properties.get("aux:IsMergedPanorama").and_then(|v| v.first()).is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
     let mut metadata = from_craft(d.metadata);
     metadata.film = film;
+    metadata.merged_panorama = merged_panorama;
     XmpData { metadata, lc_settings, properties: d.properties, values: d.values }
 }
