@@ -1571,7 +1571,7 @@ mod tests {
                     let dir = crate::tests::TestDir::new("lightroom-duplicate");
                     let root = dir.join("lr");
                     fs::create_dir_all(root.join("Photos")).unwrap();
-                    let slide = root.join("Photos/slide.jpg");
+                    let slide = root.join("Photos").join("slide.jpg");
                     let other = root.join("other.jpg");
                     crate::tests_xmp::write_jpeg(&other, None);
                     let bytes = fs::read(&other).unwrap();
@@ -1642,7 +1642,7 @@ mod tests {
                 let dir = crate::tests::TestDir::new("lightroom-missing");
                 let root = dir.join("lr");
                 fs::create_dir_all(root.join("Photos")).unwrap();
-                let slide = root.join("Photos/slide.jpg");
+                let slide = root.join("Photos").join("slide.jpg");
                 let cancel = Arc::new(AtomicBool::new(false));
                 let mut s = crate::Session::new().with_fs();
                 let mut job = job(&mut s, &root);
@@ -1681,7 +1681,7 @@ mod tests {
                 let dir = crate::tests::TestDir::new("lightroom-gap");
                 let root = dir.join("lr");
                 fs::create_dir_all(root.join("Photos")).unwrap();
-                let slide = root.join("Photos/slide.jpg");
+                let slide = root.join("Photos").join("slide.jpg");
                 crate::tests_xmp::write_jpeg(&slide, None);
                 let mut s = crate::Session::new().with_fs();
                 let cancel = Arc::new(AtomicBool::new(false));
