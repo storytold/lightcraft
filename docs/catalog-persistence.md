@@ -165,10 +165,11 @@ copies of the files beside the library, byte for byte:
   Grain, section eyes or Point Color require a format 33 snapshot first. History control IDs and export boundaries
   (format 40) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
   kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
-  than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
+  than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. A folder made
+  in LightCraft (format 41) doesn't wait either: its record is logged under such a tag. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
   deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
-  carrying a mask's Curve require a format 38 snapshot first, and those with a chosen center for the vignette a format 41 one. If an older snapshot or a replayed log
+  carrying a mask's Curve require a format 38 snapshot first, and those with a chosen center for the vignette a format 42 one. If an older snapshot or a replayed log
   record already contains enabled infrared settings, mask effects, mask Curves or a vignette's chosen center, or the snapshot
   states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells

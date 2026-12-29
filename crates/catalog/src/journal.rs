@@ -74,7 +74,7 @@
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
 //! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38 and a vignette's
-//! chosen center before v41.
+//! chosen center before v42.
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
 //! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
 //! export boundaries (v40): it is left out of the entries appended meanwhile
@@ -142,7 +142,9 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
 //!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
-//!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   format 35 refuses. A folder record saying the folder was made through LightCraft
+//!   (`Op::SetFolderRecord`, alone or in a batch) uses a tag that every build before format 41 refuses.
+//!   Otherwise they would accept the op and silently drop the new field. An op that
 //!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
 //!   sensor promotion history, mask effects or mask Curves, the upgrade must succeed before
@@ -254,7 +256,8 @@ pub const FORMATS: &[Format] = &[
     format(38, "a mask's local Curve (LR-MASK-CURVE)", FIELDS, "`Mask.curve` (develop settings, left out while it has no points)"),
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
-    format(41, "a chosen center for the vignette (#7294)", FIELDS, "`Vignette.center` (develop settings, left out while it is the crop's)"),
+    format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
+    format(42, "a chosen center for the vignette (#7294)", FIELDS, "`Vignette.center` (develop settings, left out while it is the crop's)"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -322,8 +325,10 @@ pub(crate) const MASK_CURVE_FORMAT_VERSION: u32 = 38;
 pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 /// The format that records History control IDs and export boundaries.
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
+/// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
+pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
 /// The format that preserves a vignette's chosen center (`Vignette.center`); an older reader silently drops it.
-pub(crate) const VIGNETTE_CENTER_FORMAT_VERSION: u32 = 41;
+pub(crate) const VIGNETTE_CENTER_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -597,6 +602,9 @@ enum ProtectedOp<T> {
     /// Develop settings with a Lens Blur bokeh shape other than Circle (format 35): a build from format 15 to 34
     /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
     BokehShape { change: T },
+    /// A folder record saying the folder was made through LightCraft (`FolderRecord.made`, format 41): a build from
+    /// format 6 on reads `setFolderRecord` and would keep the record and drop `made`, so this tag is new.
+    MadeFolder { change: T },
 }
 
 impl<T> ProtectedOp<T> {
@@ -605,7 +613,8 @@ impl<T> ProtectedOp<T> {
             ProtectedOp::PinnedDenoise { change }
             | ProtectedOp::StartStep { change }
             | ProtectedOp::PinnedAlbumOrder { change }
-            | ProtectedOp::BokehShape { change } => change,
+            | ProtectedOp::BokehShape { change }
+            | ProtectedOp::MadeFolder { change } => change,
         }
     }
 }
@@ -693,6 +702,16 @@ fn has_bokeh_shape(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| shaped(&h.settings)),
         Op::PushHistory { step, .. } => shaped(&step.settings),
         Op::Batch { ops } => ops.iter().any(has_bokeh_shape),
+        _ => false,
+    }
+}
+
+/// A folder record that says the folder was made through LightCraft: an older build would keep the record and drop
+/// that.
+fn has_made_folder(op: &Op) -> bool {
+    match op {
+        Op::SetFolderRecord { record: Some(record), .. } => record.made.is_some(),
+        Op::Batch { ops } => ops.iter().any(has_made_folder),
         _ => false,
     }
 }
@@ -1733,7 +1752,7 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, mask Curves
-    /// before v38 and a vignette's chosen center before v41. Check each change against its own minimum version. In this build's format, this
+    /// before v38 and a vignette's chosen center before v42. Check each change against its own minimum version. In this build's format, this
     /// always returns false. Other format changes can still be written when an upgrade is deferred.
     /// History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]).
@@ -1798,7 +1817,9 @@ impl Journal {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             // newest format first: an op can hold several of these, and its one tag must be refused by every build
             // that would drop any of them
-            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+            let line = if self.behind.is_some_and(|version| version < MADE_FOLDER_FORMAT_VERSION) && has_made_folder(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::MadeFolder { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
