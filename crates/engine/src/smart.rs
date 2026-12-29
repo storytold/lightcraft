@@ -79,7 +79,12 @@ fn is_exempt_default_path(default_dir: &Path, path: &Path) -> bool {
 /// Opens a regular preview or marker file, exempting only non-symlinked files under [`DEFAULT_SMART_DIR`].
 fn open_preview_file(path: &Path) -> std::io::Result<std::fs::File> {
     let exempt = DEFAULT_SMART_DIR.with(|slot| slot.borrow().as_deref().is_some_and(|dir| is_exempt_default_path(dir, path)));
-    if exempt { crate::read_file::open_regular_unchecked(path) } else { crate::read_file::open_regular(path) }
+    if exempt {
+        crate::file_access::reject_other_names(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        crate::read_file::open_regular_unchecked(path)
+    } else {
+        crate::read_file::open_regular(path)
+    }
 }
 
 /// Raw proxies retain their sensor/preview interpretation; rendered-image identities stay unchanged.

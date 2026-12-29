@@ -2486,6 +2486,12 @@ fn default_smart_previews_outside_read_roots_refresh_and_cache_markers() {
             std::os::unix::fs::symlink(&outside, &linked).unwrap();
             assert!(crate::smart::with_default_folder(Some(&smart_dir), || crate::smart::versions(&linked).is_none()));
         }
+        let hard_outside = base.join("hard-outside.lcsp");
+        std::fs::write(&hard_outside, &bytes).unwrap();
+        let hard_linked = smart_dir.join("hard-linked.lcsp");
+        if std::fs::hard_link(&hard_outside, &hard_linked).is_ok() {
+            assert!(crate::smart::with_default_folder(Some(&smart_dir), || crate::smart::versions(&hard_linked).is_none()));
+        }
     });
 }
 

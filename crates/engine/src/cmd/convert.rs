@@ -1436,12 +1436,12 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let mut name = format!("{stem}-copy{ext}");
         let mut dst = dir.join(&name);
-        let mut key = canon_dir.join(&name);
+        let mut key = canon_dir.join(name.to_lowercase());
         let mut n = 2;
         while dst.symlink_metadata().is_ok() || planned.contains(&key) {
             name = format!("{stem}-copy-{n}{ext}");
             dst = dir.join(&name);
-            key = canon_dir.join(&name);
+            key = canon_dir.join(name.to_lowercase());
             n += 1;
         }
         crate::file_access::check_write(&dst).map_err(|e| bad(C, e))?;
@@ -2352,5 +2352,31 @@ mod tests {
         .unwrap();
         assert_ne!(path_a, path_b, "duplicates reached via alias must not overwrite each other");
         assert!(path_a.is_file() && path_b.is_file());
+    }
+
+    /// Duplicating two records whose paths differ only by letter case reserves distinct copy names.
+    #[test]
+    fn duplicate_with_different_case_creates_distinct_copies() {
+        let base = crate::tests::TestDir::new("dup-case");
+        std::fs::create_dir_all(&*base).unwrap();
+        let lower = base.join("shot.png");
+        let upper = base.join("SHOT.png");
+        let img = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[100, 120, 140, 255]; 4] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&lower, &png).unwrap();
+        if !upper.exists() {
+            std::fs::write(&upper, &png).unwrap();
+        }
+        let mut s = Session::new();
+        let p1 = Photo::new(PhotoId(1), Source::File { path: lower.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        let mut p2 = Photo::new(PhotoId(2), Source::File { path: upper.to_string_lossy().into_owned() }, "SHOT.png", "PNG", 2, 2, "");
+        p2.copy_of = Some(PhotoId(1));
+        s.catalog.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p1) }, Op::AddPhoto { photo: Box::new(p2) }] }).unwrap();
+        let res = duplicate(&mut s, &json!({"ids": [1, 2]})).unwrap();
+        let made: Vec<PhotoId> = res["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+        assert_eq!(made.len(), 2);
+        let name_a = s.catalog.photo(made[0]).unwrap().file_name.to_lowercase();
+        let name_b = s.catalog.photo(made[1]).unwrap().file_name.to_lowercase();
+        assert_ne!(name_a, name_b, "copies differing only by case must not collide");
     }
 }
