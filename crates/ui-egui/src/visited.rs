@@ -85,10 +85,10 @@ impl Visit {
         visit
     }
 
-    /// Whether the visit's source is on show. Two folders spelled the same that aren't resolved are one only when they
-    /// were asked for by the same path.
+    /// Whether the visit's source is on show (which [`note`] has looked at). Two folders spelled the same that weren't
+    /// resolved are one only when they were asked for by the same path.
     fn shows_source(&self, app: &LightcraftApp) -> bool {
-        self.place.same_source(&Place::of(app)) && self.asked.as_deref() == asked_now(app).flatten()
+        self.place.same_source(&Place::of(app)) && self.asked == app.visited.now.as_ref().and_then(|now| now.asked.clone())
     }
 
     /// Note what is selected now.

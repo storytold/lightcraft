@@ -32,6 +32,8 @@ pub(crate) enum ScanEnd {
     /// Browsing stopped without a listing: the folder couldn't be listed (`failed`), or another folder was
     /// chosen. Never an empty listing, which the browse bookkeeping would take for every file gone.
     Stopped { probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo>, failed: bool },
+    /// Browsing failed because there is no such folder (one that can't be reached has only `failed`).
+    Gone { probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo> },
 }
 
 impl ScanEnd {
@@ -39,7 +41,7 @@ impl ScanEnd {
     fn into_probes(self) -> std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo> {
         match self {
             ScanEnd::Done(out) => out.probes,
-            ScanEnd::Stopped { probes, .. } => probes,
+            ScanEnd::Stopped { probes, .. } | ScanEnd::Gone { probes } => probes,
         }
     }
 }
@@ -263,7 +265,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             Ok(root) => root,
             Err(e) => {
                 log::warn!("browse: can't read {given}: {e}");
-                let _ = tx.send(ScanEnd::Stopped { probes: input.take_probes(), failed: true });
+                let probes = input.take_probes();
+                let gone = matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+                let _ = tx.send(if gone { ScanEnd::Gone { probes } } else { ScanEnd::Stopped { probes, failed: true } });
                 return;
             }
         };
@@ -335,12 +339,12 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
 
 /// The browsed folder `given` (the path as `browse` received it, not its [`lightcraft_engine::import::browse_spelling`])
 /// as [`lightcraft_engine::import::browse_path`] resolves it, checked to be a folder: on the browse worker, as it reads the disk.
-fn resolve_browse_root(given: &str) -> Result<String, String> {
+fn resolve_browse_root(given: &str) -> std::io::Result<String> {
     #[cfg(test)]
     held_resolve(given);
-    let dir = lightcraft_engine::import::browse_path(std::path::Path::new(given)).map_err(|e| e.to_string())?;
-    if !dir.is_dir() {
-        return Err(format!("{given}: not a folder"));
+    let dir = lightcraft_engine::import::browse_path(std::path::Path::new(given))?;
+    if !std::fs::metadata(&dir)?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
     }
     Ok(dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string())
 }
@@ -406,9 +410,15 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         ScanEnd::Done(out) => out,
         ScanEnd::Stopped { probes, failed } => {
             app.session.import_probes.extend(probes);
-            // (Back and Forward pass over a folder that is gone; the reader names it first when it is there)
-            let gone = task.resolved.as_ref().is_some_and(|(_, r)| r.try_recv().is_err());
-            if failed && !cancelled && !(gone && crate::visited::pass_over(app)) {
+            if failed && !cancelled {
+                app.toast(ctx, crate::i18n::tr("Scan failed"));
+            }
+            return;
+        }
+        ScanEnd::Gone { probes } => {
+            app.session.import_probes.extend(probes);
+            // (Back and Forward pass over it)
+            if !cancelled && !crate::visited::pass_over(app) {
                 app.toast(ctx, crate::i18n::tr("Scan failed"));
             }
             return;

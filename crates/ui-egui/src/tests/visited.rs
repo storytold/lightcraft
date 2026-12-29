@@ -285,6 +285,49 @@ fn a_folder_asked_for_by_another_path_is_another_visit() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A folder that isn't there under the path it was asked for by doesn't take an earlier visit to the folder of that
+/// spelling with it.
+#[test]
+fn a_folder_that_is_gone_leaves_the_one_spelled_like_it() {
+    let mut h = demo();
+    let (base, [near, _]) = local("spelled");
+    let given = std::path::Path::new(&near).join("sub").join("..").to_string_lossy().into_owned();
+    browse(&mut h, &near);
+    crate::import::HELD_RESOLVES.lock().unwrap().push(given.clone());
+    run(&mut h, "library.browse", json!({"path": given}));
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(h.app.scan.as_ref().and_then(|scan| scan.unresolved()), Some(given.as_str()));
+    // (as its reader says when `sub` is a link to a folder deleted since)
+    let reader = crate::import::scan_by_hand(&mut h.app, true);
+    reader.send(crate::import::ScanEnd::Gone { probes: Default::default() }).unwrap();
+    crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != given);
+    settle(&mut h);
+    assert_eq!(shown(&h).as_ref(), Some(&near));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A folder that can't be looked at may still be there: it stays on show, with the error.
+#[test]
+fn back_to_a_folder_that_cannot_be_reached_says_so() {
+    let mut h = demo();
+    let (base, [near, _]) = local("unreachable");
+    // (no disk takes a name this long, which is another error than a missing folder's)
+    let refused = std::path::Path::new(&near).join("x".repeat(300)).to_string_lossy().into_owned();
+    browse(&mut h, &near);
+    browse(&mut h, &refused);
+    run(&mut h, "library.source", json!({"kind": "picks"}));
+    h.app.ui.toast = None;
+    press(&mut h, "back");
+    settle(&mut h);
+    assert_eq!(shown(&h).as_ref(), Some(&refused));
+    assert!(h.app.ui.toast.is_some());
+    press(&mut h, "back");
+    settle(&mut h);
+    assert_eq!(shown(&h).as_ref(), Some(&near));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// While its folder is still being resolved, going back from Detail to the grid stays with the photo stepped to.
 #[test]
 fn back_within_a_folder_being_resolved_keeps_the_photo_stepped_to() {
