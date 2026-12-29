@@ -476,8 +476,8 @@ impl ChromaBound {
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
     /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
-    /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake resolves it, else the
-    /// profile's colour table baked), so no reader can take this field for the whole answer.
+    /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake can give what it gives
+    /// in sRGB, else the profile's colour table baked), so no reader can take this field for the whole answer.
     cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
@@ -766,8 +766,8 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output, in HDR and for a
-    /// LUT the bake can't resolve ([`Self::lut_continue_space`]) and else baked for `to_out`, with its Amount in it
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output, in HDR and where
+    /// the bake couldn't give it as sRGB does ([`Self::lut_continue_space`]) and else baked for `to_out`, with its Amount in it
     /// ([`crate::color_table::ColorTable::bake_cube`]), or the colour table's: its raw 3D LUT in its own encoding for
     /// an HDR extending table ([`Self::lut_extends`]), else baked for `to_out`
     /// ([`crate::color_table::ColorTable::bake`]). It is made on first use.
@@ -826,15 +826,15 @@ impl FinishParams {
     }
 
     /// For a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it ([`Self::cube_baked`]: HDR, or
-    /// a LUT the bake can't resolve): what applies it in sRGB, as an sRGB render has it; `None` for any other LUT.
+    /// where the bake couldn't give it as sRGB does): what applies it in sRGB, as an sRGB render has it; `None` for any other LUT.
     pub fn lut_continue_space(&self) -> Option<crate::color_table::ContinueSpace> {
         let apart = self.cube.is_some() && self.to_out != OutputSpace::Srgb.from_working() && !self.cube_baked();
         apart.then(|| crate::color_table::ContinueSpace::new(&self.to_out, self.peak))
     }
 
     /// Whether the `.cube` LUT is baked for `to_out` ([`crate::color_table::ColorTable::bake_cube`]): an SDR render
-    /// to a space other than sRGB, with a LUT the bake's grid resolves ([`crate::color_table::cube_is_baked`]). Else it
-    /// is looked up as it is, in sRGB.
+    /// to a space other than sRGB, with a LUT and Amount the bake can give as sRGB does
+    /// ([`crate::color_table::cube_is_baked`]). Else it is looked up as it is, in sRGB.
     fn cube_baked(&self) -> bool {
         let srgb = self.to_out == OutputSpace::Srgb.from_working();
         self.cube.as_ref().is_some_and(|(l, k)| self.peak <= 1.0 && !srgb && crate::color_table::cube_is_baked(l, *k))

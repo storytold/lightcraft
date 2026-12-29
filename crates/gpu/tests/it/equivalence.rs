@@ -2357,7 +2357,8 @@ fn lut_profiles_match() {
     let src = scene(1, 900, 600);
     let mut raw = SourceInfo { raw: true, ..Default::default() };
     // (the render resolves imported profiles through its source info's snapshot of them)
-    // (cells narrower than the bake's grid: in P3 such a LUT is looked up in sRGB for each pixel, not baked)
+    // (cells narrower than the bake's grid: in P3 such a LUT is looked up in sRGB for each pixel, not baked, as are
+    // the domain LUT, whose points lie between the grid's, and any LUT above Amount 100)
     let narrow = lightcraft_pipeline::lut::Lut3d { domain_min: [0.3; 3], domain_max: [0.35; 3], ..look_lut(5, 1.0) };
     for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2)), ("lut:gpu-test-narrow", narrow)] {
         raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
@@ -2375,7 +2376,7 @@ fn lut_profiles_match() {
             s.profile.id = id.into();
             s.profile.amount = amount;
             check(&format!("{id} {amount} {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
-            // (outside sRGB output the LUT is baked for the space, or looked up in sRGB when the bake can't resolve it)
+            // (outside sRGB output the LUT is baked for the space, or looked up in sRGB when the bake can't give it)
             let p3 = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..RenderRequest::fit(640, 640) };
             check(&format!("{id} {amount} {name} in P3"), &src, &raw, &s, &p3);
         }

@@ -550,9 +550,11 @@ folders or `.zip` bundles — as creative profiles: they appear in the profile b
 name and take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded
 colour (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported). A `.cube` file doesn't say which
 colour space it is for, so every one is read as sRGB: for another output space, or a display with a colour profile, it
-is resampled as a colour table is (below), and the photo keeps its look; a LUT whose cells are narrower than the
-resampling grid's (64 cells across 0–1: a narrow `DOMAIN_MIN` / `DOMAIN_MAX` span, or more than 65 points per axis) is looked up in sRGB
-for each pixel instead, so none of its steps is lost, as is one at an Amount below a millionth. A colour outside sRGB gets what its sRGB
+is resampled as a colour table is (below), and the photo keeps its look. The resampling grid has 64 cells across 0–1,
+so a LUT is looked up in sRGB for each pixel instead when the grid can't hold it: a point of the LUT inside 0–1 falls
+between the grid's (33, 17 and 65 points over 0–1 fit; 32 points, or a `DOMAIN_MIN` / `DOMAIN_MAX` bound off the grid,
+don't), its cells are narrower than the grid's, a value lies outside 0–1, or a value changes more than four times as
+fast as its input. So is any LUT at an Amount above 100 % or below a millionth. A colour outside sRGB gets what its sRGB
 render does, plus the part outside as far as the LUT keeps that colour. A library on disk keeps a copy of each file in
 its `Profiles/` folder.
 

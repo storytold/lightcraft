@@ -268,6 +268,68 @@ fn a_cube_lut_with_a_narrow_domain_keeps_its_step_in_every_output_space() {
     assert!(tried > 0, "a grey that falls inside a cell");
 }
 
+/// A LUT's step can lie off the bake's grid though its cells are no narrower: bounds halfway between grid points, one
+/// grid cell apart. A bake smeared that step, and one on the grid's points too for a colour other than grey, whose sRGB
+/// values fall between them.
+#[test]
+fn a_cube_lut_with_a_step_the_grid_cannot_hold_is_the_same_in_every_output_space() {
+    let id = "lut:test-cube-off-grid";
+    let same = |source: &Arc<Rgb32f>, what: &str| {
+        let srgb = render_of(source, id, 100.0, OutputSpace::Srgb);
+        for (space, rgb) in WIDER {
+            let out = rgb.to_space(&SRGB).apply(render_of(source, id, 100.0, space));
+            assert!(close(enc(out), enc(srgb), 4e-3), "{what}, {space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+        }
+    };
+    let mut tried = 0;
+    for level in [0.05f32, 0.06, 0.07, 0.08, 0.09, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2] {
+        let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [level; 3]));
+        let at = enc(render_of(&grey, id, 100.0, OutputSpace::Srgb))[0] * 64.0;
+        if !(0.3..0.7).contains(&at.fract()) {
+            continue;
+        }
+        tried += 1;
+        let cell = at.floor() as f32;
+        register_lut(id, cube_of(2, [(cell + 0.5) / 64.0, (cell + 1.5) / 64.0], |c| c));
+        same(&grey, "bounds halfway between grid points");
+        unregister(id);
+    }
+    assert!(tried > 0, "a grey that falls inside a cell");
+
+    // (every point of this one is a point of the grid: only how steep its step in red is tells)
+    let colour = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.2, 0.08, 0.04]));
+    let cell = (enc(render_of(&colour, id, 100.0, OutputSpace::Srgb))[0] * 64.0).floor();
+    register_lut(id, cube_of(65, [0.0, 1.0], |c| [if c[0] * 64.0 > cell + 0.5 { 1.0 } else { 0.0 }, c[1], c[2]]));
+    same(&colour, "a step between two grid points");
+    unregister(id);
+}
+
+/// Above Amount 100 a LUT that goes past white is cut there, with the grain: taken off after the cut, the grain past
+/// white showed grey in P3 where an sRGB export has white.
+#[test]
+fn grain_past_white_is_cut_with_a_cube_lut_at_a_high_amount_as_in_srgb() {
+    let id = "lut:test-cube-grain-high";
+    let white = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [4.0; 3]));
+    register_cube(id, |_| [1.05; 3]);
+    let of = |space| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 200.0;
+        s.grain.amount = 100.0;
+        s.process = lightcraft_develop::Process::V6.version();
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Linear;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&white, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
+    assert!(srgb.iter().all(|v| *v > 0.999), "white in sRGB");
+    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-3, "off by {off}");
+    unregister(id);
+}
+
 /// At an Amount of next to nothing a LUT with samples past 1 still shows as much as in sRGB: its bake had the Amount
 /// in it, and the render blended it a second time.
 #[test]

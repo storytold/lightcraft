@@ -1041,9 +1041,9 @@ fn srgb_exact_odd(v: vec3<f32>) -> vec3<f32> {
 }
 
 // (`color_table::ContinueSpace::apply`) a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it (HDR,
-// or a LUT the bake's grid can't resolve): read as sRGB, with what lies above SDR white carried over there. A colour
-// outside sRGB gets what the colour an sRGB render maps it to gets, and the rest as far as the LUT keeps the colour
-// (`color_table::continued`).
+// or one the bake couldn't give as sRGB does, `color_table::cube_is_baked`): read as sRGB, with what lies above SDR
+// white carried over there. A colour outside sRGB gets what the colour an sRGB render maps it to gets, and the rest as
+// far as the LUT keeps the colour (`color_table::continued`).
 fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
     let into = mat_at(F_LUT_INTO);
     let peak = pf(F_PEAK);
@@ -1063,8 +1063,16 @@ fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
     }
     let shown = min(near, vec3<f32>(1.0));
     let m = lut_apply(shown) + (near - shown);
-    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space)
-    var out = clamp(near + (m - near) * amount, vec3<f32>(0.0), vec3<f32>(top));
+    // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried over, in
+    // SDR what the Amount leaves of it
+    var grain = vec3<f32>(0.0);
+    if (any(held != e)) {
+        let carried = select(1.0 - amount, 1.0, hdr);
+        grain = (srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c) * carried;
+    }
+    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space: with the grain, as
+    // an sRGB render cuts the sum)
+    var out = clamp(near + (m - near) * amount + grain, vec3<f32>(0.0), vec3<f32>(top));
     if (outside) {
         let hue_m = m - (m.x + m.y + m.z) / 3.0;
         let hue_near = near - (near.x + near.y + near.z) / 3.0;
@@ -1078,12 +1086,6 @@ fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
             kept = clamp(dot(hue_m, hue_near) / before, 0.0, 1.0);
         }
         out += (c - near) * max(1.0 + (kept - 1.0) * amount, 0.0);
-    }
-    if (any(held != e)) {
-        // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried over, in
-        // SDR what the Amount leaves of it
-        let carried = select(1.0 - amount, 1.0, hdr);
-        out += (srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c) * carried;
     }
     return srgb_exact_odd(mul3(mat_at(F_LUT_BACK), srgb_linear_odd(out)));
 }

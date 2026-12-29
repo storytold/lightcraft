@@ -245,12 +245,12 @@ pub struct ColorTable {
 }
 
 impl ColorTable {
-    /// A `.cube` LUT as a colour table, for an SDR render whose output isn't sRGB (an HDR one: [`ContinueSpace`]). The
-    /// format doesn't say which space a LUT is for, so every one is read as sRGB: the photo then has the same look in
-    /// every output space. Outside sRGB, a colour gets what the colour an sRGB render maps it to gets, and the rest as
-    /// far as the LUT keeps the colour ([`continued`]): an identity LUT leaves such a colour as it is, and a
-    /// black-and-white one gives the grey it gives in sRGB, without a tint. (What a table of this kind does outside 0–1
-    /// of its space is never read from its [`Self::gamut`].)
+    /// A `.cube` LUT as a colour table, for an SDR render whose output isn't sRGB and that bakes it (else, and in HDR:
+    /// [`ContinueSpace`]). The format doesn't say which space a LUT is for, so every one is read as sRGB: the photo
+    /// then has the same look in every output space. Outside sRGB, a colour gets what the colour an sRGB render maps it
+    /// to gets, and the rest as far as the LUT keeps the colour ([`continued`]): an identity LUT leaves such a colour as
+    /// it is, and a black-and-white one gives the grey it gives in sRGB, without a tint. (What a table of this kind does
+    /// outside 0–1 of its space is never read from its [`Self::gamut`].)
     pub(crate) fn of_cube(lut: Arc<Lut3d>) -> ColorTable {
         ColorTable {
             size: lut.size,
@@ -367,7 +367,7 @@ impl ColorTable {
     /// both what it gives at Amount `k`: what is cut depends on it. (It looks the LUT up once, in [`continued`].)
     fn ends(&self, lut: &Lut3d, c: [f64; 3], k: f64) -> ([f64; 3], [f64; 3]) {
         if self.is_cube() {
-            let v = continued(lut, c, k, 1.0);
+            let v = continued(lut, c, k, 1.0, [0.0; 3]);
             return (v, v);
         }
         let cl = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
@@ -587,17 +587,54 @@ const NO_CHROMA: f64 = 1e-20;
 /// rewrite of its values for the Amount ([`at_amount`]) divides by it.
 pub(crate) const DIRECT_BELOW: f64 = 1e-6;
 
+/// The most a baked `.cube` LUT's values may change per unit of its input between neighbouring points
+/// ([`grid_resolves`]): the bake's grid lies in the output's encoding, so for colours other than greys a steeper step
+/// falls between its points and is smeared over a cell of it.
+const STEEPEST: f32 = 4.0;
+/// How far (in cells of the bake's grid) a LUT's point may lie from a point of the grid and still be on it.
+const ON_GRID: f64 = 1e-3;
+/// How far a LUT's value may lie outside 0–1 before the cut there counts.
+const PAST_RANGE: f32 = 1e-4;
+
 /// Whether an SDR render to a space other than sRGB bakes the `.cube` LUT `lut` at Amount `k` (a fraction) into a LUT
 /// over its output encoding ([`ColorTable::bake_cube`]). It doesn't when the bake couldn't give what the LUT gives in
-/// sRGB: an Amount with next to no effect ([`DIRECT_BELOW`]), or a LUT with cells narrower than the bake's grid in any
-/// channel (a narrow `DOMAIN_MIN`/`DOMAIN_MAX` span, or more points than the grid has): its steps would fall between
-/// the grid's points. Such a LUT is looked up directly in sRGB, by [`ContinueSpace`].
+/// sRGB: an Amount with next to no effect ([`DIRECT_BELOW`]), one above 100 % (which takes colours past black or white,
+/// where they are cut between the grid's points), or a LUT the grid can't hold ([`grid_resolves`]). Such a LUT is
+/// looked up directly in sRGB, by [`ContinueSpace`].
 pub(crate) fn cube_is_baked(lut: &Lut3d, k: f32) -> bool {
-    let cells = lut.size.saturating_sub(1).max(1) as f32;
-    let grid = 1.0 / LOWER_MAX as f32;
-    // (a span that isn't a number fails the comparison: not baked)
-    let resolved = (0..3).all(|c| (lut.domain_max[c] - lut.domain_min[c]) / cells >= grid);
-    f64::from(k) >= DIRECT_BELOW && resolved
+    (DIRECT_BELOW..=1.0).contains(&f64::from(k)) && grid_resolves(lut)
+}
+
+/// Whether the bake's grid ([`LOWER_MAX`] cells across 0–1) can hold `lut`, on every channel: its cells are no narrower
+/// than the grid's, each of its points inside 0–1 is a point of the grid (a bend between two of them would be cut
+/// short: the ends of a `DOMAIN_MIN`/`DOMAIN_MAX` span are such points), its values lie within 0–1 (the cut there is
+/// a bend too) and none is a step steeper than [`STEEPEST`].
+fn grid_resolves(lut: &Lut3d) -> bool {
+    let (n, grid) = (lut.size.max(1), LOWER_MAX as f64);
+    let cells = n.saturating_sub(1).max(1);
+    let on_grid = (0..3).all(|c| {
+        let lo = f64::from(lut.domain_min[c]);
+        let step = (f64::from(lut.domain_max[c]) - lo) / cells as f64;
+        // (a span that isn't a number fails the comparisons: not resolved)
+        step.is_finite()
+            && step * grid >= 1.0 - ON_GRID
+            && (0..n).all(|j| {
+                let at = lo + step * j as f64;
+                !(at > 0.0 && at < 1.0) || (at * grid - (at * grid).round()).abs() <= ON_GRID
+            })
+    });
+    if !on_grid {
+        return false;
+    }
+    let most: [f32; 3] = std::array::from_fn(|c| STEEPEST * (lut.domain_max[c] - lut.domain_min[c]) / cells as f32);
+    lut.data.iter().enumerate().all(|(i, v)| {
+        // (to the next point along each axis, red fastest)
+        let next = [(1, i % n), (n, i / n % n), (n * n, i / (n * n))];
+        v.iter().all(|v| (-PAST_RANGE..=1.0 + PAST_RANGE).contains(v))
+            && next.iter().zip(most).all(|(&(stride, at), most)| {
+                at + 1 >= n || lut.data.get(i + stride).is_none_or(|w| v.iter().zip(w).all(|(a, b)| (a - b).abs() <= most))
+            })
+    })
 }
 
 /// The values `data` (a `.cube` LUT's bake at Amount `k`, `n` points per axis over `lo`–`hi`: [`ColorTable::bake`]) as
@@ -621,8 +658,9 @@ fn at_amount(data: &mut [[f32; 3]], (n, lo, hi): (usize, [f32; 3], [f32; 3]), k:
 /// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`ColorTable::of_cube`]) in a render up to
 /// linear `peak`: in sRGB what an sRGB render has there, which is cut at 0 and 1 in SDR (`peak` 1) and, in HDR, at 0 and
 /// the encoded `peak`, with the part above SDR white carried over. Outside it, what the colour an sRGB render maps `c`
-/// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there.
-fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32) -> [f64; 3] {
+/// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there. `grain` is what grain added
+/// past the colour the LUT is looked up for: an sRGB render cuts the sum, so it is added before the cut.
+fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32, grain: [f64; 3]) -> [f64; 3] {
     let sdr = peak <= 1.0;
     let top = if sdr { 1.0 } else { srgb_enc(f64::from(peak)) };
     let inside = c.iter().all(|v| (0.0..=top).contains(v));
@@ -637,7 +675,7 @@ fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32) -> [f64; 3] {
     let m: [f64; 3] = std::array::from_fn(|i| m[i] + (near[i] - shown[i]));
     // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space: a channel an
     // Amount above 100 takes below black is black in sRGB, whatever the other space has room for)
-    let out: [f64; 3] = std::array::from_fn(|i| (near[i] + (m[i] - near[i]) * k).clamp(0.0, top));
+    let out: [f64; 3] = std::array::from_fn(|i| (near[i] + (m[i] - near[i]) * k + grain[i]).clamp(0.0, top));
     if inside {
         return out;
     }
@@ -696,9 +734,10 @@ impl ExtendSpace {
 }
 
 /// What a render whose output isn't sRGB applies a `.cube` LUT with ([`Self::apply`]) when it doesn't bake it
-/// ([`ColorTable::bake_cube`]): an HDR render, or a LUT the bake's grid can't resolve ([`cube_is_baked`]). The LUT is
-/// read as sRGB there too, and what lies above SDR white is carried over in sRGB, as an HDR render to sRGB carries it.
-/// Carried over in the output's own space, it would give a highlight the LUT colours another colour.
+/// ([`ColorTable::bake_cube`]): an HDR render, or a LUT or Amount the bake couldn't give as sRGB does
+/// ([`cube_is_baked`]). The LUT is read as sRGB there too, and what lies above SDR white is carried over in sRGB, as
+/// an HDR render to sRGB carries it. Carried over in the output's own space, it would give a highlight the LUT colours
+/// another colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContinueSpace {
     /// Linear output RGB to linear sRGB and back.
@@ -721,15 +760,17 @@ impl ContinueSpace {
         let top = if self.peak > 1.0 { lightcraft_color::transfer::linear_to_srgb(self.peak) } else { 1.0 };
         let held = e.map(|v| v.clamp(0.0, top));
         let c = srgb(held);
-        let mut out = continued(l, c, f64::from(k), self.peak);
-        if held != e {
+        let grain = if held == e {
+            [0.0; 3]
+        } else {
             // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried
             // over, in SDR what the Amount leaves of it (an sRGB render blends the colour with the LUT's, grain
             // included)
             let carried = if self.peak > 1.0 { 1.0 } else { 1.0 - f64::from(k) };
             let past = srgb(e);
-            out = std::array::from_fn(|i| out[i] + (past[i] - c[i]) * carried);
-        }
+            std::array::from_fn(|i| (past[i] - c[i]) * carried)
+        };
+        let out = continued(l, c, f64::from(k), self.peak, grain);
         self.space.encoded(out.map(|v| srgb_dec(v) as f32))
     }
 }
