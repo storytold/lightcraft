@@ -821,7 +821,8 @@ it only lists. A place is from 0 to 1 across and down the photo as it is shown (
 `{photo, format, updating, points: [{point, at, rgb, space, values}], added?}`: `rgb` is encoded in `space`, `values` is
 the text Pixel Values shows, and `added` is the new point's number. A point stays on its place in the photo when the
 crop, rotation or perspective changes; one that is cropped away has a null `at` and no colour. The colours come from a
-render: call again while `updating` is true (`ui.settle` waits for it). `add` also turns Pixel Values on. The points
+render: call again while `updating` is true (`ui.settle` waits for it). If that render fails, `updating` is false and
+the points that have a place have no colour. `add` also turns Pixel Values on. The points
 aren't part of the edit and are forgotten when the app closes. To read a colour without the window, use
 `photo.vectorscope {"at": [x, y]}`.
 

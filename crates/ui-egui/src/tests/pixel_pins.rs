@@ -116,6 +116,47 @@ fn a_point_stays_on_its_place_in_the_photo() {
     }
 }
 
+/// When the photo can't be rendered after a change, the points give no colour: the last one is of the edit before.
+#[test]
+fn a_failed_render_leaves_no_old_values() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    assert!(points(&mut h)[0]["rgb"].is_array());
+    h.app.renderer.set_offload(Box::new(RenderGate::failing(Rc::new(Cell::new(true)), |s| s == Slot::Scopes)));
+    done(&mut h, "develop.set", json!({"control": "light.exposure", "value": -2.0}));
+    let failed = points(&mut h);
+    assert!(failed[0]["at"].is_array() && failed[0]["rgb"].is_null() && failed[0]["values"].is_null(), "{failed:?}");
+    let painted = h.painted_text();
+    assert!(painted.iter().any(|t| t == "No values for this photo"), "the failure is said: {painted:?}");
+    // back at the edit whose colours are kept, they are current again
+    done(&mut h, "edit.undo", json!({}));
+    assert!(points(&mut h)[0]["rgb"].is_array());
+}
+
+/// Points put down from the menu stay in view, each beside the others, also when only a small part of the photo shows.
+#[test]
+fn points_from_the_menu_land_in_view() {
+    let mut h = edit_panel();
+    done(&mut h, "view.navigate", json!({"zoom": {"percent": 800.0}}));
+    h.settle(SETTLE);
+    let (img, canvas) = (h.app.image_rect.unwrap(), h.app.canvas_rect.unwrap());
+    assert!(img.width() > canvas.width() * 3.0, "zoomed in: {img:?} in {canvas:?}");
+    let id = h.app.session.active().unwrap();
+    for _ in 0..crate::pixel_pins::MAX {
+        let place = crate::pixel_pins::free_place(&h.app, id);
+        done(&mut h, "view.pixelPins", json!({"add": place}));
+    }
+    let on_screen: Vec<_> = points(&mut h).iter().map(|p| img.min + img.size() * vec2(at(p)[0] as f32, at(p)[1] as f32)).collect();
+    for (i, a) in on_screen.iter().enumerate() {
+        assert!(canvas.contains(*a), "point {i} at {a:?} is in {canvas:?}");
+        assert!(on_screen[..i].iter().all(|b| a.distance(*b) > 18.0), "clear of the rings before it: {on_screen:?}");
+    }
+}
+
 /// Each photo has its own points for as long as the app is open, also over a `ui.set`.
 #[test]
 fn points_belong_to_their_photo() {
@@ -221,6 +262,12 @@ fn the_keyboard_adds_moves_and_removes_a_point() {
     let start = at(&points(&mut h)[0]);
     let id = crate::canvas_keys::id("pixelPin:1");
     assert!(h.view.ctx.memory(|m| m.has_focus(id)), "the new point has the focus");
+    // (once it has it, it doesn't ask again: Tab moves on)
+    h.app.ui.pixel_pins.focus = Some((1, u8::MAX));
+    key(&mut h, "tab");
+    assert!(!h.view.ctx.memory(|m| m.has_focus(id)), "Tab leaves the point");
+    crate::canvas_keys::focus_box(&h.view.ctx, id);
+    h.settle(SETTLE);
     key(&mut h, "right");
     key(&mut h, "down");
     let moved = at(&points(&mut h)[0]);

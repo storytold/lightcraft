@@ -2561,6 +2561,13 @@ impl Renderer {
         self.failed.get(&Slot::Scopes).is_some_and(|f| f.0 == key) && !self.is_pending(Slot::Scopes)
     }
 
+    /// Whether the scopes' render last asked for failed for `photo`: a frame kept from before shows an earlier edit,
+    /// and no newer one is coming.
+    pub(crate) fn newest_scope_render_failed(&self, photo: PhotoId) -> bool {
+        let newest = self.preview_asks.get(&Slot::Scopes).and_then(|asks| asks.keys.back());
+        newest.is_some_and(|ask| self.failure_for_key(Slot::Scopes, photo, ask.key).is_some())
+    }
+
     /// The key of a measurement of `frame`: the frame and the measured area together.
     fn scope_key(&self, frame: &ScopeFrame) -> u64 {
         use std::hash::{Hash, Hasher};

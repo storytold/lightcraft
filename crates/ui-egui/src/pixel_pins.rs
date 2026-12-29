@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use lightcraft_catalog::PhotoId;
+use lightcraft_engine::pipeline::OutputSpace;
 use lightcraft_geom::{Orientation, Point};
 use serde_json::{Value, json};
 
@@ -108,21 +109,42 @@ impl PinMap {
     }
 }
 
-/// Where a point put down without a pointer goes: the middle of what shows of the photo, a step aside from a point that
-/// is there already.
+/// What a point reads.
+pub(crate) enum Reading {
+    /// The colour, encoded in the space beside it; of the edit before while its render is on the way.
+    Color([u8; 3], OutputSpace),
+    /// The first render is on its way.
+    Measuring,
+    /// The photo couldn't be rendered as it is now: an earlier colour would pass for the current one.
+    Unavailable,
+}
+
+/// What a point at `at` on the shown photo reads.
+pub(crate) fn reading(app: &LightcraftApp, photo: PhotoId, at: [f32; 2]) -> Reading {
+    if app.renderer.newest_scope_render_failed(photo) {
+        return Reading::Unavailable;
+    }
+    crate::panels::scopes::color_at(app, photo, at).map_or(Reading::Measuring, |(rgb, space)| Reading::Color(rgb, space))
+}
+
+/// The places tried for a point put down without a pointer, in eighths of what shows of the photo from its middle. One
+/// more than there can be points already, and a point there takes one place at most.
+const PLACES: [[f32; 2]; 9] = [[0.0, 0.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+
+/// Where a point put down without a pointer goes: the middle of what shows of the photo, or beside it when a point is
+/// there already.
 pub(crate) fn free_place(app: &LightcraftApp, photo: PhotoId) -> [f32; 2] {
     let pane = app.canvas_rect.map(|canvas| canvas.intersect(app.after_pane.unwrap_or(canvas)));
     let visible = app.image_rect.zip(pane).map(|(img, pane)| (img, img.intersect(pane))).filter(|(_, shown)| shown.is_positive());
-    let mut at = visible.map_or([0.5, 0.5], |(img, shown)| ((shown.center() - img.min) / img.size()).into());
-    let taken: Vec<[f32; 2]> =
-        PinMap::new(app, photo).map(|map| of(app, photo).iter().filter_map(|pin| map.shown(pin)).collect()).unwrap_or_default();
-    // (at most one step for each point there is)
-    for _ in 0..taken.len() {
-        if taken.iter().any(|t| (t[0] - at[0]).abs() < 0.02 && (t[1] - at[1]).abs() < 0.02) {
-            at = at.map(|v| (v + 0.04).min(1.0));
-        }
-    }
-    at
+    // (both as fractions of the shown photo)
+    let (middle, size): ([f32; 2], [f32; 2]) =
+        visible.map_or(([0.5; 2], [1.0; 2]), |(img, shown)| (((shown.center() - img.min) / img.size()).into(), (shown.size() / img.size()).into()));
+    let step = size.map(|v| v / 8.0);
+    let Some(map) = PinMap::new(app, photo) else { return middle };
+    let taken: Vec<[f32; 2]> = of(app, photo).iter().filter_map(|pin| map.shown(pin)).collect();
+    let free = |at: &[f32; 2]| !taken.iter().any(|t| (0..2).all(|i| (t[i] - at[i]).abs() < step[i] / 2.0));
+    let mut places = PLACES.iter().map(|[x, y]| [middle[0] + x * step[0], middle[1] + y * step[1]]);
+    places.find(|at| free(at) && map.kept(*at).is_some()).unwrap_or(middle)
 }
 
 const COMMAND: &str = "view.pixelPins";
@@ -221,20 +243,22 @@ pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
 }
 
 /// The points of `photo` with their colours, as `view.pixelPins` answers. Asks for the render they are read from, so
-/// the colours come without the Edit panel too; `updating` while the ones given are of an earlier state of the edit.
+/// the colours come without the Edit panel too; `updating` while the ones given are of an earlier state of the edit. A photo
+/// that can't be rendered as it is now gives none.
 fn list(app: &mut LightcraftApp, photo: PhotoId) -> Value {
     let pins = of(app, photo).to_vec();
     let wanted = if pins.is_empty() { None } else { crate::panels::scopes::request(app, photo) };
-    let settled = |key: u64| {
-        app.renderer.scope_frame.as_ref().is_some_and(|f| f.photo == photo && f.key == key)
-            || app.renderer.failure_for_key(crate::render::Slot::Scopes, photo, key).is_some()
-    };
+    let settled =
+        |key: u64| app.renderer.scope_frame.as_ref().is_some_and(|f| f.photo == photo && f.key == key) || app.renderer.scope_render_failed(key);
     let map = if pins.is_empty() { None } else { PinMap::new(app, photo) };
     let points: Vec<Value> = pins
         .iter()
         .map(|pin| {
             let at = map.as_ref().and_then(|map| map.shown(pin));
-            let color = at.and_then(|at| crate::panels::scopes::color_at(app, photo, at));
+            let color = at.and_then(|at| match reading(app, photo, at) {
+                Reading::Color(rgb, space) => Some((rgb, space)),
+                Reading::Measuring | Reading::Unavailable => None,
+            });
             json!({
                 "point": pin.number,
                 "at": at,

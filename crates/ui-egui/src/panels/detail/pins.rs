@@ -3,7 +3,7 @@
 
 use super::{LightcraftApp, PhotoId, Pos2, Rect, Tokens, host, json, pos2, vec2};
 use crate::canvas_keys;
-use crate::pixel_pins::{self, Pin, PinMap};
+use crate::pixel_pins::{self, Pin, PinMap, Reading};
 use craft::theme::TypeRole;
 use egui::{Align2, CursorIcon, Id, PointerButton, Sense, Stroke};
 
@@ -71,13 +71,18 @@ fn handle(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pin: Pin, 
     let place = edited_point(app, ui, at).unwrap_or_default();
     let name = crate::i18n::tr_format!("Pinned point {number}. Arrows move, Delete removes.", number = number);
     let mut value = canvas_keys::position_text(place[0].into(), place[1].into());
-    if let Some((rgb, space)) = crate::panels::scopes::color_at(app, photo, place) {
+    if let Reading::Color(rgb, space) = pixel_pins::reading(app, photo, place) {
         value = format!("{value}, {}", crate::panels::pixel_values::values_in(app.ui.pixel_format, rgb, &space.scope_space()));
     }
     canvas_keys::show(ui, &key, &name, value, at);
     let id = canvas_keys::id(&key);
-    if app.ui.pixel_pins.focus.is_some_and(|(of, _)| of == number) && !ui.memory(|m| m.has_focus(id)) {
-        canvas_keys::focus_box(ui.ctx(), id);
+    if app.ui.pixel_pins.focus.is_some_and(|(of, _)| of == number) {
+        if ui.memory(|m| m.has_focus(id)) {
+            // it has arrived: from here on Tab may take it away
+            app.ui.pixel_pins.focus = None;
+        } else {
+            canvas_keys::focus_box(ui.ctx(), id);
+        }
     }
     if ui.memory(|m| m.has_focus(id)) && canvas_keys::box_delete(ui, id) {
         let _ = app.run("view.pixelPins", json!({"remove": number}));

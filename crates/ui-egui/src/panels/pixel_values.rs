@@ -22,6 +22,7 @@ use lightcraft_raster::scope::ScopeSpace;
 use serde_json::json;
 
 use crate::LightcraftApp;
+use crate::pixel_pins::Reading;
 use crate::state::PixelFormat;
 use crate::theme::Tokens;
 
@@ -210,9 +211,14 @@ fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, a
     let font = Tokens::role(ui, TypeRole::Body);
     p.text(pos2(r.left() + 8.0, line), Align2::LEFT_CENTER, number.to_string(), font.clone(), t.text_label);
     let x = r.left() + 20.0;
-    let color = at.and_then(|at| crate::panels::scopes::color_at(app, id, at));
-    let spoken = match color {
-        Some((rgb, of)) => {
+    let read = match at.map(|at| crate::pixel_pins::reading(app, id, at)) {
+        Some(Reading::Color(rgb, of)) => Ok((rgb, of)),
+        Some(Reading::Measuring) => Err(crate::i18n::tr("Measuring…")),
+        Some(Reading::Unavailable) => Err(crate::i18n::tr("No values for this photo")),
+        None => Err(crate::i18n::tr("Outside the crop")),
+    };
+    let spoken = match read {
+        Ok((rgb, of)) => {
             let space = of.scope_space();
             let [sr, sg, sb] = space.to_srgb8(rgb);
             let swatch = Rect::from_center_size(pos2(x + 6.0, line), vec2(12.0, 12.0));
@@ -222,10 +228,9 @@ fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, a
             p.text(pos2(swatch.right() + 6.0, line), Align2::LEFT_CENTER, &text, font, t.text);
             if space.is_srgb() { text } else { crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label())) }
         }
-        None => {
-            let why = crate::i18n::tr(if at.is_some() { "Measuring…" } else { "Outside the crop" }).to_string();
-            p.text(pos2(x, line), Align2::LEFT_CENTER, &why, font, t.text_dim);
-            why
+        Err(why) => {
+            p.text(pos2(x, line), Align2::LEFT_CENTER, why, font, t.text_dim);
+            why.to_string()
         }
     };
     let cross = Rect::from_center_size(pos2(r.right() - 11.0, line), vec2(18.0, 18.0));
