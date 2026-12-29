@@ -701,12 +701,71 @@ fn the_grid_and_the_loupe_say_how_many_photos_are_hidden_and_show_them_again() {
     assert_eq!(h.app.session.visible().len(), all.len() - 2);
     press(&mut h, "chip:0");
     assert_eq!(h.app.session.visible_cloned(), all, "the chip brings them back");
+    // by keyboard, and as a screen reader names it
+    h.view.ctx.enable_accesskit();
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    let on_the_chip = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref()?;
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus)?;
+        let named = node.label().is_some_and(|l| l.starts_with("Show Hidden Photos") && l.contains("2 hidden"));
+        (named && node.role() == egui::accesskit::Role::Button).then_some(())
+    };
+    let reached = (0..80).any(|_| {
+        h.request("ui.key", json!({"key": "tab"}), t);
+        h.settle(SETTLE);
+        on_the_chip(&h).is_some()
+    });
+    assert!(reached, "Tab reaches the chip's button, named after what it does and how many are hidden");
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned(), all, "Enter on it shows them");
     h.request("engine.execute", hide, t);
     h.request("engine.execute", json!({"command": "library.filter", "params": {"text": "a"}}), t);
     h.request("engine.execute", json!({"command": "view.detail"}), t);
     h.settle(SETTLE);
     press(&mut h, "loupe:filters");
     assert_eq!(h.app.session.visible_cloned(), all, "the pill clears the filter and shows them");
+}
+
+/// A photo hidden while it is on screen leaves Compare, Survey, the second window it is locked in and the reference
+/// pane, and none of them takes it back from a selection that names it.
+#[test]
+fn a_hidden_photo_leaves_the_comparisons_and_the_locked_second_window() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        h.settle(SETTLE);
+        r
+    };
+    let shown =
+        |h: &Headless| -> Vec<u64> { h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("cull:").and_then(|n| n.parse().ok())).collect() };
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "photo.setReference", json!({"id": ids[1]}));
+    run(&mut h, "view.secondWindow", json!({"show": true, "mode": "locked", "id": ids[1]}));
+    run(&mut h, "view.compare", json!({}));
+    assert!(shown(&h).contains(&ids[1]), "{:?}", shown(&h));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    let left = |h: &Headless, view: &str| {
+        let now = shown(h);
+        assert!(now.contains(&ids[0]) && !now.contains(&ids[1]), "{view}: {now:?}");
+    };
+    left(&h, "Compare");
+    assert!(crate::panels::second::photos_in_use(&mut h.app).is_empty(), "the second window no longer shows it");
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "view.compare", json!({}));
+    left(&h, "Compare again");
+    run(&mut h, "view.survey", json!({}));
+    left(&h, "Survey");
+    for (command, id) in [("photo.setReference", ids[1]), ("compare.set", ids[1])] {
+        let r = run(&mut h, command, json!({"id": id}));
+        assert_eq!(r["ok"], false, "{command}: {r}");
+    }
+    run(&mut h, "library.showHidden", json!({}));
+    assert_eq!(crate::panels::second::photos_in_use(&mut h.app).len(), 1, "it comes back where it was locked");
 }
 
 /// Esc in the search field gives back the search from before the edit, and the filter with it.

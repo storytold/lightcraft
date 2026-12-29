@@ -30,13 +30,18 @@ pub fn culling(app: &LightcraftApp) -> bool {
     matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
 }
 
-/// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
-/// selected photo, else against its neighbour in the view.
-/// A photo that can be shown or pinned: in the catalog and not in Recently Deleted.
+/// A photo that can be shown or pinned: in the catalog, not in Recently Deleted and not hidden (`photo.hide`).
 pub fn live(app: &LightcraftApp, id: PhotoId) -> bool {
-    app.session.catalog.photo(id).is_some_and(|p| !p.deleted)
+    app.session.catalog.photo(id).is_some_and(|p| !p.deleted) && !app.session.is_hidden(id)
 }
 
+/// Refuse a hidden photo where one is asked for by id.
+pub fn refuse_hidden(app: &LightcraftApp, id: PhotoId) -> Result<(), String> {
+    if app.session.is_hidden(id) { Err(format!("photo {} is hidden: show the hidden photos again first (library.showHidden)", id.0)) } else { Ok(()) }
+}
+
+/// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
+/// selected photo, else against its neighbour in the view.
 pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.compare {
         let (a, b) = (PhotoId(a), PhotoId(b));
@@ -52,8 +57,9 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
 /// A pair for a new comparison, without opening it in the main view.
 pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
-    let sel = app.session.active().or(vis.first().copied())?;
-    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
+    let hidden = |id: &PhotoId| app.session.is_hidden(*id);
+    let sel = app.session.active().filter(|id| !hidden(id)).or(vis.first().copied())?;
+    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel && !hidden(x)).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
@@ -112,6 +118,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
+    refuse_hidden(app, id)?;
     let (sel, cand) = compare_pair(app).ok_or("nothing to compare")?;
     let to_select = match side {
         Some("select") => true,
@@ -137,6 +144,7 @@ pub fn select_with_modifier(app: &mut LightcraftApp, id: PhotoId, range: bool) -
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
+    refuse_hidden(app, id)?;
     let (sel, cand) = compare_pair(app).ok_or("nothing to compare")?;
     let mut next = app.session.selection.clone();
     if range {
@@ -180,11 +188,12 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
             photos.push(id);
         }
     }
-    // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
+    // Photos the view leaves out (e.g. inside a collapsed stack) follow in selection order, but not hidden ones (`photo.hide`).
     let slots = SURVEY_MAX - photos.len();
-    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    let shown = |id: PhotoId| app.session.catalog.photo(id).is_some() && !app.session.is_hidden(id);
+    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && shown(id)).take(slots));
     if photos.is_empty() {
-        photos.extend(app.session.active());
+        photos.extend(app.session.active().filter(|&id| shown(id)));
     }
     photos
 }
