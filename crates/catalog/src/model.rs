@@ -812,9 +812,12 @@ impl Photo {
     /// differ only in case are one person, as first seen). Pets and unnamed faces are not people.
     pub fn people(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
+        // the names kept so far, lowered: a search of `out` per face was quadratic in the faces a
+        // sidecar names (CWE-407)
+        let mut seen = crate::DedupSet::new();
         for r in self.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
             let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
-            if !out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+            if seen.insert(name.to_lowercase()) {
                 out.push(name);
             }
         }
