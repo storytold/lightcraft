@@ -832,11 +832,12 @@ mod tests {
         assert_eq!(crate::validate_wgsl("faces_ops", include_str!("wgsl/faces_ops.wgsl")), Ok(()));
     }
 
+    /// The face kernels' device; without one the skip is recorded and the test ends.
     fn gpu() -> Option<Arc<FaceGpu>> {
         match accelerator() {
             Ok(a) => Some(a),
             Err(e) => {
-                eprintln!("no GPU for the face kernels, skipping: {e}");
+                lightcraft_testkit::skip!(Gpu, "no GPU for the face kernels ({e})");
                 None
             }
         }
@@ -844,10 +845,7 @@ mod tests {
 
     #[test]
     fn a_failed_mapped_upload_can_return_through_error_scopes() {
-        let Some(gpu) = gpu() else {
-            lightcraft_testkit::skip!(Gpu, "no face GPU device");
-            return;
-        };
+        let Some(gpu) = gpu() else { return };
         let scopes = gpu.scopes();
         let result = upload_mapped(&gpu.dev.device, "invalid face upload", &[0; 4], wgpu::BufferUsages::empty());
         drop(scopes);
@@ -965,7 +963,7 @@ mod tests {
     #[test]
     fn real_face_models_on_the_gpu_agree_with_the_cpu() {
         let Some(dir) = std::env::var_os("LC_FACE_MODELS").map(std::path::PathBuf::from) else {
-            eprintln!("LC_FACE_MODELS is not set: skipping");
+            lightcraft_testkit::skip!(Model, "set LC_FACE_MODELS to the folder of the face models");
             return;
         };
         if gpu().is_none() {
