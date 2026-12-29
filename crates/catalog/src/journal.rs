@@ -145,7 +145,7 @@
 //!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
 //!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history, mask effects or mask Curves, the upgrade must succeed before
+//!   sensor promotion history, mask effects, mask Curves or Whole Photo masks, the upgrade must succeed before
 //!   the library opens. The same holds when the snapshot states other develop defaults than this build's.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
@@ -386,7 +386,7 @@ impl SnapshotPolicy {
 enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The library already contains infrared settings, sensor promotion history, mask effects or mask Curves
+    /// The library already contains infrared settings, sensor promotion history, mask effects, mask Curves or Whole Photo masks
     /// its format cannot protect, or it states other develop defaults than this build's.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,

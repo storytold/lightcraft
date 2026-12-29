@@ -845,8 +845,13 @@ impl LightcraftApp {
             }
         }
         let whole_photo = matches!(id, "mask.add" | "mask.addComponent") && params.get("kind").and_then(Value::as_str) == Some("wholePhoto");
-        if applied && whole_photo {
-            // nothing in it is drawn or picked: a tool armed before would act on the next press on the photo
+        if applied
+            && whole_photo
+            && (matches!(self.ui.tool.as_str(), "colorRange" | "brush" | "object") || crate::panels::detail::gradient_tool(&self.ui.tool).is_some())
+        {
+            // nothing in it is drawn or picked: a tool that paints, picks or draws into a mask would act on the next
+            // press on the photo. A tool with nothing to do with masks (a picker, Straighten, Spot Removal, the Lens
+            // Blur brush) stays armed, as with any other component.
             self.ui.tool.clear();
         }
         self.legacy_mask_notice(id, r);

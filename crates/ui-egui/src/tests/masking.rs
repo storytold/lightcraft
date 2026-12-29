@@ -4611,6 +4611,12 @@ fn a_whole_photo_made_by_a_command_puts_the_tool_down() {
     assert_eq!(h.app.ui.tool, "brush", "refused: the brush stays");
     h.app.after_command("mask.add", &whole, &failed(lightcraft_engine::ErrorKind::NotSaved));
     assert!(h.app.ui.tool.is_empty(), "the mask is there, though it was not saved");
+    // a tool that has nothing to do with masks stays armed
+    h.app.ui.tool = "lensBlurFocus".into();
+    h.app.after_command("mask.add", &whole, &Ok(json!({})));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus", "a tool that doesn't act on masks stays");
+    h.app.after_command("mask.addComponent", &json!({"kind": "wholePhoto", "op": "add"}), &Ok(json!({})));
+    assert_eq!(h.app.ui.tool, "lensBlurFocus", "also for a part");
 }
 
 /// #2311: a click that doesn't drag makes no gradient, keeps the tool, and says again how to draw one, rather than
