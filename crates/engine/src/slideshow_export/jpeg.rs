@@ -378,7 +378,7 @@ impl Slide {
                 return Err(format!("{} changed during export", backup.display()));
             }
             // Do not withdraw the new slide if the library needs the backup in place.
-            guard.recheck_slideshow_target(&backup, self.folder()?)?;
+            guard.recheck_saved_slide(&backup, self.folder()?)?;
         }
         let mut cleanup = Ok(());
         if self.part.done || self.linked {
@@ -408,7 +408,7 @@ impl Slide {
         if let Some(old) = &self.previous {
             let backup = self.backup();
             // Even an exclusive restore can fill a newly reserved original's name.
-            guard.recheck_slideshow_target(&backup, self.folder()?)?;
+            guard.recheck_saved_slide(&backup, self.folder()?)?;
             guard.recheck_slideshow_target(target, self.folder()?)?;
             if !self.can_restore(old, &backup) {
                 return Err(format!("{} changed during export", backup.display()));
@@ -445,14 +445,14 @@ impl Slide {
 
     fn discard_slide(staging: &Staging, path: &Path, mark: &FileMark, guard: &mut OriginalGuard, withdrawn: Option<&Path>) -> Result<(), String> {
         let folder = path.parent().ok_or("missing slideshow folder")?;
-        guard.recheck_slideshow_target(path, folder)?;
+        guard.recheck_saved_slide(path, folder)?;
         guard
             .check_slideshow_target(&path.with_extension("discard"), folder)
             .map_err(|e| format!("{e}. Check the saved file: {}", path.display()))?;
         Self::discard(staging, path, mark, |slot| {
             // Links can change outside the session lock, even during the last move.
-            guard.recheck_slideshow_target(path, folder)?;
-            guard.check_slideshow_target(slot, folder)?;
+            guard.recheck_saved_slide(slot, folder)?;
+            guard.check_slideshow_target(path, folder)?;
             if let Some(target) = withdrawn {
                 guard.check_slideshow_target(target, folder)?;
             }
@@ -875,14 +875,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_relative_backup_link_can_temporarily_point_to_a_library_photo() {
+        for (cancel_after_backup, cancel_after_publish) in [(true, false), (false, true), (false, false)] {
+            let root = Scratch::claim("jpeg-relative-backup");
+            let out = root.0.join("out");
+            fs::create_dir(&out).unwrap();
+            let target = out.join("slide.jpg");
+            let photo = out.join("photo.jpg");
+            fs::write(&photo, b"library").unwrap();
+            fs::write(root.0.join("photo.jpg"), b"before").unwrap();
+            std::os::unix::fs::symlink("../photo.jpg", &target).unwrap();
+            let mut guard = OriginalGuard::default();
+            guard.add(&photo, "photo.jpg");
+            let mut seq = Sequence::new(&out).unwrap();
+            seq.stage(target.clone(), b"output").unwrap();
+            let saved = seq.slides[0].backup();
+            let mut warnings = Vec::new();
+            let result = seq.publish(
+                &mut guard,
+                || saved.is_symlink() && if target.exists() { cancel_after_publish } else { cancel_after_backup },
+                &mut warnings,
+            );
+            if cancel_after_backup || cancel_after_publish {
+                assert_eq!(result.unwrap_err(), CANCELLED);
+                assert_eq!(fs::read_link(&target).unwrap(), Path::new("../photo.jpg"));
+                assert_eq!(fs::read(&target).unwrap(), b"before");
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&target).unwrap(), b"output");
+            }
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(fs::read(&photo).unwrap(), b"library");
+            assert!(!saved.parent().unwrap().exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_library_link_to_a_backup_keeps_the_file_and_its_map() {
         use std::os::unix::fs::symlink;
 
-        for cancel in [false, true] {
+        for (cancel, linked) in [(false, false), (true, false), (false, true), (true, true)] {
             let root = Scratch::claim("jpeg-adopt-backup");
             let target = root.0.join("slide.jpg");
             let photo = root.0.join("photo.jpg");
-            fs::write(&target, b"before").unwrap();
+            if linked {
+                let source = root.0.join("source.jpg");
+                fs::write(&source, b"before").unwrap();
+                symlink(source, &target).unwrap();
+            } else {
+                fs::write(&target, b"before").unwrap();
+            }
             symlink("missing.jpg", &photo).unwrap();
             let mut guard = OriginalGuard::default();
             guard.add(&photo, "photo.jpg");

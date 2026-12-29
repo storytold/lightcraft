@@ -97,6 +97,10 @@ pub struct Prepared {
     /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
     /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
     pub cut_short: bool,
+    /// Delivered through ImportQueue. Only its worker may renew stale probes.
+    pub(super) queued: bool,
+    /// Lightroom turns failed files into offline catalog entries. An unverified slide must not become one.
+    pub(crate) require_verified_add: bool,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,

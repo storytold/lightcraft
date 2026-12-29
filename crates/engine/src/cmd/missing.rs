@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lightcraft_catalog::safe_file::same_file;
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
@@ -429,18 +430,29 @@ pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
 /// The content hash of the file at `path` (as import computes it), if it can be read. Read in
 /// pieces: the file is whatever is on the disk, of any size.
 pub(crate) fn file_hash(path: &str) -> Option<String> {
+    file_hash_cancellable(path, &AtomicBool::new(false))
+}
+
+pub(crate) fn file_hash_cancellable(path: &str, cancel: &AtomicBool) -> Option<String> {
     use std::io::Read;
     // the opened file must be regular (a FIFO or device would never end), and no more than its size at open is read
     let file = crate::read_file::open_for_read(path).ok()?;
     let meta = file.metadata().ok().filter(|m| m.is_file())?;
-    hash_reader(file.take(meta.len()))
+    hash_reader_cancellable(file.take(meta.len()), cancel)
 }
 
 /// The content hash of what `r` gives, read in pieces (the hash import computes of the whole).
-pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
+pub(crate) fn hash_reader(r: impl std::io::Read) -> Option<String> {
+    hash_reader_cancellable(r, &AtomicBool::new(false))
+}
+
+fn hash_reader_cancellable(mut r: impl std::io::Read, cancel: &AtomicBool) -> Option<String> {
     let mut hasher = lightcraft_preview::Hasher128::new();
     let mut piece = vec![0u8; 1 << 16];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         match r.read(&mut piece) {
             Ok(0) => return Some(hasher.finish().to_string()),
             Ok(n) => {

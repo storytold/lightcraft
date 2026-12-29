@@ -57,10 +57,17 @@ pub struct LightroomTask {
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
-    rx: mpsc::Receiver<Message>,
+    rx: lightcraft_engine::import::ImportQueue<Message>,
     phase: Phase,
     cancelled: bool,
     guard: TaskGuard,
+}
+
+fn message_queue(rx: mpsc::Receiver<Message>) -> lightcraft_engine::import::ImportQueue<Message> {
+    lightcraft_engine::import::ImportQueue::new(rx, |message| match message {
+        Message::Prepared(Ok(prepared)) => Some(prepared.additions()),
+        _ => None,
+    })
 }
 
 impl LightroomTask {
@@ -85,7 +92,18 @@ impl LightroomTask {
             Kind::Import => "Importing Lightroom catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, count: None, new_library: None };
+        let task = Self {
+            kind,
+            path,
+            cancel,
+            progress,
+            rx: message_queue(rx),
+            phase: Phase::Reading,
+            cancelled: false,
+            guard,
+            count: None,
+            new_library: None,
+        };
         task.refresh();
         task
     }
@@ -700,9 +718,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     search_other_drives(app, ctx, Vec::new());
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
-    let message = match task.rx.try_recv() {
+    let message = match task.rx.try_recv(&app.session, &task.cancel) {
         Ok(m) => m,
         Err(mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             // the window that asked for the file types has closed: stop the read, which frees the catalog slot
             if task.count.as_ref().is_some_and(|count| count.strong_count() == 0) && !task.cancelled {
                 task.cancel();
@@ -776,7 +795,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 terminal(app, ctx, &task, result);
                 return;
             }
-            task.rx = rx;
+            task.rx = message_queue(rx);
             task.cancelled = false;
             let mut pending = json!({"running": true, "kind": "import", "report": report});
             if let Some(error) = commit_error {

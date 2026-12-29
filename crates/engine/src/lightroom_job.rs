@@ -147,6 +147,11 @@ pub struct PreparedLightroom {
 }
 
 impl PreparedLightroom {
+    /// The in-place additions for the import queue to check before commit.
+    pub fn additions(&mut self) -> &mut Prepared {
+        &mut self.normal
+    }
+
     pub fn source(&self) -> &str {
         &self.data.source
     }
@@ -447,6 +452,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
     let before = s.before_step();
     let undo0 = s.undo.len();
+    prepared.normal.require_verified_add = true;
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
@@ -721,6 +727,35 @@ mod tests {
         assert!(token.matches(&session));
         session.library_identity = Arc::new(());
         assert!(!token.matches(&session));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_withdrawn_slide_is_not_added_as_an_offline_lightroom_original() {
+        let dir = crate::tests::TestDir::new("lightroom-pending-add");
+        let file = dir.join("slide.jpg");
+        let path = file.to_string_lossy().into_owned();
+        for withdrawn in [true, false] {
+            let mut s = crate::Session::new().with_fs();
+            crate::tests_xmp::write_jpeg(&file, None);
+            let mut job = crate::import::ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+            let mut prepared = prepared_for(&s, &path, 4);
+            prepared.missing_sources.clear();
+            prepared.normal = job.prepare(std::slice::from_ref(&path), &AtomicBool::new(false));
+            *s.slideshow_revision.write().unwrap() += 1;
+            if withdrawn {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let result = commit_prepared(&mut s, prepared);
+            if withdrawn {
+                assert!(s.catalog.photos().next().is_none());
+                assert!(result.is_err());
+                assert!(s.undo.is_empty());
+            } else {
+                result.unwrap();
+                assert!(s.catalog.photos().next().unwrap().content_hash.is_some());
+            }
+        }
     }
 
     #[test]

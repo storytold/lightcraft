@@ -276,6 +276,17 @@ impl OriginalGuard {
         self.check_slideshow_target(target, staging)
     }
 
+    /// Moving a relative link into staging can change what it points at. Undo and
+    /// cleanup move the link itself, so only library paths using that entry matter.
+    pub(crate) fn recheck_saved_slide(&mut self, saved: &Path, staging: &Path) -> Result<(), String> {
+        self.refresh_slideshow_links();
+        if saved.is_symlink() {
+            self.check_slideshow_access(saved)?;
+            return self.check_new(saved, Some(staging));
+        }
+        self.check_slideshow_target(saved, staging)
+    }
+
     /// Undo removes only a verified output. It does not publish to a free name.
     pub(crate) fn check_slideshow_removal(&mut self, target: &Path) -> Result<(), String> {
         if let Err(e) = std::fs::symlink_metadata(target) {
