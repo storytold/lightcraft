@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Import review: photos beside the options
+- The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
+  scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
+- The window opens larger. In one too narrow for two columns the options are below the photos.
+
 ### Two-finger swipes pan with a brush open
 - On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
   the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
