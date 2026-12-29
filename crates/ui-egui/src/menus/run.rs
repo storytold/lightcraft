@@ -1551,15 +1551,19 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }),
         "view.maskOverlay" => {
             // O shows or hides what is on screen now: an overlay that showed by itself (a mask
-            // without settings yet) is hidden for that mask
+            // without settings yet) is hidden for that mask, and turning the overlay off also
+            // turns off Show all overlays so the overlay actually disappears.
             let selected = app.session.active().and_then(|id| app.session.develop_of(id)).and_then(|d| {
                 app.session
                     .active_mask
                     .and_then(|mid| d.masks.iter().find(|m| m.id == mid).map(|m| (mid, crate::panels::detail::overlay_shown(app, m))))
             });
-            let shown = selected.is_some_and(|s| s.1) || (selected.is_none() && app.ui.mask_overlay);
+            let shown = app.ui.mask_overlay_all || selected.is_some_and(|s| s.1) || (selected.is_none() && app.ui.mask_overlay);
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(!shown);
             app.ui.mask_overlay = show;
+            if !show {
+                app.ui.mask_overlay_all = false;
+            }
             let photo = app.session.active();
             if let Some(key) = selected.and_then(|s| photo.map(|p| (p, s.0))) {
                 // each hidden mask stays hidden until O shows it again (not until another is hidden)

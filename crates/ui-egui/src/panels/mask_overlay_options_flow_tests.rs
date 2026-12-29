@@ -553,3 +553,49 @@ fn overlay_colour_cycle_visits_the_custom_colour_after_the_presets() {
     app.run("view.maskOverlayColor", json!({})).unwrap();
     assert_eq!(app.ui.mask_overlay_color, all[0]);
 }
+#[test]
+fn show_overlay_hides_all_overlays_and_keeps_opacity_enabled_while_all_shown() {
+    use lightcraft_pipeline::Overlay;
+
+    let mut f = Fixture::new();
+    // Give the active mask an adjustment so it does not auto-show an overlay for having no settings.
+    f.app.run("mask.adjust", json!({"values": {"exposure": 0.5}})).unwrap();
+    f.app.run("view.maskOverlay", json!({"show": false})).unwrap();
+    f.frame(vec![]);
+    let photo = f.photos[0];
+    let dev = |f: &Fixture| f.app.session.develop_of(photo).unwrap();
+    assert_eq!(crate::panels::detail::view_overlay(&f.app, &dev(&f)), Overlay::None);
+
+    // Turning on "Show all overlays" in the options popover shows every visible mask even with
+    // `mask_overlay` off, so Opacity must stay enabled and the menu check must reflect it.
+    f.click("button:maskOverlayAll");
+    f.frame(vec![]);
+    assert!(f.app.ui.mask_overlay_all && !f.app.ui.mask_overlay);
+    assert!(matches!(crate::panels::detail::view_overlay(&f.app, &dev(&f)), Overlay::AllMasks { .. }));
+    assert_eq!(crate::menubar::checked(&f.app, "view.maskOverlay"), Some(true));
+    f.replace_text("72");
+    f.key(Key::Enter);
+    assert_eq!(f.app.ui.mask_overlay_opacity, 72.0, "opacity is editable while all-masks overlay is shown");
+
+    // Close the popover, then uncheck "Show Overlay": one click must hide the overlay completely.
+    f.key(Key::Escape);
+    f.fade_out();
+    f.click("button:maskOverlay");
+    f.frame(vec![]);
+    assert!(!f.app.ui.mask_overlay && !f.app.ui.mask_overlay_all, "unchecking Show Overlay turns off Show all overlays too");
+    assert_eq!(crate::panels::detail::view_overlay(&f.app, &dev(&f)), Overlay::None);
+    assert_eq!(crate::menubar::checked(&f.app, "view.maskOverlay"), Some(false));
+
+    // When both flags are on, toggling `view.maskOverlay` (as O does) hides both in one step.
+    f.app.run("view.maskOverlay", json!({"show": true})).unwrap();
+    f.app.run("view.maskOverlayAll", json!({})).unwrap();
+    assert!(f.app.ui.mask_overlay && f.app.ui.mask_overlay_all);
+    f.app.run("view.maskOverlay", json!({})).unwrap();
+    assert!(!f.app.ui.mask_overlay && !f.app.ui.mask_overlay_all);
+    assert_eq!(crate::panels::detail::view_overlay(&f.app, &dev(&f)), Overlay::None);
+
+    // `mask_overlay_all` is a live session view toggle like `mask_overlay` and must not persist across restarts.
+    let ui = crate::state::UiState { mask_overlay_all: true, ..Default::default() };
+    let restored: crate::state::UiState = serde_json::from_value(serde_json::to_value(&ui).unwrap()).unwrap();
+    assert!(!restored.mask_overlay_all, "all-masks overlay resets between sessions like mask_overlay");
+}

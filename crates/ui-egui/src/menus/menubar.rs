@@ -614,7 +614,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
-        "view.maskOverlay" => Some(u.mask_overlay),
+        "view.maskOverlay" => Some(u.mask_overlay || u.mask_overlay_all),
         "view.maskEffects" => Some(!app.mask_effects_hidden()),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
