@@ -1172,7 +1172,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules && !not_armed))
 }
 
-/// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
+/// Say where a folder made on disk is: it is not chosen, so the grid doesn't show it.
 /// Shared by the dialog's button and `ui.dialog.confirm`.
 pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &Dialog, made: &serde_json::Value) {
     if let Dialog::TextPrompt { command, params, .. } = dlg
@@ -2553,6 +2553,13 @@ fn lightroom_catalog_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
 /// The body of the RemoveFolder dialog.
 fn remove_folder_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::RemoveFolder { name, count, path, disk } = dlg else { return };
+    // a folder made through LightCraft, or a folder or disk above one, that holds no photo: only rows go
+    if *count == 0 {
+        ui.label(crate::i18n::tr_format!("Remove “{name}” from the library?", name = name));
+        ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr("It holds no photos in the library; nothing on disk is touched.")).color(t.text_dim));
+        return;
+    }
     ui.label(crate::i18n::tr_format!(
         "Remove “{name}” and its {count} photo{} from the library?",
         if *count == 1 { "" } else { "s" },

@@ -364,6 +364,50 @@ fn disk_roots_are_told_from_folders() {
 }
 
 #[test]
+fn a_startup_disk_folder_that_disks_mount_below_is_told_from_one_that_none_does() {
+    use crate::folders::holds_disks;
+    for p in [
+        "/Volumes",
+        "/Volumes/",
+        "/mnt",
+        "/media",
+        "/media/me",
+        "/run",
+        "/run/",
+        "/run/media",
+        "/run/media/me",
+        "/run/user",
+        "/run/user/1000",
+        "/run/user/1000/",
+        "/run/user/1000/gvfs",
+        "/net",
+        "/Network",
+        "/Network/Servers",
+    ] {
+        assert!(holds_disks(p), "{p}");
+    }
+    // a folder of the startup disk, a disk or a folder on one: no disk below it that it does not lie on
+    for p in [
+        "/Users",
+        "/Users/me/Pictures",
+        "/home/me",
+        "/tmp/x",
+        "/Volumes/nas",
+        "/Volumes/nas/p",
+        "/mnt/disk",
+        "/run/user/1000/other",
+        "/run/other",
+        "/Network/other",
+        "C:\\Photos",
+        r"\\srv\share",
+        "/",
+        ".",
+    ] {
+        assert!(!holds_disks(p), "{p}");
+    }
+}
+
+#[test]
 fn a_folder_name_with_spaces_at_its_edge_is_its_own_folder() {
     // legal on macOS and Linux: `/p/shoot ` is not `/p/shoot`
     let c = library(&["/p/shoot /a.jpg", "/p/shoot/b.jpg", "/p/other/c.jpg"]);
