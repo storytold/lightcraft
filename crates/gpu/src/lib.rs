@@ -115,7 +115,8 @@ fn record_fallback(reason: String) {
 /// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by LIGHTCRAFT_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
 /// While the render device is turned away because another device's creation passed its time limit
-/// ([`creation_refused`]), that creation's reason. Never blocks.
+/// ([`creation_refused`]), that creation's reason. Also set, for as long as that lasts, while the
+/// device is still working on a render that timed out. Never blocks.
 pub fn unavailable_reason() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why.into());
@@ -137,7 +138,7 @@ pub fn unavailable_reason() -> Option<String> {
     {
         match GPU.get() {
             Some(Err(e)) => Some(e.clone()),
-            Some(Ok(_)) => None,
+            Some(Ok(g)) => g.behind().then(|| "the GPU is still working on a render that timed out".into()),
             // no render device yet: still to be created, or turned away for now ([`creation_refused`])
             None => init::refused(),
         }
@@ -1032,6 +1033,9 @@ fn run(
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
+        if gpu.behind() {
+            return Err(Fallback::NotTried);
+        }
         // marked on disk while the driver renders (until a first render succeeded, or one runs long)
         let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
@@ -1093,7 +1097,7 @@ fn run(
                         gpu.trim(0);
                         format!("{what}: {}", f.reason)
                     }
-                    ctx::FailKind::Limit | ctx::FailKind::Blank => format!("{what}: {}", f.reason),
+                    ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Timeout => format!("{what}: {}", f.reason),
                 };
                 log::warn!("gpu: rendering on the CPU instead: {reason}");
                 if render::profiling() {
