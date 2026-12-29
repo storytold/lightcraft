@@ -716,10 +716,15 @@ pub fn specs() -> Vec<CommandSpec> {
             // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
             // Auto, worked out by the commit
             let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+            // (a partial that names `masks` puts those in place of the photo's: see `Session::note_masks_merged`)
+            let merged_masks = partial.get("masks").is_some().then(|| d.masks.clone());
             if numbers_only && before.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
                 s.set_develop_with_wb_numbers(id, d, &label)?;
             } else {
                 s.set_develop(id, d, &label)?;
+            }
+            if let Some(after) = merged_masks {
+                s.note_masks_merged(id, &before.masks, &after);
             }
             ok()
         }),
