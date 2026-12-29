@@ -107,6 +107,9 @@ pub struct Seen {
     pub size: Option<[f32; 2]>,
     /// The size of the screen it is on.
     pub screen: Option<[f32; 2]>,
+    /// Where the window is on the desktop with its frame (its outer top left corner and size), when the system says
+    /// (Wayland doesn't).
+    pub outer: Option<egui::Rect>,
     /// What the window system last said of its being zoomed / maximized.
     pub zoomed: bool,
     pub full_screen: bool,
@@ -123,6 +126,7 @@ impl Seen {
         Seen {
             size: Some(scaled(content.size())).filter(|s| size_is_one(*s)),
             screen: info.monitor_size.map(scaled).filter(|s| size_is_one(*s)),
+            outer: info.outer_rect.map(|r| r * zoom).filter(|r| r.min.is_finite() && size_is_one([r.width(), r.height()])),
             zoomed: info.maximized == Some(true),
             full_screen: info.fullscreen == Some(true),
             minimized: info.minimized == Some(true),
@@ -362,6 +366,30 @@ fn fitted(fit: [f32; 2], zoom: f32) -> Vec<egui::ViewportCommand> {
 /// panel on Linux desktops, the menu bar on macOS) — about what a 1920 × 1080 screen leaves around the 1000-point
 /// default, which it keeps.
 const FIRST_WINDOW_KEPT: [f32; 2] = [16.0, 80.0];
+/// What the desktop keeps below and beside a first window whose frame and place are known, in system points: down, a
+/// taskbar or panel along the bottom (40 to 48 points on Windows); a bar above it or at a side is already in its place.
+const DESKTOP_BARS_KEPT: [f32; 2] = [0.0, 48.0];
+/// The inner size a first window of inner `size` has room for on `screen` (system points). Where the system says where
+/// the window is with its frame (`outer`), that is counted from its outer top left corner, with the frame it really
+/// has and the bars below it ([`DESKTOP_BARS_KEPT`]); the window keeps its place, so its title bar stays where the
+/// system put it. That place is on the desktop, and egui doesn't say where the screen starts on it: it is taken for
+/// the screen's own only while it lies on a screen at the desktop's origin (where Windows and macOS put the first
+/// window); a place to the left of or above it (negative) or past its size (a second screen), and an outer size
+/// smaller than the inner one, have the room estimated from the screen alone ([`FIRST_WINDOW_KEPT`]).
+fn first_window_room(outer: Option<egui::Rect>, size: [f32; 2], screen: [f32; 2]) -> [f32; 2] {
+    let estimated = [screen[0] - FIRST_WINDOW_KEPT[0], screen[1] - FIRST_WINDOW_KEPT[1]];
+    let Some(outer) = outer else {
+        return estimated;
+    };
+    let at = [outer.min.x, outer.min.y];
+    let frame = [outer.width() - size[0], outer.height() - size[1]];
+    if (0..2).any(|i| !(at[i] >= 0.0 && at[i] < screen[i]) || !(frame[i] >= -SAME_WITHIN && frame[i] < screen[i])) {
+        return estimated;
+    }
+    let side = |i: usize| screen[i] - at[i] - frame[i].max(0.0) - DESKTOP_BARS_KEPT[i];
+    [side(0), side(1)]
+}
+
 /// A window remembered larger than its screen is fitted to this much of it.
 const FIT_TO_SCREEN: f32 = 0.9;
 /// How long a window that can't be placed by (unseen, hidden, its screen unknown, full screen or minimized) is waited
@@ -440,7 +468,7 @@ impl StartPlace {
             return Vec::new();
         };
         if self.first_launch && !self.maximize {
-            return self.first_window(seen.zoomed, size, screen, now, zoom);
+            return self.first_window(seen, size, screen, now, zoom);
         }
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
@@ -495,8 +523,9 @@ impl StartPlace {
     /// first pass [`PLACE_AFTER_SECONDS`] after that, a size other than the built one is the system's or the person's
     /// (a work area, a tile, a drag): nothing is sent. A window still at the built size has each side fitted to the
     /// default or the room, whichever is smaller, kept above the minimum and within the screen: 1366 × 768 opens
-    /// 1350 × 688, 2048 × 1000 opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
-    fn first_window(&mut self, zoomed: bool, size: [f32; 2], screen: [f32; 2], now: f64, zoom: f32) -> Vec<egui::ViewportCommand> {
+    /// 1350 × 688, 2048 × 1000 opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000. The room is counted from where the
+    /// window is ([`first_window_room`]) when the system says, so that a window placed lower keeps clear of the taskbar.
+    fn first_window(&mut self, seen: &Seen, size: [f32; 2], screen: [f32; 2], now: f64, zoom: f32) -> Vec<egui::ViewportCommand> {
         let Some(built) = self.built else {
             self.built = Some(size);
             return Vec::new();
@@ -509,12 +538,13 @@ impl StartPlace {
         // (the app asked for the default, which eframe lowers at most to the screen: a smaller or larger side is the
         // system's, also when it gave its size before the screen was known, as Wayland does)
         let not_asked = (0..2).any(|i| size[i] + SAME_WITHIN < DEFAULT_SIZE[i].min(screen[i]) || size[i] > DEFAULT_SIZE[i] + SAME_WITHIN);
-        if zoomed || not_asked || !same(size, built) {
+        if seen.zoomed || not_asked || !same(size, built) {
             return Vec::new();
         }
         let zoom = interface_zoom(zoom);
         let min = native_min(zoom);
-        let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]);
+        let room = first_window_room(seen.outer, size, screen);
+        let side = |i: usize| DEFAULT_SIZE[i].min(room[i]).max(min[i]).min(screen[i]);
         let fit = [side(0), side(1)];
         // (never larger than the window is on a side, as a zoomed minimum would make it: that size stands)
         if same(fit, size) || (0..2).any(|i| fit[i] > size[i] + SAME_WITHIN) {

@@ -532,11 +532,20 @@ fn a_size_the_window_rested_at_is_remembered_when_the_app_quits() {
 #[test]
 fn the_window_is_seen_in_the_systems_points() {
     use egui::{Rect, ViewportInfo, pos2, vec2};
-    let info = ViewportInfo { monitor_size: Some(vec2(1280.0, 720.0)), maximized: Some(true), fullscreen: Some(false), ..Default::default() };
+    // (the window with its frame on a screen left of the first: a place below zero is kept)
+    let outer = Rect::from_min_size(pos2(-600.0, 20.0), vec2(658.0, 416.0));
+    let info = ViewportInfo {
+        monitor_size: Some(vec2(1280.0, 720.0)),
+        outer_rect: Some(outer),
+        maximized: Some(true),
+        fullscreen: Some(false),
+        ..Default::default()
+    };
     let content = Rect::from_min_size(pos2(0.0, 0.0), vec2(650.0, 400.0));
     // (the interface at twice its size: egui's points are half the system's)
     let seen = Seen::of(&info, content, 2.0);
-    assert_eq!(seen, Seen { size: Some([1300.0, 800.0]), screen: Some([2560.0, 1440.0]), zoomed: true, full_screen: false, minimized: false });
+    let outer = Some(Rect::from_min_size(pos2(-1200.0, 40.0), vec2(1316.0, 832.0)));
+    assert_eq!(seen, Seen { size: Some([1300.0, 800.0]), screen: Some([2560.0, 1440.0]), outer, zoomed: true, full_screen: false, minimized: false });
     let away = ViewportInfo { maximized: Some(false), fullscreen: Some(true), minimized: Some(true), ..Default::default() };
     let seen = Seen::of(&away, content, 1.0);
     assert!(!seen.zoomed && seen.full_screen && seen.minimized);
@@ -795,6 +804,56 @@ fn a_first_window_is_decided_a_while_after_it_shows() {
             assert!(s.done());
         }
     }
+}
+
+/// The inner size a first launch on `screen` is fitted to when the system says its frame is `frame` and its outer top
+/// left corner is `at` (desktop points; `None`: it doesn't say, as on Wayland), at interface zoom 1.
+fn first_window_at(screen: [f32; 2], frame: [f32; 2], at: Option<[f32; 2]>) -> [f32; 2] {
+    let built = [DEFAULT_SIZE[0].min(screen[0]), DEFAULT_SIZE[1].min(screen[1])];
+    let outer = at.map(|at| egui::Rect::from_min_size(egui::pos2(at[0], at[1]), egui::vec2(built[0] + frame[0], built[1] + frame[1])));
+    let seen = Seen { size: Some(built), screen: Some(screen), outer, ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&seen, 0.0, 1.0).is_empty() && s.step(&seen, 0.3, 1.0).is_empty());
+    let told = s.step(&seen, 0.3 + PLACE_AFTER_SECONDS, 1.0);
+    assert!(s.done());
+    told.iter().rev().find_map(|c| if let egui::ViewportCommand::InnerSize(v) = c { Some([v.x, v.y]) } else { None }).unwrap_or(built)
+}
+
+/// A first window the system put lower than the top of its screen is fitted from where it is: on a 1366 × 768 screen
+/// with a 48-point taskbar and a 32-point title bar, one whose outer top is 40 points down ends at the taskbar, not 40
+/// points into it, and its right edge stays on the screen; one at the screen's origin, one the system doesn't place
+/// (Wayland), and one on a screen that doesn't start at the desktop's origin (negative, or a second screen) are fitted
+/// as before (review of #6963).
+#[test]
+fn a_first_window_is_fitted_from_where_it_is() {
+    let screen = [1366.0_f32, 768.0];
+    let (frame, taskbar) = ([16.0_f32, 32.0_f32], 48.0_f32);
+    let usable_bottom = screen[1] - taskbar;
+    let estimated = first_window_at(screen, frame, None);
+    assert_eq!(estimated, first_window(screen, 1.0), "nothing said: as before");
+    // (the frame measured, not taken for the estimate's: a taller title bar is counted too)
+    for (at, frame) in [[0.0, 0.0], [40.0, 40.0], [8.0, 120.0]].into_iter().flat_map(|at| [(at, frame), (at, [2.0, 37.0])]) {
+        let fit = first_window_at(screen, frame, Some(at));
+        // its outer bottom at the taskbar (and not short of it by more than a rounding), its outer right on the screen
+        let bottom = at[1] + frame[1] + fit[1];
+        assert!(bottom <= usable_bottom + SAME_WITHIN && bottom >= usable_bottom - SAME_WITHIN, "{at:?} {frame:?}: {fit:?} ends at {bottom}");
+        assert!(at[0] + frame[0] + fit[0] <= screen[0] + SAME_WITHIN, "{at:?}: {fit:?} past the right edge");
+        assert!(fit[0] <= screen[0] && fit[1] <= screen[1], "{at:?}: {fit:?} larger than the window was built");
+        assert!(fit[1] >= MIN_SIZE[1] && fit[0] >= MIN_SIZE[0], "{at:?}: {fit:?} below the minimum");
+    }
+    assert!(same(first_window_at(screen, frame, Some([0.0, 0.0])), estimated), "at the origin: as the estimate");
+    // a screen to the left of or above the first (negative), or past it (a second screen): its origin unknown
+    for at in [[-1300.0, 40.0], [40.0, -700.0], [1366.0 + 40.0, 40.0], [40.0, 768.0 + 40.0]] {
+        assert_eq!(first_window_at(screen, frame, Some(at)), estimated, "{at:?}");
+    }
+    // a place too low for the room down keeps the smallest size (the window isn't moved: its title bar stays where
+    // the system put it)
+    let low = first_window_at(screen, frame, Some([0.0, 400.0]));
+    assert!((low[1] - MIN_SIZE[1]).abs() <= SAME_WITHIN, "{low:?}");
+    // a screen with room for the default keeps it when the window is placed high enough, and fits it when it isn't
+    assert_eq!(first_window_at([1920.0, 1080.0], frame, Some([0.0, 0.0])), DEFAULT_SIZE);
+    let lower = first_window_at([1920.0, 1080.0], frame, Some([20.0, 26.0]));
+    assert!(same(lower, [DEFAULT_SIZE[0], 1080.0 - taskbar - frame[1] - 26.0]), "{lower:?}");
 }
 
 /// A slow first paint (the first usable pass after the show at 5.1 s) uses up none of the waits that follow it: a
