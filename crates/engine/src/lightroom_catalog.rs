@@ -209,7 +209,7 @@ impl Reader {
                             // as in `xmp_table_within`: a row that names no photo is reported under its table, and
                             // is skipped (`by_image` leaves it out), not archived
                             let (label, outcome) = match image_of(&row) {
-                                Some(image) => (format!("image {image}"), "archived without its settings"),
+                                Some(image) => (format!("image {image}"), "its settings are not archived"),
                                 None => (name.to_string(), "skipped"),
                             };
                             warnings.push(format!("{label}: {what} {}: {why}; {outcome}", number(&row, "id_local")));
@@ -221,7 +221,7 @@ impl Reader {
         }
         if let (Some((_, one, many)), 1..) = (compressed, over_budget) {
             let what = if over_budget == 1 { one } else { many };
-            warnings.push(format!("{over_budget} {what} archived without their settings: more than {} MiB of settings in {name}", budget >> 20));
+            warnings.push(format!("the settings of {over_budget} {what} are not archived: more than {} MiB of settings in {name}", budget >> 20));
         }
         Ok(out)
     }

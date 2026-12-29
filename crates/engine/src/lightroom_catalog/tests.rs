@@ -3653,10 +3653,14 @@ fn a_looping_keyword_hierarchy_is_cut_not_fatal() {
             vec![N, T("Birds".into()), I(5)],
         ],
     ));
-    let assigned = [3, 2, 1, 1, 6].map(|tag| vec![N, I(1), I(tag)]);
+    // opposite members of the loop on two photos
+    tables[2].2.push(vec![N, I(1), T("second.ARW".into())]);
+    tables[3].2.push(vec![N, T("second-image".into()), I(2), T("ARW".into()), I(20), I(10), I(5), I(1)]);
+    let assigned = [(1, 3), (1, 2), (2, 1), (2, 1), (2, 6)].map(|(image, tag)| vec![N, I(image), I(tag)]);
     tables.push(("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", assigned.to_vec()));
     let catalog = read_tables(&tables, "keyword-loop");
-    assert_eq!(catalog.photos[0].keywords, ["Travel|Goa|Beach", "Travel|Goa", "Travel", "Travel", "Fauna|Birds"]);
+    assert_eq!(catalog.photos[0].keywords, ["Travel|Goa|Beach", "Travel|Goa"]);
+    assert_eq!(catalog.photos[1].keywords, ["Travel", "Travel", "Fauna|Birds"]);
     assert_eq!(
         catalog.warnings,
         [
@@ -4028,7 +4032,7 @@ fn settings_past_the_decode_budget_are_left_out_with_one_warning() {
     let rows = reader.table_within("Adobe_libraryImageDevelopHistoryStep", 1 << 20, &mut warnings).unwrap();
     assert_eq!(rows.len(), 4, "every step is still read");
     assert_eq!(rows.iter().filter(|r| r.contains_key("text")).count(), 2, "the two steps within 1 MiB keep their settings");
-    assert_eq!(warnings, ["2 history steps archived without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep"]);
+    assert_eq!(warnings, ["the settings of 2 history steps are not archived: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4062,9 +4066,9 @@ fn settings_that_fail_to_decode_still_count_against_the_budget() {
     assert_eq!(
         warnings,
         [
-            "image 1: history step 1: invalid compressed settings; archived without its settings",
-            "image 1: history step 2: invalid compressed settings; archived without its settings",
-            "2 history steps archived without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep",
+            "image 1: history step 1: invalid compressed settings; its settings are not archived",
+            "image 1: history step 2: invalid compressed settings; its settings are not archived",
+            "the settings of 2 history steps are not archived: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep",
         ],
         "the two damaged steps within 1 MiB are tried; the other two aren't"
     );
@@ -4417,11 +4421,11 @@ fn undecodable_settings_are_reported_under_their_own_image() {
     assert_eq!(
         catalog.warnings,
         [
-            "image 1: history step 1: truncated settings header; archived without its settings",
+            "image 1: history step 1: truncated settings header; its settings are not archived",
             "Adobe_libraryImageDevelopHistoryStep: history step 2: truncated settings header; skipped",
             "Adobe_libraryImageDevelopHistoryStep: history step 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopHistoryStep: 2 records skipped; their image is not a photo id",
-            "image 1: snapshot 1: truncated settings header; archived without its settings",
+            "image 1: snapshot 1: truncated settings header; its settings are not archived",
             "Adobe_libraryImageDevelopSnapshot: snapshot 2: truncated settings header; skipped",
             "Adobe_libraryImageDevelopSnapshot: snapshot 3: truncated settings header; skipped",
             "Adobe_libraryImageDevelopSnapshot: 2 records skipped; their image is not a photo id",
