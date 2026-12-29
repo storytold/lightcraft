@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn given_up_restores_an_unlisted_import_with_its_options() {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
-        let params = serde_json::json!({"mode": "copy", "dest": "/photos/dest"});
+        let params = serde_json::json!({"mode": "copy", "destination": "/photos/dest"});
         app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], params, 0, false));
         GivenUp::take(&mut app);
         assert!(app.import.is_none(), "unlisted import is taken out so quit does not ask again");
@@ -1211,6 +1211,8 @@ mod tests {
         let restored = app.import.take().expect("unlisted import is restored");
         assert!(!restored.listed());
         assert!(!restored.is_browse());
+        assert_eq!(restored.params()["mode"], "copy");
+        assert_eq!(restored.params()["destination"], "/photos/dest");
         assert_eq!(restored.into_queue(), vec!["a.jpg".to_string()]);
     }
 

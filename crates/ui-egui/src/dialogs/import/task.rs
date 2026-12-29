@@ -226,6 +226,12 @@ impl ImportTask {
         self.queue
     }
 
+    /// The `library.import` options saved on this task.
+    #[cfg(test)]
+    pub(crate) fn params(&self) -> &Value {
+        &self.params
+    }
+
     /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
     pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
