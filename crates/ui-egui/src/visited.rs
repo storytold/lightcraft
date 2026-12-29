@@ -234,14 +234,16 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
         if visit.shows_source(app) && visit.place == Place::of(app) {
             continue;
         }
-        match open_source(app, &visit) {
-            Ok(()) => {}
+        // (the photos of that view, not those the Map's location filter leaves of the one on show)
+        crate::panels::map::narrow_for(app, visit.place.view);
+        if let Err(why) = open_source(app, &visit) {
+            crate::panels::map::narrow_for(app, app.ui.view);
             // (a Local folder isn't gone: another job is reading files, and it can be opened later)
-            Err(why) if visit.place.source == LibrarySource::Folder => {
+            if visit.place.source == LibrarySource::Folder {
                 app.visited.side(forward).push(visit);
                 return Err(why);
             }
-            Err(_) => continue,
+            continue;
         }
         if app.ui.fullscreen {
             crate::panels::slideshow::end(app);
@@ -259,7 +261,8 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
 }
 
 /// Show the source of `visit`, with the photos that were selected in it. In the source on show already the
-/// selection stays: the photo stepped to in Detail is the active one in the grid.
+/// selection stays: the photo stepped to in Detail is the active one in the grid. Not in the Map when its location
+/// filter leaves that selection out.
 fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
     let place = &visit.place;
     let same = visit.shows_source(app);
@@ -277,8 +280,12 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
         };
         app.run(if place.source == LibrarySource::Folder { "library.browse" } else { "library.source" }, params)?;
     }
-    if !same || matches!(place.view, ViewMode::Compare | ViewMode::Survey) {
+    let compares = matches!(place.view, ViewMode::Compare | ViewMode::Survey);
+    if !same || compares || app.session.narrow.is_some() {
         let shown: std::collections::HashSet<_> = app.session.visible().iter().copied().collect();
+        if same && !compares && app.session.selection.ids.iter().all(|id| shown.contains(id)) {
+            return Ok(());
+        }
         let ids: Vec<u64> = visit.selection.ids.iter().filter(|id| shown.contains(id)).map(|id| id.0).collect();
         if !ids.is_empty() || visit.unselected {
             let active = visit.selection.active.filter(|id| shown.contains(id)).map(|id| id.0);

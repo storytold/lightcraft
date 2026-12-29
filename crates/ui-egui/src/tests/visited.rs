@@ -7,6 +7,7 @@ use lightcraft_engine::LibrarySource;
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
+use crate::state::ViewMode;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -111,7 +112,6 @@ fn back_passes_over_a_deleted_album() {
 /// Only leaving a photo for the place it was opened from counts as going back: from view to view, each is a new place.
 #[test]
 fn a_view_shown_again_by_its_command_is_visited_again() {
-    use crate::state::ViewMode;
     let mut h = demo();
     for view in ["view.photoGrid", "view.map", "view.people", "view.map"] {
         run(&mut h, view, json!({}));
@@ -132,6 +132,37 @@ fn back_leaves_nothing_selected_where_nothing_was() {
     assert!(h.app.session.active().is_some());
     run(&mut h, "view.historyBack", json!({}));
     assert_eq!((h.app.session.source, h.app.session.active()), (trip, None));
+}
+
+/// The Map's location filter leaves out photos that the view before or after it shows.
+#[test]
+fn the_maps_location_filter_does_not_choose_what_other_views_select() {
+    let mut h = demo();
+    let all: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
+    let (pair, tagged) = (all[..2].to_vec(), all[2]);
+    run(&mut h, "photo.removeGps", json!({"ids": pair}));
+    run(&mut h, "photo.setGps", json!({"ids": [tagged], "lat": 48.9, "lon": 2.3}));
+    let selected = |h: &Headless| {
+        let mut ids: Vec<u64> = h.app.session.selection.ids.iter().map(|id| id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut sorted = pair.clone();
+    sorted.sort_unstable();
+    for (command, view) in [("view.survey", ViewMode::Survey), ("view.compare", ViewMode::Compare)] {
+        run(&mut h, "library.select", json!({"ids": pair}));
+        run(&mut h, command, json!({}));
+        assert_eq!((h.app.ui.view, selected(&h)), (view, sorted.clone()));
+        run(&mut h, "view.map", json!({}));
+        run(&mut h, "map.locationFilter", json!({"mode": "tagged"}));
+        run(&mut h, "library.select", json!({"ids": [tagged]}));
+
+        press(&mut h, "back");
+        assert_eq!((h.app.ui.view, selected(&h)), (view, sorted.clone()));
+        press(&mut h, "forward");
+        assert_eq!((h.app.ui.view, selected(&h)), (ViewMode::Map, vec![tagged]));
+        run(&mut h, "map.locationFilter", json!({"mode": "none"}));
+    }
 }
 
 /// A brush still held on a photo doesn't go on painting on the place gone to.
