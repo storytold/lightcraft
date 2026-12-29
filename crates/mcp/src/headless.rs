@@ -32,13 +32,14 @@ impl Drop for Headless {
 impl Default for Headless {
     fn default() -> Self {
         // the lens database the desktop app downloaded, when it is there (a headless session never fetches it)
-        let session = Session::new()
+        let mut session = Session::new()
             .with_fs()
             .with_default_denoise_models()
             .with_default_map_cache()
             .with_system_clock()
             .with_default_face_models()
             .with_default_lens_database();
+        session.load_immich();
         Self::new(session.with_default_sam3_model().with_default_slide_templates())
     }
 }
@@ -50,8 +51,9 @@ impl Headless {
 
     /// A headless session with the procedurally generated demo library.
     pub fn demo() -> Self {
-        let session =
+        let mut session =
             Session::with_demo().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock().with_default_face_models();
+        session.load_immich();
         Self::new(session.with_default_sam3_model().with_default_slide_templates())
     }
 
@@ -74,7 +76,7 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, PublishedBatch, Resize, prepare_batch, run_batch_with_history};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -101,12 +103,14 @@ impl Headless {
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
             &ids,
         );
+        // refused before preparing commits an edit in progress
+        Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }.validate_count(ids.len())?;
         let items = prepare_batch(&mut self.session, &ids, &opts)?;
         let total = items.len();
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let files = run_batch(
+        let PublishedBatch { files, history } = run_batch_with_history(
             items,
             &opts,
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
@@ -117,7 +121,14 @@ impl Headless {
                 cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
                 !cancelled
             },
-        )?;
+        );
+        // The files are written whatever happens to their History boundaries: a failed save is reported
+        // beside the files (`notSaved`), not instead of them.
+        let saved = self.session.record_history_exports(history).err();
+        if let Some(error) = &saved {
+            log::warn!("export: the History boundaries of the written files were not saved: {error}");
+        }
+        let files = files?;
         if !cancelled && let Some(hook) = hook.as_mut() {
             cancelled = !hook(total, total, "");
         }
@@ -136,6 +147,9 @@ impl Headless {
         if let Some(w) = warning {
             out["warning"] = json!(w);
         }
+        if let Some(error) = saved {
+            out["notSaved"] = json!(error.to_string());
+        }
         Ok(out)
     }
 }
@@ -153,6 +167,14 @@ impl Backend for Headless {
                 let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
                 if id == "app.export" {
                     return self.export(&params);
+                }
+                // This backend never polls the engine's background Immich job, so the worker
+                // would finish its downloads without ever committing them. The synchronous
+                // path is the one that can complete here.
+                if id == "immich.import" && params.get("background").and_then(Value::as_bool) == Some(true) {
+                    return Err(
+                        "`background: true` is not supported by the headless backend: omit `background` so the import runs to completion".into()
+                    );
                 }
                 self.session.execute(id, &params).map_err(|e| e.to_string())
             }
@@ -180,6 +202,11 @@ impl Backend for Headless {
             }
             other => Err(format!("unknown method `{other}`")),
         }
+    }
+
+    fn pump(&mut self) -> bool {
+        self.session.start_waiting();
+        self.session.has_waiting()
     }
 
     fn has_ui(&self) -> bool {
@@ -394,6 +421,18 @@ mod tests {
         assert_ne!((Headless::demo().session.clock)(), FIXED);
     }
 
+    /// A background Immich import would never be polled to its catalog commit here, so it is
+    /// refused with the synchronous alternative instead of being abandoned mid-run.
+    #[test]
+    fn a_background_immich_import_is_refused_with_guidance() {
+        let mut h = Headless::new(Session::new());
+        let e = h.call("engine.execute", json!({"command": "immich.import", "params": {"ids": ["a1"], "background": true}})).unwrap_err();
+        assert!(e.contains("omit `background`"), "{e}");
+        // the ordinary synchronous contract is untouched
+        let e = h.call("engine.execute", json!({"command": "immich.import", "params": {"ids": ["a1"]}})).unwrap_err();
+        assert!(!e.contains("background"), "{e}");
+    }
+
     /// `app.export` without `ids` exports the selection (as the desktop app does), else the active photo.
     #[test]
     fn export_follows_the_selection() {
@@ -413,6 +452,26 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `export` tool's `id` selects the photo, but one that is already the only photo selected is not selected again:
+    /// that would commit its edit in progress, and an export refused after it must leave the edit open.
+    #[test]
+    fn an_export_refused_after_its_id_was_checked_leaves_the_drag_open() {
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]], "active": ids[0]}})).unwrap();
+        h.call("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Exposure"}})).unwrap();
+        h.call("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1}})).unwrap();
+        let path = std::env::temp_dir().join(format!("lc-mcp-export-refused-{}.png", std::process::id()));
+        // one file for two photos: refused before anything is prepared
+        let args = json!({"id": ids[0], "ids": ids, "path": path.to_string_lossy()});
+        assert!(crate::call_tool(&mut h, "export", &args).is_error);
+        assert!(h.session.interaction_serial().is_some(), "the drag is still open");
+        // another photo is selected first, which ends the drag
+        let other = json!({"id": ids[1], "ids": ids, "path": path.to_string_lossy()});
+        assert!(crate::call_tool(&mut h, "export", &other).is_error);
+        assert!(h.session.interaction_serial().is_none(), "moving to another photo commits it");
     }
 
     /// `ui.render` with an `id` that is not a photo id is refused (as the desktop app does), not answered with the active photo.
@@ -459,6 +518,16 @@ mod tests {
         assert!(r.get("error").is_none(), "{r}");
         assert!(output.join("before.png").is_file(), "{r}");
         assert!(output.join("after.png").is_file(), "{r}");
+
+        // A batch counts that step as failed and stops there, with the files in its result (issue #6819).
+        let export = json!({"id": "app.export", "params": {"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": "png"}});
+        let r = crate::call_tool(&mut h, "command_batch", &json!({"steps": [export, {"id": "library.info"}]}));
+        assert!(r.is_error);
+        let v = r.structured.expect("counts");
+        assert_eq!((&v["completed"], &v["failed"]), (&json!(0), &json!(1)), "{v}");
+        assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
+        assert_eq!(v["results"][0]["ok"], true, "{v}");
+        assert_eq!(v["results"][0]["result"]["files"].as_array().map(Vec::len), Some(3), "{v}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

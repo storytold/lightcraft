@@ -24,6 +24,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
+pub use batch::{PublishedBatch, run_batch_with_history};
 pub use batch::{all_failed, export_parallelism, run_batch};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
@@ -54,6 +55,117 @@ pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]
 use watermark::{draw_watermark_deep_over, watermark_coverage};
+
+/// The catalog look associated with a prepared export. Recorded only after it is written.
+#[derive(Clone)]
+pub struct HistoryExport(std::sync::Arc<PreparedHistoryExport>);
+
+pub(crate) struct PreparedHistoryExport {
+    library: u64,
+    photo: lightcraft_catalog::PhotoId,
+    serial: u64,
+}
+
+impl crate::Session {
+    /// `prepare` the jobs of an export of the photos `ids`, after committing an edit in progress on one of them (a
+    /// slider drag, `develop.beginInteraction`). What is rendered is what the catalog holds, drag preview included:
+    /// left open, that look would be committed later as a History step no boundary protects. It is committed before
+    /// any job is captured, as Auto Sync then carries it to other photos of the batch. `prepare` also runs before the
+    /// commit, so that an export refused while it is prepared leaves the edit in progress.
+    pub(crate) fn prepare_settled<T>(
+        &mut self,
+        ids: &[lightcraft_catalog::PhotoId],
+        mut prepare: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.interaction.as_ref().is_some_and(|i| ids.contains(&i.photo)) {
+            prepare(self)?;
+            let queued = self.pending_log.len();
+            self.end_interaction().map_err(|e| e.to_string())?;
+            self.boundary_unsaved |= self.pending_log.len() > queued;
+        }
+        prepare(self)
+    }
+
+    pub(crate) fn prepare_history_export(&mut self, id: lightcraft_catalog::PhotoId) -> Option<HistoryExport> {
+        let photo = self.catalog.photo(id)?;
+        let step = &photo.history[photo.history_index()?];
+        let serial = step.control.as_ref()?.serial;
+        if step.settings != photo.develop {
+            return None;
+        }
+        let prepared = std::sync::Arc::new(PreparedHistoryExport { library: self.library_generation(), photo: id, serial });
+        if self.pending_history_exports.len().is_power_of_two() {
+            self.pending_history_exports.retain(|look| look.strong_count() > 0);
+        }
+        self.pending_history_exports.push(std::sync::Arc::downgrade(&prepared));
+        Some(HistoryExport(prepared))
+    }
+
+    /// Don't remove a prepared look while its writer is running. A failure drops the reservation.
+    pub(crate) fn pending_history_export_serials(&self, id: lightcraft_catalog::PhotoId) -> impl Iterator<Item = u64> + '_ {
+        self.pending_history_exports
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(move |look| look.library == self.library_generation() && look.photo == id)
+            .map(|look| look.serial)
+    }
+
+    /// Save boundaries for files that were published. Re-exporting a known look writes no catalog record, but the queued
+    /// changes are still tried (a marker from an earlier export may be held in memory only), and so are those of an edit in
+    /// progress that preparing the export committed, even when no look was reserved for it (a drag of several controls) or
+    /// no file was written. A failed save is reported only while such a boundary or commit is still unsaved
+    /// (`boundary_unsaved`): outside a command by the error here, inside one by the save after the command. An older
+    /// unrelated change left unwritten is not this export's failure; `library.info` reports it.
+    pub fn record_history_exports(&mut self, exports: Vec<HistoryExport>) -> crate::Result<()> {
+        use lightcraft_catalog::Op;
+        let published = !exports.is_empty();
+        let mut updates = std::collections::BTreeMap::new();
+        for HistoryExport(export) in exports {
+            if export.library != self.library_generation() {
+                continue;
+            }
+            let Some(photo) = self.catalog.photo(export.photo) else { continue };
+            let serials = updates.entry(export.photo).or_insert_with(|| photo.history_exports.clone());
+            if !serials.contains(&export.serial) {
+                serials.push(export.serial);
+            }
+        }
+        let ops: Vec<_> = updates
+            .into_iter()
+            .filter_map(|(id, mut serials)| {
+                let photo = self.catalog.photo(id)?;
+                if serials.len() > lightcraft_catalog::HISTORY_LIMIT {
+                    let retained: std::collections::HashSet<_> =
+                        photo.history.iter().filter_map(|step| step.control.as_ref().map(|c| c.serial)).collect();
+                    let mut excess = serials.len() - lightcraft_catalog::HISTORY_LIMIT;
+                    serials.retain(|serial| {
+                        if excess > 0 && !retained.contains(serial) {
+                            excess -= 1;
+                            return false;
+                        }
+                        true
+                    });
+                }
+                (photo.history_exports != serials).then_some(Op::SetHistoryExports { id, serials })
+            })
+            .collect();
+        if !ops.is_empty() {
+            self.apply_system(Op::Batch { ops })?;
+            self.boundary_unsaved = true;
+        }
+        if !self.pending_log.is_empty() {
+            if self.depth == 0 {
+                let saved = self.persist();
+                if self.boundary_unsaved {
+                    saved?;
+                }
+            } else if published && self.boundary_unsaved {
+                self.boundary_to_save = true;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

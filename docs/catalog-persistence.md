@@ -6,7 +6,8 @@ its command returns; natively the log's own thread writes and fsyncs it right af
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
 it keeps on the caller's thread. Now and then the log is
-compacted into a new snapshot. This page covers when the log is compacted, what it costs, and what happens to a library's files when a newer version opens it.
+compacted into a new snapshot. This page covers when the log is compacted, what it costs, what a record in those files
+states, and what happens to a library's files when a newer version opens it.
 
 ## When the log is compacted
 
@@ -54,6 +55,78 @@ in every run, and the time the caller was blocked by a background compaction sta
 **What this does not change.** The whole catalog is still held in memory and still written as one file; a compaction
 still takes as long as the snapshot is large (1.5 s on a worker thread at 100,000 photos).
 
+## The stored form
+
+From catalog format 39 on, a photo's record states only what was set (`crates/catalog/src/stored.rs`):
+
+- fields of the photo and of its metadata that are empty, zero or unset are left out;
+- develop settings (the photo's, and those of its history steps, versions and import look) are stored as their
+  difference from the defaults: `{}` for unedited settings on the first rendering process. New settings are on the
+  latest process, which is stated.
+
+A snapshot keeps each AI mask's grid once: the masks refer to a table of grids in the snapshot (#2154), however many
+photos, history steps and versions hold the same one. A difference from the defaults can't be read back through such a
+reference, so settings that hold such a mask are written whole in a snapshot; the log's records state them as a
+difference, with the grid inline.
+
+Reading needs nothing of its own: a missing field reads as its default, so libraries of formats up to 38, which hold
+whole records, load as they are and are rewritten in the current format when first opened. Builds before format 39 refuse a
+format 39 library. `catalog.query` and the other commands still return every field. That public form of a photo is
+also what a Local record's fingerprint and the preview-cache key are made from, so neither changed.
+
+**Whole records.** A library that can't be upgraded at open (a full disk, a folder that can't be written to) still
+opens and stays in its old format, and a new library whose first `catalog.snap` can't be written opens too. Until a
+snapshot is written, their log gets whole records, as earlier formats wrote them, so nothing is left out that the
+files don't state and earlier versions can still read what was added (except where the rules below log a change under
+a tag they refuse). The same goes for a format 39 library whose `"defaults"` lack a setting this version has (next
+section) while they can't be restated. The exception is a library that must be rewritten before it is used, which is
+refused until that can be written: one holding settings or sensor promotion history its old format doesn't protect,
+one with a damaged log, or one that states other develop defaults than this version's.
+
+Three rules keep what is left out safe:
+
+- **A value is left out only where that reads back the same.** Which values that holds for is worked out from the
+  types themselves on first use, not from a list: not the rendering process (a missing process means the first one),
+  and not single fields of a value that is read all or nothing (the crop rectangle).
+- **Every difference is read back and compared before it is written.** Settings that would not survive are stored
+  whole.
+- **The library says what a missing value reads as.** See the next section.
+
+## What a missing value reads as
+
+A record may leave a develop setting out (the photo's, and those of its history steps, versions and import look); a
+missing field reads as its default. A default that changed in the code would then change every photo relying on it,
+so the library says what its missing values read as:
+
+- From format 34 on, `catalog.snap` states them (`"defaults"`: the settings of a record with nothing stated, a few
+  kB once per library), and that covers the log beside it. Every setting is stated, also those whose own JSON is
+  left out at their default (for example the white balance scale, the HDR section, the camera's local tone,
+  Denoise on or off, Convert Negative, the infrared look and the channel mixer). The rendering process is not
+  stated, since a record without one is on the first process in every build. Nor are the entries of lists inside the
+  settings (masks, spots): their missing values read as the default of the entry's own type.
+- Only what a build could have stated is read from `"defaults"`, since a record that leaves a value out takes a copy
+  of it. A key this build's settings don't have, a list with entries, a section that is not an object, and a
+  `"defaults"` that is not an object state nothing. A library whose statement still differs and is more than twice the
+  size of this build's is refused as corrupt, and left as it is.
+- Versions that read only older formats refuse such a library. Its files from before the upgrade are kept, as for
+  any other upgrade (see [Going back to an older version](#going-back-to-an-older-version)).
+- A build with the same defaults reads the records as they are, at no cost, and so does one that lacks settings the
+  library knows (it would not read them whatever it read them over).
+- A build that has settings the library never heard of reads them as its own default, then restates `"defaults"` with
+  them before a compact record is appended (`LoadReport::defaults_added`; a library that states none is restated the
+  same way). If that can't be written, the library still opens, and its records are whole until a snapshot (a
+  compaction, or closing) succeeds. A crash at any point leaves the old files whole, or a header that states every
+  setting before any compact record.
+- A build whose defaults differ reads every record over the library's own, then rewrites the library with its own
+  before anything is added to it (`LoadReport::other_defaults`). If that can't be written, the library is refused,
+  and the next open reads it the same way: its files still state the library's own defaults, or the new snapshot was
+  written but the log was not emptied, and the log's records are then skipped as stale.
+- Snapshots before format 34 state none. They are read over the defaults of the build that reads them.
+
+What a missing value reads as in the current build is also pinned by a test (`crates/catalog/src/develop_defaults.json`),
+so a changed default is seen when it is made. The test does not cover the entries of lists inside the settings
+(masks, spots). A setting that is removed or renamed needs a loader of its own.
+
 ## Going back to an older version
 
 **Before upgrading**, close LightCraft and back up the library, including `prefs.json` if present.
@@ -85,14 +158,21 @@ copies of the files beside the library, byte for byte:
   then): what was changed since is in the files that replace them, not in the kept ones. (An earlier session of this
   version may have added changes while the library stayed in its old format: they are in the log it opened with, and
   an older version may refuse them.) Until then, changes
-  go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
-  its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
+  go on being appended to the library as it is, in whole records, so that they can be saved at all where there is no
+  room for a copy of its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
-  Grain, section eyes or Point Color require a format 33 snapshot first. If an older snapshot or a replayed log record
-  already contains enabled infrared settings or any of those mask effects, the library requires a successful upgrade to
-  open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
-  those changes, and tells so; the files kept earlier stay beside it.)
+  Grain, section eyes or Point Color require a format 33 snapshot first. History control IDs and export boundaries
+  (format 40) don't wait: they are left out of the changes appended meanwhile (a step logged without a control ID is
+  kept by Compress History), while the open library keeps them for the snapshot. Changes carrying a Lens Blur bokeh shape other
+  than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
+  photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
+  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
+  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
+  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
+  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
+  so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
   that log. If the library had a snapshot, LightCraft records the kept snapshot and damaged log in a text file,
