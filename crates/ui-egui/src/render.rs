@@ -2163,12 +2163,21 @@ impl Renderer {
         self.catalog_rev = rev;
     }
 
-    /// Drop thumbnail input records when any Smart Preview is rebuilt or discarded so an offline
-    /// thumbnail kept loaded through the rebuild recomputes its cache key instead of returning
+    /// Drop thumbnail input records and failure memos when a Smart Preview is rebuilt, discarded,
+    /// or finishes validating with a new identity, so an offline thumbnail kept loaded through the
+    /// rebuild (or previously failed for Compare) recomputes its cache key instead of returning
     /// early in [`Self::thumb_current`] (#5986). Loaded textures stay until a different key arrives.
     pub(crate) fn follow_smart_previews(&mut self, generation: u64) {
         if self.smart_generation != generation {
             self.thumb_inputs.clear();
+            let stale: Vec<PhotoId> = self.thumb_failed_at.keys().copied().collect();
+            self.thumb_failed_at.clear();
+            for id in stale {
+                for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+                    self.failed.remove(&slot);
+                }
+                self.forget_quick_note(id);
+            }
             self.smart_generation = generation;
         }
     }

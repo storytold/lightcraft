@@ -14,7 +14,7 @@ use crate::availability::{Availability as FileAvailability, Waker};
 type ProxyIdentity = (u64, std::time::SystemTime, Compatibility);
 
 #[derive(Clone, Debug, Default)]
-struct Validated(Arc<Mutex<HashMap<PathBuf, ProxyIdentity>>>);
+struct Validated(Arc<Mutex<HashMap<PathBuf, ProxyIdentity>>>, Arc<AtomicU64>);
 
 impl Validated {
     fn check(&self, path: &Path, compatibility: Compatibility) -> bool {
@@ -38,7 +38,9 @@ impl Validated {
             if entries.len() >= 16384 {
                 entries.clear();
             }
-            entries.insert(path.to_owned(), key);
+            if entries.insert(path.to_owned(), key) != Some(key) {
+                self.1.fetch_add(1, Ordering::Release);
+            }
         }
         true
     }
@@ -59,6 +61,7 @@ pub struct Availability {
 impl Default for Availability {
     fn default() -> Self {
         let validated = Validated::default();
+        let generation = validated.1.clone();
         let cache = |compatibility| {
             let files = validated.clone();
             let mut cache = FileAvailability::default();
@@ -72,7 +75,7 @@ impl Default for Availability {
             legacy_sensor: cache(Compatibility::LegacySensorRaw),
             #[cfg(any(test, not(target_arch = "wasm32")))]
             validated,
-            generation: Arc::new(AtomicU64::new(0)),
+            generation,
         }
     }
 }

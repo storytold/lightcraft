@@ -3796,6 +3796,29 @@ fn rebuilt_smart_preview_refreshes_loaded_offline_thumbnail() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn smart_preview_generation_change_clears_thumbnail_failure_memos() {
+    let mut catalog = Catalog::default();
+    let p = (*photo()).clone();
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut r = Renderer::default();
+    r.remember_thumb(&ph, 256, 77, false, 10);
+    r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "corrupt proxy".into(), r.catalog_rev, PhotoId(1)));
+    r.thumb_failed_at.insert(PhotoId(1), (Arc::downgrade(&ph), vec![256]));
+    assert!(r.thumb_failed_as_is(&ph, 256));
+
+    // Unchanged generation keeps the failure memo.
+    r.follow_smart_previews(0);
+    assert!(r.thumb_failed_as_is(&ph, 256));
+
+    // Bumped generation clears both thumb_inputs and failure memos so Compare retries.
+    r.follow_smart_previews(1);
+    assert!(!r.thumb_failed_as_is(&ph, 256));
+    assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
+    assert!(!r.thumb_current(&ph, 256, 10));
+}
+
 /// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
 /// shows stays and no job is built; with other content, it is asked for again under a new key.
 #[test]
