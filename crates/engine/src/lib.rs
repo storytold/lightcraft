@@ -457,6 +457,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetHistory { id, .. }
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
+            | Op::SetHistoryExports { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -526,6 +527,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::SetHistory { .. }
             | Op::PushHistory { .. }
             | Op::SetHistoryCursor { .. }
+            | Op::SetHistoryExports { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
@@ -547,6 +549,55 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
         }
     }
     ids
+}
+
+/// The photos and albums an undo op touches, collected once so that many ops can be compared in pairs
+/// ([`UndoTouch::overlaps`]) without collecting them again for each pair.
+#[derive(Clone, Debug, Default)]
+pub struct UndoTouch {
+    photos: HashSet<PhotoId>,
+    albums: HashSet<lightcraft_catalog::AlbumId>,
+}
+
+impl UndoTouch {
+    pub fn of(op: &Op) -> Self {
+        Self { photos: changed_photos(op), albums: changed_albums(op) }
+    }
+
+    /// Whether the two ops touch any of the same photos or albums, so reordering one past the other
+    /// can restore stale state on Undo (see #7211).
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.photos.is_disjoint(&other.photos) || !self.albums.is_disjoint(&other.albums)
+    }
+}
+
+/// Whether two undo ops touch any of the same photos or albums, so reordering one past the other
+/// can restore stale state on Undo (see #7211). To compare many ops in pairs, collect each op's
+/// [`UndoTouch`] once instead.
+pub fn undo_ops_overlap(a: &Op, b: &Op) -> bool {
+    UndoTouch::of(a).overlaps(&UndoTouch::of(b))
+}
+
+/// Whether an undo op edits a stack or which photos an album holds. Undoing or redoing such a step can need photos
+/// the op doesn't name (it records only what was there before), so a step that added photos must not be moved after
+/// it, whatever [`undo_ops_overlap`] says (see #7211).
+pub fn undo_op_may_need_unnamed_photos(op: &Op) -> bool {
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::AddAlbum { .. }
+            | Op::RemoveAlbum { .. }
+            | Op::SetAlbumPhotos { .. }
+            | Op::SetAlbumPhotoOrder { .. }
+            | Op::SetAlbumCover { .. }
+            | Op::AddStack { .. }
+            | Op::RemoveStack { .. }
+            | Op::SetStack { .. } => return true,
+            Op::Batch { ops } => pending.extend(ops),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A folder renamed or moved on disk as part of an undo step, or (`on_disk: false`) a folder
@@ -573,6 +624,8 @@ pub struct Interaction {
     /// can tell that another began over it ([`Session::interaction_serial`]).
     pub serial: u64,
     pub label: String,
+    /// No preview yet, or the control shared by every preview (`None` for a mixed edit).
+    history_control: Option<Option<String>>,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
@@ -764,6 +817,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    history_serial: u64,
+    pending_history_exports: Vec<std::sync::Weak<export::PreparedHistoryExport>>,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -858,6 +913,12 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
+    /// a failed save is that command's too, though it added no record of its own. Consumed when the command ends.
+    pub(crate) boundary_to_save: bool,
+    /// The queued changes hold what an export has to see saved: the History boundaries of files written, or the drag
+    /// preparing an export committed. Cleared when the queue is written or dropped.
+    pub(crate) boundary_unsaved: bool,
     /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
     /// when the save at its end writes them.
     pub(crate) prefs_not_saved_told: bool,
@@ -1182,6 +1243,8 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            history_serial: 0,
+            pending_history_exports: Vec::new(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -1225,6 +1288,8 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            boundary_to_save: false,
+            boundary_unsaved: false,
             prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
@@ -1593,6 +1658,7 @@ impl Session {
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
+        let boundary_to_save = self.depth == 0 && std::mem::take(&mut self.boundary_to_save);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1600,8 +1666,10 @@ impl Session {
             // and answers with an object succeeds with the save's error as `notSaved` in its result. Either way the
             // change stays applied in memory and queued, and the next save (any later command, or the frame loop)
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
-            // a command that changed nothing) doesn't fail the command; `library.info` reports it.
-            let produced = self.pending_log.len() > log_start;
+            // a command that changed nothing) doesn't fail the command; `library.info` reports it. When this command
+            // published files, a History boundary still unsaved (this export's or an earlier one's) counts as its own
+            // record.
+            let produced = boundary_to_save || self.pending_log.len() > log_start;
             let saved = self.persist();
             if prefs_told
                 && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none())
@@ -2807,6 +2875,7 @@ impl Session {
 
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
+        self.boundary_unsaved = false;
         std::mem::take(&mut self.pending_log)
     }
 
@@ -2840,7 +2909,23 @@ impl Session {
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Refresh)
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, None)
+    }
+
+    fn set_develop_control(&mut self, id: PhotoId, settings: DevelopSettings, label: &str, control: Option<String>) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, control)
+    }
+
+    fn note_history_control(&mut self, op: &mut Op, control: Option<String>) {
+        let Some(control) = control else { return };
+        let Op::Batch { ops } = op else { return };
+        let Some(Op::PushHistory { id, step }) = ops.last_mut() else { return };
+        let Some(photo) = self.catalog.photo(*id) else { return };
+        let last = photo.history.iter().filter_map(|step| step.control.as_ref().map(|c| c.serial)).chain(photo.history_exports.iter().copied()).max();
+        // A reopened library can contain older serials. During a session the counter also covers edits in undo/redo.
+        let Some(serial) = last.unwrap_or(0).max(self.history_serial).checked_add(1) else { return };
+        self.history_serial = serial;
+        step.control = Some(lightcraft_catalog::HistoryControl { id: control, serial });
     }
 
     /// [`Session::set_develop`] for an edit of the photo's masks by a mask command or a mask's background fill: its undo
@@ -2867,7 +2952,7 @@ impl Session {
 
     /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
     pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Keep)
+        self.set_develop_with(id, settings, label, AutoWb::Keep, None)
     }
 
     /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
@@ -2877,10 +2962,10 @@ impl Session {
         if self.develop_of(id).is_some_and(|before| before.infrared != settings.infrared) {
             return self.set_develop(id, settings, label);
         }
-        self.set_develop_with(id, settings, label, AutoWb::Numbers)
+        self.set_develop_with(id, settings, label, AutoWb::Numbers, None)
     }
 
-    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
@@ -2957,6 +3042,10 @@ impl Session {
             }
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
+                let previous = i.history_control.get_or_insert_with(|| control.clone());
+                if *previous != control {
+                    *previous = None;
+                }
                 i.crop_edited |= crop_edited;
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
@@ -2973,6 +3062,10 @@ impl Session {
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
         let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
+        // Carrying a change to other photos makes it a boundary for the source as well as the recipients.
+        if ops.len() == 1 {
+            self.note_history_control(&mut ops[0], control);
+        }
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
@@ -3428,13 +3521,13 @@ impl Session {
             return None;
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false, control: None };
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to (#4203)
         if let Some(start) = before.filter(|_| self.catalog.photo(id).is_some_and(|p| p.history.is_empty())) {
             ops.push(Op::PushHistory {
                 id,
-                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true },
+                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true, control: None },
             });
         }
         ops.push(Op::PushHistory { id, step });
@@ -3480,6 +3573,7 @@ impl Session {
         self.interaction = Some(Interaction {
             serial,
             label: label.into(),
+            history_control: None,
             photo: id,
             requested_wb: original.wb,
             auto_unresolved: false,
@@ -3562,7 +3656,7 @@ impl Session {
             if i.numbers_wb && cmd::converts_alike(&start, &last) {
                 s.set_develop_with_wb_numbers(i.photo, last, &i.label)
             } else {
-                s.set_develop(i.photo, last, &i.label)
+                s.set_develop_control(i.photo, last, &i.label, i.history_control.flatten())
             }
         });
         committed?;

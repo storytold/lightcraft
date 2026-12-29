@@ -162,8 +162,8 @@ fn full() -> Photo {
     p.edited = Some("2026-10-10T13:00:00".into());
     p.versions = vec![Version { name: "Warm".into(), created: "2026-10-10T12:30:00".into(), settings: look.clone(), auto: true }];
     p.history = vec![
-        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false },
-        HistoryStep { label: "Exposure".into(), settings: now, start: false },
+        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false, control: None },
+        HistoryStep { label: "Exposure".into(), settings: now, start: false, control: None },
     ];
     p.deleted = true;
     p.local = true;
@@ -185,7 +185,7 @@ fn later_ops() -> Vec<Op> {
     let warm = edited(|s| s.wb.temp += 500.0);
     vec![
         Op::SetDevelop { id: PhotoId(8), settings: warm.clone(), label: "Temperature".into(), edited: Some("2026-10-10T14:00:00".into()) },
-        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false } },
+        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false, control: None } },
         Op::SetMeta { id: PhotoId(8), meta: Box::new(Meta { title: "Harbour".into(), keywords: vec!["boats".into()], ..Default::default() }) },
         Op::SetRating { id: PhotoId(9), rating: 3 },
         Op::SetVersions {
@@ -211,7 +211,8 @@ fn kelvin_ops() -> Vec<Op> {
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
-/// format 37 on a photo described by a header probe and from format 38 on a mask's Curve.
+/// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
+/// export boundaries and from format 41 on a mask of the whole photo.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -254,6 +255,13 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             d.masks.push(mask);
         });
         ops.push(Op::SetDevelop { id: PhotoId(10), settings, label: "Curve".into(), edited: Some("2026-10-11T10:30:00".into()) });
+    }
+    if version >= crate::journal::HISTORY_EXPORTS_FORMAT_VERSION {
+        let id = PhotoId(8);
+        let settings = edited(|s| s.wb.temp += 500.0);
+        let control = Some(HistoryControl { id: "wb.temp".into(), serial: 7 });
+        ops.push(Op::SetHistoryExports { id, serials: vec![7] });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Temp".into(), settings, start: false, control } });
     }
     if version >= crate::journal::WHOLE_PHOTO_MASK_FORMAT_VERSION {
         use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
@@ -1138,7 +1146,7 @@ fn metadata_is_stored_field_by_field() {
 fn a_photos_record_holds_every_settings_as_a_difference() {
     let mut p = plain(1);
     p.develop = edited(|s| s.light.exposure = 0.3);
-    p.history = vec![HistoryStep { label: "Exposure".into(), settings: p.develop.clone(), start: false }];
+    p.history = vec![HistoryStep { label: "Exposure".into(), settings: p.develop.clone(), start: false, control: None }];
     p.versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: p.develop.clone(), auto: false }];
     p.import_look = Some(edited(|s| s.light.contrast = 20.0));
     let c = catalog_of([p]);

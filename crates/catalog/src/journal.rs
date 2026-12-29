@@ -74,9 +74,11 @@
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
 //! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38 and Whole Photo
-//! masks before v40.
+//! masks before v41.
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
-//! and a tag it refused would lock it out of the log after one deletion.)
+//! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
+//! export boundaries (v40): it is left out of the entries appended meanwhile
+//! ([`Journal::omit_deferred_history_provenance`]), and the live catalog keeps it for the snapshot.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -251,7 +253,8 @@ pub const FORMATS: &[Format] = &[
     format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
     format(38, "a mask's local Curve (LR-MASK-CURVE)", FIELDS, "`Mask.curve` (develop settings, left out while it has no points)"),
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
-    format(40, "masks of the whole photo (#7298)", FIELDS, "`MaskShape::WholePhoto` (develop settings); an older build can't read settings with one"),
+    format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
+    format(41, "masks of the whole photo (#7298)", FIELDS, "`MaskShape::WholePhoto` (develop settings); an older build can't read settings with one"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -317,8 +320,10 @@ pub(crate) const MASK_CURVE_FORMAT_VERSION: u32 = 38;
 /// waits for it: a library behind it gets whole records.
 #[cfg(test)]
 pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
+/// The format that records History control IDs and export boundaries.
+pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The first format with masks of the whole photo (`MaskShape::WholePhoto`); an older reader refuses a record with one.
-pub(crate) const WHOLE_PHOTO_MASK_FORMAT_VERSION: u32 = 40;
+pub(crate) const WHOLE_PHOTO_MASK_FORMAT_VERSION: u32 = 41;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -642,6 +647,18 @@ fn has_infrared(op: &Op) -> bool {
 /// A mask with its own Grain, a section eye off or Point Color samples.
 fn settings_have_mask_effects(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| m.adjust.grain != 0.0 || !m.disabled_sections.is_empty() || !m.point_colors.is_empty())
+}
+
+/// History control IDs or export boundaries, which a library in an older format can't replay.
+pub(crate) fn has_history_provenance(op: &Op) -> bool {
+    match op {
+        Op::SetHistoryExports { .. } => true,
+        Op::PushHistory { step, .. } => step.control.is_some(),
+        Op::SetHistory { history, .. } => history.iter().any(|step| step.control.is_some()),
+        Op::AddPhoto { photo } => !photo.history_exports.is_empty() || photo.history.iter().any(|step| step.control.is_some()),
+        Op::Batch { ops } => ops.iter().any(has_history_provenance),
+        _ => false,
+    }
 }
 
 fn has_mask_effects(op: &Op) -> bool {
@@ -1673,13 +1690,53 @@ impl Journal {
         }
     }
 
+    /// Strip History provenance (control IDs and export boundaries) from pending log entries while
+    /// the upgrade is deferred. The live catalog keeps it for the next snapshot. A step logged
+    /// without a control is only a compression boundary, which is the safe side, and an older
+    /// build refuses the op that records export boundaries. Edits then keep being saved where
+    /// there is no room for the upgrade. An op that only recorded boundaries stays as an empty
+    /// batch, so the queue keeps its length.
+    pub fn omit_deferred_history_provenance(&mut self, ops: &mut [Op]) {
+        if self.behind.is_none_or(|version| version >= HISTORY_EXPORTS_FORMAT_VERSION) || !ops.iter().any(has_history_provenance) {
+            return;
+        }
+        // An in-flight upgrade decides which format this edit is written in.
+        if self.snapshot_running() {
+            if let Err(e) = self.wait() {
+                log::warn!("catalog: finishing the deferred upgrade before an edit: {e}");
+            }
+            if self.behind.is_none() {
+                return;
+            }
+        }
+        let mut pending: Vec<_> = ops.iter_mut().collect();
+        while let Some(op) = pending.pop() {
+            if matches!(op, Op::SetHistoryExports { .. }) {
+                *op = Op::Batch { ops: Vec::new() };
+                continue;
+            }
+            match op {
+                Op::PushHistory { step, .. } => step.control = None,
+                Op::SetHistory { history, .. } => history.iter_mut().for_each(|step| step.control = None),
+                Op::AddPhoto { photo } => {
+                    photo.history_exports.clear();
+                    photo.history.iter_mut().for_each(|step| step.control = None);
+                }
+                Op::Batch { ops } => pending.extend(ops),
+                _ => {}
+            }
+        }
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, mask Curves
-    /// before v38 and Whole Photo masks before v40. Check each change against its own minimum version. In this build's format, this
+    /// before v38 and Whole Photo masks before v41. Check each change against its own minimum version. In this build's format, this
     /// always returns false. Other format changes can still be written when an upgrade is deferred.
+    /// History provenance (v40) does not wait: it is stripped from the pending entries
+    /// ([`Journal::omit_deferred_history_provenance`]).
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
