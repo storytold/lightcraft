@@ -67,6 +67,7 @@ mod histogram_drag;
 mod histogram_menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod immich;
+mod import_layout;
 mod import_not_measured;
 mod import_recipe;
 mod import_review_frame;

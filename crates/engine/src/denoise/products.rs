@@ -250,6 +250,8 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         overlap: spec.manifest.overlap as usize,
         gain: spec.manifest.gain,
         clip: Some(CLIP),
+        // the models draw a checkerboard on saturated near-white areas (#4845); the built-in denoiser does not
+        protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
         parallel: parallel.max(1),
     };
     let report = |done: usize, total: usize| {
