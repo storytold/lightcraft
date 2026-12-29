@@ -392,7 +392,7 @@ impl<'a> Placer<'a> {
         if self.o.conflict != Conflict::Update {
             return;
         }
-        self.known = items.first().and_then(|item| item.known.clone()).unwrap_or_default();
+        self.known = items.first().and_then(|item| item.known.clone()).unwrap_or_default().read();
         let is_separator = path_separator(self.disk);
         let mut taken = Names::default();
         for item in items {

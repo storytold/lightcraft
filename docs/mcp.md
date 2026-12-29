@@ -332,7 +332,8 @@ original file and LightCraft version). An existing file is
   now come out differently;
 - left alone when it is up to date, without rendering the photo: `{"skipped": path, "reason": "upToDate"}`;
 - kept when it isn't as the export wrote it (`"reason": "changed"`), or no export of this library is known to have
-  written it (`"unknown"`: also files exported before the record existed, or from another library).
+  written it (`"unknown"`: also files exported before the record existed, or from another library). A session without a
+  library on disk remembers its exports only until it ends.
 
 A file this library exported from another photo counts as taken, so the name gets a number as with `unique`.
 The result of every export has `counts: {written, upToDate, skipped, failed}`; `skipped` doesn't include the files

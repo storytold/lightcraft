@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 /// The record's file in the library.
 pub const FILE: &str = "exports.jsonl";
 /// The most exports remembered; the oldest go first.
-const KEPT: usize = 100_000;
-/// A record longer than this is shortened to what still counts before more is added.
-const SHORTEN_AT: u64 = 48 << 20;
+const KEPT: usize = 50_000;
+/// A record longer than this, some 200,000 exports, is shortened to what still counts before more is added.
+const SHORTEN_AT: u64 = 64 << 20;
 /// The most of a record that is read.
 const MAX_READ: u64 = 256 << 20;
 
@@ -111,23 +111,38 @@ impl Written {
     }
 }
 
-/// The exports known when a batch was prepared.
+/// The exports known when a batch starts.
 #[derive(Clone, Debug, Default)]
-pub struct KnownExports(Arc<HashMap<String, Written>>);
+pub struct KnownExports {
+    /// The library's record, until it is read.
+    file: Option<PathBuf>,
+    known: Arc<HashMap<String, Written>>,
+}
 
 impl KnownExports {
+    /// Read the library's record, on the export's own thread: a long one takes a moment.
+    pub(super) fn read(mut self) -> Self {
+        if let Some(file) = self.file.take() {
+            let all = read_and_shorten(&file).unwrap_or_else(|e| {
+                log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
+                Vec::new()
+            });
+            self.known = Arc::new(all.into_iter().map(|written| (written.path.clone(), written)).collect());
+        }
+        self
+    }
+
     pub(super) fn get(&self, path: &str) -> Option<&Written> {
-        self.0.get(&key(path))
+        self.known.get(&key(path))
     }
 }
 
-/// The open library's record.
+/// The exports of a library that isn't on disk, so has no [`FILE`].
 #[derive(Debug, Default)]
 pub(crate) struct ExportRecord {
-    /// The library it is of ([`crate::Session::library_generation`]).
+    /// The library ([`crate::Session::library_generation`]).
     library: u64,
-    /// Read when Update first asks for it.
-    known: Option<KnownExports>,
+    known: Arc<HashMap<String, Written>>,
 }
 
 /// The exports in the record at `file`, in the order they were made, and how many lines it has. A line that can't be
@@ -165,8 +180,12 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
     Ok(out)
 }
 
+/// Held while the record is changed: an export's thread may shorten it as another export is added.
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// [`read`], and write the record again without what no longer counts when that is most of it.
 fn read_and_shorten(file: &Path) -> std::io::Result<Vec<Written>> {
+    let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (all, lines) = read(file)?;
     if lines > 2 * all.len() + 1000 {
         lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&all)?)?;
@@ -178,6 +197,7 @@ fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
     if std::fs::metadata(file).is_ok_and(|m| m.len() > SHORTEN_AT) {
         read_and_shorten(file)?;
     }
+    let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut opened = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // (a line cut off by a crash ends here, so it spoils no other)
     let mut lines = vec![b'\n'];
@@ -186,12 +206,13 @@ fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
 }
 
 impl crate::Session {
-    fn export_record(&mut self) -> &mut ExportRecord {
+    /// The exports kept in memory, for a library that isn't on disk.
+    fn export_record(&mut self) -> &mut Arc<HashMap<String, Written>> {
         let library = self.library_generation();
         if self.export_record.library != library {
-            self.export_record = ExportRecord { library, known: None };
+            self.export_record = ExportRecord { library, known: Arc::default() };
         }
-        &mut self.export_record
+        &mut self.export_record.known
     }
 
     fn export_record_file(&self) -> Option<PathBuf> {
@@ -200,19 +221,7 @@ impl crate::Session {
 
     /// What the library's exports wrote so far.
     pub(super) fn known_exports(&mut self) -> KnownExports {
-        let file = self.export_record_file();
-        self.export_record()
-            .known
-            .get_or_insert_with(|| {
-                let all = file.map_or_else(Vec::new, |file| {
-                    read_and_shorten(&file).unwrap_or_else(|e| {
-                        log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
-                        Vec::new()
-                    })
-                });
-                KnownExports(Arc::new(all.into_iter().map(|written| (written.path.clone(), written)).collect()))
-            })
-            .clone()
+        KnownExports { file: self.export_record_file(), known: self.export_record().clone() }
     }
 
     /// Exports that waited for another one look for their files among those it wrote, too.
@@ -232,19 +241,12 @@ impl crate::Session {
         if exports.is_empty() {
             return;
         }
-        let file = self.export_record_file();
-        if let Some(file) = &file
-            && let Err(e) = append(file, &exports)
-        {
+        let Some(file) = self.export_record_file() else {
+            Arc::make_mut(self.export_record()).extend(exports.into_iter().map(|written| (written.path.clone(), written)));
+            return;
+        };
+        if let Err(e) = append(&file, &exports) {
             log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
-        }
-        // (without a file the record is only here, so there is one from the first export on)
-        let record = self.export_record();
-        if file.is_none() {
-            record.known.get_or_insert_default();
-        }
-        if let Some(KnownExports(known)) = &mut record.known {
-            Arc::make_mut(known).extend(exports.into_iter().map(|written| (written.path.clone(), written)));
         }
     }
 }
