@@ -91,10 +91,12 @@ use launch::{
     stopped_while_running,
 };
 #[cfg(test)]
-use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
-use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
+use lightcraft_engine::catalog::safe_file::write_atomic;
 #[cfg(test)]
-use prefs::{load_prefs_at, write_atomic};
+use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
+#[cfg(test)]
+use prefs::load_prefs_at;
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
 use session::{open_session, services};
 
 /// Reverse-DNS app id of the selected channel: Wayland app id, `.desktop` file and icon name
@@ -300,7 +302,9 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
+        self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
+        lightcraft_ui_egui::lightroom_import::drain_index_before_close(&mut self.0);
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }
@@ -609,7 +613,7 @@ fn main() -> eframe::Result {
     if let Some(language) = lightcraft_ui_egui::i18n::locale_from_tags(&sys_locale::get_locales().collect::<Vec<_>>()) {
         lightcraft_ui_egui::i18n::set_default_language(language);
     }
-    let (prefs, prefs_warning, keep_prefs_file) = load_prefs(in_memory);
+    let (prefs, prefs_warning, keep_prefs_file, migration) = load_prefs(in_memory);
     // the saved language from the start, so a failed start is reported in it too
     if let Some(ui) = &prefs {
         lightcraft_ui_egui::i18n::set_language(ui.language);
@@ -839,6 +843,7 @@ fn main() -> eframe::Result {
                 }
                 // what's on disk now: only changes are written
                 let mut writer = PrefsWriter {
+                    migration,
                     path: if in_memory { None } else { prefs_path() },
                     written: lightcraft_ui_egui::docking::encode_prefs(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
@@ -849,6 +854,7 @@ fn main() -> eframe::Result {
                     ),
                     ..Default::default()
                 };
+                writer.finish_migration(&mut app, problem.as_ref().is_some_and(LibraryProblem::saves_nothing));
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
                 // (after the snapshot above, so the writer saves it)
                 if opened_by_argument

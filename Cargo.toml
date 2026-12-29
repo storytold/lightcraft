@@ -62,6 +62,7 @@ lightcraft-denoise = { path = "crates/denoise", default-features = false }
 lightcraft-geom = { path = "crates/geom" }
 lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
+lightcraft-cameras = { path = "crates/cameras" }
 lightcraft-wincolor = { path = "crates/wincolor" }
 lightcraft-color = { path = "crates/color" }
 lightcraft-raster = { path = "crates/raster" }
@@ -85,6 +86,7 @@ lightcraft-engine = { path = "crates/engine" }
 lightcraft-ui-egui = { path = "crates/ui-egui" }
 lightcraft-mcp = { path = "crates/mcp" }
 lightcraft-fetch = { path = "crates/fetch" }
+lightcraft-immich = { path = "crates/immich" }
 # HEIC/HEIF: the shared decoder (moved from crates/heif; craft-libs#784).
 craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false }
 lightcraft-segment = { path = "crates/segment" }
@@ -153,11 +155,13 @@ muda = { version = "0.22", default-features = false } # native menu bar (macOS: 
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAccessibility", "NSButton", "NSColorSpace", "NSControl", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSGeometry", "NSDictionary", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+# macOS: what the first Metal GPU supports, asked before candle sets up Metal (the version candle already uses)
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 # macOS: the block `NSProcessInfo` runs while a job holds the Mac awake (the version objc2-foundation already uses)
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 # Linux: the desktop's dark/light setting from the XDG settings portal (Settings ▸ Interface ▸
 # Appearance Mode ▸ Auto). Pure Rust; the version accesskit already brings in, pinned to it.
-zbus = "=5.19.0"
+zbus = "=5.19.1"
 web-time = "1"
 
 # web (apps/lightcraft-web)

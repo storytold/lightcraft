@@ -15,10 +15,16 @@ import yaml
 manifests = []
 for name in ("ai.storyteller.lightcraft.yml", "ai.storyteller.lightcraft.bundle.yml"):
     with open("packaging/linux/flatpak/" + name) as source:
-        manifest = yaml.safe_load(source)
+        raw = source.read()
+    manifest = yaml.safe_load(raw)
     assert manifest["id"] == "ai.storyteller.lightcraft" and manifest["command"] == "lightcraft", name
     # Without this talk-name the sandbox hides the accessibility bus and Orca cannot see the app.
     assert "--talk-name=org.a11y.Bus" in manifest["finish-args"], f"{name} lost --talk-name=org.a11y.Bus"
+    # Deliberate sandbox boundary (#6001): the shared updater invokes flatpak-spawn --host through
+    # org.freedesktop.Flatpak, so manifests must not claim home/host access is ungranted.
+    assert "--talk-name=org.freedesktop.Flatpak" in manifest["finish-args"], f"{name} lost --talk-name=org.freedesktop.Flatpak"
+    assert "Deliberately not granted: home/host filesystem access" not in raw, f"{name} contradicts org.freedesktop.Flatpak"
+    assert "flatpak-spawn --host" in raw, f"{name} must document the org.freedesktop.Flatpak host-execution boundary"
     # Without the host's cursor themes the pointer vanishes on Wayland once a tool hides it (#1657).
     xcursor = [a for a in manifest["finish-args"] if a.startswith("--env=XCURSOR_PATH=")]
     assert xcursor == ["--env=XCURSOR_PATH=~/.icons:/run/host/user-share/icons:/run/host/share/icons:/app/share/icons:/usr/share/icons:/usr/share/runtime/share/icons:~/.cursors"], f"{name}: XCURSOR_PATH is {xcursor}"

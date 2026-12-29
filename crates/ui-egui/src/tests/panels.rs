@@ -102,7 +102,7 @@ fn assert_inside_right_panel(h: &Headless, what: &str) {
 }
 
 #[test]
-fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
+fn mask_tools_line_up_with_the_title_across_panel_widths_with_one_accessible_heading() {
     let mut h = demo([1400.0, 900.0], json!({"view":"detail","right":"masking"}));
     h.view.ctx.enable_accesskit();
     for width in [RIGHT_WIDTH.max, RIGHT_WIDTH.min, RIGHT_WIDTH.default] {
@@ -112,9 +112,11 @@ fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
         let panel = widget(&h, "panel:right_panel");
         let grid = h.app.widgets.iter().filter(|(id, _)| id.starts_with("maskNew:")).map(|(_, r)| *r).reduce(egui::Rect::union).unwrap();
         let left = grid.left() - panel.left();
-        let right = panel.right() - grid.right();
-        assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
+        assert!((left - crate::widgets::PANEL_LEFT).abs() <= 2.0 && grid.right() < panel.right(), "panel {panel:?}, grid {grid:?}");
         let tree = h.view.accesskit.as_ref().unwrap();
+        let empty = tree.nodes.iter().map(|(_, n)| n).find(|n| n.value() == Some("No masks yet. Choose a mask type above."));
+        let text = empty.and_then(|n| n.bounds()).expect("the empty list says so");
+        assert!((text.x0 as f32 - grid.left()).abs() <= 2.0, "text {text:?}, grid {grid:?}");
         let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Masks"));
         let header = titles.next().expect("the panel title is announced");
         assert_eq!(header.role(), egui::accesskit::Role::Heading);
@@ -1208,6 +1210,73 @@ fn section_chevrons_line_up_with_row_triangles() {
     }
 }
 
+/// Feature: A folder of albums is a source
+///   Scenario: Clicking a folder's row shows the photos of its albums
+///     Given a folder "Trips" holding albums "Rome" and "Paris" that share a photo
+///     When the folder's triangle is clicked
+///     Then the folder folds and opens and the grid still shows All Photos
+///     When the folder's row is clicked
+///     Then the grid shows the three photos of Rome and Paris once each, titled "Trips"
+///     And the folder stays open, and folding it with the triangle keeps it shown
+///     And an album inside it is still a source of its own
+///   Scenario: An empty folder is a source too
+///     Given a folder "Empty" with nothing in it
+///     When its row is clicked
+///     Then the grid shows no photos
+#[test]
+fn clicking_an_album_folder_shows_the_photos_of_its_albums() {
+    use lightcraft_catalog::AlbumId;
+    use lightcraft_engine::LibrarySource;
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
+    let all = h.app.session.visible_cloned().len();
+    let make = |h: &mut Headless, params: serde_json::Value| h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
+    let trips = make(&mut h, json!({"name": "Trips", "folder": true}));
+    let rome = make(&mut h, json!({"name": "Rome", "parent": trips}));
+    let paris = make(&mut h, json!({"name": "Paris", "parent": trips}));
+    let empty = make(&mut h, json!({"name": "Empty", "folder": true}));
+    h.app.session.selection.ids = ids.iter().map(|i| lightcraft_catalog::PhotoId(*i)).collect();
+    h.app.session.execute("album.addPhotos", &json!({"id": rome, "ids": [ids[0], ids[1]]})).unwrap();
+    h.app.session.execute("album.addPhotos", &json!({"id": paris, "ids": [ids[1], ids[2]]})).unwrap();
+    h.step();
+    h.step();
+    assert!(all > 3, "the demo library holds more than the folder will");
+    // the triangle only folds: the grid still shows All Photos
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert!(!has(&h, &format!("source:album:{rome}")), "folded");
+    assert_eq!(h.app.session.source, LibrarySource::All);
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert_eq!(h.app.session.source, LibrarySource::All);
+    // the row is the source; what is inside stays listed
+    click(&mut h, &format!("source:folder:{trips}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(trips)));
+    assert!(has(&h, &format!("highlight:folder:{trips}")), "the folder is selected");
+    let mut shown: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    shown.sort_unstable();
+    let mut want = ids[..3].to_vec();
+    want.sort_unstable();
+    assert_eq!(shown, want, "the shared photo once, the fourth photo not at all");
+    assert_eq!(crate::i18n::source_title(&h.app.session), "Trips");
+    assert!(has(&h, &format!("source:album:{rome}")) && has(&h, &format!("source:album:{paris}")), "a click doesn't fold it");
+    // folded, it is still what the grid shows
+    click(&mut h, &format!("albumToggle:{trips}"));
+    assert!(!has(&h, &format!("source:album:{rome}")), "folded");
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(trips)));
+    assert_eq!(h.app.session.visible_cloned().len(), 3);
+    click(&mut h, &format!("albumToggle:{trips}"));
+    // an album inside is still its own source
+    click(&mut h, &format!("source:album:{rome}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(rome)));
+    assert_eq!(h.app.session.visible_cloned().len(), 2);
+    // a folder with nothing in it: no triangle, and nothing to show
+    click(&mut h, &format!("source:folder:{empty}"));
+    assert_eq!(h.app.session.source, LibrarySource::Album(AlbumId(empty)));
+    assert!(h.app.session.visible_cloned().is_empty());
+    // and back
+    click(&mut h, &format!("source:folder:{trips}"));
+    assert_eq!(h.app.session.visible_cloned().len(), 3);
+}
+
 /// Albums nest in folders like the other sidebar trees: a folder row has a disclosure triangle
 /// (`albumToggle:<id>`), plain albums have none, and folding a folder hides what is inside it.
 #[test]
@@ -1432,6 +1501,40 @@ impl AlbumTree {
         let (from, to) = (self.row(id).center(), self.row(onto).center());
         self.drag(from, &[(to, 3)]);
     }
+}
+
+/// Feature: A smart album can't go into the folder it shows
+///   Scenario: Dragging the view of a folder into it, or beside an album inside it
+///     Given a smart album "Trips view" saved from the view of folder "Trips"
+///     When it is dragged onto "Trips" or onto "Sub" inside it
+///     Or dropped on the top or bottom half of the album "Best" inside "Trips"
+///     Then it isn't dropped: it stays at the top level and no refusal is shown
+///     And the drag ends with nothing added to undo
+///     But dropped onto the folder "Archive" it moves there
+#[test]
+fn a_smart_album_cant_be_dropped_on_the_folder_it_shows() {
+    let mut t = album_tree();
+    t.h.app.session.execute("library.source", &json!({"kind": "album", "id": t.trips})).unwrap();
+    let view = t.h.app.session.execute("album.createSmart", &json!({"name": "Trips view"})).unwrap()["id"].as_u64().unwrap();
+    t.h.step();
+    t.h.step();
+    let steps = t.h.app.session.undo.len();
+    for folder in [t.trips, t.sub] {
+        t.drag_row(view, folder);
+        assert_eq!(t.parent(view), None);
+        assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
+        assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
+    }
+    // beside an album inside the folder (above it, below it) would put it in the folder too
+    for frac in [0.2, 0.8] {
+        t.drag_to(view, t.best, frac);
+        assert_eq!(t.parent(view), None, "dropped at {frac} of Best");
+        assert!(t.h.app.ui.toast.is_none(), "not a drop at all: {:?}", t.h.app.ui.toast);
+        assert!(t.h.app.ui.dragging_album.is_none(), "the drag ended");
+    }
+    assert_eq!(t.h.app.session.undo.len(), steps);
+    t.drag_row(view, t.archive);
+    assert_eq!(t.parent(view), Some(t.archive));
 }
 
 /// Given albums and folders in the sidebar, when an album or folder is dragged onto a folder,
@@ -2097,6 +2200,25 @@ fn a_folder_that_holds_other_disks_only_opens() {
     assert_eq!(h.app.session.visible().len(), 1, "a disk's own row does choose");
 }
 
+/// Dropping photos on a folder row that holds other disks is refused (it would put them in a folder that
+/// covers several disks), so its menu doesn't offer Move Selected Photos Here either; the rest of its menu
+/// and the same item on a folder inside a disk stay.
+#[test]
+fn a_folder_that_holds_other_disks_offers_no_move_selected_photos_here() {
+    let mut h = folders_app(&["/Volumes/1.jpg", "/Volumes/tokyo/p/x.jpg"]);
+    let photo = h.app.session.catalog.photos().next().map(|p| p.id.0).unwrap();
+    h.app.run("library.select", json!({"ids": [photo], "active": photo})).unwrap();
+    h.step();
+    right_click(&mut h, "source:libfolder:/Volumes");
+    assert!(has(&h, "folderSynchronize"), "the rest of its menu is there");
+    assert!(!has(&h, "folderMovePhotosHere"), "the drop on this row is refused, so the menu can't move photos into it");
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    h.step();
+    right_click(&mut h, "source:libfolder:/Volumes/tokyo/p");
+    assert!(has(&h, "folderMovePhotosHere"), "a folder inside a disk is a place to move photos to");
+}
+
 /// Whatever sets the chosen folder (a click, an agent, a rename, undo), its row is on screen.
 #[test]
 fn the_chosen_folder_is_always_in_view() {
@@ -2565,10 +2687,11 @@ fn a_folder_menu_locates_its_missing_tree_only() {
     assert!(sources.contains(&format!("{old}/other/c.jpg")), "another missing folder stays untouched: {sources:?}");
 }
 
+#[derive(Clone)]
 struct ProbePause {
     file: String,
     started: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 type ProbeGate = std::sync::Arc<std::sync::Mutex<Option<ProbePause>>>;
@@ -2579,13 +2702,11 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     let services = Services { png: None, ..Default::default() };
     let h = folders_app_prepared(paths, [1400.0, 900.0], services, |app| {
         app.session.media.availability.set_probe(std::sync::Arc::new(move |path| {
-            let pause = {
-                let mut slot = worker.lock().unwrap();
-                if slot.as_ref().is_some_and(|pause| pause.file == path) { slot.take() } else { None }
-            };
+            let pause = worker.lock().unwrap().clone().filter(|pause| pause.file == path);
             if let Some(pause) = pause {
                 let _ = pause.started.send(());
-                let _ = pause.release.recv_timeout(crate::headless::test_wait(T));
+                // (a second check waits for the lock, and once the sender is gone neither waits)
+                let _ = pause.release.lock().unwrap().recv_timeout(crate::headless::test_wait(T));
             }
             std::path::Path::new(path).exists()
         }));
@@ -2593,11 +2714,12 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     (h, gate)
 }
 
-/// Hold the next probe of `file` until the test drops its sender.
+/// Hold every probe of `file` until the test drops its sender: a timed refresh and a frame that shows the photo check
+/// it at the same time, on two threads.
 fn hold_file_probe(gate: &ProbeGate, file: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (started, seen) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
-    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: held });
+    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: std::sync::Arc::new(held.into()) });
     (seen, release)
 }
 
@@ -2766,6 +2888,135 @@ fn a_folder_takes_a_colour_label_from_its_menu() {
     assert_eq!(h.app.session.catalog.folder_color_label("/pics/trip"), None);
     h.step();
     assert!(!has(&h, "labelMark:libfolder:/pics/trip"));
+}
+
+/// Asserts the open menu's rows `ids` are drawn top to bottom in that order.
+fn in_order(h: &Headless, ids: &[&str]) {
+    let ys: Vec<f32> = ids.iter().map(|id| widget(h, id).center().y).collect();
+    for (pair, y) in ids.windows(2).zip(ys.windows(2)) {
+        assert!(y[0] < y[1], "{} should come above {}: {ys:?}", pair[0], pair[1]);
+    }
+}
+
+fn reveal_and_pick_services(reveal: Result<(), String>) -> Services {
+    Services { pick_folder: Some(Box::new(|| None)), reveal: Some(Box::new(move |_| reveal.clone())), png: None, ..Default::default() }
+}
+
+/// A folder's menu goes from what it does with the library's photos, through reorganizing the
+/// disk, to how the row looks and the way out to the file manager, with removal last; a disk's
+/// row keeps the same order with what applies to a disk.
+#[test]
+fn a_folders_menu_goes_from_the_library_to_the_disk_and_ends_with_removal() {
+    let services = reveal_and_pick_services(Ok(()));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg", "/Volumes/nas/c.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    in_order(
+        &h,
+        &[
+            "folderSynchronize",
+            "folderLocateMissing",
+            "folderFindMissingHere",
+            "folderNewFolder",
+            "folderRename",
+            "folderMoveTo",
+            "folderMovePhotosHere",
+            "folderLabelMenu",
+            "folder:showInFileManager",
+            "folderRemove",
+        ],
+    );
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!popup_open(&h));
+    right_click(&mut h, "source:libfolder:/Volumes/nas");
+    in_order(&h, &["folderSynchronize", "folderLocateMissing", "folderLabelMenu", "folderRemove"]);
+    for id in ["folderFindMissingHere", "folderNewFolder", "folderRename", "folderMoveTo", "folderMovePhotosHere", "folder:showInFileManager"] {
+        assert!(!has(&h, id), "a disk's menu has no {id}");
+    }
+}
+
+/// Show in Finder on a folder says why when the file manager can't show it, instead of nothing.
+#[test]
+fn a_folder_that_cant_be_shown_in_the_file_manager_says_why() {
+    let services = reveal_and_pick_services(Err("no file manager".into()));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    h.app.ui.toast = None;
+    click(&mut h, "folder:showInFileManager");
+    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("no file manager")), "{:?}", h.app.ui.toast);
+}
+
+/// A Local place's menu takes the Folders order: Synchronize first, then the disk, the file
+/// manager, and last what lists it in Local. A folder inside a place lists Remove from Local
+/// grayed out, since only a place can be removed, while its Add to Local makes it a place.
+#[test]
+fn a_local_folders_menu_takes_the_folders_order_and_grays_out_remove_inside_a_place() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-local-menu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("place/inner")).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let place = dir.join("place").to_string_lossy().to_string();
+    let inner = dir.join("place").join("inner").to_string_lossy().to_string();
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 900.0], reveal_and_pick_services(Ok(())));
+    h.app.run("local.addRoot", json!({"path": place})).unwrap();
+    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{place}"))));
+    right_click(&mut h, &format!("source:local:{place}"));
+    in_order(
+        &h,
+        &[
+            "folderSynchronize",
+            "folderFindMissingHere",
+            "folderRename",
+            "folderMoveTo",
+            "folder:showInFileManager",
+            "folderKeepInLocal",
+            "folderRemoveFromLocal",
+        ],
+    );
+    // Rename starts from the folder's own name on disk, not what dialogs call it ("parent/name")
+    click(&mut h, "folderRename");
+    assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::TextPrompt { value, .. }) if value == "place"), "{:?}", h.app.ui.dialog);
+    h.app.ui.dialog = None;
+    h.step();
+    h.step();
+    click(&mut h, &format!("folderToggle:{place}"));
+    assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{inner}"))));
+    right_click(&mut h, &format!("source:local:{inner}"));
+    click(&mut h, "folderRemoveFromLocal");
+    assert!(h.app.ui.hidden_locations.is_empty(), "a folder inside a place can't be removed from Local: {:?}", h.app.ui.hidden_locations);
+    // a grayed-out row leaves the menu open: close it, else it covers the row to be right-clicked
+    h.request("ui.key", json!({"key": "escape"}), T);
+    h.step();
+    h.step();
+    // the same row's Add to Local does act: the folder becomes a place of its own
+    right_click(&mut h, &format!("source:local:{inner}"));
+    click(&mut h, "folderKeepInLocal");
+    assert!(h.app.ui.local_roots.contains(&inner), "{:?}", h.app.ui.local_roots);
+}
+
+/// Where the host has no file manager, Show in Finder's group is left out with its separator:
+/// Set Color Label and Remove from Library are one separator apart, as the groups above are.
+#[test]
+fn a_folders_menu_without_a_file_manager_leaves_out_that_group_and_its_separator() {
+    let services = Services { pick_folder: Some(Box::new(|| None)), png: None, ..Default::default() };
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg", "/pics/home/b.jpg"], [1400.0, 900.0], services);
+    click(&mut h, "libraryFolderToggle:/pics");
+    right_click(&mut h, "source:libfolder:/pics/trip");
+    assert!(!has(&h, "folder:showInFileManager"), "no file manager here");
+    let gap = |above: &str, below: &str| widget(&h, below).top() - widget(&h, above).bottom();
+    let one_separator = gap("folderMovePhotosHere", "folderLabelMenu");
+    let here = gap("folderLabelMenu", "folderRemove");
+    assert!((here - one_separator).abs() < 1.0, "one separator is {one_separator}, Set Color Label to Remove is {here}");
 }
 
 #[test]
@@ -3598,6 +3849,53 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     assert_eq!(hint(&h), None, "Masking takes the key");
 }
 
+/// #2690: Recently Deleted says when each photo was moved there, on its thumbnail and in the Info panel, and says
+/// so where that was before the date was kept.
+#[test]
+fn recently_deleted_says_when_each_photo_was_moved_there() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "right": "info"}));
+    h.view.ctx.enable_accesskit();
+    let all = h.app.session.visible_cloned();
+    let (dated, undated) = (all[0], all[1]);
+    h.app.session.clock = Box::new(|| "2026-03-01T10:00:00".to_string());
+    exec(&mut h, "photo.delete", json!({"ids": [dated.0]}));
+    let as_before = lightcraft_catalog::Op::SetDeleted { id: undated, deleted: true, deleted_at: None };
+    h.app.session.catalog.apply(as_before).unwrap();
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    let when = crate::i18n::display_time("2026-03-01T10:00:00");
+    for (id, on_thumbnail, in_panel) in
+        [(dated, format!("Deleted {when}"), when.clone()), (undated, "Deletion date not recorded".into(), "Not recorded".into())]
+    {
+        exec(&mut h, "library.select", json!({"ids": [id.0]}));
+        h.settle(SETTLE);
+        let name = h.app.session.catalog.photo(id).unwrap().file_name.clone();
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let nodes = || tree.nodes.iter().map(|(_, n)| n);
+        assert!(nodes().any(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&on_thumbnail))), "thumbnail: {on_thumbnail}");
+        assert!(nodes().any(|n| n.value() == Some("Date Deleted")), "the Info panel's line");
+        assert!(nodes().any(|n| n.value() == Some(in_panel.as_str())), "Info panel: {in_panel}");
+    }
+    // and its hover, once the pointer has rested there
+    let note = format!("Deleted {when}");
+    let shown = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        tree.nodes.iter().any(|(_, n)| n.value() == Some(note.as_str()) || n.label() == Some(note.as_str()))
+    };
+    assert!(!shown(&h), "not before the hover");
+    let r = h.request("ui.hoverWidget", json!({"id": format!("thumb:{}", dated.0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..180 {
+        h.step();
+    }
+    assert!(shown(&h), "the hover says {note}");
+    // a screen reader hears it once: in the thumbnail's name, not again as its description
+    let name = h.app.session.catalog.photo(dated).unwrap().file_name.clone();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let thumbnail = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&note)));
+    let thumbnail = thumbnail.expect("the thumbnail's node");
+    assert!(!thumbnail.description().is_some_and(|d| d.contains(&note)), "read twice: {:?}", thumbnail.description());
+}
+
 /// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay
 /// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
 #[test]
@@ -3824,8 +4122,8 @@ fn new_album_can_leave_the_selected_photos_out() {
     assert!(photos(&h, "Nothing").is_empty());
 }
 
-/// Histogram corner controls stay usable even before a histogram is available, and each
-/// click invokes the same clipping-warning command as the J shortcut exactly once.
+/// Histogram corner controls stay usable even before a histogram is available. Each click switches the warnings of its
+/// own end exactly once, a click on the plot and the J shortcut switch both ends together (issue #6890).
 #[test]
 fn histogram_corners_toggle_clipping_warnings() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
@@ -3833,13 +4131,22 @@ fn histogram_corners_toggle_clipping_warnings() {
         texture.histogram = None;
     }
     h.step();
-    h.app.ui.show_clipping = false;
+    use crate::state::{ClippingEnd, ClippingWarnings};
+    h.app.ui.show_clipping = ClippingWarnings::Both(false);
     let histogram = h.app.widgets.iter().find(|(id, _)| id == "histogram").unwrap().1;
     for id in ["histogram:shadows", "histogram:highlights"] {
         let rect = h.app.widgets.iter().find(|(widget, _)| widget == id).unwrap().1;
         assert!(histogram.shrink(8.0).contains_rect(rect), "{id} keeps clear space to the histogram edges: {rect:?} in {histogram:?}");
     }
-    for (id, enabled) in [("histogram:shadows", true), ("histogram:highlights", false), ("histogram", true)] {
+    for (id, enabled) in [
+        ("histogram:shadows", ClippingWarnings::One(ClippingEnd::Shadows)),
+        ("histogram:highlights", ClippingWarnings::Both(true)),
+        ("histogram:shadows", ClippingWarnings::One(ClippingEnd::Highlights)),
+        ("histogram", ClippingWarnings::Both(false)),
+        ("histogram:highlights", ClippingWarnings::One(ClippingEnd::Highlights)),
+        ("histogram:highlights", ClippingWarnings::Both(false)),
+        ("histogram", ClippingWarnings::Both(true)),
+    ] {
         let r = h.request("ui.clickWidget", json!({"id": id}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -3848,7 +4155,7 @@ fn histogram_corners_toggle_clipping_warnings() {
     let r = h.request("ui.key", json!({"key": "J"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(!h.app.ui.show_clipping);
+    assert!(!h.app.ui.show_clipping.any());
 }
 
 /// Issue #2679: the histogram stays at the top of the Edit panel while its sliders scroll under it.

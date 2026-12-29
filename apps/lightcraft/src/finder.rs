@@ -23,6 +23,8 @@ pub(super) struct Finder {
     paths: Vec<String>,
     probe: Option<Probe>,
     files: Vec<String>,
+    /// Opens a quit under way gave up (paths to check again, files already checked), kept in case it is cancelled.
+    aside: (Vec<String>, Vec<String>),
     quit: bool,
 }
 
@@ -76,7 +78,10 @@ impl Finder {
                 ctx.request_repaint();
             }
         }));
-        (Self { intake: Arc::new(intake), context, paths: Vec::new(), probe: None, files: Vec::new(), quit: false }, sender)
+        (
+            Self { intake: Arc::new(intake), context, paths: Vec::new(), probe: None, files: Vec::new(), aside: Default::default(), quit: false },
+            sender,
+        )
     }
 
     /// The launch event can arrive before egui exists. Drain it before deciding whether to seed demo photos.
@@ -102,12 +107,19 @@ impl Finder {
 
     /// Publish pending opens before either native Quit or the viewport close handler can ask.
     pub(super) fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context, menu_quit: bool) -> bool {
-        if app.host_import == HostImport::Discard {
-            self.paths.clear();
-            self.files.clear();
-            if let Some(probe) = &mut self.probe {
-                probe.paths = None;
+        match app.host_import {
+            HostImport::Discard => {
+                if let Some(paths) = self.probe.as_mut().and_then(|probe| probe.paths.take()) {
+                    self.aside.0.extend(paths.iter().cloned());
+                }
+                self.aside.0.append(&mut self.paths);
+                self.aside.1.append(&mut self.files);
             }
+            HostImport::Restore => {
+                self.paths.append(&mut self.aside.0);
+                self.files.append(&mut self.aside.1);
+            }
+            HostImport::Idle | HostImport::Pending => {}
         }
         self.receive();
         self.poll_probe(app, ctx);
@@ -304,6 +316,34 @@ mod tests {
         for _ in 0..4 {
             h.step();
         }
+    }
+
+    #[test]
+    fn finder_opens_given_up_by_a_quit_come_back_when_it_is_cancelled() {
+        let (mut finder, sender) = Finder::new();
+        let mut app = LightcraftApp::new(Session::new(), Services::default());
+        let ctx = egui::Context::default();
+        app.notices.push(Notice::new(notices::SETTINGS_FILE_PROBLEM, "Test notice"));
+        let [held, checked] = ["held", "checked"].map(|name| std::env::temp_dir().join(format!("lightcraft-finder-back-{name}.dng")));
+        sender.open(vec![held.clone()]);
+        finder.update(&mut app, &ctx, false);
+        finish_probe(&mut finder, &mut app);
+        sender.open(vec![checked.clone()]);
+        finder.update(&mut app, &ctx, false);
+        app.host_import = HostImport::Discard;
+        finder.update(&mut app, &ctx, false);
+        assert!(!finder.has_files() && app.host_import == HostImport::Idle);
+        app.host_import = HostImport::Restore;
+        finder.update(&mut app, &ctx, false);
+        assert!(app.host_import == HostImport::Pending);
+        while !finder.paths.is_empty() || finder.probe.is_some() {
+            finder.probe = finder.probe.take().filter(|probe| probe.paths.is_some());
+            if finder.probe.is_some() {
+                finish_probe(&mut finder, &mut app);
+            }
+            finder.update(&mut app, &ctx, false);
+        }
+        assert_eq!(finder.files, [held, checked].map(|p| p.to_string_lossy().into_owned()));
     }
 
     #[test]

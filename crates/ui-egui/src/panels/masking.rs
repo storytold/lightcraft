@@ -101,23 +101,56 @@ pub(crate) fn component_label(c: &lightcraft_develop::MaskComponent) -> String {
     })
 }
 
-fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
-    match s {
-        MaskShape::Brush { .. } => ("Brush", Icon::Brush),
-        MaskShape::Linear { .. } => ("Linear Gradient", Icon::Linear),
-        MaskShape::Radial { .. } => ("Radial Gradient", Icon::Radial),
-        MaskShape::ColorRange { .. } => ("Color Range", Icon::Picker),
-        MaskShape::LuminanceRange { .. } => ("Luminance Range", Icon::Sliders),
-        MaskShape::DepthRange { .. } => ("Depth Range", Icon::Sliders),
-        MaskShape::Subject => ("Subject", Icon::Subject),
-        MaskShape::Sky => ("Sky", Icon::Sky),
-        MaskShape::Background => ("Background", Icon::Subject),
-        MaskShape::Object { .. } => ("Object", Icon::Subject),
-        MaskShape::Prompt { text, .. } if text == "sky" => ("Sky", Icon::Sky),
-        MaskShape::Prompt { .. } => ("Describe", Icon::Subject),
-        MaskShape::People { .. } => ("People", Icon::Subject),
-        MaskShape::Landscape { .. } => ("Landscape", Icon::Sky),
+/// The icon of a mask or component row. An AI Subject or Background selection is stored as a prompt, so it takes its
+/// own kind's icon rather than Describe's.
+pub(crate) fn component_icon(c: &lightcraft_develop::MaskComponent) -> Icon {
+    match &c.shape {
+        MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT => {
+            kind_icon(if c.invert { "background" } else { "subject" })
+        }
+        shape => kind_label(shape).1,
     }
+}
+
+/// The icon of a mask kind, by its `mask.add` kind id: the one table the Create New Mask tiles and
+/// the mask list share.
+fn kind_icon(kind: &str) -> Icon {
+    match kind {
+        "brush" => Icon::Brush,
+        "linear" => Icon::Linear,
+        "radial" => Icon::Radial,
+        "colorRange" => Icon::Picker,
+        "luminanceRange" => Icon::Luminance,
+        "depthRange" => Icon::Depth,
+        "subject" => Icon::Subject,
+        "sky" => Icon::Sky,
+        "background" => Icon::Background,
+        "object" => Icon::Object,
+        "prompt" => Icon::Describe,
+        "people" => Icon::People,
+        "landscape" => Icon::Landscape,
+        _ => Icon::Mask,
+    }
+}
+
+fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
+    let (kind, label) = match s {
+        MaskShape::Brush { .. } => ("brush", "Brush"),
+        MaskShape::Linear { .. } => ("linear", "Linear Gradient"),
+        MaskShape::Radial { .. } => ("radial", "Radial Gradient"),
+        MaskShape::ColorRange { .. } => ("colorRange", "Color Range"),
+        MaskShape::LuminanceRange { .. } => ("luminanceRange", "Luminance Range"),
+        MaskShape::DepthRange { .. } => ("depthRange", "Depth Range"),
+        MaskShape::Subject => ("subject", "Subject"),
+        MaskShape::Sky => ("sky", "Sky"),
+        MaskShape::Background => ("background", "Background"),
+        MaskShape::Object { .. } => ("object", "Object"),
+        MaskShape::Prompt { text, .. } if text == "sky" => ("sky", "Sky"),
+        MaskShape::Prompt { .. } => ("prompt", "Describe"),
+        MaskShape::People { .. } => ("people", "People"),
+        MaskShape::Landscape { .. } => ("landscape", "Landscape"),
+    };
+    (label, kind_icon(kind))
 }
 
 const TILE: f32 = 52.0;
@@ -147,23 +180,16 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
-/// Draw the tools on a standalone surface without the dock's scroll area.
-#[cfg(test)]
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    let panel = ui.max_rect();
-    show_in_panel(app, ui, id, panel);
-}
-
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
-/// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
-pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
+/// adjustments (Effect, Amount, the groups of sliders, Curve, Point Color, Lens Blur).
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
     let create_open = app.ui.mask_create_open == Some(id);
     header_row(app, ui, id, has_masks);
-    creation_area(app, ui, panel, !has_masks || create_open);
+    creation_area(app, ui, !has_masks || create_open);
     divider(ui);
     mask_list(app, ui, id, &d.masks);
     let selected = app.session.active_mask.and_then(|mid| d.masks.iter().find(|m| m.id == mid));
@@ -212,14 +238,9 @@ fn header_row(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, has_ma
 
 /// The tiles (while they are open), the Describe field of a new mask, the segmenter's progress and the model
 /// download: those three show whether or not the tiles are open.
-fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, panel: Rect, tiles: bool) {
+fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, tiles: bool) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-    // Measure both margins from the panel edges. The scroll area can reserve space on the right.
-    let gutter = craft::ui::runtime::env::Env::of(ui).tokens.space.inset.page_margin;
-    let left = (panel.left() + gutter - ui.max_rect().left()).round().max(0.0) as i8;
-    let right = (ui.max_rect().right() - panel.right() + gutter).round().max(0.0) as i8;
-    let margin = egui::Margin { left, right, top: 0, bottom: 0 };
-    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, 0.0)).show(ui, |ui| {
         if tiles {
             create_tiles(app, ui);
         }
@@ -233,38 +254,30 @@ fn creation_area(app: &mut LightcraftApp, ui: &mut egui::Ui, panel: Rect, tiles:
 /// The grid of mask types: a choice makes that mask and closes the grid.
 fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let tiles: [(&str, &str, Icon); 10] = [
-        ("object", "Object", Icon::Subject),
-        ("prompt", "Describe", Icon::Subject),
-        ("subject", "Subject", Icon::Subject),
-        ("sky", "Sky", Icon::Sky),
-        ("background", "Background", Icon::Subject),
-        ("brush", "Brush", Icon::Brush),
-        ("linear", "Linear", Icon::Linear),
-        ("radial", "Radial", Icon::Radial),
-        ("luminanceRange", "Luminance", Icon::Sliders),
-        ("colorRange", "Color", Icon::Picker),
+    let tiles: [(&str, &str); 10] = [
+        ("object", "Object"),
+        ("prompt", "Describe"),
+        ("subject", "Subject"),
+        ("sky", "Sky"),
+        ("background", "Background"),
+        ("brush", "Brush"),
+        ("linear", "Linear"),
+        ("radial", "Radial"),
+        ("luminanceRange", "Luminance"),
+        ("colorRange", "Color"),
     ];
     let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
     // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
     let widest = |size: f32| {
         let font = t.font(size);
-        tiles
-            .iter()
-            .map(|(_, l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
-            .fold(0.0, f32::max)
+        tiles.iter().map(|(_, l)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x).fold(0.0, f32::max)
     };
     let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-    // Centre the whole grid so the shorter final row stays aligned with the columns above.
-    let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
-    let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
-    let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
-    let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
-        for (i, (kind, label, icon)) in tiles.iter().enumerate() {
+    egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
+        for (i, (kind, label)) in tiles.iter().enumerate() {
             let (_, r) = ui.allocate_space(vec2(tile, 52.0));
             let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
-            paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 7.0), vec2(20.0, 20.0)), *icon, t.text_label);
+            paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 7.0), vec2(20.0, 20.0)), kind_icon(kind), t.text_label);
             // (cut short only in a panel too narrow for the label: the full name on hover)
             let label = crate::i18n::tr(label);
             let g = one_line(ui.painter(), label, t.font(size), t.text_dim, tile - 2.0 * TILE_PAD);
@@ -282,7 +295,6 @@ fn create_tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.advance_cursor_after_rect(tiles.response.rect);
 }
 
 /// Says how to use the tool just picked, unless its mask (the active one) is past the photo's limit and the notice
@@ -395,10 +407,13 @@ fn mask_list(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, masks: 
     let why = app.session.max_masks(photo).filter(|_| !past.is_empty()).map(mask_limit_text);
     let pad = craft::ui::runtime::env::Env::of(ui).tokens.space.pad;
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(pad.roomy as i8, pad.regular as i8)).show(ui, |ui| {
-        if masks.is_empty() {
+    if masks.is_empty() {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(pad.regular, pad.regular)).show(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
-        }
+        });
+        return;
+    }
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(pad.roomy as i8, pad.regular as i8)).show(ui, |ui| {
         let count = masks.len();
         for (index, m) in masks.iter().enumerate() {
             let sel = app.session.active_mask == Some(m.id);
@@ -463,7 +478,7 @@ fn mask_row(
     let plate = if sel { Fill::new(t.tool_active, t.tool_active, 4.0) } else { Fill::new(t.chrome, t.hover.gamma_multiply(0.7), 4.0) };
     let label = if not_applied.is_some() { crate::i18n::tr_format!("{name} (adjustments not applied)", name = m.name) } else { m.name.clone() };
     let resp = Hit::new(&format!("mask:{}", m.id), label).fill(plate).selected(sel).show_at(ui, r);
-    let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+    let icon = m.components.first().map(component_icon).unwrap_or(Icon::Mask);
     paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);
     // where the name ends: before the buttons
     let mut name_right = r.right() - 32.0;
@@ -533,7 +548,7 @@ fn nested_parts(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_devel
 fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
     let t = Tokens::get(ui.ctx());
     for (i, c) in m.components.iter().enumerate() {
-        let (_, icon) = kind_label(&c.shape);
+        let icon = component_icon(c);
         let label = component_label(c);
         let row = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -644,7 +659,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Point Color and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Curve, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -672,9 +687,10 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the foldable groups of a mask's sliders or its Point Color (what [`crate::state::UiState::mask_open_groups`] names).
+/// Whether `id` is one of the foldable groups of a mask's sliders, its Curve or its Point Color (what
+/// [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    id == layout::POINT_COLOR_GROUP || layout::GROUPS.iter().any(|group| group.id == id)
+    [layout::CURVE_GROUP, layout::POINT_COLOR_GROUP].contains(&id) || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put
@@ -684,7 +700,7 @@ fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
         && focused.stop.id == slider
         && !focused.stop.text
     {
-        crate::widgets::note_slider_focus(ctx, focused.stop.root);
+        crate::widgets::note_slider_focus(ctx, focused.stop.root, focused.stop.id);
     }
 }
 
@@ -819,6 +835,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                 "SpinButton" => &["sliderValue", "sliderField"],
                 _ => continue,
             };
+            crate::widgets::slider_wheel::consume_claim(ui, [element.id]);
             let rect = record.stop_rect(index).unwrap_or(element.rect);
             let response = ui.ctx().read_response(element.id).unwrap_or_else(|| {
                 let mut response = out.response.clone();
@@ -830,7 +847,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
             if prefixes[0] == "slider"
                 && let Some(focus) = focused.as_ref().filter(|focus| focus.stop.id == element.id && !focus.stop.text)
             {
-                crate::widgets::note_slider_focus(ui.ctx(), focus.stop.root);
+                crate::widgets::note_slider_focus(ui.ctx(), focus.stop.root, focus.stop.id);
             }
             for prefix in prefixes {
                 crate::widgets::register_response(format!("{prefix}:{}", spec.id), rect, &response);
@@ -1203,6 +1220,7 @@ fn overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     .enabled(real && enabled)
     .show_at(ui, value_rect);
     if real {
+        crate::widgets::slider_wheel::consume_claim(ui, [out.response.id, field.response.id]);
         crate::widgets::register_response("sliderLabel:ui.maskOverlayOpacity", label.rect, &label);
         crate::widgets::register_response("slider:ui.maskOverlayOpacity", out.response.rect, &out.response);
         crate::widgets::register_response("sliderValue:ui.maskOverlayOpacity", field.response.rect, &field.response);
@@ -1398,6 +1416,7 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         if !real {
             return;
         }
+        crate::widgets::slider_wheel::consume_claim(ui, [track.response.id, field.response.id]);
         for (prefix, response) in
             [("slider", &track.response), ("sliderValue", &field.response), ("sliderField", &field.response), ("sliderLabel", &label)]
         {
@@ -2081,10 +2100,6 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         ("subject", "Subject"),
         ("luminanceRange", "Luminance Range"),
     ] {
-        // painting only adds or erases
-        if kind == "brush" && op == "intersect" {
-            continue;
-        }
         let (ran, by_pointer) = run(ui, kind, menu_label(label));
         if ran {
             if kind == "brush" {
@@ -2204,6 +2219,7 @@ fn brush_settings(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if !real {
             return None;
         }
+        crate::widgets::slider_wheel::consume_claim(ui, [track.response.id, field.response.id]);
         for (prefix, response) in
             [("slider", &track.response), ("sliderValue", &field.response), ("sliderField", &field.response), ("sliderLabel", &label)]
         {
@@ -2384,10 +2400,15 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
     // (an edit changes one component; an undo can also bring back one that the background has taken away since)
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
-    let in_place = one_edited && edits_masks_in_place(app, id);
+    // (a cancelled interaction knows where its components came from: the one it started with, when the target is one; a
+    // cancel that was refused has nothing to say, and the target survives it, however many components it restores)
+    let started_as = (applied && id == "develop.cancelInteraction")
+        .then(|| app.session.cancelled_component_slot(target.photo, target.mask, target.component))
+        .flatten();
+    let in_place = (one_edited || started_as.is_some()) && edits_masks_in_place(app, id, target.photo, started_as.is_some());
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
-    match moved_to(old, new, target.component, edited).filter(still_it) {
+    match started_as.or_else(|| moved_to(old, new, target.component, edited)).filter(still_it) {
         Some(component) => {
             (target.component, target.selected, target.develop) = (component, here, now);
             app.ui.color_range_target = Some(target);
@@ -2399,27 +2420,19 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     }
 }
 
-/// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
-/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
-fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+/// Command `id`, or the step it took back or did again, changes the masks of `photo` that are there. Any other (a paste, a History
+/// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids. A step
+/// says what made it ([`lightcraft_engine::UndoEntry::edits_masks_in_place`]), not its label: `develop.merge` takes any.
+/// A cancelled interaction (`id` "develop.cancelInteraction") changes them in place when the target is one of the
+/// components its mask started with (`target_survived`).
+fn edits_masks_in_place(app: &LightcraftApp, id: &str, photo: PhotoId, target_survived: bool) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
-        _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
+        "develop.cancelInteraction" => return target_survived,
+        _ => return id.starts_with("mask."),
     };
-    // (the labels of the edits of a mask's components)
-    const IN_PLACE: [&str; 9] = [
-        "Edit Mask",
-        "Color Range",
-        "Refine",
-        "Invert Component",
-        "Duplicate Component",
-        "Delete Component",
-        "Rename Component",
-        "Change Component Mode",
-        "Object Mask",
-    ];
-    step.is_some_and(|s| IN_PLACE.contains(&s.label.as_str()))
+    step.is_some_and(|s| s.edits_masks_in_place(photo))
 }
 
 /// Where the component at `at` of `old` is in `new` (`None`: gone, or it could be, or it could be either of two that are
@@ -2519,6 +2532,233 @@ mod tests {
         assert_eq!(n, 2);
         assert!(w >= 24.0);
         assert_eq!(tile_layout(f32::NAN, long).0, 2);
+    }
+
+    #[test]
+    fn cancelling_interaction_releases_pick_when_mask_was_replaced() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let original_mask = app.session.active_mask.unwrap();
+
+        // An in-place edit cancelled inside an interaction keeps Pick armed.
+        app.run("develop.beginInteraction", json!({"label": "Color Range"})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.is_empty());
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // Deleting and re-adding a mask under the same id releases Pick on cancel (#7165).
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({})).unwrap();
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        assert_eq!(app.session.active_mask, Some(original_mask));
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.contains(&original_mask));
+        assert!(app.ui.tool.is_empty(), "Pick must be released when cancel restores a different range");
+        assert!(app.ui.color_range_target.is_none());
+
+        // A committed edit inside the interaction moves the cancellation baseline past earlier replacements.
+        let photo_id = app.session.active().unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({})).unwrap();
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        app.run("develop.set", json!({"ids": [photo_id.0], "control": "light.exposure", "value": 0.25})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 70.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.is_empty());
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // Deleting a different mask by id leaves Pick armed for the untouched selected range.
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.4, 0.4, 0.4]]})).unwrap();
+        let other_mask = app.session.active_mask.unwrap();
+        assert_ne!(other_mask, original_mask);
+        app.run("mask.select", json!({"id": original_mask})).unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({"id": other_mask})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 60.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.contains(&other_mask));
+        assert!(!app.session.last_cancel_replaced_masks.contains(&original_mask));
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // A component added and removed again leaves the range that was there: refining it keeps Pick armed on cancel.
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.addComponent", json!({"kind": "radial", "op": "add"})).unwrap();
+        app.run("mask.component", json!({"component": 1, "action": "delete"})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 40.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(!app.session.last_cancel_replaced_masks.contains(&original_mask));
+        assert_eq!(app.session.cancelled_component_slot(photo_id, original_mask, 0), Some(0));
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // The same when the added component is a copy of the range, and the copy is the one that goes.
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "duplicate"})).unwrap();
+        app.run("mask.component", json!({"component": 1, "action": "delete"})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 30.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // A range that is armed on a component added during the interaction is put down on cancel.
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.1, 0.1, 0.1]]})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.session.cancelled_component_slot(photo_id, original_mask, 1), None);
+        assert!(app.ui.tool.is_empty());
+        assert!(app.ui.color_range_target.is_none());
+
+        // A settings merge that gives the mask another range under the same id and as many components replaces it too.
+        let before = app.session.develop_of(photo_id).unwrap();
+        let mut merged = serde_json::to_value(&*before).unwrap()["masks"].clone();
+        merged[0]["components"][0]["shape"]["samples"] = json!([[0.9, 0.1, 0.1]]);
+        app.run("develop.beginInteraction", json!({"label": "Apply Settings JSON"})).unwrap();
+        app.run("develop.merge", json!({"settings": {"masks": merged}})).unwrap();
+        assert_eq!(app.session.develop_of(photo_id).unwrap().masks.len(), before.masks.len());
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.contains(&original_mask));
+        assert!(app.ui.tool.is_empty(), "Pick must be released when a merge replaced the range");
+        assert!(app.ui.color_range_target.is_none());
+    }
+
+    /// A mask of three Color Ranges that differ (`refine` 10, 20 and 30), on the active photo.
+    fn add_three_ranges(app: &mut LightcraftApp) -> u32 {
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let mask = app.session.active_mask.unwrap();
+        for (k, refine) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+            if k > 0 {
+                app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+            }
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": refine}})).unwrap();
+        }
+        mask
+    }
+
+    fn arm_on(app: &mut LightcraftApp, component: usize) {
+        app.ui.tool = "colorRange".into();
+        aim_color_range(app, component);
+    }
+
+    #[test]
+    fn cancelling_interaction_on_another_photo_leaves_the_target_where_it_is() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let (b, mask_b) = (app.session.active().unwrap(), add_three_ranges(&mut app));
+        arm_on(&mut app, 0);
+        app.ui.tool.clear();
+        app.run("library.next", json!({})).unwrap();
+        let a = app.session.active().unwrap();
+        assert_ne!(a, b);
+        app.run("mask.add", json!({"kind": "radial"})).unwrap();
+        app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.5, 0.5, 0.5]]})).unwrap();
+        assert_eq!(app.session.active_mask, Some(mask_b));
+        app.ui.tool = "colorRange".into();
+
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.session.cancelled_component_slot(a, mask_b, 0), Some(1));
+        assert_eq!(app.session.cancelled_component_slot(b, mask_b, 0), Some(0));
+        let target = app.ui.color_range_target.as_ref().unwrap();
+        assert_eq!((target.photo, target.component), (b, 0));
+        assert_eq!(app.ui.tool, "colorRange");
+    }
+
+    #[test]
+    fn cancelling_interaction_tells_a_copy_from_the_ranges_beside_it() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let mask = add_three_ranges(&mut app);
+        for k in 0..3 {
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 10.0}})).unwrap();
+        }
+        // three ranges that are the same: the copy that goes in the middle is not the last one
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "duplicate"})).unwrap();
+        app.run("mask.update", json!({"component": 1, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        let photo = app.session.active().unwrap();
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 1), None);
+        assert!(app.ui.tool.is_empty(), "Pick must be released: the copy it was armed on is gone");
+
+        // and the first of the same ranges, when it is the one that is deleted, is not taken for the last
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.update", json!({"component": 0, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 1), Some(2));
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 0), Some(1));
+    }
+
+    #[test]
+    fn an_undo_step_during_an_interaction_starts_the_component_slots_over() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let mask = app.session.active_mask.unwrap();
+        app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        let photo = app.session.active().unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        // (`edit.undo` ends the interaction first; the session's own step does not)
+        app.session.undo_step().unwrap();
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(components_of(&app.session.develop_of(photo).unwrap(), mask).len(), 1);
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 0), Some(0));
+    }
+
+    #[test]
+    fn duplicating_a_component_past_any_index_is_refused() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        add_three_ranges(&mut app);
+        let refused = app.run("mask.component", json!({"component": usize::MAX, "action": "duplicate"})).unwrap_err();
+        assert!(refused.to_string().contains("no such component"), "{refused}");
+    }
+
+    #[test]
+    fn a_refused_cancel_leaves_the_target_and_a_cancel_of_two_edits_keeps_it() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let mask = add_three_ranges(&mut app);
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        let serial = app.session.interaction_serial().unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        arm_on(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({"interaction": serial})).unwrap();
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        // (the interaction has ended: the same cancel is refused, and the slots are those of the one that ended)
+        assert!(app.run("develop.cancelInteraction", json!({"interaction": serial})).is_err());
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        assert_eq!(app.ui.tool, "colorRange");
+
+        // refining the armed range and another one: cancelling restores both, and the range is still the one armed
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        for k in [1, 2] {
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        }
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.active_mask == Some(mask));
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        assert_eq!(app.ui.tool, "colorRange");
     }
 }
 
