@@ -2004,6 +2004,36 @@ fn auto_sync_of_a_crop_angle_brings_the_active_rect_and_keeps_each_photos_lock()
     }
 }
 
+/// A new rect on the active photo, whether it is unlocked or locked to a ratio of its own, goes over
+/// to a photo locked to 4:5 as a 4:5 rect, and that photo stays locked to 4:5 (issue #6238).
+#[test]
+fn auto_sync_of_a_crop_rect_takes_the_shape_of_the_lock_the_photo_keeps() {
+    for active_lock in [None, Some("3x2")] {
+        let mut s = demo();
+        let (a, b, tall) = photos_by_shape(&mut s);
+        for id in [b, tall] {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("crop.aspect", &json!({"aspect": [4, 5]})).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+        if let Some(lock) = active_lock {
+            s.execute("crop.aspect", &json!({"aspect": lock})).unwrap();
+        }
+        let before: Vec<_> = [b, tall].iter().map(|id| s.develop_of(*id).unwrap().crop).collect();
+        s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.3, 0.3, 0.7, 0.7]})).unwrap();
+        assert!((crop_px(&s, a).aspect() - 4.0 / 5.0).abs() > 0.1, "the active crop has another shape");
+        for (id, was) in [b, tall].iter().zip(&before) {
+            let crop = s.develop_of(*id).unwrap().crop;
+            assert_ne!(crop.geometry.rect, was.geometry.rect, "{active_lock:?}: the rect is synced");
+            assert_eq!(crop.aspect, was.aspect, "{active_lock:?}: its own lock");
+            let r = crop_px(&s, *id);
+            assert!((r.aspect() - 4.0 / 5.0).abs() < 1e-3, "{active_lock:?}: a rect of that lock's ratio: {r:?}");
+        }
+    }
+}
+
 /// A crop of no size (or a hair wide), as a sidecar can set it, made the render's
 /// samplers read at infinite coordinates and its blurs ask for sigmas of millions of pixels: with a
 /// healing spot and masks on, render workers panicked (an i32 square in the blur, a bilinear

@@ -111,6 +111,12 @@
   rectangle or angle as the two together, refitted the same way, and leaves each photo's own aspect lock unless you
   changed it. A new lock on its own is fitted to each photo's crop, unless the crop already has that shape.
 
+### Auto Sync keeps each photo's crop to its own aspect lock
+- When Auto Sync carries a new crop rectangle or angle, but not a new aspect lock, to a photo with a lock of its own,
+  the crop now takes that lock's ratio, at the same angle and relative size and centred where the active crop is as
+  far as the photo allows. Before, it took the active crop's shape while the photo stayed locked to another ratio
+  (issue #6238).
+
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
   once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
@@ -1155,12 +1161,6 @@
 - A Heal or Remove stroke brushed along a long thin feature, such as a cable, could pick a source further along the same
   feature and copy it back. The automatic source now keeps off the stroke's own path and is matched along the whole
   stroke (issue #5832).
-
-### Auto Sync keeps each photo's crop to its own aspect lock
-- When Auto Sync carries a new crop rectangle or angle, but not a new aspect lock, to a photo with a lock of its own,
-  the crop now takes that lock's ratio, at the same angle and relative size and centred where the active crop is as
-  far as the photo allows. Before, it took the active crop's shape while the photo stayed locked to another ratio
-  (issue #6238).
 
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
