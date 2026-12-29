@@ -241,6 +241,31 @@ fn max_diff(a: &lightcraft_raster::Rgba8, b: &lightcraft_raster::Rgba8) -> i32 {
     a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| (p[c] as i32 - q[c] as i32).abs()).max().unwrap_or(0)).max().unwrap_or(0)
 }
 
+/// Defringe runs in the cached linear stage: switching the Optics section off or on shows at once.
+#[test]
+fn switching_the_optics_section_is_not_served_from_the_stage_cache() {
+    use crate::{StageCache, render_cached};
+    // white | black edge with a purple fringe on it
+    let src = std::sync::Arc::new(Rgb32f::from_fn(80, 40, |x, _| match x {
+        0..40 => [0.9; 3],
+        40..42 => [0.25, 0.05, 0.45],
+        _ => [0.02; 3],
+    }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(80, 40);
+    let mut on = DevelopSettings::default();
+    on.optics.defringe_purple_amount = 10.0;
+    let mut off = on.clone();
+    off.set_section_enabled("optics", false);
+    let fresh = |s: &DevelopSettings| render(&src, &info, s, &req).image;
+    assert!(fresh(&on) != fresh(&off), "the picture has a fringe to remove");
+    for (first, then) in [(&on, &off), (&off, &on)] {
+        let cache = StageCache::default();
+        render_cached(&src, &info, first, &req, &cache);
+        assert!(render_cached(&src, &info, then, &req, &cache).image == fresh(then));
+    }
+}
+
 #[test]
 fn stage_cache_matches_uncached_render_through_a_slider_session() {
     use crate::{Quality, StageCache, render_cached};
@@ -317,6 +342,34 @@ fn stage_cache_does_not_keep_its_source_alive() {
     assert_eq!(cache.len(), 1);
 }
 
+/// The mask alphas a stage cache keeps don't keep the photo's segmentation mattes alive: those
+/// belong to the media cache, which counts their bytes and frees them when it evicts the photo.
+#[test]
+fn stage_cache_does_not_keep_the_mattes_alive() {
+    use crate::masks::{MatteKind, Mattes};
+    use crate::{StageCache, render_cached};
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let mut mattes = Mattes::default();
+    mattes.push(MatteKind::Sky, lightcraft_raster::Image::filled(src.width, src.height, 255u8));
+    let mattes = Arc::new(mattes);
+    let info = SourceInfo { raw: true, mattes: Some(mattes.clone()), ..Default::default() };
+    let mut s = typical_edits();
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky }],
+        ..Default::default()
+    });
+    let cache = StageCache::default();
+    render_cached(&src, &info, &s, &RenderRequest::fit(200, 200), &cache);
+    assert!(cache.bytes() > 0);
+    let weak = Arc::downgrade(&mattes);
+    drop((info, mattes));
+    assert!(weak.upgrade().is_none(), "the stage cache kept a photo's mattes alive");
+    assert_eq!(cache.len(), 1, "the photo's stages went with its mattes");
+}
+
 #[test]
 fn a_kept_source_keeps_its_stages_between_renders() {
     use crate::{StageCache, render_cached};
@@ -367,6 +420,196 @@ fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_n
         // a full-quality render after the drafts is exact (it never takes the stand-in planes)
         assert_eq!(render_cached(&src, &info, &s, &full, &cache).image, render(&src, &info, &s, &full).image, "nr {v}");
     }
+}
+
+/// [`typical_edits`] plus masks of every kind the alpha cache must tell apart: ones that read
+/// only the frame (gradients, a brush), the image (Auto Mask, Subject, Refine Edges) or the image
+/// and the exposure (luminance and colour range, Sky).
+fn masked_edits() -> DevelopSettings {
+    use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape };
+    let mask = |id: u32, components: Vec<MaskComponent>, refine: f64| Mask {
+        id,
+        components,
+        adjust: LocalAdjustments { exposure: 0.4 * (id as f64 - 3.0), clarity: 20.0, noise: 30.0, ..Default::default() },
+        refine,
+        ..Default::default()
+    };
+    let stroke = |y: f64, auto_mask: bool| BrushStroke {
+        points: (0..12).map(|k| Point::new(0.1 + k as f64 * 0.06, y)).collect(),
+        size: 0.05,
+        auto_mask,
+        ..Default::default()
+    };
+    let mut s = typical_edits();
+    s.masks = vec![
+        mask(
+            1,
+            vec![
+                comp(MaskOp::Add, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false }),
+                comp(MaskOp::Subtract, MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 0.4) }),
+            ],
+            0.0,
+        ),
+        mask(2, vec![comp(MaskOp::Add, MaskShape::Linear { start: Point::new(0.5, 1.0), end: Point::new(0.5, 0.3) })], 60.0),
+        mask(3, vec![comp(MaskOp::Add, MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 })], 0.0),
+        mask(4, vec![comp(MaskOp::Add, MaskShape::ColorRange { samples: vec![[0.6, -0.05, -0.08]], refine: 50.0 })], 0.0),
+        mask(5, vec![comp(MaskOp::Add, MaskShape::Brush { strokes: vec![stroke(0.3, false), stroke(0.7, true)] })], 0.0),
+        mask(6, vec![comp(MaskOp::Add, MaskShape::Sky), comp(MaskOp::Intersect, MaskShape::Background)], 0.0),
+    ];
+    s
+}
+
+/// A cached render with masks is the same image as an uncached one through any edit, global or
+/// to a mask, at either size.
+#[test]
+fn stage_cache_with_masks_matches_uncached_render_through_a_slider_session() {
+    use crate::{Quality, StageCache, render_cached};
+    use lightcraft_develop::{BrushStroke, MaskShape};
+    use lightcraft_geom::Point;
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let full = RenderRequest::fit(200, 200);
+    let draft = RenderRequest { quality: Quality::Draft, ..RenderRequest::fit(120, 120) };
+    let mut s = masked_edits();
+    let steps: Vec<Box<dyn Fn(&mut DevelopSettings)>> = vec![
+        Box::new(|_| {}),
+        Box::new(|s| s.light.exposure = -0.6),
+        Box::new(|s| s.light.contrast = 30.0),
+        Box::new(|s| s.masks[0].adjust.exposure = 1.2),
+        Box::new(|s| s.masks[1].refine = 30.0),
+        Box::new(|s| s.masks[2].components[0].shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.6, lo_feather: 0.1, hi_feather: 0.2 }),
+        Box::new(|s| s.masks[3].adjust.amount = 40.0),
+        Box::new(|s| s.masks[4].invert = true),
+        Box::new(|s| {
+            if let MaskShape::Brush { strokes } = &mut s.masks[4].components[0].shape {
+                strokes.push(BrushStroke { points: vec![Point::new(0.5, 0.5), Point::new(0.6, 0.55)], erase: true, ..Default::default() });
+            }
+        }),
+        Box::new(|s| s.masks[5].visible = false),
+        Box::new(|s| s.masks.swap(0, 1)),
+        Box::new(|s| {
+            s.wb.mode = lightcraft_develop::WbMode::Custom;
+            s.wb.temp = 4200.0;
+        }),
+        Box::new(|s| s.effects.clarity = -20.0),
+        Box::new(|s| s.masks[5].visible = true),
+        Box::new(|s| s.crop.geometry.rect = lightcraft_geom::Rect::new(0.05, 0.1, 0.9, 0.85)),
+        // a perspective warp, then an old mask (on the corrected frame) with the same coordinates
+        Box::new(|s| s.geometry.vertical = 25.0),
+        Box::new(|s| s.masks[0].on_photo = false),
+        Box::new(|s| s.light.exposure = 0.9),
+        // (last: a draft then keeps the wide planes of the image before noise reduction)
+        Box::new(|s| s.detail.nr_luminance = 40.0),
+    ];
+    let nr_step = steps.len() - 1;
+    for (i, step) in steps.iter().enumerate() {
+        step(&mut s);
+        for req in [&full, &draft] {
+            let a = render_cached(&src, &info, &s, req, &cache).image;
+            let b = render(&src, &info, &s, req).image;
+            if i != nr_step || req.quality != Quality::Draft {
+                assert_eq!(a, b, "step {i} {:?}", req.quality);
+            }
+            // and the alphas held are those a cold cache evaluates
+            let fresh = StageCache::default();
+            render_cached(&src, &info, &s, req, &fresh);
+            let (warm, cold) = (cached_alphas(&cache), cached_alphas(&fresh));
+            assert_eq!(warm.len(), cold.len(), "step {i} {:?}", req.quality);
+            for (k, (a, b)) in warm.iter().zip(&cold).enumerate() {
+                assert!(**a == **b, "step {i} {:?}: mask {k} is stale", req.quality);
+            }
+        }
+    }
+}
+
+/// The alphas held by the stage cache's most recent entry, in mask order.
+fn cached_alphas(cache: &crate::StageCache) -> Vec<std::sync::Arc<lightcraft_raster::Plane>> {
+    cache.entries.lock().unwrap().last().unwrap().masks.planes().cloned().collect()
+}
+
+#[test]
+fn mask_alphas_are_reused_until_what_they_read_changes() {
+    use crate::{StageCache, render_cached};
+    use lightcraft_develop::MaskShape;
+    use lightcraft_geom::Point;
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    // radial − linear (reads the frame only), linear with Refine Edges (the image), luminance
+    // range (the image and the exposure)
+    let mut s = masked_edits();
+    s.masks.truncate(3);
+    render_cached(&src, &info, &s, &req, &cache);
+    let step = |s: &DevelopSettings| -> Vec<bool> {
+        let before = cached_alphas(&cache);
+        render_cached(&src, &info, s, &req, &cache);
+        let after = cached_alphas(&cache);
+        assert_eq!(after.len(), before.len());
+        before.iter().zip(&after).map(|(a, b)| Arc::ptr_eq(a, b)).collect()
+    };
+    // exposure: only the range mask reads it
+    s.light.exposure += 0.5;
+    assert_eq!(step(&s), [true, true, false]);
+    // a mask's own sliders (except Amount) and global sliders no mask reads
+    s.masks[0].adjust.exposure = -1.0;
+    s.masks[2].adjust.clarity = 50.0;
+    s.effects.clarity = 40.0;
+    s.light.highlights = 10.0;
+    assert_eq!(step(&s), [true, true, true]);
+    // Amount scales the alpha
+    s.masks[1].adjust.amount = 50.0;
+    assert_eq!(step(&s), [true, false, true]);
+    // the image changes (white balance): the masks that read it
+    s.wb.mode = lightcraft_develop::WbMode::Custom;
+    s.wb.temp = 4000.0;
+    assert_eq!(step(&s), [true, false, false]);
+    // a shape moves: that mask only
+    s.masks[0].components[0].shape = MaskShape::Radial { center: Point::new(0.6, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false };
+    assert_eq!(step(&s), [false, true, true]);
+    // the frame changes (a flip: same size): all of them
+    s.crop.flip_h = true;
+    assert_eq!(step(&s), [false, false, false]);
+    // under a perspective warp, the frame a mask's coordinates are on (#3550): that mask only
+    s.geometry.vertical = 25.0;
+    assert_eq!(step(&s), [false, false, false]);
+    s.masks[1].on_photo = false;
+    assert_eq!(step(&s), [true, false, true]);
+    // a hidden mask's alpha is let go: only the visible masks' are held
+    s.masks[2].visible = false;
+    render_cached(&src, &info, &s, &req, &cache);
+    assert_eq!(cached_alphas(&cache).len(), 2);
+}
+
+/// The memory a stage cache reports covers every buffer it holds, the mask alphas and the blurred
+/// chromaticity (local Noise / Moiré) included.
+#[test]
+fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
+    use crate::{StageCache, render_cached};
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let mut s = DevelopSettings::default();
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false };
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        adjust: LocalAdjustments { noise: 40.0, ..Default::default() },
+        ..Default::default()
+    });
+    let img = render_cached(&src, &info, &s, &RenderRequest::fit(200, 200), &cache).image;
+    let n = img.width * img.height;
+    // the sampled and linear images (12 B/px each), log luminance and the texture band that local
+    // Noise reads (4 B/px each), the blurred chromaticity (12 B/px) and the mask's alpha (4 B/px)
+    assert_eq!(cache.bytes(), (12 + 12 + 4 + 4 + 12 + 4) * n);
 }
 
 #[test]
@@ -1368,7 +1611,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     let p = crate::plan(&src, &info, &s, &req);
     let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
     let mut planes = crate::local::Planes::default();
-    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes);
+    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes, None);
     assert_eq!(prep.masks.len(), 3);
     assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
 
@@ -1542,4 +1785,124 @@ fn camera_chroma_bound_starts_at_v28() {
     assert_eq!(at(ProcessVersion(20)), at(Process::V19.version()), "a saved 20 renders as V19");
     let v28 = at(Process::V28.version());
     assert!(v26.iter().zip(&v28).any(|(a, b)| (a - b).abs() > 1e-4), "V28 bounds the camera chroma, V26 does not");
+}
+
+#[test]
+fn color_range_area_sampling_picks_the_colours_under_the_rectangle() {
+    use crate::{Covered, color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.05, 0.1, 0.35] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let point = |x: f64| color_range_sample(&src, &info, &s, &req, Point::new(x, 0.5)).unwrap();
+    let (left, right) = (point(0.2), point(0.8));
+    let area = |a: (f64, f64), b: (f64, f64), near: &[[f64; 3]]| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(a.0, a.1), Point::new(b.0, b.1)], Covered { colors: near, refine: 50.0 }, 8)
+            .map(|f| f.colors)
+    };
+    let close = |a: &[f64; 3], b: &[f64; 3]| crate::masks::color_range_distance(a.map(|v| v as f32), b.map(|v| v as f32)) < 0.02;
+
+    let both = area((0.1, 0.1), (0.9, 0.9), &[]).unwrap();
+    assert!(both.iter().any(|c| close(c, &left)) && both.iter().any(|c| close(c, &right)), "{both:?}");
+    assert!(both.iter().all(|c| close(c, &left) || close(c, &right)), "{both:?}");
+    assert!(area((0.1, 0.1), (0.9, 0.9), &both).unwrap().is_empty(), "nothing new the second time");
+
+    // (a grid as fine as the pixels has points on the edge: their blend is not one of the colours)
+    let edge = area((0.475, 0.1), (0.525, 0.9), &[]).unwrap();
+    assert!(edge.iter().all(|c| close(c, &left) || close(c, &right)), "{edge:?}");
+
+    let half = area((0.05, 0.1), (0.4, 0.9), &[]).unwrap();
+    assert!(!half.is_empty() && half.iter().all(|c| close(c, &left)), "{half:?}");
+    let past = area((0.6, -0.5), (1.8, 1.7), &[]).unwrap();
+    assert!(!past.is_empty() && past.iter().all(|c| close(c, &right)), "clipped to the photo: {past:?}");
+    assert!(area((1.2, 0.2), (1.6, 0.8), &[]).is_none(), "wholly outside");
+}
+
+#[test]
+fn color_range_area_sampling_reads_coverage_at_the_masks_refine() {
+    use crate::{Covered, color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side, the right one a little off the left one
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.3, 0.07, 0.05] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let left = color_range_sample(&src, &info, &s, &req, Point::new(0.2, 0.5)).unwrap();
+    let right = color_range_sample(&src, &info, &s, &req, Point::new(0.8, 0.5)).unwrap();
+    let apart = crate::masks::color_range_distance(left.map(|v| v as f32), right.map(|v| v as f32));
+    // the right colour is selected fully at Refine 100 but not at Refine 0
+    assert!(apart <= crate::masks::color_range_tolerance(100.0) * 0.5 && apart > crate::masks::color_range_tolerance(0.0) * 0.5, "{apart}");
+    let on_right = |refine: f64| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(0.6, 0.1), Point::new(0.9, 0.9)], Covered { colors: &[left], refine }, 8).unwrap()
+    };
+    assert!(on_right(100.0).colors.is_empty(), "covered at Refine 100");
+    assert!(!on_right(0.0).colors.is_empty(), "not covered at Refine 0");
+}
+
+#[test]
+fn color_range_area_sampling_averages_nothing_outside_the_rectangle() {
+    use crate::{Covered, color_range_sample, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // two flat colours side by side, and a narrow rectangle in the left one, against the edge
+    let src = Rgb32f::from_fn(640, 64, |x, _| if x < 320 { [0.3, 0.05, 0.05] } else { [0.05, 0.1, 0.35] });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let left = color_range_sample(&src, &info, &s, &req, Point::new(0.2, 0.5)).unwrap();
+    let corners = [Point::new(316.5 / 640.0, 0.1), Point::new(319.5 / 640.0, 0.9)];
+    let found = color_range_sample_area(&src, &info, &s, &req, corners, Covered { colors: &[], refine: 50.0 }, 8).unwrap();
+    let close = |a: &[f64; 3]| crate::masks::color_range_distance(a.map(|v| v as f32), left.map(|v| v as f32)) < 0.001;
+    assert!(!found.colors.is_empty() && found.colors.iter().all(close), "{found:?}");
+}
+
+#[test]
+fn color_range_area_colours_select_what_they_stand_for() {
+    use crate::{Covered, representative_colors};
+    // shades 0.01 apart: one group, but further from its mean than Refine 0 selects (0.0075)
+    let shade = |a: f64| [0.6, a, 0.0];
+    let selects = |colors: &[[f64; 3]], p: &[f64; 3]| {
+        colors
+            .iter()
+            .any(|c| crate::masks::color_range_distance(c.map(|v| v as f32), p.map(|v| v as f32)) <= crate::masks::color_range_tolerance(0.0) * 0.5)
+    };
+    for (shades, near) in [(vec![-0.01, 0.0, 0.01], vec![]), (vec![-0.01, 0.01], vec![shade(0.0)])] {
+        let points: Vec<[f64; 3]> = shades.iter().flat_map(|a| [shade(*a); 20]).collect();
+        let found = representative_colors(points.clone(), Covered { colors: &near, refine: 0.0 }, 8);
+        let all: Vec<[f64; 3]> = near.iter().chain(&found.colors).copied().collect();
+        assert!(points.iter().all(|p| selects(&all, p)), "{shades:?}: {found:?}");
+    }
+}
+
+#[test]
+fn color_range_area_sampling_says_what_it_left_out() {
+    use crate::{Covered, color_range_sample_area};
+    use lightcraft_geom::Point;
+    // a large flat area with a small bird (under 5 %) and a second large colour
+    let src = Rgb32f::from_fn(640, 64, |x, _| match x {
+        0..=299 => [0.3, 0.05, 0.05],
+        300..=319 => [0.05, 0.3, 0.05],
+        _ => [0.05, 0.1, 0.35],
+    });
+    let info = SourceInfo::default();
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(640, 64);
+    let area = |near: &[[f64; 3]], max: usize| {
+        color_range_sample_area(&src, &info, &s, &req, [Point::new(0.0, 0.0), Point::new(1.0, 1.0)], Covered { colors: near, refine: 50.0 }, max)
+            .unwrap()
+    };
+    let all = area(&[], 8);
+    assert!(all.colors.len() >= 2 && !all.capped, "{all:?}");
+    let capped = area(&[], 1);
+    assert!(capped.colors.len() == 1 && capped.capped, "{capped:?}");
+    // with the two large colours already sampled, the speck is left out, and says so
+    let big: Vec<[f64; 3]> = all.colors.iter().take(2).copied().collect();
+    let rest = area(&big, 8);
+    assert!(rest.colors.is_empty() && rest.specks && !rest.capped, "{rest:?}");
+    // with the speck sampled too, there is nothing left out
+    let green = crate::color_range_sample(&src, &info, &s, &req, Point::new(0.49, 0.5)).unwrap();
+    let near: Vec<[f64; 3]> = all.colors.iter().copied().chain([green]).collect();
+    let covered = area(&near, 8);
+    assert!(covered.colors.is_empty() && !covered.specks, "{covered:?}");
 }

@@ -52,6 +52,16 @@ pub enum State {
     Cancelled,
 }
 
+/// Delete a staged file that is no longer wanted. `None` when it is gone (also when it was never there), else what to tell
+/// the user: the job must not be recorded as cancelled while its file is still in the staging folder.
+fn delete_staged(path: &Path) -> Option<String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("the download was cancelled, but its file could not be deleted ({e}): remove {} yourself", path.display())),
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     cancel: Arc<AtomicBool>,
@@ -74,6 +84,25 @@ impl Shared {
     fn get(&self) -> State {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+
+    /// Ask the thread to stop; the state it was in. Under the state's lock, so a download either is
+    /// [`State::Done`] here or sees the request in [`Shared::finish`].
+    fn stop(&self) -> State {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cancel.store(true, Ordering::Relaxed);
+        state.clone()
+    }
+
+    /// The file `staged` has arrived and been checked: `done`, unless it was cancelled during the
+    /// check, when the transfer no longer looks at the request.
+    fn finish(&self, staged: &Path, done: State) {
+        // the row's ✕ sets the request without the lock: one accepted before this is seen below, a later one is refused
+        if let Some(task) = &self.task {
+            task.set_cancellable(false);
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *state = if self.cancel.load(Ordering::Relaxed) { delete_staged(staged).map_or(State::Cancelled, State::Failed) } else { done };
+    }
 }
 
 /// The downloads of one session, by model id.
@@ -84,12 +113,15 @@ pub struct Downloads {
 
 impl Downloads {
     /// Start fetching `spec` into `<models dir>/.downloads/`. Different models can download side by side; the same
-    /// one is started once.
+    /// one is started once, and not again while it is being installed.
     /// The activity stack shows it (as `name`) until the thread ends; its ✕ stops it like [`Downloads::discard`].
     pub fn start(&mut self, approved: ApprovedDownload, models_dir: &Path, activity: &Activity) -> Result<(), String> {
         let spec = &approved.spec;
-        if self.jobs.get(&spec.id).is_some_and(|j| matches!(j.get(), State::Running { .. })) {
-            return Err("that model is already downloading".into());
+        match self.jobs.get(&spec.id).map(|j| j.get()) {
+            Some(State::Running { .. }) => return Err("that model is already downloading".into()),
+            // the installation holds the staged file by its path: a second job must not be able to delete it
+            Some(State::Installing) => return Err("that model is being installed".into()),
+            _ => {}
         }
         let staging = models_dir.join(STAGING);
         std::fs::create_dir_all(&staging).map_err(|e| format!("could not create the download folder: {e}"))?;
@@ -130,17 +162,20 @@ impl Downloads {
         self.jobs.values().any(|j| matches!(j.get(), State::Running { .. }))
     }
 
-    /// Stop a running download, or discard a finished one (its staged file is deleted). `true` if there was one.
+    /// Stop a running download, or discard a finished one (its staged file is deleted; if that fails the job stays, as
+    /// [`State::Failed`] with the reason). `true` if there was one.
     pub fn discard(&mut self, id: &str) -> bool {
         let Some(job) = self.jobs.get(id) else { return false };
-        job.cancel.store(true, Ordering::Relaxed);
-        match job.get() {
+        match job.stop() {
             // the thread notices, deletes the partial file and marks itself cancelled
             State::Running { .. } | State::Installing => {}
-            State::Done { path, .. } => {
-                let _ = std::fs::remove_file(path);
-                self.jobs.remove(id);
-            }
+            State::Done { path, .. } => match delete_staged(&path) {
+                None => {
+                    self.jobs.remove(id);
+                }
+                // the file is still there: say so instead of forgetting it
+                Some(failed) => job.set(State::Failed(failed)),
+            },
             State::Installed | State::Failed(_) | State::Cancelled => {
                 self.jobs.remove(id);
             }
@@ -221,7 +256,7 @@ fn run(approved: Arc<ApprovedDownload>, mirror: &str, staging: &Path, shared: &S
     let target = staging.join(&spec.file_name);
     let part = staging.join(format!("{}.part", spec.file_name));
     match fetch(spec, mirror, staging, shared) {
-        Ok(()) => shared.set(State::Done { path: target, approved }),
+        Ok(()) => shared.finish(&target, State::Done { path: target.clone(), approved }),
         #[cfg(not(target_arch = "wasm32"))]
         Err(lightcraft_fetch::DownloadError::Cancelled) => {
             let _ = std::fs::remove_file(&part);
@@ -410,6 +445,59 @@ mod tests {
         run(approved, &serve("200 OK", b"abc".to_vec()), &staging, &shared);
         assert_eq!(shared.get(), State::Cancelled);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancelled after the last byte, while the file is checked: nothing is left to install.
+    #[test]
+    fn a_download_cancelled_during_its_check_is_not_done() {
+        let dir = scratch("cancel-late");
+        let approved = Arc::new(approved_fixture("test-model", b"abc"));
+        // already whole in the staging folder: the fetch only checks it and never looks at the request
+        std::fs::write(dir.join(&approved.spec.file_name), b"abc").unwrap();
+        let shared = Shared::new(3);
+        shared.stop();
+        run(approved, "http://127.0.0.1:1/m", &dir, &shared);
+        assert_eq!(shared.get(), State::Cancelled);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancelled download whose file cannot be deleted is not recorded as cancelled (and so hidden): the user is told.
+    #[test]
+    fn a_staged_file_that_cannot_be_deleted_is_reported() {
+        let dir = scratch("undeletable");
+        // a folder in the file's place: removing it as a file fails
+        let staged = dir.join("staged.onnx");
+        std::fs::create_dir_all(&staged).unwrap();
+        let shared = Shared::new(3);
+        shared.stop();
+        shared.finish(&staged, State::Installed);
+        let State::Failed(why) = shared.get() else { panic!("{:?}", shared.get()) };
+        assert!(why.contains("could not be deleted"), "{why}");
+
+        let mut d = Downloads::default();
+        let done = Arc::new(Shared::new(3));
+        done.set(State::Done { path: staged, approved: Arc::new(approved_fixture("m", b"abc")) });
+        d.jobs.insert("m".into(), done);
+        assert!(d.discard("m"));
+        assert!(matches!(d.snapshot().as_slice(), [(_, State::Failed(_))]), "the job stays, with the reason");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model being installed holds its staged file by path: starting it again must not make a job that could delete it.
+    #[test]
+    fn a_model_being_installed_is_not_started_again() {
+        let dir = scratch("installing");
+        let approved = approved_fixture("test-model", b"abc");
+        let file = dir.join(&approved.spec.file_name);
+        std::fs::write(&file, b"abc").unwrap();
+        let activity = crate::activity::Activity::default();
+        let mut d = Downloads::default();
+        d.set_outcome("test-model", State::Installing);
+        assert!(d.start(approved, &dir, &activity).is_err_and(|e| e.contains("installed")));
+        assert!(activity.list().is_empty());
+        assert!(file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

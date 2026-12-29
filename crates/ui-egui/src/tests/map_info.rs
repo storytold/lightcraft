@@ -149,6 +149,35 @@ fn a_click_opens_the_map_view_there_from_the_same_tiles() {
     assert_eq!(unique.len(), urls.len(), "a tile the small map loaded isn't fetched again: {urls:?}");
 }
 
+/// Full screen shows the photo alone, so the map it covers asks for nothing (#6632).
+#[test]
+fn nothing_is_wanted_for_it_in_full_screen() {
+    let (mut h, _) = demo("info-full", fake());
+    settle_tiles(&mut h);
+    assert!(h.app.session.map.service().unwrap().stats().wanted > 0);
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    frames(&mut h, 4);
+    assert!(h.app.ui.fullscreen);
+    assert_eq!(h.app.session.map.service().unwrap().stats().wanted, 0, "no map on screen: nothing wanted");
+}
+
+/// Full screen skips `docking::show`, so `map.state` must report `miniMap: null` instead of
+/// keeping the Info panel's last frame (#7060).
+#[test]
+fn mini_map_is_cleared_in_full_screen() {
+    let (mut h, ids) = demo("info-full-state", fake());
+    assert_eq!(mini(&mut h)["photo"], ids[0], "the Info panel's map is shown before full screen");
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    frames(&mut h, 1);
+    assert!(h.app.ui.fullscreen);
+    assert!(mini(&mut h).is_null(), "no map on screen: miniMap is null");
+    // Leaving full screen draws the Info panel's map again.
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    frames(&mut h, 4);
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(mini(&mut h)["photo"], ids[0]);
+}
+
 /// Off screen (the Info panel closed, or the map below its fold) the small map asks for nothing, so
 /// nothing is fetched for it.
 #[test]

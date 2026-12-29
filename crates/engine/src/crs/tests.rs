@@ -415,7 +415,7 @@ fn assert_common_detail_fields(s: &DevelopSettings) {
 }
 
 fn assert_common_geometry_fields(s: &DevelopSettings) {
-    assert_eq!(s.geometry.upright, Upright::Level);
+    assert_eq!(s.geometry.upright, Upright::Full);
     assert_eq!(s.geometry.vertical, -10.0);
     assert!(s.optics.remove_ca);
     assert_eq!(s.treatment, lightcraft_develop::Treatment::Color);
@@ -426,6 +426,19 @@ fn assert_common_geometry_fields(s: &DevelopSettings) {
     );
     let c = s.crop.geometry;
     assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.angle), (0.05, 0.1, 0.8, 0.9, 1.5));
+}
+
+/// A two-point curve on the diagonal is no curve only when it runs from corner to corner.
+#[test]
+fn a_straight_curve_is_kept_when_its_ends_are_moved_in() {
+    let read = |a: &str, b: &str| {
+        let items = vec![a.to_string(), b.to_string()];
+        curve(&Props::from([("crs:ToneCurvePV2012".into(), items)]), "crs:ToneCurvePV2012").unwrap()
+    };
+    assert_eq!(read("0, 0", "255, 255"), json!([]), "corner to corner is no curve");
+    assert_eq!(read("255, 255", "0, 0"), json!([]), "in either order");
+    assert_eq!(read("255, 255", "255, 255"), json!([]), "points the spline merges draw the identity");
+    assert_eq!(read("51, 51", "204, 204"), json!([{"x": 0.2, "y": 0.2}, {"x": 0.8, "y": 0.8}]));
 }
 
 /// A sidecar curve with a `NaN` or `inf` point (Rust's `parse` reads both) is not a curve:

@@ -5,7 +5,7 @@ use super::look_fit::{
     vignetting_amount_from_gains, without_clipped,
 };
 use super::mono::monochrome;
-use super::pairs::{collect_pairs, fit_matrix, luma};
+use super::pairs::{FitPolicy, collect_pairs, fit_matrix, luma};
 use super::tone::fit_tone;
 use super::{CameraTone, CameraTransform, Filter, HsvTable, Mat3, RawFormat, RawImage, Rgb32f, fit, luminance_2020, resize};
 
@@ -808,7 +808,7 @@ fn thinned_knots(knots: &[[f32; 2]; 32], keep: usize) -> Option<Vec<[f32; 2]>> {
 /// A camera profile's colour model (matrix from white-balanced camera RGB, hue/saturation table)
 /// fitted to pairs pooled from many photos.
 pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Option<HsvTable>)> {
-    let matrix = fit_matrix(pairs, false)?;
+    let matrix = fit_matrix(pairs, FitPolicy::Pooled)?;
     Some((matrix, fit_hue_sat(pairs, &matrix)))
 }
 

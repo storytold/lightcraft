@@ -222,6 +222,7 @@ mod tests {
         assert!(bad(json!("text")));
         assert!(bad(json!({"surprise": 1})));
         assert!(bad(json!({"job": {"ppi": 1e30}})));
+        assert!(bad(json!({"job": {"color": {"surprise": 1}}})));
         assert!(bad(json!({"layout": {"pages": 0}})));
         assert!(bad(json!({"layout": {"page": {"paper": "custom", "customWidth": -3}}})));
         assert!(bad(json!({"layout": {"cells": [{"id": 1, "rect": {"x": 0, "y": 0, "w": 1e9, "h": 1}}]}})));

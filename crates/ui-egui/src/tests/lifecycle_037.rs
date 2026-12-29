@@ -105,13 +105,21 @@ fn bundled_faces_include_monochrome_emoji() {
     }
     let ctx = egui::Context::default();
     ctx.set_fonts(definitions);
+    assert_emoji_glyphs(&ctx);
+    let served = egui::Context::default();
+    crate::theme::install_fonts_with_served(&served, None, &[], &[], None);
+    assert_emoji_glyphs(&served);
+}
+
+fn assert_emoji_glyphs(ctx: &egui::Context) {
     // `Fonts` needs a first pass for its pixels-per-point before `fonts_mut` may inspect glyphs.
-    frame(&ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
+    frame(ctx, raw(egui::vec2(240.0, 120.0)), |ui| {
         // U+1F600 and U+1F44D are in the bundled font cmaps. The older bundled subset
         // does not contain U+1F642, so it cannot serve as a feature-wiring oracle.
-        ui.label("😀👍");
+        ui.label("😀👍🔒");
     });
     let font = egui::FontId::proportional(16.0);
+    assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '🔒')), "private map lock must be paintable");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F600}')), "😀 must be paintable from the bundled faces");
     assert!(ctx.fonts_mut(|f| f.has_glyph(&font, '\u{1F44D}')), "👍 must be paintable from the bundled faces");
 }

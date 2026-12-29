@@ -69,6 +69,21 @@ impl StemShare {
     }
 }
 
+/// What [`move_all_guarded`] does about a packet of a moving photo that it would leave behind: one whose destination holds
+/// a different file, which is never replaced, so the photo would read that file instead of its own (issue #4718).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OccupiedPackets {
+    /// Refuse the move: a forward Rename Photos or Move to Folder.
+    Refuse(SidecarNaming),
+    /// Refuse, except where the packet involved is a stem packet that another file on disk shares: the source's, where
+    /// another photo has the source's stem, or the destination's, where a file there has its stem. The move copies it,
+    /// and its undo and redo leave both packets.
+    RefuseUnlessCopied(SidecarNaming),
+    /// Exercise the unguarded mover in isolation.
+    #[cfg(test)]
+    Leave,
+}
+
 /// [`StemShare`] of each move, by its paths in the direction it was decided ([`share_key`]); the
 /// move back after a failure, and the undo or redo of the move, treat the stem sidecar as the
 /// move did ([`share_of`]). Keyed by both paths, so a move whose destination is another move's
@@ -220,29 +235,17 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
 
 /// [`move_file_with`] for a file that stands to the sidecar of its stem as `share` says.
 pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare) -> std::result::Result<(), MoveError> {
-    move_recorded(fs, from, to, share, &HashMap::new()).map(|_| ())
+    move_recorded(fs, from, to, share, &HashMap::new(), None).map(|_| ())
 }
 
-fn move_recorded(
-    fs: &dyn MoveFs,
-    from: &str,
-    to: &str,
-    share: StemShare,
-    delivered: &HashMap<String, Vec<PathBuf>>,
-) -> std::result::Result<CompletedSidecars, MoveError> {
-    if Path::new(from) == Path::new(to) {
-        return Ok(CompletedSidecars::default());
-    }
-    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+/// Whether another file than `from` is at `to`.
+fn destination_taken(fs: &dyn MoveFs, from: &str, to: &str) -> bool {
     let (f, t) = (Path::new(from), Path::new(to));
-    // `to` may be this very file spelled differently (case-insensitive volume); any other file
-    // there — e.g. `img.jpg` next to `IMG.JPG` on a case-sensitive volume — is never replaced
-    if fs.exists(t) && !is_respelling(fs, f, t) {
-        return Err(fail(format!("{to} already exists")));
-    }
-    // An upper-case `.XMP` spelling that only answers through a case-insensitive volume is the
-    // lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
-    let present = |(sc, _, upper): &(PathBuf, SidecarNaming, bool)| fs.is_file(sc) && (!*upper || fs.listed(sc));
+    fs.exists(t) && !is_respelling(fs, f, t)
+}
+
+/// The sidecar names a move of `from` decided as `share` looks for, whether or not they are there ([`is_present`]).
+fn own_sidecars(fs: &dyn MoveFs, from: &str, share: StemShare, delivered: &HashMap<String, Vec<PathBuf>>) -> Vec<(PathBuf, SidecarNaming, bool)> {
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
     // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
     // A previous photo in this batch may just have installed a packet at this
@@ -253,14 +256,196 @@ fn move_recorded(
             !delivered.get(&folded_path(&sc.to_string_lossy())).is_some_and(|paths| paths.iter().any(|p| p == sc || fs.same_file(p, sc)))
         });
     }
+    // An extensionless photo has just one pair of names. Keep the stem classification.
+    if Path::new(from).extension().is_none() {
+        all.retain(|(_, naming, _)| *naming == SidecarNaming::Stem);
+    }
     let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
-    let mut own: Vec<(PathBuf, SidecarNaming, bool)> =
-        all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect();
+    all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect()
+}
+
+/// An upper-case `.XMP` spelling that only answers through a case-insensitive volume is the
+/// lower-case sidecar: track and move it under its own name, so `a.xmp` doesn't become `b.XMP`.
+fn is_present(fs: &dyn MoveFs, (sc, _, upper): &(PathBuf, SidecarNaming, bool)) -> bool {
+    fs.is_file(sc) && (!*upper || fs.listed(sc))
+}
+
+/// Where a move to `to` decided as `share` takes the sidecar named `naming` (`upper`: spelled `.XMP`), and how it is
+/// named there.
+fn sidecar_destination(to: &str, share: StemShare, naming: SidecarNaming, upper: bool) -> (SidecarNaming, PathBuf) {
+    // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
+    let dst_naming = match (share, naming) {
+        (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
+        (StemShare::Promoted | StemShare::UncopiedAlone, SidecarNaming::Full) => SidecarNaming::Stem,
+        _ => naming,
+    };
+    let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
+    if upper {
+        dst = dst.with_extension("XMP");
+    }
+    (dst_naming, dst)
+}
+
+/// Why the sidecars `own` of `from` can't be demoted at `to`, if they can't.
+fn demotion_refusal(fs: &dyn MoveFs, from: &str, to: &str, share: StemShare, own: &[(PathBuf, SidecarNaming, bool)]) -> Option<String> {
+    // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
+    // stay behind unmoved, so refuse before anything moves.
+    // (an extensionless file's two namings are one path: that is one packet, not two)
+    let present_paths =
+        |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && is_present(fs, sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
+    let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
+    // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
+    let demoted = matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
+    if demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
+        return Some(format!(
+            "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
+        ));
+    }
+    // An extensionless destination's own sidecar name is its stem sidecar name, which the file owning that stem reads.
+    if demoted
+        && !stem_packets.is_empty()
+        && crate::sidecar::sidecar_path(to, SidecarNaming::Full) == crate::sidecar::sidecar_path(to, SidecarNaming::Stem)
+    {
+        return Some(format!("rename {from}: its sidecar would become the stem sidecar of another file at {to}; move it aside first"));
+    }
+    None
+}
+
+/// Destinations that may already exist when placing a packet. A new collision after
+/// preflight must fail the move, even though placement never overwrites a file.
+#[derive(Default)]
+struct PacketGuard {
+    allowed: Vec<PathBuf>,
+    /// The photo, a sibling of its stem at its old name, will own the stem sidecar at the new one
+    /// ([`StemShare::Sibling`] only decides the old name): a stray packet there hides its own.
+    owns_stem_at_destination: bool,
+    /// The destination can't be changed (undo and redo), so a refusal can't ask for another one.
+    fixed_destination: bool,
+}
+
+impl PacketGuard {
+    fn check(
+        &mut self,
+        fs: &ListedSources<'_>,
+        (from, to): &(String, String),
+        share: StemShare,
+        delivered: &HashMap<String, Vec<PathBuf>>,
+        occupied: OccupiedPackets,
+        leaving: &HashSet<&Path>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let naming = match occupied {
+            #[cfg(test)]
+            OccupiedPackets::Leave => return None,
+            OccupiedPackets::Refuse(n) | OccupiedPackets::RefuseUnlessCopied(n) => n,
+        };
+        let own = own_sidecars(fs, from, share, delivered);
+        if destination_taken(fs, from, to) || demotion_refusal(fs, from, to, share, &own).is_some() {
+            return None; // move_recorded reports the more specific refusal.
+        }
+        let identical =
+            |a: &Path, b: &Path| a == b || fs.same_file(a, b) || matches!((fs.packet_version(a), fs.packet_version(b)), (Ok(x), Ok(y)) if x == y);
+        for (index, (sc, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
+            let (target, dst) = sidecar_destination(to, share, *kind, *upper);
+            // A higher-priority spelling can hide the packet even when its exact destination is free.
+            if index == 0
+                && let Some(earlier) = lookup_at_destination(naming, share, self.owns_stem_at_destination)
+                    .candidates(to)
+                    .take_while(|p| p != &dst)
+                    .find(|p| fs.is_file(p))
+                && !identical(sc, &earlier)
+            {
+                return Some((sc.clone(), earlier));
+            }
+            if !fs.exists(&dst) {
+                continue;
+            }
+            let shared = matches!(occupied, OccupiedPackets::RefuseUnlessCopied(_))
+                && matches!(share, StemShare::Alone | StemShare::DemotedAlone | StemShare::UncopiedAlone)
+                && ((target == SidecarNaming::Stem && fs.staying_photo(Path::new(to), leaving))
+                    || (*kind == SidecarNaming::Stem && fs.staying_photo(Path::new(from), leaving)));
+            if !shared && !identical(sc, &dst) {
+                return Some((sc.clone(), dst));
+            }
+            self.allowed.push(dst);
+        }
+        None
+    }
+}
+
+/// The sidecars `own` that are on `fs`, in the order [`PacketGuard::check`] looks at them: those named as the library names
+/// them first, an upper-case spelling after the lower-case one.
+fn present_packets<'a>(fs: &dyn MoveFs, own: &'a [(PathBuf, SidecarNaming, bool)], naming: SidecarNaming) -> Vec<&'a (PathBuf, SidecarNaming, bool)> {
+    let mut present: Vec<_> = own.iter().filter(|sc| is_present(fs, sc)).collect();
+    present.sort_by_key(|(_, kind, upper)| (*kind != naming, *upper));
+    present
+}
+
+/// How the photo looks for its sidecar at the new name, whatever share it had at the old one: `owns_stem_there` says whether
+/// it will own the stem sidecar there where it didn't at the old name ([`StemShare::Sibling`]).
+fn lookup_at_destination(naming: SidecarNaming, share: StemShare, owns_stem_there: bool) -> crate::sidecar::SidecarLookup {
+    let owns_stem = match share {
+        StemShare::Sibling => owns_stem_there,
+        StemShare::Demoted | StemShare::DemotedAlone => false,
+        _ => true,
+    };
+    crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default() }
+}
+
+/// The names that must be free of another photo's packet before the move `(from, to)` places its own: where each of its
+/// packets goes, and the names its photo would look at first at the new name. Another spelling of the destination that no
+/// packet of the move goes to or hides isn't wanted.
+fn wanted_destinations(
+    fs: &dyn MoveFs,
+    (from, to): &(String, String),
+    share: StemShare,
+    naming: SidecarNaming,
+    owns_stem_there: bool,
+) -> Vec<PathBuf> {
+    let own = own_sidecars(fs, from, share, &HashMap::new());
+    let mut wanted = Vec::new();
+    for (index, (_, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
+        let (_, dst) = sidecar_destination(to, share, *kind, *upper);
+        if index == 0 {
+            wanted.extend(lookup_at_destination(naming, share, owns_stem_there).candidates(to).take_while(|p| p != &dst));
+        }
+        wanted.push(dst);
+    }
+    wanted
+}
+
+/// The original and its copy must still have the content observed when they matched.
+/// Never schedule an unchecked deletion for later, when another photo may use this name.
+fn remove_copy(fs: &dyn MoveFs, original: &RetainedPacket, copy: &Path) -> std::result::Result<(), String> {
+    original.validate(fs)?;
+    RetainedPacket { path: copy.to_owned(), version: original.version }.validate(fs)?;
+    fs.remove_file(copy).map_err(|e| format!("could not remove sidecar copy {} ({e})", copy.display()))
+}
+
+fn move_recorded(
+    fs: &dyn MoveFs,
+    from: &str,
+    to: &str,
+    share: StemShare,
+    delivered: &HashMap<String, Vec<PathBuf>>,
+    guard: Option<&PacketGuard>,
+) -> std::result::Result<CompletedSidecars, MoveError> {
+    if Path::new(from) == Path::new(to) {
+        return Ok(CompletedSidecars::default());
+    }
+    let fail = |message: String| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+    let (f, t) = (Path::new(from), Path::new(to));
+    // `to` may be this very file spelled differently (case-insensitive volume); any other file
+    // there — e.g. `img.jpg` next to `IMG.JPG` on a case-sensitive volume — is never replaced
+    if destination_taken(fs, from, to) {
+        return Err(fail(format!("{to} already exists")));
+    }
+    let present = |sc: &(PathBuf, SidecarNaming, bool)| is_present(fs, sc);
+    let mut own = own_sidecars(fs, from, share, delivered);
     // Undoing a copy: the file's own packet that is still the stem sidecar it was copied from is not moved over it
     // (that would be skipped and leave the copy behind) but removed once the rest has moved. Each is kept with the stem
     // sidecar it copies, which can make it again if the move has to be taken back after it went.
-    let mut uncopy: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut uncopy: Vec<(PathBuf, RetainedPacket)> = Vec::new();
     if share == StemShare::UncopiedAlone {
         own.retain(|sc| {
             let (path, naming, upper) = sc;
@@ -268,38 +453,23 @@ fn move_recorded(
             if *upper {
                 stem = stem.with_extension("XMP");
             }
-            let copy = *naming == SidecarNaming::Full
+            if *naming == SidecarNaming::Full
                 && fs.is_file(path)
                 && (!*upper || fs.listed(path))
                 && *path != stem
                 && !fs.same_file(path, &stem)
                 && fs.is_file(&stem)
-                && matches!((fs.packet_version(path), fs.packet_version(&stem)), (Ok(a), Ok(b)) if a == b);
-            if copy {
-                uncopy.push((path.clone(), stem));
+                && let (Ok(copy), Ok(version)) = (fs.packet_version(path), fs.packet_version(&stem))
+                && copy == version
+            {
+                uncopy.push((path.clone(), RetainedPacket { path: stem, version: Some(version) }));
+                return false;
             }
-            !copy
+            true
         });
     }
-    // A demoted file's stem packet and its own packet would both become `<file>.xmp`: one of them would
-    // stay behind unmoved, so refuse before anything moves.
-    // (an extensionless file's two namings are one path: that is one packet, not two)
-    let present_paths =
-        |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
-    let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
-    // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
-    let demoted = matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
-    if demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
-        return Err(fail(format!(
-            "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
-        )));
-    }
-    // An extensionless destination's own sidecar name is its stem sidecar name, which the file owning that stem reads.
-    if demoted
-        && !stem_packets.is_empty()
-        && crate::sidecar::sidecar_path(to, SidecarNaming::Full) == crate::sidecar::sidecar_path(to, SidecarNaming::Stem)
-    {
-        return Err(fail(format!("rename {from}: its sidecar would become the stem sidecar of another file at {to}; move it aside first")));
+    if let Some(message) = demotion_refusal(fs, from, to, share, &own) {
+        return Err(fail(message));
     }
     let mut packets: Vec<RetainedPacket> = own
         .iter()
@@ -309,16 +479,7 @@ fn move_recorded(
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
     let mut done: Vec<SidecarMove> = Vec::new();
     let mut remaining = own.into_iter().filter(present).map(|(sc, naming, upper)| {
-        // (a demoted file's stem packet is named for the file, and a promoted file's own packet for the stem)
-        let dst_naming = match (share, naming) {
-            (StemShare::Demoted | StemShare::DemotedAlone, SidecarNaming::Stem) => SidecarNaming::Full,
-            (StemShare::Promoted | StemShare::UncopiedAlone, SidecarNaming::Full) => SidecarNaming::Stem,
-            _ => naming,
-        };
-        let mut dst = crate::sidecar::sidecar_path(to, dst_naming);
-        if upper {
-            dst = dst.with_extension("XMP");
-        }
+        let (_, dst) = sidecar_destination(to, share, naming, upper);
         // A stem sidecar another photo still uses is copied, not taken away (issue #92), unless
         // the library says it is this file's (issue #4713).
         let owned_stem = naming == SidecarNaming::Stem && matches!(share, StemShare::Owner | StemShare::Demoted);
@@ -329,7 +490,16 @@ fn move_recorded(
     let mut failure: Option<(String, Option<SidecarMove>)> = None;
     for m in remaining.by_ref() {
         if !m.needed(fs) {
-            continue; // never overwrite: the old sidecar stays where it was
+            if let Some(g) = guard.filter(|g| !g.allowed.contains(&m.to))
+                && fs.is_file(&m.from)
+                && fs.exists(&m.to)
+                && !fs.same_file(&m.from, &m.to)
+                && !matches!((fs.packet_version(&m.from), fs.packet_version(&m.to)), (Ok(a), Ok(b)) if a == b)
+            {
+                failure = Some((left_behind_message(to, &m.from, &m.to, false, g.fixed_destination), None));
+                break;
+            }
+            continue;
         }
         let aliases = packet_aliases(&packets, fs, &m.from);
         if let Err(e) = m.apply(fs) {
@@ -341,11 +511,11 @@ fn move_recorded(
     }
     // The copies go last. One that can't be removed fails the move as a sidecar that can't move does: the move is taken
     // back, so nothing reports a copy gone that is still there.
-    let mut removed: Vec<&(PathBuf, PathBuf)> = Vec::new();
+    let mut removed = Vec::new();
     let mut refused: Option<&PathBuf> = None;
     if failure.is_none() {
         for copy in &uncopy {
-            if let Err(e) = fs.remove_file(&copy.0) {
+            if let Err(e) = remove_copy(fs, &copy.1, &copy.0) {
                 failure = Some((format!("rename {from}: the copy {} of the stem sidecar could not be removed ({e})", copy.0.display()), None));
                 refused = Some(&copy.0);
                 break;
@@ -354,7 +524,7 @@ fn move_recorded(
         }
     }
     let Some((mut message, failed)) = failure else {
-        return Ok(CompletedSidecars { done, packets, removed: uncopy });
+        return Ok(CompletedSidecars::new(done, packets, uncopy));
     };
     // The file first: if it can't go back, sidecars that moved stay with it.
     if let Err(e) = move_one(fs, t, f) {
@@ -365,8 +535,8 @@ fn move_recorded(
         }
         // The file stays at the new name, beside the stem sidecar its copies at the old name have the bytes of: they go
         // now, and one that can't is named.
-        for (copy, _) in uncopy.iter().filter(|c| !removed.contains(c) && refused != Some(&c.0)) {
-            if let Err(e) = fs.remove_file(copy) {
+        for (copy, stem) in uncopy.iter().filter(|c| !removed.contains(c) && refused != Some(&c.0)) {
+            if let Err(e) = remove_copy(fs, stem, copy) {
                 message.push_str(&format!("; the copy {} of the stem sidecar could not be removed ({e})", copy.display()));
             }
         }
@@ -386,50 +556,82 @@ fn move_recorded(
         note_companions(&mut pending_sidecars, packets);
         return Err(MoveError { message, moved: true, pending_sidecars });
     }
-    let pending_sidecars = CompletedSidecars { done, packets, removed: removed.into_iter().cloned().collect() }.roll_back(fs, &mut message);
+    let pending_sidecars = CompletedSidecars::new(done, packets, removed.into_iter().cloned().collect()).roll_back(fs, &mut message);
     Err(MoveError { message, moved: false, pending_sidecars })
 }
 
 /// Sidecar operations that actually succeeded for one physical move.
 #[derive(Default, Debug)]
 struct CompletedSidecars {
-    done: Vec<SidecarMove>,
+    done: Vec<PacketOp>,
     packets: Vec<RetainedPacket>,
-    removed: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Debug)]
+enum PacketOp {
+    Transfer(SidecarMove),
+    RemoveCopy(SidecarMove),
+}
+
+impl PacketOp {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Transfer(m) if m.copied => Self::RemoveCopy(m),
+            Self::Transfer(mut m) => {
+                std::mem::swap(&mut m.from, &mut m.to);
+                Self::Transfer(m)
+            }
+            Self::RemoveCopy(m) => Self::Transfer(m),
+        }
+    }
+
+    fn apply(&self, fs: &dyn MoveFs, packets: &mut Vec<RetainedPacket>) -> std::result::Result<(), String> {
+        match self {
+            Self::Transfer(m) => {
+                let aliases = packet_aliases(packets, fs, &m.from);
+                m.apply(fs).map_err(|e| format!("sidecar {} could not be moved back to {} ({e})", m.from.display(), m.to.display()))?;
+                advance_packets(packets, &aliases, &m.to, m.copied, fs);
+            }
+            Self::RemoveCopy(m) => {
+                let original = packets
+                    .iter()
+                    .find(|p| p.path == m.from)
+                    .ok_or_else(|| format!("no recorded content version for retained XMP {}", m.from.display()))?;
+                if !packets.iter().any(|p| p.path == m.to && p.version == original.version) {
+                    return Err(format!("cannot verify recorded XMP copy {}", m.to.display()));
+                }
+                remove_copy(fs, original, &m.to)?;
+                packets.retain(|p| p.path != m.to);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CompletedSidecars {
+    fn new(done: Vec<SidecarMove>, mut packets: Vec<RetainedPacket>, removed: Vec<(PathBuf, RetainedPacket)>) -> Self {
+        let done = done
+            .into_iter()
+            .map(PacketOp::Transfer)
+            .chain(removed.into_iter().map(|(to, stem)| {
+                let from = stem.path.clone();
+                if !packets.iter().any(|p| p.path == from) {
+                    packets.push(stem);
+                }
+                PacketOp::RemoveCopy(SidecarMove { from, to, copied: true, owned_stem: false, companions: Vec::new() })
+            }))
+            .collect();
+        Self { done, packets }
+    }
+
     fn roll_back(mut self, fs: &dyn MoveFs, message: &mut String) -> Vec<SidecarMove> {
         let mut pending_sidecars = Vec::new();
-        for m in self.done.iter().rev() {
-            if m.copied {
-                // The original is still there: a leftover copy loses nothing.
-                if let Err(e) = fs.remove_file(&m.to) {
-                    message.push_str(&format!("; could not remove sidecar copy {} ({e})", m.to.display()));
-                } else {
-                    self.packets.retain(|p| p.path != m.to);
+        for op in self.done.into_iter().rev().map(PacketOp::reversed) {
+            if let Err(e) = op.apply(fs, &mut self.packets) {
+                message.push_str(&format!("; {e}"));
+                if let PacketOp::Transfer(m) = op {
+                    pending_sidecars.push(m);
                 }
-            } else {
-                let aliases = packet_aliases(&self.packets, fs, &m.to);
-                if let Err(e) = move_one(fs, &m.to, &m.from) {
-                    message.push_str(&format!("; sidecar {} could not be moved back ({e}): it is now {}", m.from.display(), m.to.display()));
-                    pending_sidecars.push(SidecarMove {
-                        from: m.to.clone(),
-                        to: m.from.clone(),
-                        copied: false,
-                        owned_stem: m.owned_stem,
-                        companions: Vec::new(),
-                    });
-                } else {
-                    advance_packets(&mut self.packets, &aliases, &m.from, false, fs);
-                }
-            }
-        }
-        // The file is back beside where its copies were: the ones already removed are made again from the stem sidecar they
-        // copied, which is still there.
-        for (copy, stem) in &self.removed {
-            if let Err(e) = fs.copy_no_replace(stem, copy) {
-                message.push_str(&format!("; the copy {} of the stem sidecar {} could not be made again ({e})", copy.display(), stem.display()));
             }
         }
         note_companions(&mut pending_sidecars, self.packets);
@@ -437,7 +639,63 @@ impl CompletedSidecars {
     }
 }
 
-/// What a failed batch of moves ([`move_all_shared`]) left behind.
+/// A completed photo move and the sidecar operations that went with it.
+#[derive(Debug)]
+pub(crate) struct CompletedMove<'a> {
+    pub(super) from: &'a str,
+    pub(super) to: &'a str,
+    sidecars: CompletedSidecars,
+}
+
+impl<'a> CompletedMove<'a> {
+    fn reverse(self, fs: &dyn MoveFs) -> std::result::Result<Self, MoveError> {
+        let Self { from, to, sidecars: CompletedSidecars { done, packets } } = self;
+        let fail = |message| MoveError { message, moved: false, pending_sidecars: Vec::new() };
+        move_photo_back(fs, from, to).map_err(fail)?;
+        let mut reversed = CompletedSidecars { done: Vec::new(), packets };
+        let mut remaining = done.into_iter().rev().map(PacketOp::reversed);
+        while let Some(op) = remaining.next() {
+            if let Err(mut message) = op.apply(fs, &mut reversed.packets) {
+                // As for a forward move, put the photo back first. Its completed packet operations
+                // follow it only if it moved. Otherwise, retain the unfinished packet transfers.
+                let (moved, pending_sidecars) = match move_photo_back(fs, to, from) {
+                    Ok(()) => (false, reversed.roll_back(fs, &mut message)),
+                    Err(e) => {
+                        message.push_str(&format!("; {e}"));
+                        let mut pending = Vec::new();
+                        if let PacketOp::Transfer(m) = op {
+                            pending.push(m);
+                        }
+                        for op in remaining {
+                            match op {
+                                PacketOp::Transfer(m) => pending.push(m),
+                                PacketOp::RemoveCopy(_) => {
+                                    if let Err(e) = op.apply(fs, &mut reversed.packets) {
+                                        message.push_str(&format!("; {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        note_companions(&mut pending, reversed.packets);
+                        (true, pending)
+                    }
+                };
+                return Err(MoveError { message, moved, pending_sidecars });
+            }
+            reversed.done.push(op);
+        }
+        Ok(Self { from: to, to: from, sidecars: reversed })
+    }
+}
+
+fn move_photo_back(fs: &dyn MoveFs, from: &str, to: &str) -> std::result::Result<(), String> {
+    if Path::new(from) == Path::new(to) {
+        return Ok(());
+    }
+    move_one(fs, Path::new(to), Path::new(from)).map_err(|e| format!("{to} could not be moved back to {from}: {e}"))
+}
+
+/// What a failed batch of photo moves left behind.
 #[derive(Debug)]
 pub(crate) struct BatchMoveError {
     /// The first failure and every move that could not be undone.
@@ -456,11 +714,10 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
     move_all_shared(fs, moves, &StemShares::new())
 }
 
-/// Move the files `moves` names, all or nothing: after a failure the earlier moves are undone.
-/// Moves that can't be undone (e.g. the network share went away) are reported, not ignored. Each
-/// file stands to the sidecar of its stem as `shares` says.
+/// Move files in tests without checking for packets they would leave behind.
+#[cfg(test)]
 pub(crate) fn move_all_shared(fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> std::result::Result<(), BatchMoveError> {
-    move_all_guarded(fs, moves, shares, &HashMap::new())
+    move_all_guarded(fs, moves, shares, &HashMap::new(), &HashSet::new(), OccupiedPackets::Leave).map(|_| ())
 }
 
 /// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
@@ -482,6 +739,25 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
     format!("{message} It belongs to {name}. Rename {packet} to {name}.xmp without replacing any file, then try again.")
 }
 
+/// The message for a move that would leave `packet` behind, because `there` is taken. Undo and redo have fixed
+/// destinations (`fixed_destination`): they can't be asked for another name or folder, only for the way out of the file
+/// that is in the way.
+fn left_behind_message(to: &str, packet: &Path, there: &Path, delivered: bool, fixed_destination: bool) -> String {
+    let (packet, there) = (packet.display(), there.display());
+    match (delivered, fixed_destination) {
+        (true, false) => format!("Two selected photos need the same XMP sidecar name {there}. Choose different names or separate folders."),
+        (true, true) => format!(
+            "Two of these photos need the same XMP sidecar name {there}. Move {packet} to a safe place outside this folder without replacing any file, then try Undo or Redo again."
+        ),
+        (false, false) => {
+            format!("Moving to {to} would conflict with a different XMP sidecar at {there}. To keep {packet}, choose a different name or folder.")
+        }
+        (false, true) => format!(
+            "Moving to {to} would conflict with a different XMP sidecar at {there}. To keep {packet}, move {there} to a safe place outside this folder without replacing any file, then try Undo or Redo again."
+        ),
+    }
+}
+
 /// Whether `packet`, the stem sidecar at a destination, has the bytes of the stem sidecar `from` has now: what the move
 /// would deliver is already there (a copy this file's own earlier move made and its undo left behind, as an undo skips
 /// a copy back over a sidecar that exists), so the move takes nothing from another photo.
@@ -490,74 +766,169 @@ fn is_copy_of_own_packet(fs: &dyn MoveFs, from: &str, packet: &Path) -> bool {
         .is_some_and(|own| matches!((fs.packet_version(&own), fs.packet_version(packet)), (Ok(a), Ok(b)) if a == b))
 }
 
+/// Why a move of a batch can't go ahead yet.
+enum Conflict<'a> {
+    /// It would take this packet, which belongs to this other photo.
+    Takes(PathBuf, &'a str),
+    /// It would leave the photo's first packet behind, as the second is where it would go.
+    Leaves(PathBuf, PathBuf),
+}
+
 /// Check the destination packet just before its move: an earlier owner in the batch may have taken it along.
-pub(crate) fn move_all_guarded(
+/// `occupied` says what to do about the photo's own packet that the move would leave behind.
+/// Returns the moves in the order they were completed, which can differ from the order of `moves` (an arriving move
+/// waits for the departing one): moving them back has to reverse this order.
+pub(crate) fn move_all_guarded<'a>(
     disk: &dyn MoveFs,
-    moves: &[(String, String)],
+    moves: &'a [(String, String)],
     shares: &StemShares,
     displaces: &HashMap<String, String>,
-) -> std::result::Result<(), BatchMoveError> {
+    arrives_owning: &HashSet<(String, String)>,
+    occupied: OccupiedPackets,
+) -> std::result::Result<Vec<CompletedMove<'a>>, BatchMoveError> {
     let listed = ListedSources::new(disk, moves);
     let fs: &dyn MoveFs = &listed;
     let share = |a: &str, b: &str| share_of(shares, a, b).unwrap_or_default();
     let mut done = Vec::new();
     let mut delivered: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut remaining: std::collections::VecDeque<_> = moves.iter().collect();
+    let mut leaving: HashSet<_> = moves.iter().map(|(from, _)| Path::new(from)).collect();
+    let guarded = match occupied {
+        #[cfg(test)]
+        OccupiedPackets::Leave => false,
+        OccupiedPackets::Refuse(_) | OccupiedPackets::RefuseUnlessCopied(_) => true,
+    };
+    // A full name for one photo can be the stem of another (b.jpg and b.jpg.dng).
+    // Index actual packets, so either spelling waits for a move that vacates it.
+    let mut departing = HashMap::<String, Vec<&Path>>::new();
+    let mut departing_stems = HashSet::new();
+    // The names each move needs free, by its source path: it waits only for a move that vacates one of those.
+    let mut wanted = HashMap::<&str, Vec<PathBuf>>::new();
+    if guarded && moves.len() > 1 {
+        for (from, to) in moves {
+            let decision = share(from, to);
+            for (packet, naming, upper) in own_sidecars(fs, from, decision, &delivered).into_iter().filter(|sc| is_present(fs, sc)) {
+                let (_, dst) = sidecar_destination(to, decision, naming, upper);
+                let key = folded_path(&packet.to_string_lossy());
+                if key != folded_path(&dst.to_string_lossy()) {
+                    if naming == SidecarNaming::Stem {
+                        departing_stems.insert(key.clone());
+                    }
+                    departing.entry(key).or_default().push(Path::new(from));
+                }
+            }
+        }
+        let naming = match occupied {
+            #[cfg(test)]
+            OccupiedPackets::Leave => None,
+            OccupiedPackets::Refuse(naming) | OccupiedPackets::RefuseUnlessCopied(naming) => Some(naming),
+        };
+        if let Some(naming) = naming {
+            for m in moves {
+                let mut names = wanted_destinations(fs, m, share(&m.0, &m.1), naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
+                // Arriving first can make a departing photo copy its stem packet for the new sibling. A packet
+                // with the same path that the departing photo treats as its full-name packet still moves.
+                let stem = crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem);
+                if displaces.contains_key(&m.1) || departing_stems.contains(&folded_path(&stem.to_string_lossy())) {
+                    names.push(stem);
+                }
+                wanted.insert(m.0.as_str(), names);
+            }
+        }
+    }
     let mut deferred = 0;
     while let Some(m) = remaining.pop_front() {
-        let result = if let Some(owner) = displaces.get(&m.1)
+        // Defer before comparing bytes. Even an identical packet may leave with
+        // its owner. After a full pass allow identical packets to break a cycle.
+        let waits = || {
+            wanted.get(m.0.as_str()).is_some_and(|names| {
+                names.iter().any(|dst| {
+                    departing
+                        .get(&folded_path(&dst.to_string_lossy()))
+                        .is_some_and(|owners| owners.iter().any(|owner| *owner != Path::new(&m.0) && leaving.contains(owner)))
+                })
+            })
+        };
+        if deferred < remaining.len() && !departing.is_empty() && waits() {
+            remaining.push_back(m);
+            deferred += 1;
+            continue;
+        }
+        let mut guard = PacketGuard {
+            owns_stem_at_destination: arrives_owning.contains(&share_key(&m.0, &m.1)),
+            fixed_destination: matches!(occupied, OccupiedPackets::RefuseUnlessCopied(_)),
+            ..Default::default()
+        };
+        let conflict = if let Some(owner) = displaces.get(&m.1)
             && !crate::sidecar::same_stem(&m.0, &m.1)
-            && let Some(packet) = packet_path(disk, &m.1, SidecarNaming::Stem)
+            && let Some(packet) = packet_path(fs, &m.1, SidecarNaming::Stem)
             && !is_copy_of_own_packet(disk, &m.0, &packet)
         {
-            // History can list moves in a different order than the original batch.
-            // Let the departing owner take its packet first, then recheck the disk.
-            // (Only the arriving move is deferred, so that the owner's own move runs first; ordering a chain such as `p → b.dng, q → p` so each destination is
-            // freed before it is used is not attempted: the rename planner never emits one, and such a batch rolls back whole.)
-            if deferred < remaining.len()
-                && remaining.iter().any(|(from, to)| {
-                    crate::sidecar::same_stem(from, &m.1)
-                        && !crate::sidecar::same_stem(from, to)
-                        && matches!(share(from, to), StemShare::Owner | StemShare::Alone | StemShare::Demoted | StemShare::DemotedAlone)
-                })
-            {
-                remaining.push_back(m);
-                deferred += 1;
-                continue;
-            }
-            Err(MoveError { message: sidecar_conflict(disk, moves, &m.1, &packet, owner), moved: false, pending_sidecars: Vec::new() })
+            Some(Conflict::Takes(packet, owner))
         } else {
-            move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered)
+            guard.check(&listed, m, share(&m.0, &m.1), &delivered, occupied, &leaving).map(|(packet, there)| Conflict::Leaves(packet, there))
+        };
+        let result = if let Some(conflict) = conflict {
+            let message = match conflict {
+                Conflict::Takes(packet, owner) => sidecar_conflict(disk, moves, &m.1, &packet, owner),
+                Conflict::Leaves(packet, there) => {
+                    let installed = delivered.contains_key(&folded_path(&there.to_string_lossy()));
+                    left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination)
+                }
+            };
+            Err(MoveError { message, moved: false, pending_sidecars: Vec::new() })
+        } else {
+            move_recorded(fs, &m.0, &m.1, share(&m.0, &m.1), &delivered, guarded.then_some(&guard))
         };
         let e = match result {
             Ok(sidecars) => {
+                leaving.remove(Path::new(&m.0));
                 deferred = 0;
-                for op in &sidecars.done {
+                for op in sidecars.done.iter().filter_map(|op| match op {
+                    PacketOp::Transfer(m) => Some(m),
+                    PacketOp::RemoveCopy(_) => None,
+                }) {
                     delivered.entry(folded_path(&op.to.to_string_lossy())).or_default().push(op.to.clone());
                 }
-                done.push((m, sidecars));
+                done.push(CompletedMove { from: &m.0, to: &m.1, sidecars });
                 continue;
             }
             Err(e) => e,
         };
-        let mut message = e.message;
-        let mut pending_sidecars = e.pending_sidecars;
-        let mut stuck = Vec::new();
-        if e.moved {
-            stuck.push(m.clone());
+        return Err(roll_back_batch(fs, &m.0, &m.1, e, done));
+    }
+    Ok(done)
+}
+
+fn roll_back_batch(fs: &dyn MoveFs, from: &str, to: &str, e: MoveError, done: Vec<CompletedMove<'_>>) -> BatchMoveError {
+    let mut message = e.message;
+    let mut pending_sidecars = e.pending_sidecars;
+    let mut stuck = Vec::new();
+    if e.moved {
+        stuck.push((from.to_owned(), to.to_owned()));
+    }
+    for CompletedMove { from, to, sidecars } in done.into_iter().rev() {
+        if let Err(e) = move_photo_back(fs, from, to) {
+            message.push_str(&format!("; {e}"));
+            // Its packets stay with the photo at its destination.
+            stuck.push((from.to_owned(), to.to_owned()));
+        } else {
+            pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
         }
-        for (d, sidecars) in done.into_iter().rev() {
-            // (a move whose paths are the same file moved nothing, so there is nothing to take back)
-            let back = if Path::new(&d.0) == Path::new(&d.1) { Ok(()) } else { move_one(fs, Path::new(&d.1), Path::new(&d.0)) };
-            if let Err(e) = back {
-                message.push_str(&format!("; {} could not be moved back to {}: {e}", d.1, d.0));
-                // This move completed before rollback. Its packets stay with the photo at its destination.
-                stuck.push(d.clone());
-            } else {
-                pending_sidecars.extend(sidecars.roll_back(fs, &mut message));
-            }
+    }
+    BatchMoveError { message, stuck, pending_sidecars, files_back: false }
+}
+
+/// Reverse the recorded moves after a catalog rejection. A failed reverse move takes back
+/// the earlier reversals, reporting those that stayed reversed and any packet repairs.
+pub(super) fn reverse_completed(fs: &dyn MoveFs, completed: Vec<CompletedMove<'_>>) -> std::result::Result<(), BatchMoveError> {
+    let mut done = Vec::new();
+    for m in completed.into_iter().rev() {
+        let (from, to) = (m.to, m.from);
+        match m.reverse(fs) {
+            Ok(reversed) => done.push(reversed),
+            Err(e) => return Err(roll_back_batch(fs, from, to, e, done)),
         }
-        return Err(BatchMoveError { message, stuck, pending_sidecars, files_back: false });
     }
     Ok(())
 }
@@ -581,7 +952,7 @@ pub(crate) fn repair_inverse_names(op: &mut Op) {
 }
 
 /// `rest`, what is left of a rollback that failed part-way, once the files were moved back (`moved_back`, the result of
-/// [`move_all_shared`] on the moves back): the `SetFile`s of a photo whose file did go back become `Relink`s, the same
+/// [`reverse_completed`]): the `SetFile`s of a photo whose file did go back become `Relink`s, the same
 /// change to the catalog that moves no file; those of a photo whose file stayed where it went keep moving it. A photo is
 /// judged by the path its last `SetFile` points to, as `Session::file_moves` plans its move. The result is a `Batch` of
 /// `corrections` (the ops that undo the path corrections already made, which must run first) followed by the rewritten

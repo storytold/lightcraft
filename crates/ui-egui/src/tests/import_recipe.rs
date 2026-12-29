@@ -61,14 +61,15 @@ fn rects(h: &mut Headless, id: &str) -> ([f64; 4], [f64; 4]) {
 }
 
 /// Click a widget of the review, scrolling the review first when the widget is below its window
-/// (the review's content scrolls; the Batch edits section is at the bottom of it).
+/// (the options scroll beside the photos; the Batch edits section is at the bottom of them).
 fn click(h: &mut Headless, id: &str) {
     for _ in 0..40 {
         let (w, win) = rects(h, id);
         if w[1] + w[3] <= win[1] + win[3] - 30.0 {
             break;
         }
-        h.request("ui.move", json!({"x": win[0] + win[2] / 2.0, "y": win[1] + win[3] / 2.0}), T);
+        let (options, _) = rects(h, "import:options");
+        h.request("ui.move", json!({"x": options[0] + options[2] / 2.0, "y": options[1] + options[3] / 2.0}), T);
         h.request("ui.scroll", json!({"dy": -400.0}), T);
         h.settle(SETTLE);
     }

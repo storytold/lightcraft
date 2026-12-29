@@ -452,6 +452,26 @@ fn a_refused_save_stops_quit_and_a_second_quit_discards() {
     assert!(h.app.may_close_after_saving_edits(&ctx), "Quit again, after the error was shown, gives the text up");
 }
 
+/// Quit Anyway set photos waiting to be imported aside, and then refused text keeps the app open: that quit is over, so
+/// the photos come back and the next quit asks again. While the quit still waits for Trash work, it isn't over.
+#[test]
+fn a_refused_save_gives_back_the_photos_a_quit_set_aside() {
+    use crate::panels::notices::GivenUp;
+    for waits_for_trash in [false, true] {
+        let mut h = typing_refused_gps();
+        let ctx = h.view.ctx.clone();
+        h.app.waiting_import.files = vec!["waiting.jpg".into()];
+        GivenUp::take(&mut h.app);
+        h.app.quit_confirmed = true;
+        h.app.quit_tasks_confirmed = true;
+        h.app.quit_waiting_for_trash = waits_for_trash.then_some(0.0);
+        assert!(!h.app.may_close_after_saving_edits(&ctx), "Quit went ahead with refused text typed");
+        assert_eq!(h.app.waiting_import.files.is_empty(), waits_for_trash);
+        assert_eq!((h.app.quit_confirmed, GivenUp::needs_library(&h.app)), (waits_for_trash, waits_for_trash));
+        assert_eq!(h.app.quit_tasks_confirmed, waits_for_trash);
+    }
+}
+
 /// The same for Open Library: it refuses, saying why, and the library stays; the second try goes ahead.
 #[test]
 fn a_refused_save_stops_a_library_switch_and_a_second_try_discards() {
@@ -521,4 +541,28 @@ fn a_refused_save_is_given_up_when_the_switch_comes_from_inside_a_pass() {
     assert_ne!(h.app.session.library_generation(), generation, "given up the second time: the library switched");
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A country code the engine refuses stays in the field, still edited, so it can be corrected instead of retyped.
+#[test]
+fn a_refused_country_code_stays_in_the_field_to_be_corrected() {
+    // (tall enough to show the field without scrolling the panel)
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1200.0, 2400.0], 1.0);
+    h.settle(T);
+    let id = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    h.app.ui.right = RightPanel::Info;
+    h.settle(T);
+    steps(&mut h);
+    let code = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.country_code.clone();
+    assert!(code(&h).is_empty(), "no code yet");
+    type_into(&mut h, "field:countryCode", "FRA");
+    let other = h.app.session.visible_cloned()[1];
+    h.app.run("library.select", json!({"ids": [other.0]})).unwrap();
+    key(&mut h, egui::Key::Enter);
+    assert!(code(&h).is_empty(), "three letters are refused");
+    key(&mut h, egui::Key::Backspace);
+    key(&mut h, egui::Key::Enter);
+    assert_eq!(code(&h), "FR", "corrected without typing it again, on the photo it was typed for");
+    assert!(h.app.session.catalog.photo(other).unwrap().meta.country_code.is_empty(), "not on the photo selected since");
 }
