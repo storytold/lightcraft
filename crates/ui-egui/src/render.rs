@@ -640,6 +640,8 @@ pub struct Renderer {
     profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
     /// The same for the imported camera profiles: each one's fingerprint, by id.
     cameras_seen: HashMap<String, u64>,
+    /// Last Smart Preview invalidation generation observed by [`Self::follow_smart_previews`].
+    smart_generation: u64,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
@@ -896,6 +898,7 @@ impl Renderer {
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
             cameras_seen: HashMap::new(),
+            smart_generation: 0,
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -2160,6 +2163,16 @@ impl Renderer {
         self.catalog_rev = rev;
     }
 
+    /// Drop thumbnail input records when any Smart Preview is rebuilt or discarded so an offline
+    /// thumbnail kept loaded through the rebuild recomputes its cache key instead of returning
+    /// early in [`Self::thumb_current`] (#5986). Loaded textures stay until a different key arrives.
+    pub(crate) fn follow_smart_previews(&mut self, generation: u64) {
+        if self.smart_generation != generation {
+            self.thumb_inputs.clear();
+            self.smart_generation = generation;
+        }
+    }
+
     /// Follow the session's imported profiles (`profiles`): a thumbnail record ([`Self::thumb_current`]) knows its
     /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
     /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
@@ -2394,6 +2407,7 @@ impl Renderer {
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
         self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
+        self.follow_smart_previews(session.media.smart_availability.generation());
         self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window

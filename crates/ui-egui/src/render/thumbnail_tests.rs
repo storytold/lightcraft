@@ -3726,6 +3726,76 @@ fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails
     assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rebuilt_smart_preview_refreshes_loaded_offline_thumbnail() {
+    let dir = std::env::temp_dir().join(format!("lc-smart-rebuild-thumb-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    let smart_dir = dir.join("smart");
+    let original = dir.join("offline-rebuild.DNG");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new();
+    s.media.smart_dir = Some(smart_dir.clone());
+    s.media.file_loader = Some(Arc::new(|path, _, _| {
+        if !std::path::Path::new(path).exists() {
+            return Err("offline".into());
+        }
+        Ok((lightcraft_raster::Rgb32f::filled(24, 24, [0.7; 3]), lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+    }));
+    let mut p = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "offline-rebuild.DNG", "DNG", 64, 64, "");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.as_shot_wb = Some((5500.0, 0.0));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+    let proxy = lightcraft_engine::smart::sharded_file_path(&smart_dir, &p);
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    let old_facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    std::fs::write(&proxy, lightcraft_engine::smart::encode(&lightcraft_raster::Rgb32f::filled(16, 16, [0.2; 3]), Some(&old_facts)).unwrap())
+        .unwrap();
+
+    let mut app = crate::LightcraftApp::new(s, crate::Services::default());
+    app.renderer.keep_pixels = true;
+    let work = std::rc::Rc::new(std::cell::RefCell::new(Work::default()));
+    app.renderer.set_offload(Box::new(Manual(work.clone())));
+    let ctx = egui::Context::default();
+    app.renderer.poll(&ctx, &mut app.session);
+
+    let id = PhotoId(1);
+    let slot = Slot::Thumb(id);
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 10, true);
+    let (_, job1) = take_job(&work);
+    let key1 = job1.key;
+    let r1 = job1.run();
+    app.session.accept(&r1);
+    finish(&mut app, &work, &ctx, slot, r1);
+    assert_eq!(app.renderer.textures[&slot].key, key1);
+    let first_luma = app.renderer.thumb(id).unwrap().cpu_image().unwrap().pixels[0].r();
+
+    // Reconnect original, replace the proxy with corrupt bytes so `library.smartPreviews`
+    // rebuilds it from the online original, then disconnect again while keeping the old
+    // thumbnail texture loaded.
+    let orig_str = original.to_string_lossy().into_owned();
+    std::fs::write(&original, b"online").unwrap();
+    app.session.media.availability.invalidate(&orig_str);
+    std::fs::write(&proxy, b"damaged").unwrap();
+    let built = app.session.execute("library.smartPreviews", &serde_json::json!({"ids": [id.0]})).unwrap();
+    assert_eq!(built["repaired"], 1, "{built}");
+    std::fs::remove_file(&original).unwrap();
+    app.session.media.availability.invalidate(&orig_str);
+    assert!(app.renderer.textures.contains_key(&slot), "old thumbnail stays loaded through rebuild");
+
+    let before_jobs = app.renderer.thumb_jobs_built;
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 10, true);
+    assert_eq!(app.renderer.thumb_jobs_built, before_jobs + 1, "rebuilt smart preview must clear thumb_inputs");
+    let (submitted, job2) = take_job(&work);
+    assert_eq!(submitted, slot);
+    let key2 = job2.key;
+    assert_ne!(key1, key2, "rebuilt smart preview must produce a new thumbnail cache key");
+    finish(&mut app, &work, &ctx, slot, job2.run());
+    let second_luma = app.renderer.thumb(id).unwrap().cpu_image().unwrap().pixels[0].r();
+    assert!(second_luma > first_luma, "grid must refresh to rebuilt preview pixels ({second_luma} <= {first_luma})");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
 /// shows stays and no job is built; with other content, it is asked for again under a new key.
 #[test]

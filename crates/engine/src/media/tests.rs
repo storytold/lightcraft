@@ -1146,3 +1146,49 @@ fn rebuilt_smart_preview_invalidates_fit_source_pixels() {
     let second_luma = mean(r2.rendered.as_ref().unwrap());
     assert!(second_luma > first_luma, "rebuilt proxy must replace Fit source pixels ({second_luma} <= {first_luma})");
 }
+
+/// With a shared Smart Previews folder, a synchronous session must revalidate its retained proxy
+/// when another session replaces the file without invalidating the first session's cache.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_smart_preview_rebuild_invalidates_other_sync_session_cache() {
+    let dir = crate::tests::TestDir::new("smart-preview-shared-sync-session");
+    let smart_dir = dir.join("smart");
+    let original = dir.join("offline-shared.DNG");
+    let mut p = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "offline-shared.DNG", "DNG", 64, 64, "");
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.as_shot_wb = Some((5500.0, 0.0));
+
+    let mut s1 = crate::Session::new();
+    s1.media.smart_dir = Some(smart_dir.clone());
+    s1.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+    let mut s2 = crate::Session::new();
+    s2.media.smart_dir = Some(smart_dir.clone());
+    s2.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+
+    let preview = crate::smart::PreviewPath::new(&smart_dir, &p);
+    let path = preview.write_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(24, 24, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+
+    let mean = |r: &Rendered| r.image.data.iter().map(|px| u64::from(px[1])).sum::<u64>() / r.image.data.len() as u64;
+    let job1 = s1.thumb_job(p.id, 64).unwrap();
+    let key1 = job1.cache.clone().unwrap().1;
+    let r1 = job1.run();
+    let first_luma = mean(r1.rendered.as_ref().unwrap());
+    s1.accept(&r1);
+
+    // Session 2 replaces the shared proxy and invalidates only its own availability cache.
+    std::fs::write(path, crate::smart::encode(&Rgb32f::filled(32, 32, [0.6; 3]), Some(&facts)).unwrap()).unwrap();
+    s2.media.smart_availability.invalidate(&[path.to_path_buf()]);
+
+    let job2 = s1.thumb_job(p.id, 64).unwrap();
+    assert!(!matches!(job2.source, SourceRef::Fit { .. } | SourceRef::Loaded(_)));
+    let key2 = job2.cache.clone().unwrap().1;
+    assert_ne!(key1, key2, "synchronous session must notice the rebuilt shared proxy");
+    let r2 = job2.run();
+    let second_luma = mean(r2.rendered.as_ref().unwrap());
+    assert!(second_luma > first_luma, "rebuilt shared proxy must replace cached pixels ({second_luma} <= {first_luma})");
+}

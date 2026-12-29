@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_catalog::Photo;
@@ -48,6 +49,7 @@ impl Validated {
 pub struct Availability {
     #[cfg(any(test, not(target_arch = "wasm32")))]
     validated: Validated,
+    generation: Arc<AtomicU64>,
     any: FileAvailability,
     preview: FileAvailability,
     sensor: FileAvailability,
@@ -70,6 +72,7 @@ impl Default for Availability {
             legacy_sensor: cache(Compatibility::LegacySensorRaw),
             #[cfg(any(test, not(target_arch = "wasm32")))]
             validated,
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -86,9 +89,17 @@ impl Availability {
         self.any.is_background() && self.preview.is_background() && self.sensor.is_background() && self.legacy_sensor.is_background()
     }
 
+    /// Monotonic counter bumped whenever a Smart Preview path is invalidated (rebuilt or removed).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     /// Writes and explicit discards invalidate every interpretation, including in-flight probes.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn invalidate(&self, paths: &[std::path::PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
         for path in paths {
             self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
             let path = path.to_string_lossy();
@@ -96,6 +107,7 @@ impl Availability {
                 cache.invalidate(&path);
             }
         }
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -123,11 +135,8 @@ impl Availability {
     /// Reads only in-memory caches in background mode; validates candidates in priority order otherwise.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn current_identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
-        if let Some(id) = self.identity(dir, photo) {
-            return Some(id);
-        }
         if self.is_background() {
-            return None;
+            return self.identity(dir, photo);
         }
         for (path, compatibility) in super::PreviewPath::new(dir, photo).load_candidates() {
             if self.validated.check(&path, compatibility) {

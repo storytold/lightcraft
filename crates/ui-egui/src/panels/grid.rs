@@ -954,6 +954,7 @@ pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usi
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
         return;
     }
+    app.renderer.follow_smart_previews(app.session.media.smart_availability.generation());
     let bucket = lightcraft_engine::media::thumb_bucket(size);
     if let Some(photo) = app.session.catalog.photo(id)
         && app.renderer.thumb_current(photo, bucket, priority)
