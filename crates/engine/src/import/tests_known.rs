@@ -278,15 +278,17 @@ fn a_review_of_new_raws_reads_none_of_them_in_full() {
 
 /// Given a raw that was reviewed by its headers, when another one of the same size takes its place before the Copy
 /// (taken at another time, or alike but written at another time, or alike in that too but another file), then it is not
-/// copied and the report says why; a review after that shows the new one, and it is copied.
+/// copied and the report says why; a review after that, or before the Copy, shows the new one, and it is copied.
 #[test]
 fn a_raw_replaced_after_its_review_is_not_copied() {
     let reviewed = "2026-01-01T10:00:00\nfirst";
     let alike = "2026-01-01T10:00:00\nother";
-    for (tag, replacement, age) in [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", alike, 30), ("file", alike, 60)] {
+    for (tag, replacement, age) in
+        [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", alike, 30), ("file", alike, 60), ("file-reviewed-again", alike, 60)]
+    {
         let mut card = Card::new(&format!("replaced-{tag}"), &[("a.cr2", reviewed), ("b.cr2", "2026-01-01T10:00:01\nsecond")]);
         let dest = card.dir.join("copied");
-        if tag == "file" && !lightcraft_catalog::file_number::numbers_last(&card.dir.join("a.cr2")) {
+        if tag.starts_with("file") && !lightcraft_catalog::file_number::numbers_last(&card.dir.join("a.cr2")) {
             lightcraft_testkit::skip!(System, "the file system of {} is not known to keep a file's number", card.dir.display());
             continue;
         }
@@ -306,6 +308,14 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
         assert_eq!((paths.len(), card.read()), (2, Vec::new()), "{tag}");
         assert_eq!(reviewed.len(), replacement.len());
         write(replacement, age);
+        if tag == "file-reviewed-again" {
+            let paths = files(scan(&mut card.s, &[card.dir.to_string_lossy().to_string()]));
+            let report = import_with(&mut card.s, &paths, &opts).unwrap();
+            assert!(report.imported.len() == 2 && report.failed.is_empty(), "{report:?}");
+            let hashes: Vec<_> = report.imported.iter().map(|id| card.s.catalog.photo(PhotoId(*id)).unwrap().content_hash.clone()).collect();
+            assert!(hashes.contains(&Some(hash_of(replacement))), "{hashes:?}");
+            continue;
+        }
         let report = import_with(&mut card.s, &paths, &opts).unwrap();
         assert_eq!(report.imported.len(), 1, "{tag}: the other raw is copied: {report:?}");
         assert!(

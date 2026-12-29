@@ -413,17 +413,31 @@ pub(crate) enum Seen {
 }
 
 impl Seen {
-    /// Whether the file is still the one `info` was read from, by its size and, for one known by its headers alone
-    /// (no content hash tells another file of that size later), its modification time.
-    pub(super) fn is_as_probed(self, info: &ProbeInfo) -> bool {
+    /// Whether the file at `path`, seen as this, is still the one `info` was read from, by its size and, for one known by
+    /// its headers alone (no content hash tells another file of that size later), its modification time and its number on
+    /// the disk ([`is_as_reviewed`]).
+    pub(super) fn is_as_probed(self, path: &str, info: &ProbeInfo) -> bool {
         let Seen::At { len, modified, .. } = self else { return false };
-        len == info.file_size && !(info.sparse_header && modified_differs(modified, info.file_modified_stamp))
+        len == info.file_size
+            && !(info.sparse_header && (modified_differs(modified, info.file_modified_stamp) || is_another_file(path, info.file_number)))
     }
 }
 
 /// Whether two modification times, where both are known, are of different files.
 fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> bool {
     a.zip(b).is_some_and(|(a, b)| a != b)
+}
+
+/// Whether the file at `path` has another number than `known`, on a disk whose numbers last. It opens the file.
+fn is_another_file(path: &str, known: Option<(u64, u64)>) -> bool {
+    use lightcraft_catalog::file_number::{file_number, numbers_last};
+    let Some((_, known)) = known else { return false };
+    let now = || {
+        let file = crate::read_file::open_regular(path).ok()?;
+        let meta = file.metadata().ok()?;
+        file_number(&file, &meta)
+    };
+    numbers_last(Path::new(path)) && now().is_some_and(|(_, now)| now != known)
 }
 
 /// Whether the file at `path`, read in full as `now`, is the one a review showed from its headers as `shown`: the same
@@ -544,19 +558,19 @@ pub(super) fn drop_header_probes(
     dropped
 }
 
-/// The probes in `cache` of `files` that are still true: the file is looked at ([`stat_all`]) and
+/// The probes in `cache` of `files` that are still true: each file is looked at ([`at_once`]) and
 /// `ok` says it is as it was probed. `None` for a file with no probe in `cache`, one that changed,
 /// and one not looked at because `cancel` was set.
 pub(super) fn reusable_probes(
     files: &[String],
     cache: &mut HashMap<String, ProbeInfo>,
     cancel: &std::sync::atomic::AtomicBool,
-    ok: impl Fn(Seen, &ProbeInfo) -> bool,
+    ok: impl Fn(&str, Seen, &ProbeInfo) -> bool + Sync,
 ) -> Vec<Option<ProbeInfo>> {
     let held: Vec<Option<ProbeInfo>> = files.iter().map(|f| cache.remove(f)).collect();
-    let asked: Vec<&str> = files.iter().zip(&held).filter(|(_, h)| h.is_some()).map(|(f, _)| f.as_str()).collect();
-    let mut seen = stat_all(&asked, cancel, stat_file).into_iter();
-    held.into_iter().map(|h| h.filter(|info| seen.next().is_some_and(|s| s != Seen::Unchecked && ok(s, info)))).collect()
+    let asked: Vec<(&str, &ProbeInfo)> = files.iter().zip(&held).filter_map(|(f, h)| Some((f.as_str(), h.as_ref()?))).collect();
+    let mut good = at_once(&asked, cancel, |(f, info)| ok(f, stat_file(f), info)).into_iter();
+    held.into_iter().map(|h| h.filter(|_| good.next().flatten().unwrap_or(false))).collect()
 }
 
 /// What looking at the file of a browsed (Local) record found ([`browsed_files_changed`]).
