@@ -331,34 +331,35 @@ fn preview_only_permission(
     if !found.unhashed.contains_key(&id) {
         return Ok(serde_json::json!(id));
     }
-    let Some(files) = app.caches.export_preview_only_files.get() else {
+    let Some(files) = app.caches.export_preview_only_files.as_ref().and_then(|files| files.get()) else {
         return Err(crate::i18n::tr("The original files are still being checked. Try again in a moment.").to_string());
     };
     Ok(serde_json::json!({"id": id, "file": files.get(&id).map_or("", String::as_str)}))
 }
 
-/// The permission was just given: a worker notes which files the photos have that the library has no hash of, so that
-/// another one put in place of one of them before the export is confirmed isn't taken for it.
-fn note_preview_only_files(
-    app: &mut LightcraftApp,
-    ctx: &egui::Context,
-    opts: &mut lightcraft_engine::export::ExportOptions,
-    found: &lightcraft_engine::export::PreviewOnlyPhotos,
-) {
-    // (a new one each time: what a worker of an earlier choice still finds isn't for this one)
+/// Before the permission can be given: a worker notes which files the photos have that the library has no hash of, so
+/// that another one put in place of one of them from then on isn't taken for it.
+fn note_preview_only_files(app: &mut LightcraftApp, ctx: &egui::Context, found: &lightcraft_engine::export::PreviewOnlyPhotos) {
+    // (a new one each time: what a worker still finds for other photos isn't for these)
     let noted = std::sync::Arc::new(std::sync::OnceLock::new());
-    app.caches.export_preview_only_files = noted.clone();
+    app.caches.export_preview_only_files = Some(noted.clone());
     if found.unhashed.is_empty() {
         return;
     }
-    let paths = found.unhashed.clone();
+    let (paths, looked) = (found.unhashed.clone(), noted.clone());
     let look = move || {
-        let _ = noted.set(lightcraft_engine::export::allowed_files(&paths));
+        let _ = looked.set(lightcraft_engine::export::allowed_files(&paths));
     };
     if let Err(e) = crate::tasks::spawn(app, "Checking original files", None, look, |_, _, ()| {}) {
-        opts.allow_preview_only = false;
+        // (no file is known, so the export refuses each of them)
+        let _ = noted.set(Default::default());
         app.toast_error(ctx, e);
     }
+}
+
+/// Whether the permission has to wait: it is for the files [`note_preview_only_files`] finds, and it hasn't yet.
+fn checking_preview_only_files(app: &LightcraftApp, found: &lightcraft_engine::export::PreviewOnlyPhotos) -> bool {
+    !found.unhashed.is_empty() && app.caches.export_preview_only_files.as_ref().is_none_or(|files| files.get().is_none())
 }
 
 /// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken
@@ -376,6 +377,7 @@ fn settle_preview_only(
     let (asked_library, asked) = &app.caches.export_preview_only_asked;
     if !measuring && (*asked_library != library || !asked.same_files(&found)) {
         app.caches.export_preview_only_asked = (library, found.clone());
+        app.caches.export_preview_only_files = None;
     }
     found
 }

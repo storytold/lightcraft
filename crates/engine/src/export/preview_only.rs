@@ -184,10 +184,18 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
 /// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]; empty for one that can't be read, which no
 /// file matches. It waits for the disk and may read whole files ([`stamp`]), so it is not for the window's thread.
 pub fn allowed_files(paths: &HashMap<PhotoId, String>) -> HashMap<PhotoId, String> {
-    let stamps: Vec<_> =
-        paths.iter().map(|(id, path)| (*id, path, crate::read_file::open_regular(path).ok().and_then(|file| stamp(&file)))).collect();
-    // (after the quick look at all of them, so that none waits for another to be read)
-    stamps.into_iter().map(|(id, path, stamp)| (id, stamp.or_else(|| crate::cmd::missing::file_hash(path)).unwrap_or_default())).collect()
+    paths.iter().map(|(id, path)| (*id, which_file(path, stamp).unwrap_or_default())).collect()
+}
+
+/// Which file is at `path`: its `stamp`, or the hash of its bytes when it has none.
+fn which_file(path: &str, stamp: impl FnOnce(&std::fs::File) -> Option<String>) -> Option<String> {
+    use std::io::Read;
+    // (opened once: another file put at the path from here on isn't the one read)
+    let file = crate::read_file::open_regular(path).ok()?;
+    stamp(&file).or_else(|| {
+        let size = file.metadata().ok()?.len();
+        crate::cmd::missing::hash_reader((&file).take(size))
+    })
 }
 
 /// Which file of the disk `file` is, and when it last changed in any way. Another file at its place, or written into it,
@@ -233,4 +241,25 @@ pub(super) fn check(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions) -> Result
     Err(format!(
         "nothing was exported: only the camera's embedded JPEG preview can be read from {names}, not the raw data. Set `allowPreviewOnly` to true, or to the ids of the photos it is allowed for, to export from the preview. If the file can be read by now, reload it from disk first."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    /// On a drive that records no change time a file is told by its bytes: those of the file that was looked at, also when
+    /// another one is put at its path before they are read.
+    #[test]
+    fn a_file_without_a_change_time_is_read_through_the_handle_it_was_looked_at_with() {
+        let dir = std::env::temp_dir().join(format!("lc-preview-only-handle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.nef");
+        std::fs::write(&path, b"first").unwrap();
+        let told = super::which_file(&path.to_string_lossy(), |_| {
+            std::fs::rename(&path, dir.join("aside.nef")).unwrap();
+            std::fs::write(&path, b"other").unwrap();
+            None
+        });
+        assert_eq!(told, crate::cmd::missing::hash_reader(&b"first"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
