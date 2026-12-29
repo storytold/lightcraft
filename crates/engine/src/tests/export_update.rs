@@ -336,7 +336,8 @@ fn an_export_is_of_the_smart_preview_as_it_is_not_of_an_older_one_in_memory() {
         assert!(shown.from_proxy);
         s.media.insert_source(ids[0], level, shown);
     }
-    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update"}));
+    // (no metadata: it holds the time of the export)
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "metadata": "none", "conflict": "update"}));
     let to = |name: &str| Destination { dir: dir.join(name).to_string_lossy().into_owned(), exact: None };
     let run = |s: &mut Session, name: &str, between: &dyn Fn()| {
         let items = prepare_batch(s, &ids, &options).unwrap();
