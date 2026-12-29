@@ -193,8 +193,8 @@ pub struct TableParts {
 enum Values {
     /// The text they are decoded from.
     Text(Arc<str>),
-    /// A `.cube` LUT, as it is, and whether the render is an SDR one, which cuts the LUT's colours at 0 and 1.
-    Cube(Arc<Lut3d>, bool),
+    /// A `.cube` LUT, as it is.
+    Cube(Arc<Lut3d>),
 }
 
 impl PartialEq for Values {
@@ -202,7 +202,7 @@ impl PartialEq for Values {
     fn eq(&self, other: &Values) -> bool {
         match (self, other) {
             (Values::Text(a), Values::Text(b)) => a == b,
-            (Values::Cube(a, sdr), Values::Cube(b, other)) => Arc::ptr_eq(a, b) && sdr == other,
+            (Values::Cube(a), Values::Cube(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -214,7 +214,7 @@ impl Values {
     fn bytes(&self) -> usize {
         match self {
             Values::Text(t) => t.len(),
-            Values::Cube(l, _) => lut_bytes(l),
+            Values::Cube(l) => lut_bytes(l),
         }
     }
 }
@@ -247,13 +247,13 @@ pub struct ColorTable {
 }
 
 impl ColorTable {
-    /// A `.cube` LUT as a colour table, for a render whose output isn't sRGB. The format doesn't say which space a LUT
-    /// is for, so every one is read as sRGB: the photo then has the same look in every output space. `sdr`: what an
-    /// Amount above 100 takes past black or white is cut there, as an SDR render's sRGB output does.
-    pub(crate) fn of_cube(lut: Arc<Lut3d>, sdr: bool) -> ColorTable {
+    /// A `.cube` LUT as a colour table, for an SDR render whose output isn't sRGB (an HDR one: [`ContinueSpace`]). The
+    /// format doesn't say which space a LUT is for, so every one is read as sRGB: the photo then has the same look in
+    /// every output space.
+    pub(crate) fn of_cube(lut: Arc<Lut3d>) -> ColorTable {
         ColorTable {
             size: lut.size,
-            values: Values::Cube(lut, sdr),
+            values: Values::Cube(lut),
             primaries: TablePrimaries::Srgb,
             transfer: TableTransfer::Srgb,
             gamut: Gamut::Continue,
@@ -318,7 +318,7 @@ impl ColorTable {
     /// ([`Self::decode_error`] says why; the render goes on without the table).
     pub fn lut(&self) -> Option<Arc<Lut3d>> {
         let text = match &self.values {
-            Values::Cube(l, _) => return Some(l.clone()),
+            Values::Cube(l) => return Some(l.clone()),
             Values::Text(t) => t,
         };
         let key = CacheKey::Table(self.values.clone());
@@ -365,7 +365,7 @@ impl ColorTable {
             Gamut::Clip => (cl, m.map(|v| v.clamp(0.0, 1.0))),
             Gamut::Extend => (c, std::array::from_fn(|i| m[i] + (c[i] - cl[i]))),
             Gamut::Continue => {
-                let v = continued(lut, c, k, matches!(self.values, Values::Cube(_, true)));
+                let v = continued(lut, c, k, 1.0);
                 (v, v)
             }
         }
@@ -532,26 +532,47 @@ impl ClipSpace {
     /// first, and gives another colour (an sRGB red of 3, linear, keeps Rec. 2020 green 0.207 here, 0.115 that way).
     /// The GPU does the same (`lut_hold` in `finish.wgsl`).
     pub fn hold(&self, e: [f32; 3]) -> [f32; 3] {
-        let dec = |v: f32| lightcraft_color::transfer::srgb_to_linear(v.abs()).copysign(v);
-        let enc = |v: f32| lightcraft_color::transfer::linear_to_srgb(v.abs()).copysign(v);
-        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| std::array::from_fn::<f32, 3, _>(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
-        let t = mul(&self.into, e.map(dec)).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-        mul(&self.back, t).map(enc)
+        let t = self.linear(e).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        self.encoded(t)
+    }
+
+    /// The matrices between the linear output RGB `to_out` takes linear Rec. 2020 to and the linear RGB of `primaries`.
+    fn of(primaries: TablePrimaries, to_out: &[[f32; 3]; 3]) -> ClipSpace {
+        let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
+        let space = primaries.space();
+        let into = REC2020.to_space(&space).mul(&to_out.inverse().unwrap_or(Mat3::IDENTITY));
+        let back = to_out.mul(&space.to_space(&REC2020));
+        ClipSpace { into: into.0.map(|r| r.map(|v| v as f32)), back: back.0.map(|r| r.map(|v| v as f32)) }
+    }
+
+    /// Encoded output colour `e` (the sRGB curve, odd-symmetric) in the table's linear RGB.
+    fn linear(&self, e: [f32; 3]) -> [f32; 3] {
+        crate::default_tone::mul3(&self.into, e.map(|v| lightcraft_color::transfer::srgb_to_linear(v.abs()).copysign(v)))
+    }
+
+    /// The table's linear RGB `t` as an encoded output colour: [`Self::linear`] back.
+    fn encoded(&self, t: [f32; 3]) -> [f32; 3] {
+        crate::default_tone::mul3(&self.back, t).map(|v| lightcraft_color::transfer::linear_to_srgb(v.abs()).copysign(v))
     }
 }
 
-/// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`Gamut::Continue`]): in sRGB what an sRGB
-/// render has there, cut at 0 and 1 when that is an SDR one (`sdr`). Outside it, what the colour an sRGB render maps `c`
-/// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there.
-fn continued(lut: &Lut3d, c: [f64; 3], k: f64, sdr: bool) -> [f64; 3] {
-    let inside = c.iter().all(|v| (0.0..=1.0).contains(v));
+/// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`Gamut::Continue`]) in a render up to linear
+/// `peak`: in sRGB what an sRGB render has there, which is cut at 0 and 1 in SDR (`peak` 1) and has the part above SDR
+/// white carried over in HDR. Outside it, what the colour an sRGB render maps `c` to gets, and what that mapping took
+/// off `c`, as far as the LUT keeps the colour there.
+fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32) -> [f64; 3] {
+    let sdr = peak <= 1.0;
+    let top = if sdr { 1.0 } else { srgb_enc(f64::from(peak)) };
+    let inside = c.iter().all(|v| (0.0..=top).contains(v));
     let near = if inside {
         c
     } else {
-        let (near, _) = gamut_map_to(c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), 1.0);
-        near.map(|v| srgb_enc(f64::from(v)).clamp(0.0, 1.0))
+        let (near, _) = gamut_map_to(c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), peak.max(1.0));
+        near.map(|v| srgb_enc(f64::from(v)).clamp(0.0, top))
     };
-    let m = lut.apply(near.map(|v| v as f32)).map(f64::from);
+    let shown = near.map(|v| v.min(1.0));
+    let m = lut.apply(shown.map(|v| v as f32)).map(f64::from);
+    let m: [f64; 3] = std::array::from_fn(|i| m[i] + (near[i] - shown[i]));
     let out: [f64; 3] = std::array::from_fn(|i| {
         let v = near[i] + (m[i] - near[i]) * k;
         if sdr { v.clamp(0.0, 1.0) } else { v }
@@ -585,10 +606,7 @@ impl ExtendSpace {
     /// table's encoding, look up the clamped value, add the excess outside 0–1 back in the
     /// table's encoding, and convert back. The GPU does the same (`lut_extend` in `finish.wgsl`).
     pub fn apply(&self, l: &Lut3d, k: f32, e: [f32; 3]) -> [f32; 3] {
-        let dec = |v: f32| lightcraft_color::transfer::srgb_to_linear(v.abs()).copysign(v);
-        let enc = |v: f32| lightcraft_color::transfer::linear_to_srgb(v.abs()).copysign(v);
-        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| std::array::from_fn::<f32, 3, _>(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]);
-        let t = mul(&self.space.into, e.map(dec)).map(|v| self.transfer.encode(f64::from(v)));
+        let t = self.space.linear(e).map(|v| self.transfer.encode(f64::from(v)));
         let cl = t.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         let m = l.apply(cl.map(|v| v as f32)).map(f64::from);
         let kf = f64::from(k);
@@ -603,7 +621,42 @@ impl ExtendSpace {
             let d = self.transfer.decode(v) as f32;
             if d.is_finite() { d } else { 0.0 }
         });
-        mul(&self.space.back, lin).map(enc)
+        self.space.encoded(lin)
+    }
+}
+
+/// What an HDR render whose output isn't sRGB applies a `.cube` LUT with ([`Self::apply`]): the LUT is read as sRGB
+/// there too, and what lies above SDR white is carried over in sRGB, as an HDR render to sRGB carries it. Carried over
+/// in the output's own space, it would give a highlight the LUT colours another colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContinueSpace {
+    /// Linear output RGB to linear sRGB and back.
+    pub space: ClipSpace,
+    /// The brightest linear output of the render (above 1).
+    pub peak: f32,
+}
+
+impl ContinueSpace {
+    /// For a render up to `peak` in the linear RGB `to_out` takes linear Rec. 2020 to.
+    pub fn new(to_out: &[[f32; 3]; 3], peak: f32) -> ContinueSpace {
+        ContinueSpace { space: ClipSpace::of(TablePrimaries::Srgb, to_out), peak }
+    }
+
+    /// LUT `l` at Amount `k` on encoded output colour `e` (the sRGB curve, odd-symmetric), as [`continued`] has it. The
+    /// GPU does the same (`lut_continue` in `finish.wgsl`).
+    pub fn apply(&self, l: &Lut3d, k: f32, e: [f32; 3]) -> [f32; 3] {
+        let srgb = |e: [f32; 3]| self.space.linear(e).map(|v| srgb_enc(f64::from(v)));
+        let e = e.map(|v| if v.is_finite() { v } else { 0.0 });
+        let top = lightcraft_color::transfer::linear_to_srgb(self.peak);
+        let held = e.map(|v| v.clamp(0.0, top));
+        let c = srgb(held);
+        let mut out = continued(l, c, f64::from(k), self.peak);
+        if held != e {
+            // what grain takes below black or past the peak isn't a colour for the LUT: all of it is carried over
+            let past = srgb(e);
+            out = std::array::from_fn(|i| out[i] + (past[i] - c[i]));
+        }
+        self.space.encoded(out.map(|v| srgb_dec(v) as f32))
     }
 }
 
@@ -611,11 +664,7 @@ impl ColorTable {
     /// The matrices between the linear output RGB `to_out` takes linear Rec. 2020 to and the table's linear RGB, as
     /// its bake takes them ([`Self::bake`]).
     pub fn clip_space(&self, to_out: &[[f32; 3]; 3]) -> ClipSpace {
-        let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
-        let space = self.primaries.space();
-        let into = REC2020.to_space(&space).mul(&to_out.inverse().unwrap_or(Mat3::IDENTITY));
-        let back = to_out.mul(&space.to_space(&REC2020));
-        ClipSpace { into: into.0.map(|r| r.map(|v| v as f32)), back: back.0.map(|r| r.map(|v| v as f32)) }
+        ClipSpace::of(self.primaries, to_out)
     }
 }
 

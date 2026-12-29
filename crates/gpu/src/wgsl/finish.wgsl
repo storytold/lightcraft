@@ -1031,6 +1031,53 @@ fn lut_extend(e: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// The sRGB curve, odd-symmetric: encoded -> linear and back.
+fn srgb_linear_odd(e: vec3<f32>) -> vec3<f32> {
+    return sign(e) * vec3<f32>(srgb_linear(abs(e.x)), srgb_linear(abs(e.y)), srgb_linear(abs(e.z)));
+}
+
+fn srgb_exact_odd(v: vec3<f32>) -> vec3<f32> {
+    return sign(v) * vec3<f32>(srgb_exact(abs(v.x)), srgb_exact(abs(v.y)), srgb_exact(abs(v.z)));
+}
+
+// (`color_table::ContinueSpace::apply`) a `.cube` LUT in an HDR render whose output isn't sRGB: read as sRGB, with what
+// lies above SDR white carried over there. A colour outside sRGB gets what the colour an sRGB render maps it to gets,
+// and the rest as far as the LUT keeps the colour (`color_table::continued`).
+fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
+    let into = mat_at(F_LUT_INTO);
+    let peak = pf(F_PEAK);
+    let top = srgb_exact(peak);
+    let amount = pf(F_LUT_AMT);
+    let e = select(vec3<f32>(0.0), e0, abs(e0) <= vec3<f32>(3.4e38));
+    let held = clamp(e, vec3<f32>(0.0), vec3<f32>(top));
+    let c = srgb_exact_odd(mul3(into, srgb_linear_odd(held)));
+    let outside = any(c < vec3<f32>(0.0)) || any(c > vec3<f32>(top));
+    var near = c;
+    if (outside) {
+        let lin = srgb_linear_odd(c);
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let mapped = gamut_apply(lin, luma, gamut_scale(lin, luma, peak), peak);
+        near = clamp(srgb_exact_odd(mapped), vec3<f32>(0.0), vec3<f32>(top));
+    }
+    let shown = min(near, vec3<f32>(1.0));
+    let m = lut_apply(shown) + (near - shown);
+    var out = near + (m - near) * amount;
+    if (outside) {
+        let hue_m = m - (m.x + m.y + m.z) / 3.0;
+        let hue_near = near - (near.x + near.y + near.z) / 3.0;
+        let before = dot(hue_near, hue_near);
+        var kept = 0.0;
+        if (before > 1e-6) {
+            kept = clamp(dot(hue_m, hue_near) / before, 0.0, 1.0);
+        }
+        out += (c - near) * max(1.0 + (kept - 1.0) * amount, 0.0);
+    }
+    if (any(held != e)) {
+        out += srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c;
+    }
+    return srgb_exact_odd(mul3(mat_at(F_LUT_BACK), srgb_linear_odd(out)));
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -1626,6 +1673,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // table is on, SDR and tables that don't clip included)
         if (extend_lut) {
             e = lut_extend(e);
+        } else if (hdr && pu(F_LUT_CONTINUE) != 0u) {
+            e = lut_continue(e);
         } else {
             var held = e;
             if (clips) {

@@ -2367,6 +2367,9 @@ fn lut_profiles_match() {
             s.profile.id = id.into();
             s.profile.amount = amount;
             check(&format!("{id} {amount} {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+            // (outside sRGB output the LUT is baked for the space)
+            let p3 = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..RenderRequest::fit(640, 640) };
+            check(&format!("{id} {amount} {name} in P3"), &src, &raw, &s, &p3);
         }
     }
 }
@@ -2750,6 +2753,18 @@ fn hdr_float_render_matches() {
     s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
     s.profile.amount = 100.0;
     check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
+    // a `.cube` LUT in a wider space than sRGB, where it is applied in sRGB (`lut_continue`), colours outside sRGB and
+    // grain past black and the peak included
+    let wide = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..req };
+    for (name, photo) in [("HDR LUT in P3", &src), ("HDR LUT in P3, vivid colours", &vivid)] {
+        for (amount, grain) in [(80.0, 0.0), (160.0, 50.0)] {
+            let mut s = hdr(Process::LATEST);
+            s.profile.id = "lut:gpu-test-hdr".into();
+            s.profile.amount = amount;
+            s.grain.amount = grain;
+            check_hdr(&format!("{name} at {amount}"), photo, &with_lut, &s, &wide, true);
+        }
+    }
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
     // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being

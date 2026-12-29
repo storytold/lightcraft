@@ -320,6 +320,10 @@ fn amount_fraction_is_within_the_slider_and_the_tables_range() {
 /// The middle pixel of a bright flat photo rendered in HDR (float output, values above SDR white
 /// kept) with `id` as its profile at 100 %.
 fn render_hdr(id: &str) -> [f64; 3] {
+    render_hdr_of([0.9, 0.85, 0.8], id, OutputSpace::Srgb)
+}
+
+fn render_hdr_of(colour: [f32; 3], id: &str, space: OutputSpace) -> [f64; 3] {
     let mut s = DevelopSettings::default();
     s.profile.id = id.into();
     s.hdr.enabled = true;
@@ -327,7 +331,8 @@ fn render_hdr(id: &str) -> [f64; 3] {
     s.light.exposure = 2.0;
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Hdr;
-    let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.9, 0.85, 0.8]));
+    req.space = space;
+    let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| colour));
     let r = crate::render(&src, &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     let i = (4 * 16 + 8) * 3;
@@ -346,6 +351,71 @@ fn in_hdr_a_clipping_table_clips_and_an_extending_one_carries_the_overshoot() {
     assert!(close(clip, dec([0.5; 3]), 0.02), "a clipping table: its result, nothing carried over: {clip:?}");
     let extend = with_table("lut:test-table-hdr-extend", &table(9, grey, (0, 1, 1, 0.0, 2.0)), || render_hdr("lut:test-table-hdr-extend"));
     assert!(extend.iter().all(|v| *v > dec([0.5; 3])[0] + 0.2), "an extending table carries the overshoot: {extend:?}");
+}
+
+/// The part of a highlight above SDR white was carried past a `.cube` LUT in the output's own space, so one the LUT
+/// colours had another colour in each.
+#[test]
+fn in_hdr_a_cube_lut_gives_a_highlight_one_colour_in_every_output_space() {
+    let id = "lut:test-cube-hdr-spaces";
+    let plain = render_hdr_of([0.5; 3], id, OutputSpace::Srgb);
+    assert!(plain.iter().all(|v| *v > 1.05), "a neutral above SDR white: {plain:?}");
+    register_cube(id, |c| [c[0] * 0.5, c[1], c[2]]);
+    let srgb = render_hdr_of([0.5; 3], id, OutputSpace::Srgb);
+    assert!(srgb[0] < srgb[1] - 0.3, "the LUT shows: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_hdr_of([0.5; 3], id, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
+/// [`a_cube_lut_goes_on_outside_srgb`] in HDR.
+#[test]
+fn in_hdr_a_cube_lut_goes_on_outside_srgb() {
+    let id = "lut:test-cube-hdr-wide";
+    let wide = [0.02, 0.35, 0.01];
+    for (space, rgb) in WIDER {
+        let plain = render_hdr_of(wide, id, space);
+        let outside = rgb.to_space(&SRGB).apply(plain);
+        assert!(outside.iter().any(|v| *v < -0.02) && plain[1] > 1.05, "{space:?}: outside sRGB, above SDR white: {plain:?}");
+        register_cube(id, |c| c);
+        let same = render_hdr_of(wide, id, space);
+        assert!(close(enc(same), enc(plain), 4e-3), "{space:?}: {same:?} vs {plain:?}");
+        // (below SDR white: nothing of the colour is carried over)
+        register_cube(id, |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+        let dim = wide.map(|v| v * 0.15);
+        let (grey, srgb) = (render_hdr_of(dim, id, space), render_hdr_of(dim, id, OutputSpace::Srgb));
+        assert!(close(enc(grey), [enc(grey)[1]; 3], 4e-3), "{space:?}: {grey:?}");
+        assert!(close(enc(grey), enc(srgb), 0.02), "{space:?}: as bright as in sRGB: {:?} vs {:?}", enc(grey), enc(srgb));
+        unregister(id);
+    }
+}
+
+/// Grain takes black below 0, and a LUT that lifts black shows it: in HDR too it is the same in every output space.
+#[test]
+fn in_hdr_grain_below_black_shows_through_a_cube_lut_as_in_srgb() {
+    let id = "lut:test-cube-hdr-grain";
+    register_cube(id, |c| c.map(|v| 0.2 + 0.8 * v));
+    let black = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [0.0; 3]));
+    let of = |space| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.grain.amount = 100.0;
+        s.process = lightcraft_develop::Process::V6.version();
+        s.hdr.enabled = true;
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Hdr;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&black, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
+    let below = 0.2 - srgb.iter().fold(1.0, |a: f64, b| a.min(*b));
+    assert!(below > 1e-3, "the grain goes below what the LUT makes of black: {below}");
+    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < below / 4.0, "off by {off}, of {below}");
+    unregister(id);
 }
 
 /// Bakes of one table from many rayon tasks at once (a small pool, so a worker that waits on its

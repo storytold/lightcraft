@@ -140,6 +140,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
     ("LUT_EXTEND", 1),
+    ("LUT_CONTINUE", 1),
     ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
@@ -424,6 +425,10 @@ fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
         p.u("LUT_TRC", x.transfer.code());
         p.fs("LUT_INTO", x.space.into.as_flattened());
         p.fs("LUT_BACK", x.space.back.as_flattened());
+    } else if let Some(c) = fp.lut_continue_space() {
+        p.b("LUT_CONTINUE", true);
+        p.fs("LUT_INTO", c.space.into.as_flattened());
+        p.fs("LUT_BACK", c.space.back.as_flattened());
     }
 }
 

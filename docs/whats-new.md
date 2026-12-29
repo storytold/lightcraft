@@ -514,7 +514,8 @@
 ### LUT profiles look the same in every colour space
 - With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
-  export. The profile now gives the same colours everywhere. sRGB exports are unchanged (issue #7331).
+  export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
+  unchanged (issue #7331).
 
 ## 0.24.0 (2026-12-24)
 

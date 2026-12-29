@@ -766,17 +766,18 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output and else baked for
-    /// `to_out` ([`crate::color_table::ColorTable::of_cube`]), or the colour table's: its raw 3D LUT in its own encoding
-    /// for an HDR extending table ([`Self::lut_extends`]), else baked for `to_out`
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output and in HDR
+    /// ([`Self::lut_continue_space`]) and else baked for `to_out` ([`crate::color_table::ColorTable::of_cube`]), or the
+    /// colour table's: its raw 3D LUT in its own encoding for an HDR extending table ([`Self::lut_extends`]), else baked
+    /// for `to_out`
     /// ([`crate::color_table::ColorTable::bake`]). It is made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        if self.cube.is_some() && self.to_out == OutputSpace::Srgb.from_working() {
+        if self.cube.is_some() && (self.peak > 1.0 || self.to_out == OutputSpace::Srgb.from_working()) {
             return self.cube.as_ref();
         }
         let make = || {
             if let Some((l, k)) = &self.cube {
-                let table = crate::color_table::ColorTable::of_cube(l.clone(), self.peak <= 1.0);
+                let table = crate::color_table::ColorTable::of_cube(l.clone());
                 return table.bake(&self.to_out, f64::from(*k), 1.0).map(|l| at_amount(l, *k));
             }
             let t = self.table.as_ref()?;
@@ -823,6 +824,13 @@ impl FinishParams {
             .as_ref()
             .filter(|_| self.lut_extends())
             .map(|t| crate::color_table::ExtendSpace { space: t.table.clip_space(&self.to_out), transfer: t.table.transfer })
+    }
+
+    /// For a `.cube` LUT in an HDR render whose output isn't sRGB: what applies it in sRGB, as an sRGB render has it;
+    /// `None` for any other LUT.
+    pub fn lut_continue_space(&self) -> Option<crate::color_table::ContinueSpace> {
+        let apart = self.cube.is_some() && self.peak > 1.0 && self.to_out != OutputSpace::Srgb.from_working();
+        apart.then(|| crate::color_table::ContinueSpace::new(&self.to_out, self.peak))
     }
 }
 
@@ -1175,6 +1183,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
     let lut_clip = fp.lut_clip_space();
     let lut_extend = fp.lut_extend_space();
+    let lut_continue = fp.lut_continue_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
@@ -1363,9 +1372,10 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 e = add_grain(fp, &crystal_row, (x, y), e, grain_scale, hdr);
             }
             let e = match &p_lut {
-                Some((l, k)) if hdr => match &lut_extend {
-                    Some(ext) => ext.apply(l, *k, e),
-                    None => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
+                Some((l, k)) if hdr => match (&lut_continue, &lut_extend) {
+                    (Some(cube), _) => cube.apply(l, *k, e),
+                    (None, Some(ext)) => ext.apply(l, *k, e),
+                    (None, None) => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 },
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
@@ -1398,7 +1408,7 @@ fn at_amount(baked: std::sync::Arc<crate::lut::Lut3d>, k: f32) -> (std::sync::Ar
     (std::sync::Arc::new(lut), k)
 }
 
-/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
+/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT (for sRGB output)
 /// or a table that extends its space sees SDR values and the part above SDR white is carried
 /// over. A colour table that clips to its space (`clip`: the matrices to and from its space) gives all there is: its
 /// bake covers its own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],
