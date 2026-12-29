@@ -106,6 +106,13 @@ impl RenderWork {
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
         let loaded_proxy = matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
+        let preview_reason = |s: &crate::media::DecodedSource| {
+            s.info.as_ref().filter(|info| !info.raw).and_then(|info| info.preview_only.as_deref()).filter(|why| !why.is_empty()).map(str::to_owned)
+        };
+        let loaded_preview_only = match &job.source {
+            crate::media::SourceRef::Loaded(s) | crate::media::SourceRef::Fit { from: s, .. } => preview_reason(s),
+            _ => None,
+        };
         let result = job.run_staged(&mut |transparent| match &alpha_refusal {
             Some(why) if transparent => Err(why.clone()),
             _ => before_develop(),
@@ -114,14 +121,7 @@ impl RenderWork {
         let used_proxy = loaded_proxy || result.loaded.as_ref().is_some_and(|s| s.from_proxy);
         let transparency_warning = (warn_on_proxy && used_proxy).then_some(SMART_PREVIEW_TRANSPARENCY);
         let gpu_fallback = result.gpu_fallback;
-        let preview_only = result
-            .loaded
-            .as_ref()
-            .and_then(|s| s.info.as_ref())
-            .filter(|info| !info.raw)
-            .and_then(|info| info.preview_only.as_deref())
-            .filter(|why| !why.is_empty())
-            .map(str::to_owned);
+        let preview_only = loaded_preview_only.or_else(|| result.loaded.as_ref().and_then(preview_reason));
         let (width, height) = if deep_only {
             let deep = r.deep.as_ref().ok_or("the export render has no high-bit-depth samples")?;
             (deep.width, deep.height)

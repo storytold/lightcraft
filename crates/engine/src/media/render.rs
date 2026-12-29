@@ -764,7 +764,9 @@ impl RenderJob {
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
                 // The camera profiles can change between making the job and reading the file.
                 let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
-                let can_keep = !missing_denoise && !proxy_fallback && same_profiles && missing_look.is_none();
+                // A raw that fell back to its embedded JPEG must not be stored under the raw key.
+                let fell_back = source.info.as_ref().is_some_and(|info| !info.raw && info.preview_only.as_deref().is_some_and(|w| !w.is_empty()));
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles && missing_look.is_none() && !fell_back;
                 let saved = if require_thumbnail && !same_profiles {
                     // (a preview build keeps the picture itself, and must not count this one as built)
                     Err("the camera profiles changed while the preview was built: build it again".into())

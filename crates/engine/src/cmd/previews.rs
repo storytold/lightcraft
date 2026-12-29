@@ -619,15 +619,9 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         let reads_denoised = j.reads_denoised();
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let r = j.run_for_preview_build();
-        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
-        // photo's other jobs would read the same unreadable file, so they are left
-        // (nor is the plain picture, when the photo's denoised one is gone: #7260)
-        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy || (reads_denoised && l.denoised.is_none())) {
-            ok = false;
-            break;
-        }
         // A raw that fell back to its embedded JPEG must not be cached as a normal raw preview;
-        // report it back to the session so the catalog records `preview_only` for Detail too.
+        // report it back to the session so the catalog records `preview_only` for Detail too
+        // (recorded before checking for a missing denoised product so the fallback isn't lost).
         if let Some(info) =
             r.loaded.as_ref().and_then(|l| l.info.as_ref()).filter(|info| !info.raw && info.preview_only.as_deref().is_some_and(|w| !w.is_empty()))
         {
@@ -635,6 +629,13 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             if let Some(b) = build {
                 b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((photo, info.clone()));
             }
+        }
+        // a Smart Preview standing in for an original that failed to read is not the original's preview; the
+        // photo's other jobs would read the same unreadable file, so they are left
+        // (nor is the plain picture, when the photo's denoised one is gone: #7260)
+        if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy || (reads_denoised && l.denoised.is_none())) {
+            ok = false;
+            break;
         }
         if !is_fallback
             && let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
