@@ -728,9 +728,9 @@ pub fn read(path: &Path) -> crate::Result<CatalogImport> {
 /// Read a Lightroom Classic catalog for import, counting the tables read in `total` / `done` and
 /// stopping when `cancel` is set ([`crate::EngineError::Cancelled`]). A bad record costs that
 /// record, not the read: images whose records are incomplete or contradictory are left out and
-/// listed in [`CatalogImport::skipped`], a looping keyword or collection hierarchy is cut with a
-/// warning. Only a catalog that can't be read, or whose database or required tables are broken,
-/// is an error, naming the file.
+/// listed in [`CatalogImport::skipped`], a looping keyword hierarchy is cut with a warning (a looping
+/// collection hierarchy is cut, with its warning, when the import adds its albums). Only a catalog
+/// that can't be read, or whose database or required tables are broken, is an error, naming the file.
 pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize, done: &AtomicUsize) -> crate::Result<CatalogImport> {
     read_source(path, None, cancel, total, done)
 }
