@@ -30,9 +30,14 @@ pub(super) fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDi
             note(ui, "No card connected");
         }
         for device in &devices {
-            let on = d.sources.iter().any(|s| std::path::Path::new(s).starts_with(&device.root));
-            let id = format!("importDevice:{}", device.root);
-            if row(ui, Row { id: &id, depth: 0, open: None, icon: Icon::Photos, name: &device.name, on, tip: &device.path }).name {
+            let on = d.sources.iter().any(|s| on_device(std::path::Path::new(s), device));
+            let id = format!("importDevice:{}", device.camera.as_ref().unwrap_or(&device.root));
+            let tip = if device.camera.is_some() { &device.name } else { &device.path };
+            let clicked = row(ui, Row { id: &id, depth: 0, open: None, icon: Icon::Photos, name: &device.name, on, tip }).name;
+            if clicked && device.camera.is_some() {
+                // (it has no folder to scan: its new photos are fetched, and the screen shows them when they are here)
+                report(app, ui, |app| app.run("file.addFromDevice", crate::camera_import::device_params(device)).map(|_| ()));
+            } else if clicked {
                 chosen = Some((device.path.clone(), extend(ui)));
             }
         }
@@ -83,6 +88,11 @@ pub(super) fn panel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDi
         }
         report(app, ui, |app| super::choose(app, d, sources));
     }
+}
+
+/// Whether `path` is on `device`. A camera that isn't a disk has no folder, so nothing is.
+pub(super) fn on_device(path: &std::path::Path, device: &lightcraft_engine::devices::Device) -> bool {
+    device.camera.is_none() && path.starts_with(&device.root)
 }
 
 fn report(app: &mut LightcraftApp, ui: &egui::Ui, run: impl FnOnce(&mut LightcraftApp) -> Result<(), String>) {

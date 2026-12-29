@@ -1,6 +1,6 @@
-use super::filters::{covers_other_disks, merge_rules, view_rules};
+use super::filters::{covers_other_disks, merge_rules, moved_loop_in, smart_loop_in, view_rules};
 use super::gps::parse_gps;
-use super::import::{import_batch_done, import_params, list_auto_import_folder, missing_date, organization};
+use super::import::{import_batch_done, import_finished, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
     album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
     in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
@@ -72,6 +72,10 @@ fn move_albums(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.catalog.album(*id).map(|a| a.name.clone()).unwrap_or_default();
         if above.contains(id) {
             return Err(bad(C, format!("“{name}” can't go inside itself")));
+        }
+        // a smart album that moves (or one inside a folder that does) must not include itself there
+        if let Some(why) = moved_loop_in(&s.catalog, *id, parent) {
+            return Err(bad(C, why));
         }
     }
     let ops: Vec<Op> = moving.iter().map(|id| Op::MoveAlbum { id: *id, parent }).collect();
@@ -189,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Source",
             [],
             None,
-            "{kind: all|recentlyAdded|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
+            "{kind: all|recentlyAdded|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId (an album, a smart album, or a folder of albums: the photos of every album inside it, each once), path?: a path from library.folders (for libraryFolder)}",
             always,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("all");
@@ -201,7 +205,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "missing" => LibrarySource::Missing,
                     "album" => {
                         let a = album_param(p, "id", "library.source")?;
-                        if s.catalog.album(a).is_none_or(|a| a.folder) {
+                        // a folder of albums is a source too: what the albums inside it hold
+                        if s.catalog.album(a).is_none() {
                             return Err(bad("library.source", "no such album"));
                         }
                         // one album at a time: `to_filter` makes the album shown replace the filter's, and the
@@ -443,20 +448,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand)|deleteDate (when photos moved to Recently Deleted; only there, where it is the default, newest first, and where the key and direction chosen are kept apart from the library's; the date grouping is shared), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
+                let current = s.chosen_sort();
                 let key: SortKey = match p.get("key") {
                     Some(k) => serde_json::from_value(k.clone()).map_err(|e| bad("library.sort", e.to_string()))?,
-                    None => s.sort.key,
+                    None => current.key,
                 };
+                if key == SortKey::DeleteDate && p.get("key").is_some() && s.source != LibrarySource::RecentlyDeleted {
+                    return Err(bad("library.sort", "Date Deleted sorts Recently Deleted: open it first"));
+                }
                 let group = match str_param(p, "group") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.sort", "group must be auto|none|day|month|year"))?,
-                    None => s.sort.group,
+                    None => current.group,
                 };
-                let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
+                let mut seed = seed_param(p, "library.sort", current.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
-                let mut ascending = bool_or(p, "ascending", s.sort.ascending);
+                let mut ascending = bool_or(p, "ascending", current.ascending);
                 // asked for by name, Custom Order needs a regular album shown, whatever the sort was
                 // (a direction change alone keeps a Custom Order left over from an album, as capture date)
                 if key == SortKey::Custom && p.get("key").is_some() {
@@ -475,11 +484,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         ascending = bool_or(p, "ascending", true);
                     }
                 }
-                if key == SortKey::Random && s.sort.key != SortKey::Random && !explicit {
+                if key == SortKey::Random && current.key != SortKey::Random && !explicit {
                     // switching to Random is a fresh shuffle, not whatever seed was left behind
                     seed = next_seed(seed, &(s.clock)());
                 }
-                s.sort = Sort { key, ascending, group, seed };
+                s.choose_sort(Sort { key, ascending, group, seed });
                 ok()
             }
         ),
@@ -526,13 +535,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "{seed?: 0..2^53-1} — sort at random; without `seed` a new shuffle each time",
             always,
             |s, p| {
-                let seed = match seed_param(p, "library.shuffle", s.sort.seed)? {
+                let current = s.chosen_sort();
+                let seed = match seed_param(p, "library.shuffle", current.seed)? {
                     given if p.get("seed").is_some_and(|v| !v.is_null()) => given,
                     // derived from the previous seed and the session clock: reproducible under a test
                     // clock, and no RNG needed
                     prev => next_seed(prev, &(s.clock)()),
                 };
-                s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.choose_sort(Sort { key: SortKey::Random, seed, ..current });
                 ok()
             }
         ),
@@ -626,8 +636,17 @@ pub fn specs() -> Vec<CommandSpec> {
             s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
-        cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
+        cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root, camera}] — mounted volumes with a DCIM folder, and cameras/phones that don't mount as a disk (`camera`: their id, `path` empty; Windows and macOS)", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
+        }),
+        cmd!(query "library.fetchCamera", "Fetch from Camera", [], None, "{camera: id from library.devices, name?: for the staging folder} — copy the camera's photos the library doesn't have yet into a staging folder outside the library (blocking, for headless use: in the desktop app `file.addFromDevice {camera}` does this in the background and opens the review; read-only on the camera; a file with the same name, size and a capture time within 2 min of the camera's date is skipped unread, a cancelled or repeated fetch reuses what is already staged; of two files with one name, size and date, as on a camera with two card slots, one is taken and counted in `copies`; the desktop app refuses this command, as it would block the window) → {staged: [paths], fetched, reused, known, unsupported, copies, failed: [{name, error}], bytes, folder}. Then import them with `library.import {paths: staged, mode: \"move\"}` (or copy; staged files can't be added in place)", always, |s, p| {
+            let id = p.get("camera").and_then(Value::as_str).filter(|x| !x.is_empty()).ok_or_else(|| bad("library.fetchCamera", "`camera` (an id from library.devices) is required"))?;
+            let name = p.get("name").and_then(Value::as_str).filter(|x| !x.trim().is_empty()).unwrap_or("Camera");
+            let known = crate::camera_import::Known::of(&s.catalog);
+            let dir = crate::camera_import::staging_dir(name).map_err(|e| bad("library.fetchCamera", e.to_string()))?;
+            let progress = crate::camera_import::Progress::default();
+            let r = crate::camera_import::fetch_camera(id, &known, &dir, &progress).map_err(|e| bad("library.fetchCamera", e.to_string()))?;
+            Ok(serde_json::to_value(r).unwrap_or_default())
         }),
         cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, film stock, film camera, film lens, location and keywords of the active photo", has_active, |s, _| {
             let id = s.active().ok_or_else(|| bad("photo.copyMetadata", "no active photo"))?;
@@ -958,21 +977,31 @@ pub fn specs() -> Vec<CommandSpec> {
         // ---- delete / restore
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let targets = s.targets(p)?;
-                // an open drag ends first, as its own undo step (the selection moves on)
-                s.end_interaction()?;
-                let n = mark_deleted(s, &targets, "Delete")?;
-                select_after_deletion(s, &before);
-                Ok(json!({"changed": n}))
-            })
+            ..cmd!(
+                "photo.delete",
+                "Delete Photo",
+                ["Photo"],
+                Some("Delete"),
+                "{ids?} — moves to Recently Deleted and records when (`deleted_at`; a photo already there keeps its date)",
+                has_selection,
+                |s, p| {
+                    let before = s.visible_cloned();
+                    let targets = s.targets(p)?;
+                    // an open drag ends first, as its own undo step (the selection moves on)
+                    s.end_interaction()?;
+                    let n = mark_deleted(s, &targets, "Delete")?;
+                    select_after_deletion(s, &before);
+                    Ok(json!({"changed": n}))
+                }
+            )
         },
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(
-                Op::SetDeleted { id, deleted: false }
-            )))
+            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
+                // a photo restored while its file is on the way to the Trash would be taken out again
+                s.refuse_while_trashing("photo.restore")?;
+                for_targets(s, p, "Restore", |id| Some(Op::SetDeleted { id, deleted: false, deleted_at: None }))
+            })
         },
         cmd!(
             "library.emptyRecentlyDeleted",
@@ -1311,6 +1340,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
+                // the view of a folder, saved inside that folder, would be limited to itself
+                if let Some(folder) = parent {
+                    smart_loop_in(&s.catalog, &name, &rules, folder).map_or(Ok(()), |why| Err(bad("album.createSmart", why)))?;
+                }
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
                 s.commit("New Smart Album", Op::AddAlbum { album })?;
@@ -1481,6 +1514,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let id = album_param(p, "id", "album.move")?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
+                moved_loop_in(&s.catalog, id, parent).map_or(Ok(()), |why| Err(bad("album.move", why)))?;
                 s.commit("Move Album", Op::MoveAlbum { id, parent })?;
                 ok()
             }
@@ -1508,6 +1542,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 order.insert(at.min(order.len()), id);
                 let moved = me.parent != parent;
+                if moved {
+                    moved_loop_in(&s.catalog, id, parent).map_or(Ok(()), |why| Err(bad("album.reorder", why)))?;
+                }
                 let mut ops = Vec::new();
                 if moved {
                     ops.push(Op::MoveAlbum { id, parent });
@@ -1902,7 +1939,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("album.removePhotos", "smart albums update automatically: change their rules"));
                 }
                 if al.folder {
-                    return Err(bad("album.removePhotos", "album folders don't hold photos"));
+                    return Err(bad("album.removePhotos", "a folder shows the photos of the albums in it: remove them from those albums"));
                 }
                 let name = al.name.clone();
                 let targets: std::collections::HashSet<PhotoId> = targets.into_iter().collect();
@@ -1916,6 +1953,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("album.setCover", "Set as Album Cover", [], None, "{id: albumId, photo?: photoId}", has_active, |s, p| {
             let id = album_param(p, "id", "album.setCover")?;
+            if s.catalog.album(id).is_some_and(|a| a.folder) {
+                return Err(bad("album.setCover", "a folder has no cover: set one on an album in it"));
+            }
             let photo = p.get("photo").and_then(Value::as_u64).map(PhotoId).or(s.active());
             s.commit("Set Album Cover", Op::SetAlbumCover { id, cover: photo })?;
             ok()
@@ -1974,7 +2014,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | yearMonth (YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — missingDate?: file (default, use file date then import date when no capture date is available) | unknown (Unknown Date folder) | zero (0000-00 folder). Flat ignores this setting. The catalog and file names keep their dates, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains shared tags. Import also supports {camera_serial_number} (camera body), {camera_make}, {lens_make} and {event} in both templates, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Missing metadata leaves an empty gap. Blank = keep names), event?: text for this import only (required when organize or rename uses {event}, for example organize = {date:%Y}/{event} and rename = {event}-{seq:3}. Its text cannot add path levels or tags), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported, inaccessible?} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), notConverted?: [{path, reason}] (dng: raws copied as they are instead, and why), notMeasured?: [{id, reason}] (imported photos whose settings convert a negative and have no measurement of the scan, and why: the film preset's levels apply), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let req = import_params(s, p).inspect_err(|_| {
@@ -1990,21 +2030,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if req.paths.is_empty() {
                     return Err(bad("library.import", "no paths"));
                 }
-                let undo0 = s.undo.len();
+                let commit0 = s.commits();
                 let report = crate::import::import_with(s, &req.paths, &req.opts);
                 s.finish_auto_import(p["watchBatch"].as_u64());
                 let report = import_batch_done(s, report?, req.album, req.album_name.as_deref())?;
-                // one undo step for the whole import
-                let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
-                let (imported, restored) = (ids_of("imported"), ids_of("restored"));
-                let n = s.undo.len().saturating_sub(undo0);
-                let (verb, count) = if imported.is_empty() && !restored.is_empty() { ("Restore", restored.len()) } else { ("Add", imported.len()) };
-                s.merge_undo(n, &format!("{verb} {count} Photo{}", if count == 1 { "" } else { "s" }));
-                let imported = if imported.is_empty() { restored } else { imported };
-                if let Some(f) = imported.first() {
-                    s.selection = Selection::single(PhotoId(*f));
-                }
-                Ok(report)
+                import_finished(s, commit0, report)
             }
         ),
         // ---- persistence

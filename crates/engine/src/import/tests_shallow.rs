@@ -25,6 +25,22 @@ fn a_shallow_scan_stays_out_of_subfolders() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `link/..` is the folder above where the link leads, not the one the link is in: the photo there is another one.
+#[cfg(unix)]
+#[test]
+fn a_shallow_listing_keeps_a_photo_named_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("lc-import-shallow-link-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    std::fs::create_dir_all(dir.join("here")).unwrap();
+    std::fs::create_dir_all(dir.join("there/deep")).unwrap();
+    std::fs::write(dir.join("here/a.png"), b"x").unwrap();
+    std::fs::write(dir.join("there/a.png"), b"y").unwrap();
+    std::os::unix::fs::symlink(dir.join("there/deep"), dir.join("here/link")).unwrap();
+    let paths = [dir.join("here"), dir.join("here/link/../a.png")].map(|p| p.to_string_lossy().into_owned());
+    let found = files::expand_shallow(&paths, None, crate::walk::Limits::default());
+    assert_eq!(found.files.len(), 2, "{found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file named beside its folder is looked at once, also when the two paths are written differently, and a folder with
 /// more entries than the limit says it was cut short.
 #[test]

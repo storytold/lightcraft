@@ -367,7 +367,7 @@ fn maker_word(w: &str) -> String {
 pub struct Version {
     pub name: String,
     pub created: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
@@ -376,13 +376,32 @@ pub struct Version {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(deserialize_with = "crate::stored::read_settings")]
     pub settings: Arc<DevelopSettings>,
     /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
     /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
     /// an ordinary step, trimmed like the others.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start: bool,
+    /// The control's stable string ID (such as `light.exposure`) and the serial of this occurrence,
+    /// supplied by the command that made this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<HistoryControl>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryControl {
+    pub id: String,
+    /// Identity of this occurrence, independent of the snapshot's settings and index.
+    pub serial: u64,
+}
+
+/// The file as it was when a native import read its raw headers without hashing the whole file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderProbeSource {
+    pub path: String,
+    /// The filesystem modification time since the Unix epoch, at full available precision.
+    pub modified: std::time::Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -409,7 +428,7 @@ pub struct Photo {
     pub flag: Flag,
     #[serde(default)]
     pub label: Option<ColorLabel>,
-    #[serde(deserialize_with = "crate::shared::deserialize_current")]
+    #[serde(deserialize_with = "crate::stored::read_current_settings")]
     pub develop: Arc<DevelopSettings>,
     #[serde(default)]
     pub edited: Option<String>,
@@ -422,9 +441,16 @@ pub struct Photo {
     /// them. `None` (and catalogs written before the cursor existed) = the latest step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_cursor: Option<usize>,
+    /// Recent exported control step serials. Kept independently of edit undo/redo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_exports: Vec<u64>,
     /// In "Recently Deleted".
     #[serde(default)]
     pub deleted: bool,
+    /// When it was moved there, as [`Photo::imported`] is written. `None` for a photo that is not in
+    /// Recently Deleted, and for one moved there before the date was kept: that date is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     /// Seen while browsing a folder on disk (Local), not added to the library: only folder views
     /// show it until it is added.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -441,6 +467,9 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Lets Reload keep the preview key when a native header import's original is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_probe_source: Option<Box<HeaderProbeSource>>,
     /// Raw input and verified DNG output. A later replacement must not claim the old raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dng_origin: Option<Box<(String, String)>>,
@@ -469,7 +498,7 @@ pub struct Photo {
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::stored::read_optional_settings")]
     pub import_look: Option<Arc<DevelopSettings>>,
     /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
@@ -623,12 +652,15 @@ impl Photo {
             versions: Vec::new(),
             history: Vec::new(),
             history_cursor: None,
+            history_exports: Vec::new(),
             deleted: false,
+            deleted_at: None,
             local: false,
             duration: None,
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            header_probe_source: None,
             dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),

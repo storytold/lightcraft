@@ -115,12 +115,6 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
-/// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
-/// catalog already has one (which may be the person's correction).
-fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a str {
-    if file.is_empty() || (same_content && !catalog.is_empty()) { catalog } else { file }
-}
-
 fn relink_recipe(cat: &Catalog, ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool {
     match info {
         // a DNG LightCraft wrote has no MakerNote: its absence does not replace the stored recipe
@@ -343,24 +337,23 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
-        let camera = source_name(&info.meta.camera, &ph.meta.camera, same_content);
-        let make = source_name(&info.meta.make, &ph.meta.make, same_content);
-        let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
-        let lens_make = source_name(&info.meta.lens_make, &ph.meta.lens_make, same_content);
         let mut meta = ph.meta.clone();
-        let facts_meta_changed = camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make;
-        if facts_meta_changed {
-            meta.camera = camera.to_string();
-            meta.make = make.to_string();
-            meta.lens = lens.to_string();
-            meta.lens_make = lens_make.to_string();
-        }
+        // film gear noted on the photo's original, or on a photo of the family already at this file, is not the device
+        let family = s.catalog.photos().filter(|member| member.id == root || at_destination(member, root, &abs));
+        let device = convert::without_film_gear(&info, family.map(|member| &member.meta));
+        let facts_meta_changed = convert::take_source_names(
+            &mut meta,
+            &device.meta,
+            convert::lens_chosen(ph),
+            if same_content { convert::NameRule::Empty } else { convert::NameRule::File },
+        );
+        let camera = meta.camera.clone();
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
         // a record that was never read (a catalog import whose file was absent) has no content hash: this is
         // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
         never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
         if never_read {
-            crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+            crate::cmd::convert::fill_empty_meta(&mut meta, &device.meta);
             // a position set or removed by hand stays as it is: the file's does not come back
             if s.gps_edited.contains(&id) {
                 meta.gps = ph.meta.gps;
@@ -376,7 +369,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetCaptured { id, captured: Some(captured.to_string()) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
-        ops.extend(convert::reload_wb_op(ph, &info, camera, same_path));
+        ops.extend(convert::reload_wb_op(ph, &info, &camera, same_path));
         confirmed &= !facts_meta_changed;
         // a profile the user chose stays whatever the file says (as in Reload)
         let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
@@ -617,7 +610,8 @@ pub struct FoundFile {
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
-/// apart): skipped, never guessed.
+/// apart), or one that a search which didn't see the whole folder can't be sure of
+/// ([`FindPlan::incomplete`]): skipped, never guessed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmbiguousFile {
     pub id: PhotoId,
@@ -636,12 +630,17 @@ pub struct FindPlan {
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
     pub ambiguous: Vec<AmbiguousFile>,
+    /// Part of the folder couldn't be searched (a subfolder that can't be listed, a file whose size or
+    /// content can't be read, more files than a walk looks at): a photo's file may be there, and so may a
+    /// look-alike of a file that was found.
+    pub incomplete: bool,
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
-    /// command's result. Snapshot fields and verified hashes travel only
-    /// from a worker to the commit, never in a public command result.
+    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}`, and
+    /// `incomplete: true` when part of the folder couldn't be searched — the command's result.
+    /// Snapshot fields and verified hashes travel only from a worker to the commit, never in a
+    /// public command result.
     pub fn to_json(&self) -> Value {
         let found: Vec<Value> = self
             .found
@@ -658,6 +657,9 @@ impl FindPlan {
             .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         let mut result = json!({"found": found, "missing": self.missing, "ambiguous": ambiguous});
+        if self.incomplete {
+            result["incomplete"] = json!(true);
+        }
         if let Some(revision) = self.snapshot_revision {
             result["snapshotRevision"] = json!(revision);
             if let Some(library) = self.snapshot_library {
@@ -703,6 +705,7 @@ impl FindPlan {
             found,
             missing,
             ambiguous,
+            incomplete: v.get("incomplete").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 }
@@ -730,6 +733,8 @@ fn name_key(path: &str) -> String {
 /// 3. without a hash to confirm (or the file was edited in place): the one file with the same
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
+///    So is a single one when part of the folder couldn't be searched ([`FindPlan::incomplete`]):
+///    another may be in that part.
 ///
 /// Rules 1 and 2 run for every photo before rule 3: a file a photo's content confirms is that
 /// photo's, even when another photo with the same name and no size or hash on record comes first
@@ -748,10 +753,17 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
+    // the walk below skips the folders it can't list: a search that saw nothing must not end as "found 0"
+    if let Err(e) = std::fs::read_dir(folder) {
+        return Err(format!("{folder}: this folder couldn't be listed: {e}"));
+    }
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
+    let walked = crate::import::expand_report(&[folder.to_string()], None, crate::walk::Limits::default());
+    // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
+    let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
+    let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -760,8 +772,24 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
     let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let mut hash_of = |f: &str| hashes.entry(f.to_string()).or_insert_with(|| file_hash(f)).clone();
-    let size_of = |f: &str| std::fs::metadata(f).map(|m| m.len()).ok();
+    let size_of = |f: &str| match std::fs::metadata(f) {
+        Ok(m) => Some(m.len()),
+        // (a link to a file that is gone hides nothing)
+        Err(e) => {
+            unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
+            None
+        }
+    };
+    let mut hash_of = |f: &str| {
+        let read = || {
+            let hash = file_hash(f);
+            if hash.is_none() && size_of(f).is_some() {
+                unseen.set(true);
+            }
+            hash
+        };
+        hashes.entry(f.to_string()).or_insert_with(read).clone()
+    };
     let mut used: HashSet<String> = HashSet::new();
     // 1 and 2 read the file's content and find the library's: they run for every photo before 3, so a
     // file that one photo's content confirms is never taken first by another photo's name alone (a
@@ -800,6 +828,14 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         *slot = hit;
     }
+    // every size 3 compares is read before it decides anything: one that can't be read makes the search incomplete
+    // for every photo, those before it too
+    let mut sizes: HashMap<&str, Option<u64>> = HashMap::new();
+    for (c, _) in lost.iter().zip(&confirmed).filter(|(c, confirmed)| confirmed.is_none() && c.size > 0) {
+        for f in by_name.get(&name_key(&c.path)).into_iter().flatten().filter(|f| !used.contains(*f)) {
+            sizes.entry(f.as_str()).or_insert_with(|| size_of(f));
+        }
+    }
     for (c, confirmed) in lost.iter().zip(confirmed) {
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
@@ -811,10 +847,11 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
             let size = c.size;
             let named: Vec<&String> = by_name
                 .get(&name_key(&c.path))
-                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
+                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || sizes.get(f.as_str()) == Some(&Some(size)))).collect())
                 .unwrap_or_default();
             match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
+                // (when part of the folder couldn't be searched, another may be there: ambiguous too)
+                [one] if !unseen.get() => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
                 _ => {
                     plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
@@ -834,6 +871,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         });
     }
     plan.missing = lost.len() - plan.found.len();
+    plan.incomplete = unseen.get();
     Ok(plan)
 }
 
@@ -1208,7 +1246,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
             s.media.forget(f.id);
         }
     }
-    Ok(FindPlan { found, missing, ambiguous, ..FindPlan::default() }.to_json())
+    Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -1243,7 +1281,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
             always,
             relink
         ),
@@ -1261,7 +1299,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), incomplete: true when part of the folder couldn't be searched (left out otherwise; a file with the same name and size but no matching hash is then listed in ambiguous, not relinked)}",
             always,
             find_missing
         ),

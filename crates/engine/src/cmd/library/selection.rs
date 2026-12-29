@@ -143,7 +143,8 @@ pub(super) fn album_targets_or_err(s: &Session, command: &str, targets: Vec<Phot
 /// Move to Recently Deleted and drop the photos from stacks so leftover members do not keep
 /// showing `i/n` (issue #1493).
 pub(super) fn mark_deleted(s: &mut Session, ids: &[PhotoId], label: &str) -> Result<usize> {
-    let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
+    let now = (s.clock)();
+    let mut ops: Vec<Op> = ids.iter().map(|id| s.catalog.delete_op(*id, &now)).collect();
     let n = ops.len();
     if n == 0 {
         return Ok(0);
@@ -278,6 +279,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
                 lightcraft_pipeline::mask_space::turn(m, turn);
             }
             d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+            d.geometry.upright_transform = d.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn));
             ops.extend(s.develop_op(id, d, "Rotate"));
         }
     }

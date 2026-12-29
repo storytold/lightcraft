@@ -216,7 +216,7 @@ fn kept_options_come_back_whole() {
     d.backup = "/backup".into();
     d.recipe.insert("light.exposure".into(), 0.5);
     let saved: ImportSettings = serde_json::from_value(serde_json::to_value(ImportSettings::of(&d)).unwrap()).unwrap();
-    let mut other = ImportDialog::new(d.candidates.clone());
+    let mut other = ImportDialog::new(d.candidates.to_vec());
     saved.apply(&mut other);
     assert_eq!(ImportSettings::of(&other), ImportSettings::of(&d));
 }
@@ -310,6 +310,67 @@ fn the_album_asked_for_replaces_the_one_chosen() {
     assert_eq!(s.d().album, Some(b), "no album asked for: the choice stays");
 }
 
+/// What the import was asked for with is where the screen starts: the album or the copying undone while the photos are
+/// still being read stays undone.
+#[test]
+fn a_choice_made_during_the_scan_stays() {
+    let mut s = Screen::new();
+    let mut album = |name: &str| s.h.app.session.execute("album.create", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+    let (a, b) = (album("A"), album("B"));
+    let path = s.source();
+    for (chosen, new_name) in [(None, None), (Some(b), None), (None, Some("Trip"))] {
+        s.h.app.run("file.addFromDevice", json!({"path": path, "album": a})).unwrap();
+        assert!(s.d().album == Some(a) && s.d().copy, "asked for at once");
+        {
+            let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog else { panic!() };
+            (opts.album, opts.new_album) = (chosen, new_name.map(Into::into));
+            opts.set_transfer(false, false);
+        }
+        s.wait_for_scan();
+        assert_eq!((s.d().album, s.d().new_album.as_deref(), s.d().copy), (chosen, new_name, false));
+        assert_eq!(s.d().candidates.len(), 4);
+    }
+}
+
+/// A camera's staged photos show in the open screen as ones to move, and neither the moving nor their temporary folder
+/// is kept for the next import.
+#[test]
+fn a_cameras_staged_photos_are_moved_and_that_is_not_kept() {
+    let mut s = Screen::new();
+    let album = s.h.app.session.execute("album.create", &json!({"name": "A"})).unwrap()["id"].as_u64().unwrap();
+    let (folder, files) = (s.source(), vec![s.dir.join("card/DCIM/A/one.png").to_string_lossy().into_owned()]);
+    crate::import::open_staged(&mut s.h.app, files, folder.clone(), Some(album)).unwrap();
+    assert_eq!(s.d().sources, [folder.as_str()]);
+    s.wait_for_scan();
+    assert_eq!((s.d().candidates.len(), s.d().album), (1, Some(album)));
+    assert_eq!(s.d().sources, [folder.as_str()]);
+    assert!(s.d().copy && s.d().move_files);
+    let staged = ImportDialog { staged: true, ..s.d().clone() };
+    super::settings::remember(&mut s.h.app, &staged);
+    let last = s.h.app.ui.import_last.clone().unwrap();
+    assert!(last.copy && !last.move_files && s.h.app.ui.import_recent.is_empty());
+    // another source after them is copied, not moved
+    if let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog {
+        **opts = staged;
+    }
+    s.scan();
+    assert!(s.d().copy && !s.d().move_files && !s.d().staged);
+}
+
+/// A camera that isn't a disk has no folder: no source is on it.
+#[test]
+fn nothing_is_on_a_camera_without_a_folder() {
+    let device = |root: &str, camera: Option<&str>| lightcraft_engine::devices::Device {
+        name: "X".into(),
+        path: root.into(),
+        root: root.into(),
+        camera: camera.map(Into::into),
+    };
+    let photo = std::path::Path::new("/media/card/DCIM/a.jpg");
+    assert!(super::source::on_device(photo, &device("/media/card", None)));
+    assert!(!super::source::on_device(photo, &device("", Some("usb"))));
+}
+
 /// End goes to the last photo and Home to the first, also before any photo was looked at.
 #[test]
 fn end_and_home_work_without_an_active_photo() {
@@ -378,21 +439,36 @@ fn escape_closes_the_compact_review_of_a_shrunk_window() {
     assert!(s.h.app.ui.dialog.is_none());
 }
 
-/// A folder dialog the screen opened is forgotten with it: its answer changes no screen opened later.
+/// A folder dialog the screen opened is forgotten with it, cancelled or confirmed: its answer changes no screen opened
+/// later.
 #[test]
 fn closing_forgets_the_folder_dialog_it_opened() {
-    let mut s = Screen::new();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut rx = Some(rx);
-    s.h.app.services.picker = Some(Box::new(move |_| rx.take().ok_or_else(|| "asked twice".into())));
-    s.click("button:importChooseFolder");
-    assert_eq!(s.h.app.pending_picks.len(), 1);
-    s.h.request("ui.dialog.cancel", json!({}), T);
-    assert!(s.h.app.ui.dialog.is_none() && s.h.app.pending_picks.is_empty());
-    s.h.app.run("file.addPhotos", json!({})).unwrap();
-    let _ = tx.send(vec![s.source()]);
-    assert!(s.h.settle(T));
-    assert!(s.d().sources.is_empty() && s.h.app.scan.is_none());
+    for confirm in [false, true] {
+        let mut s = Screen::new();
+        s.scan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rx = Some(rx);
+        s.h.app.services.picker = Some(Box::new(move |_| rx.take().ok_or_else(|| "asked twice".into())));
+        s.click("button:importChooseFolder");
+        assert_eq!(s.h.app.pending_picks.len(), 1);
+        s.h.request(if confirm { "ui.dialog.confirm" } else { "ui.dialog.cancel" }, json!({}), T);
+        assert!(s.h.app.ui.dialog.is_none() && s.h.app.pending_picks.is_empty());
+        let start = std::time::Instant::now();
+        while s.h.app.import.is_some() && start.elapsed() < T {
+            s.h.settle(Duration::from_millis(200));
+        }
+        s.h.app.run("file.addPhotos", json!({})).unwrap();
+        let _ = tx.send(vec![s.source()]);
+        assert!(s.h.settle(T));
+        assert!(s.d().sources.is_empty() && s.h.app.scan.is_none());
+    }
+}
+
+/// What a scan had to leave out unexamined is said, not passed over.
+#[test]
+fn entries_left_out_unexamined_are_said() {
+    let d = ImportDialog { unexamined: 2, ..Default::default() };
+    assert_eq!(crate::import::scan_note(&d).as_deref(), Some("2 items could not be examined"));
 }
 
 /// A folder that can't be listed says so instead of looking empty.

@@ -8,6 +8,9 @@ pub struct ScanTask {
     rx: std::sync::mpsc::Receiver<ScanEnd>,
     /// Open the review with "copy into the library" checked (a camera / card).
     pub copy: bool,
+    /// …and Move checked too (a camera's staged photos: each leaves the staging folder once it is
+    /// in the library).
+    pub move_files: bool,
     /// Open the review with this album chosen (an album's context menu ▸ Import…).
     pub album: Option<u64>,
     /// Browsing a folder (Local): the photos are read in place instead of opening the review.
@@ -122,24 +125,53 @@ pub(crate) fn busy_synchronizing(app: &LightcraftApp) -> Result<(), String> {
     if busy { Err(crate::i18n::tr("A folder is being synchronized").to_string()) } else { Ok(()) }
 }
 
+/// An ordinary import and a Photo Server import never run at once: the Photo Server's batch is committed from
+/// whatever frame its worker finishes, and an import closes its undo step by length, so an overlap would fold
+/// the Photo Server's "Add N Photos" step into the import's. (The Photo Server dialog refuses to start during an
+/// import, and Auto Import waits for it.)
+pub(crate) fn busy_photo_server(app: &LightcraftApp) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()) {
+        return Err(crate::i18n::tr("A Photo Server import is running").to_string());
+    }
+    let _ = app;
+    Ok(())
+}
+
+/// Whether an import or Synchronize Folder, or a Photo Server import, keeps another import from starting.
+pub(crate) fn busy_importing(app: &LightcraftApp) -> Result<(), String> {
+    busy_synchronizing(app)?;
+    busy_photo_server(app)
+}
+
 /// Settings → Import → "Show the import review when a camera or card is connected", called with
-/// each device scan while it's on. The first look only notes the cards already in. A card that
+/// each device scan while it's on. The first look only notes the cards already in (the scan list
+/// reaches here only once macOS has finished adding the cameras plugged in before launch:
+/// `devices_scanned`). A card that
 /// shows up after that opens Import from Device once nothing else is open, and a card that is
-/// taken out and put back in asks again.
+/// taken out and put back in asks again. A camera that doesn't mount as a disk is known by its id
+/// (it has no volume root) and has its new photos fetched first, as from the menu.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::devices::Device>) {
+    let key = |d: &lightcraft_engine::devices::Device| d.camera.clone().unwrap_or_else(|| d.root.clone());
     let Some(known) = app.ui.known_cards.as_mut() else {
-        app.ui.known_cards = Some(now.into_iter().map(|d| d.root).collect());
+        app.ui.known_cards = Some(now.iter().map(key).collect());
         return;
     };
-    known.retain(|root| now.iter().any(|d| d.root == *root));
-    let Some(card) = now.into_iter().find(|d| !known.contains(&d.root)) else { return };
+    known.retain(|k| now.iter().any(|d| key(d) == *k));
+    let Some(card) = now.into_iter().find(|d| !known.contains(&key(d))) else { return };
     // busy: ask when the window is free (the card isn't noted until then)
-    if app.import.is_some() || app.scan.is_some() || app.sync_run.is_some() || app.lightroom.is_some() || app.ui.dialog.is_some() {
+    if app.import.is_some()
+        || app.scan.is_some()
+        || app.camera.is_some()
+        || app.sync_run.is_some()
+        || app.lightroom.is_some()
+        || app.ui.dialog.is_some()
+    {
         return;
     }
-    known.push(card.root);
-    if let Err(e) = app.run("file.addFromDevice", json!({"path": card.path})) {
+    known.push(key(&card));
+    if let Err(e) = app.run("file.addFromDevice", crate::camera_import::device_params(&card)) {
         log::warn!("import from {}: {e}", card.name);
     }
 }
@@ -166,20 +198,37 @@ pub fn open(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String
 /// Scan `sources` into the open full-window screen `d`, replacing what it lists: its options stay, and the photos
 /// appear when the scan ends ([`poll_scan`]). A scan of the screen's own still running is stopped.
 pub(crate) fn load(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec<String>) -> Result<(), String> {
+    // (refused before anything changes: the screen goes on showing the source it has)
+    if crate::camera_import::reading(app) {
+        return Err("a camera is being read".into());
+    }
     stop_review_scan(app);
+    // Staged files are moved unless asked otherwise. That was not the person's choice, so it ends with them: the next
+    // source is copied until Move is chosen for it.
+    let was_staged = std::mem::replace(&mut d.staged, holds_staged(&sources));
+    if d.staged && !was_staged {
+        d.set_transfer(true, true);
+    } else if was_staged && !d.staged && d.move_files {
+        d.set_transfer(true, false);
+    }
     d.sources.clone_from(&sources);
-    d.candidates.clear();
+    d.candidates = Default::default();
     d.checked.clear();
     d.trashed.clear();
     d.highlighted.clear();
     (d.active, d.last_clicked, d.loupe, d.zoomed) = (None, None, false, false);
-    (d.scan_limited, d.unreadable, d.inaccessible, d.unsupported) = (false, 0, 0, 0);
+    (d.scan_limited, d.unreadable, d.inaccessible, d.unexamined, d.unsupported) = (false, 0, 0, 0, 0);
     app.renderer.forget_imports();
     app.review_listed = None;
     if sources.is_empty() {
         return Ok(());
     }
     start_scan(app, sources, d.subfolders != Some(false), true).map(|_| ())
+}
+
+/// Whether any of `sources` is in the folder cameras' photos are staged in.
+fn holds_staged(sources: &[String]) -> bool {
+    sources.iter().any(|s| lightcraft_engine::camera_import::holds_staged(std::path::Path::new(s)))
 }
 
 /// Stop the scan the full-window screen started, if it is still running (another source was chosen, or it was closed).
@@ -208,6 +257,10 @@ fn start_scan(app: &mut LightcraftApp, paths: Vec<String>, subfolders: bool, int
     if app.review_pending.is_some() {
         return Err("an import review is waiting for the open dialog to close".into());
     }
+    // its review opens when the camera's photos are staged (`camera_import::poll`)
+    if crate::camera_import::reading(app) {
+        return Err("a camera is being read".into());
+    }
     let sources = paths.clone();
     let (input, paths) = ScanInput::new(&mut app.session, &paths);
     let progress = std::sync::Arc::new(ScanProgress::default());
@@ -222,8 +275,34 @@ fn start_scan(app: &mut LightcraftApp, paths: Vec<String>, subfolders: bool, int
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy: false, album: None, browse: false, into_review, subfolders, sources, guard, resolved: None });
+    app.scan = Some(ScanTask {
+        progress,
+        rx,
+        copy: false,
+        move_files: false,
+        album: None,
+        browse: false,
+        into_review,
+        subfolders,
+        sources,
+        guard,
+        resolved: None,
+    });
     Ok(json!({"scanning": true}))
+}
+
+/// Review a camera's staged photos (`camera_import`): scanned like any files, then the review opens
+/// with Copy and Move checked (and `album` chosen), its source shown as the staging folder `source`.
+pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, album: Option<u64>) -> Result<Value, String> {
+    let r = open(app, files)?;
+    super::workspace::show_staged(app, &source, album);
+    if let Some(t) = &mut app.scan {
+        t.copy = true;
+        t.move_files = true;
+        t.sources = vec![source];
+        t.album = album;
+    }
+    Ok(r)
 }
 
 /// Show a folder's photos in the Local view (`library.browse` from the UI): the view switches at
@@ -237,6 +316,10 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     let dir = lightcraft_engine::import::browse_spelling(std::path::Path::new(path)).map_err(|e| e.to_string())?;
     if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
         return Err("an import is running".into());
+    }
+    // the camera's review needs the scan slot when its photos are staged (`camera_import::poll`)
+    if crate::camera_import::reading(app) {
+        return Err("a camera is being read".into());
     }
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = subfolders.unwrap_or_else(|| app.session.browse.as_ref().is_some_and(|b| b.subfolders));
@@ -313,6 +396,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             unreadable: listing.unreadable,
             inaccessible: listing.inaccessible,
             unsupported: 0,
+            unexamined: 0,
             listed,
         }));
     };
@@ -329,6 +413,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         progress,
         rx,
         copy: false,
+        move_files: false,
         album: None,
         browse: true,
         into_review: false,
@@ -433,7 +518,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.session.forget_gone_from(&b.path, b.subfolders, &listed);
             }
         }
-        if let Some(note) = super::body::scan_summary(out.truncated, out.unreadable, out.inaccessible, 0) {
+        if let Some(note) = super::body::scan_summary(out.truncated, out.unreadable, out.inaccessible, out.unexamined, 0) {
             app.toast(ctx, note);
         }
         // what the library doesn't know yet joins the Local view
@@ -456,6 +541,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     d.scan_limited = out.truncated;
     d.unreadable = out.unreadable;
     d.inaccessible = out.inaccessible;
+    d.unexamined = out.unexamined;
     d.unsupported = out.unsupported;
     if d.candidates.is_empty() && !task.into_review {
         let text = match super::scan_note(&d) {
@@ -475,13 +561,15 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         })
         .collect();
     d.set_trashed(trashed);
+    d.staged = holds_staged(&task.sources);
     d.sources = task.sources;
     d.library = Some(app.session.library_generation());
+    // staged files can't be added in place: a review opened on them by hand starts on Move
+    d.set_transfer(task.copy || d.staged, task.move_files || (d.staged && !task.copy));
     if task.into_review {
-        super::workspace::arrived(app, d, task.copy, task.album, out.listed);
+        super::workspace::arrived(app, d, out.listed);
         return;
     }
-    d.set_transfer(task.copy, false);
     // only an album the review offers (it may have been deleted while the scan ran)
     d.album = task.album.filter(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).is_some_and(|a| !a.folder && !a.is_smart()));
     super::workspace::offer(app, &mut d);
@@ -536,6 +624,7 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
         progress,
         rx,
         copy: false,
+        move_files: false,
         album: None,
         browse,
         into_review: false,

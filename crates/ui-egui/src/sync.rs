@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 
+use lightcraft_engine::EngineError;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::sync as commands;
 use lightcraft_engine::sync::{
@@ -345,6 +346,8 @@ fn can_run(app: &LightcraftApp) -> Result<(), String> {
     if app.import.is_some() || crate::lightroom_import::is_importing(app) {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
+    // (a Photo Server import readies and commits its files the same way)
+    crate::import::busy_photo_server(app)?;
     Ok(())
 }
 
@@ -377,6 +380,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
+        failed: Vec::new(),
         guard,
         asked: None,
     });
@@ -542,8 +546,10 @@ pub struct SyncRun {
     /// The work ended in a panic (logged).
     crashed: Arc<std::sync::atomic::AtomicBool>,
     rx: std::sync::mpsc::Receiver<SyncStep>,
-    /// Steps that went into the catalog but could not be saved (a full disk…), and why.
+    /// Steps that went into the catalog but could not be saved (a full disk…), and why. A later save makes up for them.
     not_saved: Vec<String>,
+    /// Steps that ended in an error of their own (a caught panic), which no later save puts right.
+    failed: Vec<String>,
     commit: Option<SyncCommit>,
     /// Cancel was pressed: nothing new is started; what was readied is still committed. Whether
     /// that left work undone is decided when the worker ends (a Cancel after the last piece was
@@ -596,6 +602,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         commit: None,
         stopping: false,
         not_saved: Vec::new(),
+        failed: Vec::new(),
         guard,
         asked: None,
     });
@@ -624,14 +631,22 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
+        failed: Vec::new(),
         guard,
         asked: None,
     });
     tx
 }
 
+/// Tests: a step of the run at work ended in `e`, as when its commit panicked.
+#[cfg(test)]
+pub(crate) fn step_ended_in(app: &mut LightcraftApp, e: &EngineError) {
+    let run = app.sync_run.as_mut().expect("a run is at work");
+    note_error(e, &mut run.failed, &mut run.not_saved);
+}
+
 /// What the control channel's request is told of a run that is over: `r`, as an error unless all of it was done.
-fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]) -> Value {
+fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, failed: &[String], not_saved: &[String]) -> Value {
     let mut done = commands::answer(r);
     if r.kept_own_profile > 0 {
         done["keptOwnProfile"] = json!(r.kept_own_profile);
@@ -639,6 +654,7 @@ fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]
     let ended =
         [(crashed, "stopped by an error (see the log)"), (r.library_changed, "another library was opened before the end"), (stopped, "stopped")];
     let mut why: Vec<String> = ended.into_iter().find(|(so, _)| *so).map(|(_, why)| why.to_string()).into_iter().collect();
+    why.extend(failed.first().map(|e| format!("failed: {e}")));
     why.extend(not_saved.first().map(|e| format!("not saved: {e}")));
     if why.is_empty() {
         return success(done);
@@ -646,9 +662,18 @@ fn run_answer(r: &SyncReport, crashed: bool, stopped: bool, not_saved: &[String]
     failure(format!("folder.synchronize: {}; done until then: {done}", why.join("; ")))
 }
 
+/// Keep a step's error with those a later save makes up for, or with those it doesn't.
+fn note_error(e: &EngineError, failed: &mut Vec<String>, not_saved: &mut Vec<String>) {
+    let list = if matches!(e, EngineError::NotSaved(_)) { not_saved } else { failed };
+    list.push(e.to_string());
+}
+
 /// Commit what the worker readied (called every frame); when it is done, one undo step and a
 /// word on what happened.
 pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // While Move Files to Trash is at work, what the worker readied waits and goes in afterwards: a
+    // step may restore a photo whose file is leaving.
+    let trashing = app.trash_run.is_some();
     let Some(run) = app.sync_run.as_mut() else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     if run.guard.is_cancelled() {
@@ -662,6 +687,9 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let (done, total) = run.counts();
     run.guard.progress(done as u64, total as u64);
+    if trashing && !closed {
+        return;
+    }
     let mut steps = Vec::new();
     let finished = loop {
         match run.rx.try_recv() {
@@ -672,14 +700,14 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     };
     let Some(mut commit) = run.commit.take() else { return };
     let committed = !steps.is_empty();
-    let mut not_saved = Vec::new();
+    let (mut failed, mut not_saved) = (Vec::new(), Vec::new());
     for step in steps {
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);
             Ok(Value::Null)
         }) {
-            not_saved.push(e.to_string());
+            note_error(&e, &mut failed, &mut not_saved);
         }
     }
     // a sidecar can take a mask away, whose id the next new mask gets: whether O hid its overlay goes with it, as
@@ -688,6 +716,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         crate::panels::masking::forget_missing_overlays(app);
     }
     let Some(run) = app.sync_run.as_mut() else { return };
+    run.failed.extend(failed);
     run.not_saved.extend(not_saved);
     if !finished && !closed {
         run.commit = Some(commit);
@@ -697,8 +726,8 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     // handed over left nothing undone: that run finished.
     let counts = run.counts();
     let undone = counts.0 < counts.1;
-    let (name, stopped, crashed, mut not_saved) =
-        (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
+    let (name, stopped, crashed) = (run.name.clone(), run.stopping && undone, run.crashed.load(Ordering::Relaxed));
+    let (mut failed, mut not_saved) = (std::mem::take(&mut run.failed), std::mem::take(&mut run.not_saved));
     let asked = run.asked.take();
     app.sync_run = None;
     let mut report = None;
@@ -706,25 +735,44 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         report = Some(commit.finish(s));
         Ok(Value::Null)
     }) {
-        not_saved.push(e.to_string());
+        note_error(&e, &mut failed, &mut not_saved);
     }
     let r = report.unwrap_or_default();
     for (path, e) in &r.failed {
         log::warn!("synchronize {name}: {path}: {e}");
     }
+    for e in &failed {
+        log::warn!("synchronize {name}: failed: {e}");
+    }
     for e in &not_saved {
         log::warn!("synchronize {name}: not saved: {e}");
     }
+    crate::import::log_warnings(&r.warnings);
+    // (an answer is given once, and the log's own thread may still be writing what is saved again: it keeps the failure)
+    let answered = asked.is_some();
     if let Some(asked) = asked {
-        let answer = run_answer(&r, crashed, stopped, &not_saved);
+        let answer = run_answer(&r, crashed, stopped, &failed, &not_saved);
         if answer["ok"] == true || r.imported + r.relinked + r.removed + r.read > 0 {
             app.session.record_call("folder.synchronize", asked.params);
         }
         let _ = asked.reply.send(answer);
-        // (the person at the window is told too when something went wrong)
-        if !crashed && not_saved.is_empty() {
-            return;
+    }
+    // What failed to save on the way is saved by now when nothing is left unsaved (the drive came back while the run
+    // went on): said at the end, it would tell of a library that is not as it is. A save that fails still is said here
+    // too: this message takes the place of the window's own notice of it. Only the catalog's unsaved changes count for
+    // that: a settings file (prefs.json, presets.json, locations.json) that can't be written is told once by the window's
+    // notice, and the run saved its photos all the same. (Another library opened since answers for nothing of the
+    // old one's.)
+    if !closed && !r.library_changed {
+        match (app.session.unsaved(), app.session.unsaved_catalog()) {
+            (None, _) => not_saved.clear(),
+            (Some(_), Some((_, e))) if not_saved.is_empty() && !answered => not_saved.push(EngineError::NotSaved(e.to_string()).to_string()),
+            _ => {}
         }
+    }
+    // (the person at the window is told of an agent's run too when something went wrong)
+    if answered && !crashed && failed.is_empty() && not_saved.is_empty() {
+        return;
     }
     let mut parts: Vec<String> =
         [("Imported", r.imported), ("Relinked", r.relinked), ("Removed", r.removed), ("Metadata read", r.read), ("Failed", r.failed.len())]
@@ -738,13 +786,38 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
+    // (said after a save that works again too: no save puts it right)
+    if let Some(e) = failed.first() {
+        parts.push(format!("{}: {e}", crate::i18n::tr("Failed")));
+    }
+    // what the notice says without the failed save, which the window's own notice of it tells too
+    let told = parts.clone();
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
-    let text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    if not_saved.is_empty() && !crashed {
-        app.toast(ctx, format!("{name}: {text}"));
+    let say = |parts: &[String]| {
+        let mut text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
+        // what the sidecars held that the photos didn't get, as after an import
+        if !r.warnings.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&crate::import::xmp_warnings_text(&r.warnings));
+        }
+        format!("{name}: {text}")
+    };
+    let shown = say(&parts);
+    if failed.is_empty() && not_saved.is_empty() && !crashed && r.warnings.is_empty() {
+        app.toast(ctx, shown.clone());
     } else {
-        app.toast_for(ctx, format!("{name}: {text}"), 12.0);
+        app.toast_for(ctx, shown.clone(), 12.0);
     }
+    // Told with the rest here: the app's own notice of the failing save (`LightcraftApp::save_status`, later in this
+    // frame) would replace this one, with the warnings, and so would its "Library saved" when the save is retried.
+    // (A batch of an earlier frame may have failed already, the save working again since: that notice was seen, and
+    // its recovery then puts the message without "Not saved" in its place.)
+    if !not_saved.is_empty() {
+        app.ui.unsaved_seen |= app.session.unsaved().is_some();
+    }
+    // (kept also when all is saved so far: the log's own thread may say only on a later frame that it couldn't write, and
+    // that notice then goes with this message, not in its place)
+    app.ui.toast_once_saved = (!told.is_empty() || !r.warnings.is_empty()).then(|| (shown, say(&told)));
 }

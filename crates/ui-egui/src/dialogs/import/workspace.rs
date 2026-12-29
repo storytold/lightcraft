@@ -66,7 +66,8 @@ fn show_card(app: &mut LightcraftApp, d: &mut ImportDialog) {
     if !d.awaits_card || app.scan.is_some() {
         return;
     }
-    if let Some(card) = lightcraft_engine::devices::devices().into_iter().next()
+    // (a camera that isn't a disk is read only when it is clicked: fetching its photos can take minutes)
+    if let Some(card) = lightcraft_engine::devices::devices().into_iter().find(|device| device.camera.is_none())
         && let Err(e) = choose(app, d, vec![card.path])
     {
         log::warn!("import from {}: {e}", card.name);
@@ -95,13 +96,38 @@ pub(super) fn offer(app: &LightcraftApp, d: &mut ImportDialog) {
     if !app.ui.import_full {
         return;
     }
-    let copy = d.copy;
+    let (copy, moving) = (d.copy, d.move_files);
     if let Some(last) = &app.ui.import_last {
         last.apply(d);
     }
     d.full = true;
     if copy || on_card(&d.sources) {
-        d.set_transfer(true, false);
+        d.set_transfer(true, moving);
+    }
+}
+
+/// The import screen that is open shows a camera's staged photos: `source` is the folder they are in, and they are moved
+/// out of it into the library, into `album` when one was asked for.
+pub(super) fn show_staged(app: &mut LightcraftApp, source: &str, album: Option<u64>) {
+    if let Some(Dialog::Import { opts }) = &mut app.ui.dialog
+        && opts.full
+    {
+        opts.sources = vec![source.to_owned()];
+        opts.staged = true;
+        opts.set_transfer(true, true);
+    }
+    if let Some(album) = album {
+        choose_album(app, album);
+    }
+}
+
+/// An import by copying was asked for (`file.addFromDevice`): an import screen that is open is set to it.
+pub(crate) fn choose_copy(app: &mut LightcraftApp) {
+    if let Some(Dialog::Import { opts }) = &mut app.ui.dialog
+        && opts.full
+        && !opts.copy
+    {
+        opts.set_transfer(true, false);
     }
 }
 
@@ -114,7 +140,7 @@ pub(crate) fn choose_album(app: &mut LightcraftApp, id: u64) {
         && opts.full
     {
         opts.album = Some(id);
-        opts.new_album.clear();
+        opts.new_album = None;
     }
 }
 
@@ -127,7 +153,7 @@ fn offered_album(app: &LightcraftApp, id: u64) -> bool {
 fn on_card(sources: &[String]) -> bool {
     let devices = lightcraft_engine::devices::devices();
     sources.iter().map(std::path::Path::new).any(|p| {
-        devices.iter().any(|d| p.starts_with(&d.root)) || p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("DCIM"))
+        devices.iter().any(|d| source::on_device(p, d)) || p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("DCIM"))
     })
 }
 
@@ -141,14 +167,9 @@ pub(super) fn choose(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec
 }
 
 /// A scan of the screen's own ended: its photos take the place of the ones listed, under the options chosen meanwhile
-/// and in the view chosen meanwhile (the compact one, if the person switched to it).
-pub(super) fn arrived(
-    app: &mut LightcraftApp,
-    mut found: ImportDialog,
-    copy: bool,
-    album: Option<u64>,
-    listed: lightcraft_engine::import::ListedFolders,
-) {
+/// and in the view chosen meanwhile (the compact one, if the person switched to it). What the import was asked for with
+/// (an album, copying) was set in the screen when the scan started, so a choice undone since stays undone.
+pub(super) fn arrived(app: &mut LightcraftApp, mut found: ImportDialog, listed: lightcraft_engine::import::ListedFolders) {
     let Some(Dialog::Import { opts }) = &app.ui.dialog else { return };
     if !opts.in_library(app) {
         return;
@@ -156,7 +177,7 @@ pub(super) fn arrived(
     let old = (**opts).clone();
     settings::ImportSettings::of(&old).apply(&mut found);
     found.full = old.full;
-    found.album = old.album.or_else(|| album.filter(|id| offered_album(app, *id)));
+    found.album = old.album.filter(|id| offered_album(app, *id));
     found.new_album = old.new_album;
     found.event = old.event;
     found.recipe_name = old.recipe_name;
@@ -165,9 +186,6 @@ pub(super) fn arrived(
     found.sort_desc = old.sort_desc;
     if old.on_deleted != found.on_deleted {
         found.set_on_deleted(&old.on_deleted);
-    }
-    if copy && !found.copy {
-        found.set_transfer(true, false);
     }
     app.renderer.forget_imports();
     app.review_listed = Some(listed);

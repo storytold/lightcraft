@@ -76,7 +76,15 @@ impl ImportSettings {
 /// An import was started from the full-window screen: the next one starts with its options, less what describes these
 /// photos alone (the keywords and the subfolder), and its folders lead the recent ones.
 pub(in super::super) fn remember(app: &mut LightcraftApp, d: &ImportDialog) {
-    app.ui.import_last = Some(ImportSettings { keywords: String::new(), subfolder: String::new(), ..ImportSettings::of(d) });
+    let mut kept = ImportSettings { keywords: String::new(), subfolder: String::new(), ..ImportSettings::of(d) };
+    if d.staged {
+        // a camera's staged photos are moved without anyone choosing it, out of a folder that is temporary: neither is
+        // for the next import
+        (kept.copy, kept.move_files) = app.ui.import_last.as_ref().map_or((true, false), |last| (last.copy, last.move_files));
+        app.ui.import_last = Some(kept);
+        return;
+    }
+    app.ui.import_last = Some(kept);
     for source in d.sources.iter().rev().filter(|s| !d.candidates.iter().any(|c| c.path == **s)) {
         app.ui.import_recent.retain(|r| r != source);
         app.ui.import_recent.insert(0, source.clone());

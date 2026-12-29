@@ -43,7 +43,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
             Op::Batch {
                 ops: vec![
                     Op::SetDevelop { id: pid, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{b}")) },
-                    Op::PushHistory { id: pid, step: HistoryStep { label: "Exposure".into(), settings, start: false } },
+                    Op::PushHistory { id: pid, step: HistoryStep { label: "Exposure".into(), settings, start: false, control: None } },
                 ],
             }
         }
@@ -66,7 +66,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
         }
         6 => Op::SetAlbumPhotos { id: aid, photos: photos.iter().copied().filter(|p| (p.0 + b as u64).is_multiple_of(3)).collect() },
         7 => Op::RenameAlbum { id: aid, name: format!("Renamed {b} ✓") },
-        8 => Op::SetDeleted { id: pid, deleted: b.is_multiple_of(2) },
+        8 => Op::SetDeleted { id: pid, deleted: b.is_multiple_of(2), deleted_at: None },
         10 => {
             let id = c.alloc_album_id();
             Op::AddAlbum { album: Album { smart: Some(Box::new(rules(b))), ..Album::new(id, format!("Smart {b}")) } }
@@ -707,7 +707,7 @@ fn push_history_is_bounded_and_invertible() {
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
     c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t")) }).unwrap();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
     for i in 0..HISTORY_LIMIT + 5 {
         c.apply(Op::PushHistory { id, step: step(i) }).unwrap();
     }
@@ -726,7 +726,7 @@ fn push_history_is_bounded_and_invertible() {
 fn add_photo_and_set_history_are_bounded_and_invertible() {
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
     let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
     p.history = (0..HISTORY_LIMIT + 5).map(step).collect();
     p.history_cursor = Some(10);
@@ -750,8 +750,8 @@ fn add_photo_and_set_history_are_bounded_and_invertible() {
 #[test]
 fn trimming_keeps_the_import_step_and_moves_the_cursor_past_it() {
     let mut c = Catalog::new();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
-    let import = || HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
+    let import = || HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true, control: None };
     let mut add = |cursor: usize| {
         let id = c.alloc_photo_id();
         let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
@@ -799,7 +799,7 @@ fn an_old_import_labelled_edit_replays_onto_existing_history() {
         Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
-                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false } },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false, control: None } },
             ],
         }
     };
@@ -840,7 +840,7 @@ fn an_old_import_labelled_edit_back_to_an_old_import_labelled_first_edit_replays
         Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: None },
-                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false } },
+                Op::PushHistory { id, step: HistoryStep { label: label.into(), settings, start: false, control: None } },
             ],
         }
     };
@@ -928,11 +928,12 @@ fn the_import_step_stays_at_the_bottom_after_a_reopen() {
     let m = MemStore::new();
     let (mut j, mut c, _) = open(&m);
     let id = c.alloc_photo_id();
-    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false };
+    let step = |i: usize| HistoryStep { label: format!("s{i}"), settings: Arc::new(DevelopSettings::default()), start: false, control: None };
     let mut p = Photo::new(id, Source::Demo { scene: 1 }, "a", "JPEG", 1, 1, "t");
-    p.history = std::iter::once(HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true })
-        .chain((1..HISTORY_LIMIT).map(step))
-        .collect();
+    p.history =
+        std::iter::once(HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true, control: None })
+            .chain((1..HISTORY_LIMIT).map(step))
+            .collect();
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
@@ -967,8 +968,8 @@ fn fs_store_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The streamed snapshot is byte-for-byte the format written before streaming (issue #37), so
-/// existing libraries load and older builds can read new snapshots; FsStore and MemStore agree.
+/// The streamed snapshot is byte-for-byte what was written before streaming (issue #37), with
+/// the defaults a library states; FsStore and MemStore agree.
 #[test]
 fn streamed_snapshot_keeps_the_on_disk_format() {
     let (m, _, full) = sample_catalog_with_log();
@@ -976,9 +977,10 @@ fn streamed_snapshot_keeps_the_on_disk_format() {
     assert_eq!(c.to_snapshot(), full.to_snapshot());
     j.snapshot(&c).unwrap();
     let legacy = format!(
-        "{{\"format\":\"lightcraft-catalog\",\"version\":{},\"seq\":{},\"catalog\":{}}}\n",
+        "{{\"format\":\"lightcraft-catalog\",\"version\":{},\"seq\":{},\"defaults\":{},\"catalog\":{}}}\n",
         crate::journal::VERSION,
         j.seq(),
+        crate::stored::base().0,
         c.to_snapshot()
     );
     assert_eq!(String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap(), legacy);

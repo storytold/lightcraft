@@ -1386,6 +1386,7 @@ fn auto_import_waits_for_a_browse_that_starts_during_its_listing() {
         unreadable: 0,
         inaccessible: 0,
         unsupported: 0,
+        unexamined: 0,
         listed: Default::default(),
     }))
     .unwrap();
