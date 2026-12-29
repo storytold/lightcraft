@@ -1712,7 +1712,11 @@ fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
             apply(&mut s, data, false).unwrap()
         };
         let copy = s.catalog.photo(PhotoId(report["mapping"]["2"].as_u64().unwrap())).unwrap();
-        assert_eq!(copy.develop.wb.mode == lightcraft_develop::WbMode::Custom, !untouched, "{report}");
+        let wb = copy.develop.wb;
+        assert_eq!(wb.mode == lightcraft_develop::WbMode::Custom, !untouched, "{report}");
+        if !untouched {
+            assert_eq!((wb.temp, wb.tint), (5050.0, 32.0), "{report}");
+        }
         if replace_master {
             assert_eq!(report["mapping"]["1"], report["mapping"]["3"]);
             let master = s.catalog.photo(PhotoId(report["mapping"]["1"].as_u64().unwrap())).unwrap();
