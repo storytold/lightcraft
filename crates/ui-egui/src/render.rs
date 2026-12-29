@@ -672,6 +672,8 @@ impl Drop for ImportJob {
 ///
 /// `first`, when there is one, renders only as large as this tile, which is quicker: it takes the place of `job`'s own
 /// render while no picture is kept. Once the one kept is too small, `job`'s own makes it for all sizes, and `full` is set.
+/// The camera JPEG is then not read again: it was asked for at the same size before, and found missing or too small. Should
+/// the render fail, the picture kept stays.
 fn run_import(
     mut job: QuickJob,
     first: Option<Box<RenderJob>>,
@@ -689,7 +691,13 @@ fn run_import(
             job.small = first;
             for_all_sizes = false;
         }
-        _ => {}
+        Some(_) => {
+            if let Some((_, loader, _)) = &mut job.embedded {
+                let kept = kept.clone();
+                *loader = Arc::new(move |_, _| kept.get_memory(file).map(Arc::unwrap_or_clone));
+            }
+        }
+        None => {}
     }
     let mut result = job.run();
     if let Ok(rendered) = &mut result.rendered {
@@ -1653,7 +1661,8 @@ impl Renderer {
     }
 
     /// How many import thumbnails out of view are worked on at a time: at most half the workers are given such ones, so
-    /// that the others stay free for what is in view.
+    /// that the others stay free for what is in view. A single worker does them too, once nothing in view waits: one it
+    /// has begun is finished first when the view moves elsewhere.
     fn most_imports_ahead(&self) -> usize {
         (self.pool.threads() / 2).max(1)
     }

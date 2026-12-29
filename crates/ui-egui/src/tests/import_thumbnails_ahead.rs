@@ -216,12 +216,15 @@ fn import_thumbnail_sizes_do_not_read_the_files_again() {
 }
 
 /// A raw whose camera JPEG is missing or too small is decoded for the tile it is shown in, and once more, for all larger
-/// sizes, only when larger tiles need it.
+/// sizes, only when larger tiles need it. The JPEG is looked for once.
 #[test]
 fn import_thumbnails_of_a_raw_without_a_preview_are_decoded_at_the_tile_size() {
     for preview in [None, Some(160)] {
         let mut card = Card::new(MediaKind::Raw, 4, 2.0, 1);
-        card.h.app.session.media.preview_loader = Some(Arc::new(move |_, _| {
+        let looked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let looks = looked.clone();
+        card.h.app.session.media.preview_loader = Some(Arc::new(move |path, _| {
+            looks.lock().unwrap().push(path.into());
             let (width, height) = (preview?, 120);
             Some(lightcraft_raster::Rgba8 { width, height, data: vec![[30, 60, 90, 255]; width * height] })
         }));
@@ -247,6 +250,9 @@ fn import_thumbnails_of_a_raw_without_a_preview_are_decoded_at_the_tile_size() {
         card.size(80.0);
         card.size(320.0);
         assert_eq!(card.reads().len(), decoded, "{preview:?}: the large picture is kept");
+        let mut looked = looked.lock().unwrap().clone();
+        looked.sort();
+        assert_eq!(looked, ["0", "1", "2", "3"], "{preview:?}: each looked into for its JPEG once");
     }
 }
 
