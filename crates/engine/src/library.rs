@@ -1264,6 +1264,7 @@ impl Session {
         self.redo.clear();
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
+        self.found_sidecars.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         self.gps_unconfirmed.clear();
         self.captured_edited.clear();
         self.captured_unconfirmed.clear();

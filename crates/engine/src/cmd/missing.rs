@@ -574,6 +574,14 @@ struct SameSidecar {
     seen: RestoreStamp,
 }
 
+/// The sidecar beside the file `to` that a photo was relinked to, as the search saw it. One that was put in its place
+/// since was never read: the next save looks at that ([`crate::sidecar::ProfileAtSave::seen`]), as the relink, on the
+/// app's drawing thread, must not wait for the drive.
+pub(crate) struct FoundSidecar {
+    pub to: String,
+    pub seen: RestoreStamp,
+}
+
 impl ComparedSidecars {
     /// What the search that made `plan` compared, once: nothing when that isn't the session's last one.
     fn take_for(latest: &Mutex<Self>, plan: &FindPlan) -> HashMap<PhotoId, SameSidecar> {
@@ -586,16 +594,10 @@ impl ComparedSidecars {
 }
 
 impl SameSidecar {
-    /// The sidecar, if it was compared for this match and is still as the search saw it. Looks beside `to` only.
-    fn still_beside(&self, f: &FoundFile) -> Option<&SidecarEnding> {
-        let same = self.from == f.from && self.to == f.to && sidecar_stamp(&self.ending, &f.to) == Some(self.seen);
-        same.then_some(&self.ending)
+    /// Whether it was compared for this match.
+    fn is_of(&self, f: &FoundFile) -> bool {
+        self.from == f.from && self.to == f.to
     }
-}
-
-/// Which file the sidecar with `ending` beside `original` is now.
-fn sidecar_stamp(ending: &SidecarEnding, original: &str) -> Option<RestoreStamp> {
-    std::fs::metadata(ending.beside(original)?).ok().and_then(RestoreStamp::from_metadata)
 }
 
 impl FindSnapshot {
@@ -701,7 +703,7 @@ impl FindPlan {
             if let Some(read) = snapshot.sidecars.get(&f.id)
                 && read.beside(&f.from) != read.beside(&f.to)
                 && folders.same_sidecar(read, &f.from, &f.to)
-                && let Some(seen) = sidecar_stamp(read, &f.to)
+                && let Some(seen) = read.beside(&f.to).and_then(|at| crate::sidecar::sidecar_stamp(&at))
             {
                 same.insert(f.id, SameSidecar { from: f.from.clone(), to: f.to.clone(), ending: read.clone(), seen });
             }
@@ -1307,8 +1309,8 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         let mut ops: Vec<Op> = Vec::new();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
-            // (the app relinks on its drawing thread: only what the search compared, no look at the old folder)
-            let same = compared.get(&f.id).and_then(|same| same.still_beside(f));
+            // (the app relinks on its drawing thread: only what the search compared, no look at any folder)
+            let same = compared.get(&f.id).filter(|same| same.is_of(f)).map(|same| &same.ending);
             let photo = s.catalog.photo(f.id);
             ops.extend(photo.and_then(|ph| crate::sidecar::sidecar_unread_after_search(ph, &f.to, same)));
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
@@ -1328,6 +1330,9 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         for f in &found {
             s.media.forget(f.id);
         }
+        let seen = found.iter().filter_map(|f| Some((f.id, compared.get(&f.id).filter(|same| same.is_of(f))?)));
+        let seen = seen.map(|(id, same)| (id, FoundSidecar { to: same.to.clone(), seen: same.seen }));
+        s.found_sidecars.lock().unwrap_or_else(PoisonError::into_inner).extend(seen);
     }
     Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())
 }

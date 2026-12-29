@@ -1615,8 +1615,15 @@ pub(crate) struct SameFolders(HashMap<(PathBuf, PathBuf), bool>);
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread left it to the disk whether two sidecars are one (tests only).
+    /// How many times this thread asked the disk whether two sidecars are one, or which file one is (tests only).
     pub(crate) static ENTRIES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Which file the sidecar `at` is now.
+pub(crate) fn sidecar_stamp(at: &Path) -> Option<crate::import::RestoreStamp> {
+    #[cfg(test)]
+    ENTRIES_COMPARED.set(ENTRIES_COMPARED.get() + 1);
+    std::fs::metadata(at).ok().and_then(crate::import::RestoreStamp::from_metadata)
 }
 
 impl SameFolders {
@@ -1655,6 +1662,9 @@ pub(crate) struct ProfileAtSave<'a> {
     /// That read was of the sidecar the save goes to: what the library has no value for was then cleared in LightCraft
     /// ([`unread_properties`]).
     pub read: bool,
+    /// Which file that sidecar was when it was found to be the one that was read, where only that is known: another one in
+    /// its place was not read.
+    pub seen: Option<crate::import::RestoreStamp>,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
     pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
@@ -1765,7 +1775,9 @@ fn sidecar_contents(
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    let unread = text.map(|old| unread_properties(old, &fresh, profile.read)).unwrap_or_default();
+    // (looked at after its content was read: one put there in between counts as another)
+    let read = profile.read && profile.seen.is_none_or(|seen| sidecar_stamp(path) == Some(seen));
+    let unread = text.map(|old| unread_properties(old, &fresh, read)).unwrap_or_default();
     owned.retain(|p| !unread.contains(p));
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
@@ -2418,21 +2430,31 @@ impl Session {
         let here = read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here));
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || matches!(read, Some((_, None)));
+        let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = found.get(&id).filter(|found| file_path(p) == Some(&*found.to)).map(|found| found.seen);
+        drop(found);
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
             at_read: read.map(|(profile, _)| profile),
             read: here,
+            seen,
             luts: &self.lut_profiles,
         };
         let (data, merged, backup) =
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        self.forget_found_sidecar(id);
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if settled && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
         }
         Ok(SidecarSaved { path, merged, backup })
+    }
+
+    /// The sidecar of photo `id` was read or saved: how Find Missing Photos saw it says nothing any more.
+    fn forget_found_sidecar(&self, id: PhotoId) {
+        self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     }
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
@@ -2490,6 +2512,7 @@ impl Session {
         if let Some(info) = &full {
             self.note_orientation(info);
         }
+        self.forget_found_sidecar(id);
         let (op, mut warnings, _) = self.sidecar_op_reloading(id, full.as_ref(), |base, changed| {
             // (the packet is parsed again for the reloaded photo; the orientation the file states was read with the
             // packet, and stays what it was)
@@ -3122,7 +3145,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] }
             )
             .is_err()
         );
@@ -3146,7 +3169,7 @@ mod tests {
             "t",
             false,
             false,
-            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] },
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] },
         )
         .unwrap();
         assert!(!merged && data == fresh);
@@ -3175,7 +3198,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] }
             )
             .is_err()
         );

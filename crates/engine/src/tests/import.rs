@@ -1977,7 +1977,7 @@ fn find_missing_compares_sidecars_in_the_search_and_not_when_it_relinks() {
     let asked = ENTRIES_COMPARED.get();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
     assert_eq!(result["found"].as_array().unwrap().len(), 2, "{result}");
-    assert_eq!(ENTRIES_COMPARED.get(), asked, "relinking asks the disk nothing about the old folders");
+    assert_eq!(ENTRIES_COMPARED.get(), asked, "relinking asks the disk nothing about the sidecars, old or new");
     let [one, two] = rated_sidecars(&mut s, &dir);
     assert_eq!(one, (Some(4), None), "cleared by the user");
     assert_eq!(two, (Some(4), Some("Teton dawn".into())));
@@ -2002,6 +2002,25 @@ fn a_submitted_plan_cannot_make_an_unread_sidecar_count_as_read() {
         let result = s.execute("library.findMissing", &plan).unwrap();
         assert_eq!(result["found"].as_array().unwrap().len(), 2, "{result}");
         assert_eq!(rated_sidecars(&mut s, &dir), [kept.clone(), kept.clone()], "stamped {stamped}");
+    }
+}
+
+/// Nor does a sidecar that was replaced after the photo was relinked, until it is read: a title cleared in LightCraft
+/// after that is cleared in it.
+#[test]
+fn a_sidecar_replaced_after_the_relink_counts_as_unread_until_it_is_read() {
+    for read_again in [false, true] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-replaced-later-{read_again}"));
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        if read_again {
+            let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+            s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+            assert!(s.catalog.photos().all(|p| p.meta.title == "Teton dawn"));
+            s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        }
+        let title = (!read_again).then(|| "Teton dawn".to_string());
+        assert_eq!(rated_sidecars(&mut s, &dir)[0], (Some(4), title), "read again: {read_again}");
     }
 }
 
