@@ -985,9 +985,9 @@ pub fn turned(h: &Homography, turn: Orientation) -> Homography {
 }
 
 /// The Upright homography in effect for settings (stored automatic transform, or solved from guides).
-/// `ow × oh` is the oriented image size (guides are normalized to it).
+/// `ow × oh` is the oriented image size (guides are normalized to it). Applied at `g.strength` percent.
 pub fn homography(g: &Geometry, ow: f64, oh: f64) -> Homography {
-    match g.upright {
+    let correction = match g.upright {
         Upright::Off => Homography::IDENTITY,
         Upright::Guided => {
             let l = ow.max(oh) / 2.0;
@@ -996,7 +996,42 @@ pub fn homography(g: &Geometry, ow: f64, oh: f64) -> Homography {
             solve_guided(&segs)
         }
         _ => g.upright_transform.unwrap_or(Homography::IDENTITY),
+    };
+    at_strength(correction, g.strength)
+}
+
+/// Correction `h` at `strength` percent. Every point moves part of the way along the straight line to its corrected
+/// place, and the scale at the centre follows evenly, so a half-strength levelling is a turn by half the angle, not a
+/// smaller picture. 100 % is `h` itself, bit for bit.
+fn at_strength(h: Homography, strength: f64) -> Homography {
+    let t = strength / 100.0;
+    if t.is_nan() || t >= 1.0 || h == Homography::IDENTITY {
+        return h;
     }
+    if t <= 0.0 {
+        return Homography::IDENTITY;
+    }
+    let m8 = h.0[8];
+    // the centre goes to infinity: there is nothing to blend with
+    if !m8.is_finite() || m8.abs() < 1e-9 {
+        return h;
+    }
+    let n = h.0.map(|v| v / m8);
+    let id = Homography::IDENTITY.0;
+    let mut b: [f64; 9] = std::array::from_fn(|i| (1.0 - t) * id[i] + t * n[i]);
+    // with the last element 1, the determinant is the local area at the centre (which a recentred correction keeps)
+    let (whole, part) = (det3(&n), det3(&b));
+    if whole > 0.0 && part > 0.0 {
+        let s = (whole.powf(t) / part).sqrt();
+        if s.is_finite() {
+            b.iter_mut().take(6).for_each(|v| *v *= s);
+        }
+    }
+    Homography(b)
+}
+
+fn det3(m: &[f64; 9]) -> f64 {
+    dot([m[0], m[1], m[2]], cross([m[3], m[4], m[5]], [m[6], m[7], m[8]]))
 }
 
 #[cfg(test)]

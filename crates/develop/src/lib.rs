@@ -75,6 +75,11 @@ impl DevelopSettings {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
         }
+        // (and Perspective Correction's strength and Shear: a paste from a photo at their defaults resets them)
+        if let Some(geometry) = v.get_mut("geometry").and_then(Value::as_object_mut) {
+            geometry.insert("strength".into(), Value::from(self.geometry.strength));
+            geometry.insert("shear".into(), Value::from(self.geometry.shear));
+        }
         // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
         // defaults: copying Lens Blur must bring those back to the source's values too
         if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
@@ -871,6 +876,18 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn pasting_from_a_photo_at_the_defaults_resets_strength_and_shear() {
+        let mut target = DevelopSettings::default();
+        target.geometry.strength = 40.0;
+        target.geometry.shear = 20.0;
+        let source = DevelopSettings::default();
+        let stored = source.to_json();
+        assert!(stored["geometry"].get("strength").is_none() && stored["geometry"].get("shear").is_none(), "left out when stored");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!((pasted.geometry.strength, pasted.geometry.shear), (100.0, 0.0));
     }
 
     #[test]

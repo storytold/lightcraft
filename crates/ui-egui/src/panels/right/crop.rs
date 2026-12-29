@@ -826,7 +826,8 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// The Geometry panel's top: the Perspective Correction menu with its Update or guide buttons, and Constrain Crop.
+/// The Geometry panel's top: the Perspective Correction menu with its Update or guide buttons, the Correction Strength
+/// slider while a mode is on, and Constrain Crop.
 fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
     use lightcraft_develop::Upright;
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
@@ -893,6 +894,15 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
+    });
+    // outside `block`: a slider brings its own margins
+    if d.geometry.upright != Upright::Off
+        && let Some(spec) = lightcraft_develop::controls::find("geometry.strength")
+    {
+        ui.add_space(gap.item);
+        develop_slider(app, ui, d, spec);
+    }
+    block(ui, |ui| {
         ui.add_space(gap.item);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
@@ -901,9 +911,21 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
     });
 }
 
-/// The seven Geometry sliders that are not the Straighten angle.
+/// The eight Geometry sliders under Manual Adjustments: all but the Straighten angle and Correction Strength.
 fn manual_specs() -> impl Iterator<Item = &'static lightcraft_develop::ControlSpec> {
-    lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle")
+    lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| !matches!(c.id, "crop.angle" | "geometry.strength"))
+}
+
+/// A slider row for the control `spec`, which edits through `develop.set`.
+fn develop_slider(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    d: &lightcraft_develop::DevelopSettings,
+    spec: &'static lightcraft_develop::ControlSpec,
+) {
+    let v = lightcraft_develop::controls::get(d, spec.id).unwrap_or(spec.default);
+    let out = slider(ui, spec, v, true, None);
+    crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
 }
 
 impl LightcraftApp {
@@ -924,7 +946,7 @@ impl LightcraftApp {
     }
 }
 
-/// "Manual Adjustments": a fold (`section:cropManual`, kept in `crop_manual_open`) over the seven sliders. A dot named
+/// "Manual Adjustments": a fold (`section:cropManual`, kept in `crop_manual_open`) over the eight sliders. A dot named
 /// Changed marks it, open or shut, while one of them is off its default.
 fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
     let t = Tokens::get(ui.ctx());
@@ -968,9 +990,7 @@ fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_devel
         return;
     }
     for spec in manual_specs() {
-        let v = lightcraft_develop::controls::get(d, spec.id).unwrap_or(spec.default);
-        let out = slider(ui, spec, v, true, None);
-        crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
+        develop_slider(app, ui, d, spec);
     }
     ui.add_space(GAP);
 }

@@ -1519,6 +1519,13 @@ pub struct Geometry {
     pub offset_x: f64,
     pub offset_y: f64,
     pub constrain_crop: bool,
+    /// How much of the Upright correction (automatic or guided) applies, 0..100 %. Left out of the JSON at 100, so
+    /// settings saved before it and their preview-cache keys stay as they were.
+    #[serde(skip_serializing_if = "is_full_strength")]
+    pub strength: f64,
+    /// Leans verticals, horizontals stay level.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shear: f64,
 }
 
 impl Default for Geometry {
@@ -1535,6 +1542,8 @@ impl Default for Geometry {
             offset_x: 0.0,
             offset_y: 0.0,
             constrain_crop: false,
+            strength: 100.0,
+            shear: 0.0,
         }
     }
 }
@@ -1549,6 +1558,7 @@ impl Geometry {
             && self.scale == 100.0
             && self.offset_x == 0.0
             && self.offset_y == 0.0
+            && self.shear == 0.0
     }
 }
 
@@ -1902,6 +1912,10 @@ impl Mask {
 
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
+}
+
+fn is_full_strength(v: &f64) -> bool {
+    *v == 100.0
 }
 
 fn is_false(v: &bool) -> bool {
