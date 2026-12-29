@@ -6758,6 +6758,15 @@ fn a_forced_update_says_the_catalogue_made_the_settings() {
     let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.7, None));
     assert_eq!(exposure(&s), 1.0, "the person's settings are kept: {r}");
     assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    // History's current step answers: going back to the person's step makes them the person's, and up to the
+    // catalogue's step nobody's again
+    forced(&mut s, -0.5);
+    let steps = s.catalog.photo(id).unwrap().history.len();
+    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    s.execute("history.restore", &json!({"index": steps - 2})).unwrap();
+    assert_eq!((exposure(&s), by(&s)), (1.0, Person));
+    s.execute("history.restore", &json!({"index": steps - 1})).unwrap();
+    assert!(exposure(&s) < 0.0 && by(&s) == NoOne, "{:?}", s.catalog.photo(id).unwrap().history_cursor);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

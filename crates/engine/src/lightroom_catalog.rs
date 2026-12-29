@@ -2126,10 +2126,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
-            // (a step of the catalogue's over a person's History, [`no_one_made_catalog_settings`])
-            if before.history != p.history || before.history_cursor != p.history_cursor {
-                ops.extend([Op::SetHistory { id: p.id, history: p.history.clone() }, Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor }]);
-            }
+            ops.extend(history_ops(&before, &p));
             ops.extend(
                 (before.sidecar_read_profile != p.sidecar_read_profile)
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
@@ -2237,6 +2234,15 @@ fn no_one_made_catalog_settings(p: &mut Photo, keep_develop: bool) {
             p.trim_history();
         }
     }
+}
+
+/// The ops that give library photo `before` the History of `p`, when the import changed it: a step of the catalogue's
+/// over a person's History ([`no_one_made_catalog_settings`]).
+fn history_ops(before: &Photo, p: &Photo) -> Vec<Op> {
+    if before.history == p.history && before.history_cursor == p.history_cursor {
+        return Vec::new();
+    }
+    vec![Op::SetHistory { id: p.id, history: p.history.clone() }, Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor }]
 }
 
 /// A packet that gives photo `p` a develop setting, over settings no person changed in LightCraft (its file's, its
