@@ -429,7 +429,8 @@ gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes (default 240; `0` waits as long
 names the run holding the slot. The build isn't timed (a first build can rightly take long), but the
 test binaries are: each may run for `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 30, timed from
 its start when xtask runs it, as each binary of a `ci --shard` or `ci --quick`, or from cargo's
-`Running` line for it; `0` for no limit). All of `lightcraft-ui-egui`'s library tests in one run can
+`Running` line for it; `0` for no limit). A crate's doctests are timed from
+cargo's `Doc-tests` line, so compiling them counts. All of `lightcraft-ui-egui`'s library tests in one run can
 need more on a slow machine (about 40 to 55 minutes at the speed of GitHub's runners, which split them over four
 shards). A shard first lists each binary's tests, which gets the same limit but at most 5 minutes. The GPU probe's test binaries get 5 minutes each, or
 `LIGHTCRAFT_TEST_BINARY_TIMEOUT` when that is shorter (5 minutes even at `0`: the probe is optional). One that runs longer, a test hung on a GPU device say, is killed with the
@@ -439,7 +440,9 @@ started is killed, which under the full `ci` is cargo, so a hung test binary may
 and those that never reported a result. Under `LIGHTCRAFT_NEXTEST=1`, xtask runs nextest with the `xtask` profile of
 `.config/nextest.toml`, which kills a test after 30 minutes instead, whatever
 `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (`0` included; `NEXTEST_PROFILE=default` runs without it). A
-plain `cargo nextest run` uses the default profile, so it keeps nextest's own defaults. After a timeout, `ci` skips its GPU probe and translation gaps report.
+plain `cargo nextest run` uses the default profile, so it keeps nextest's own defaults. After xtask
+ends a test binary that ran too long, `ci` skips its GPU probe and translation gaps report; after a test
+that nextest ended, it doesn't.
 
 CI defaults to line-table debug information and one build job per 1.5 GB of RAM
 available when it starts (at most one per CPU; 4 if memory can't be read), so an

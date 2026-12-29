@@ -109,8 +109,8 @@ instead, whatever `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (xtask notes that when i
 
 `ci` also probes the machine: OS, CPUs, RAM, the GPU adapters of each backend (from the ignored
 `gpu_probe` test of `lightcraft-gpu`, run after the workspace tests so it reuses their build, each
-test binary it starts bounded by 5 minutes, and skipped once a test binary timed out; xtask
-has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
+test binary it starts bounded by 5 minutes, and skipped once xtask ended a test
+binary that ran too long; xtask has no wgpu), the corpus and `CRAFT_FONTS_DIR`. Tests
 that need what is missing call `lightcraft_testkit::skip!(need, reason)`, which appends a JSON line to
 the file `LIGHTCRAFT_SKIP_LOG` names. The run ends with the machine and the skips by need and reason,
 and writes `target/ci/report.json` (commit, dirty flag, machine, capabilities, each step's result and

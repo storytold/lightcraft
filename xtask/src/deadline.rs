@@ -12,9 +12,13 @@
 //! - A `cargo test` run ([`run_cargo_tests`]: the full `ci`'s test and heif steps, doctests) is timed
 //!   per test binary, from the `Running` (or `Doc-tests`) line cargo prints as it starts each one,
 //!   and again from the binary's own first `running N tests` line (later ones are a test's own
-//!   output); the build before the first one isn't bounded. Cargo runs loud for this (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no
-//!   `Running` lines. `cargo nextest run` prints none, so xtask doesn't time it: nextest's own
-//!   `slow-timeout` in `.config/nextest.toml` ends a hung test instead, whatever
+//!   output); the build before the first one isn't bounded. Rustdoc compiles doctests after the
+//!   `Doc-tests` line, so that counts toward their limit. Clearing the clock until they start would
+//!   not be safe: that line comes on stderr and their header on stdout, and read in the other order
+//!   they would be left with no limit. A test that prints cargo's indented `Running` line itself
+//!   restarts the clock: nothing tells the two apart. Cargo runs loud for this
+//!   (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no `Running` lines.
+//!   `cargo nextest run` prints none, so xtask doesn't time it: nextest's own `slow-timeout` in `.config/nextest.toml` ends a hung test instead, whatever
 //!   [`TEST_BINARY_TIMEOUT_ENV`] says ([`nextest_note`]).
 //!
 //! The output streams through as it arrives, and is read on the way for libtest's lines: `running N
@@ -42,9 +46,9 @@
 //! xtask's process group rather than one of its own, so Ctrl-C in the terminal still reaches the
 //! test binaries as before.
 //!
-//! A timeout also turns off the optional probes after it in the same run ([`any_timed_out`]): the
-//! GPU probe, which runs bounded too ([`capture_cargo`], [`probe_limit`]), and the translation
-//! gaps report.
+//! A timeout xtask's clock found (not one of nextest's) also turns off the optional probes after it
+//! in the same run ([`any_timed_out`]): the GPU probe, which runs bounded too
+//! ([`capture_cargo`], [`probe_limit`]), and the translation gaps report.
 
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hasher};
@@ -629,8 +633,10 @@ fn watch_into(mut cmd: Command, limit: Duration, clock: Clock, output: Output, s
 /// progress. The sink is written outside the lock: a reader of xtask's output that stalls blocks
 /// only this thread (and, through the pipe, the run), never [`watch`]'s check of the clock, so a
 /// hung run is still killed on time. (xtask's own later writes to that stalled stream, the
-/// timeout report say, block like any write to it until it is read again.) Once `watch` has
-/// returned what is read is dropped; a write already under way completes.
+/// timeout report say, block like any write to it until it is read again.) Under
+/// [`Clock::EachBinary`] a stderr stalled past the limit can end a healthy run too: cargo's next
+/// `Running` line isn't read, so the clock isn't restarted. Once `watch` has returned what is read
+/// is dropped; a write already under way completes.
 fn pump(mut pipe: Box<dyn Read + Send>, is_stdout: bool, clock: Clock, output: Output, shared: &Shared) {
     let mut buf = [0u8; 8192];
     let mut lines = Lines::default();
