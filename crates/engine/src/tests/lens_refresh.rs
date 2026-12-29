@@ -266,6 +266,40 @@ fn a_full_explicit_panorama_read_finishes_only_the_matching_replacement() {
 }
 
 #[test]
+fn an_explicit_merged_probe_keeps_the_root_queued_when_a_copy_has_other_bytes() {
+    use crate::cmd::lens_refresh::{NoProfile, Plan, no_profile_reason};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let id = PhotoId(1);
+    let mut root = raw(1, "50mm F1.8", false);
+    root.format = "DNG".into();
+    root.source = Source::File { path: "/photos/merged.dng".into() };
+    root.content_hash = Some("current".into());
+    let mut copy = with_lens(root.clone(), Some(lens(-0.01)), true);
+    copy.id = PhotoId(2);
+    copy.copy_of = Some(id);
+    copy.content_hash = Some("previous".into());
+    for p in [root, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let mut queued = Plan::new(&mut s, &db, None, true).unwrap();
+    let item = queued.next_batch().pop().unwrap();
+    assert_eq!(item.id, id);
+    assert!(item.replacement);
+    let mut read = Plan::new(&mut s, &db, Some(&[id]), false).unwrap();
+    let ordinary = read.next_batch().pop().unwrap();
+    assert!(!ordinary.replacement);
+    let probe = ProbeInfo { content_hash: Some("current".into()), panorama: Some(true), ..Default::default() };
+    read.apply(&mut s, vec![(ordinary, Ok(probe))]).unwrap();
+    assert_eq!(no_profile_reason(s.catalog.photo(id).unwrap()), Some(NoProfile::MergedPanorama));
+    assert!(lens_of(&s, PhotoId(2)).is_some());
+    let mut resume = Plan::new(&mut s, &db, None, false).unwrap();
+    assert!(resume.next_batch().iter().any(|job| job.id == id && job.replacement), "the copy still needs its own valid read");
+}
+
+#[test]
 fn the_first_sweep_repairs_merged_dngs_once_and_remembers_single_frames_across_reopen() {
     use crate::cmd::lens_refresh::{NoProfile, Plan, missing, no_profile_reason};
     use crate::library::LibraryStores;
@@ -782,6 +816,36 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
     for id in [id, copy_id] {
         assert!(s.catalog.photo(id).unwrap().lens_checked.is_empty(), "photo {}: the old file's miss stamp is invalidated", id.0);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relink_uses_the_new_panorama_fact_only_on_the_photo_that_moved() {
+    use crate::cmd::lens_refresh::{NoProfile, no_profile_reason};
+    use crate::media::ProbeInfo;
+
+    let dir = temp_dir("relink-merged-profile");
+    let path = dir.join("merged.dng");
+    std::fs::write(&path, panorama_dng("True")).unwrap();
+    let mut s = Session::new();
+    let mut p = raw(1, "unknown lens", false);
+    p.format = "DNG".into();
+    p.lens_checked = "single-dng:replacement-pending:queued|old".into();
+    let id = p.id;
+    let mut copy = p.clone();
+    copy.copy_of = Some(id);
+    copy.id = PhotoId(2);
+    for p in [p, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.media.file_probe = Some(Arc::new(|_| {
+        Ok(ProbeInfo { content_hash: Some("new".into()), panorama: Some(true), format: "DNG".into(), kind: MediaKind::Raw, ..Default::default() })
+    }));
+    s.execute("photo.relink", &json!({"id":id.0, "path":path.to_string_lossy()})).unwrap();
+    let moved = s.catalog.photo(id).unwrap();
+    assert_eq!(no_profile_reason(moved), Some(NoProfile::MergedPanorama));
+    assert_eq!(moved.lens_checked, "merged-dng:replacement-pending:queued");
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().lens_checked, "replacement-pending:queued");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -496,6 +496,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
         let family = std::iter::once(item.id).chain(copies.other_ids(root, path));
         let mut root_miss = None;
+        let mut verify_root = false;
         let mut family_complete = true;
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
@@ -518,7 +519,9 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             }
             let from_database = database_profile(p);
             if item.verify_panorama || (merged && !item.replacement) {
-                if in_scope && check_panorama(s, p, &info, &item, &mut ops) {
+                if id == item.id {
+                    verify_root = true;
+                } else if in_scope && check_panorama(s, p, &info, &item, true, &mut ops) {
                     changed.push(id);
                 }
                 continue;
@@ -558,7 +561,11 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             }
         }
         // The root's pending replacement includes any database profiles the read left alone on same-file copies.
-        if let Some(missed) = root_miss {
+        if verify_root {
+            if check_panorama(s, root, &info, &item, family_complete, &mut ops) {
+                changed.push(item.id);
+            }
+        } else if let Some(missed) = root_miss {
             record_lookup(root, &item, missed, fresh, family_complete, info.panorama, &mut ops);
         }
     }
@@ -580,7 +587,7 @@ fn matches_probe(p: &Photo, info: &ProbeInfo) -> bool {
 
 /// A verification sweep preserves pending work. A full explicit lookup
 /// can also settle a replacement for the database it actually read.
-fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, ops: &mut Vec<Op>) -> bool {
+fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, complete: bool, ops: &mut Vec<Op>) -> bool {
     let mut changed = false;
     if info.panorama == Some(true) && database_profile(p) {
         let Some(removed) = apply_photo_lookup(s, p, info, item.automatic, false, ops) else { return false };
@@ -588,7 +595,7 @@ fn check_panorama(s: &Session, p: &Photo, info: &ProbeInfo, item: &Missing, ops:
     }
     let (old, stamps) = panorama_check(&p.lens_checked);
     let (pending, miss) = lens_checks(&p.lens_checked);
-    if !item.automatic && info.panorama == Some(true) && pending == Some(item.checked.as_str()) {
+    if complete && !item.automatic && info.panorama == Some(true) && pending == Some(item.checked.as_str()) {
         let checked = import_check(info.panorama) + miss;
         ops.push(Op::SetLensChecked { id: p.id, checked });
     } else if old != info.panorama {
