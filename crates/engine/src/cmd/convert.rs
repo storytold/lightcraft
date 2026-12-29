@@ -1230,7 +1230,7 @@ pub(super) fn reload_ops_for_targets(
 ) -> bool {
     let Some(ph) = cat.photo(id) else { return false };
     let mut lookup_changed = false;
-    let mut clear_misses = Vec::new();
+    let mut probed = Vec::new();
     // Only current same-file family members share a probe.
     let targets: Vec<_> =
         targets.into_iter().filter_map(|target| Some((cat.photo(target.id)?, target))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
@@ -1271,7 +1271,7 @@ pub(super) fn reload_ops_for_targets(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        clear_misses.extend(clear_lens_miss(c));
+        probed.push(c);
         let before = ops.len();
         let content = content_op(c.id, c, info).map(|op| super::missing::keep_stamp(op, c, held)).filter(|op| !(held && restates(c, op)));
         ops.extend(content.into_iter().chain(metadata).chain(lens).chain(wb));
@@ -1281,8 +1281,11 @@ pub(super) fn reload_ops_for_targets(
     }
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
-    if lookup_changed {
-        ops.extend(clear_misses);
+    for p in probed {
+        let checked = super::lens_refresh::reloaded_check(&p.lens_checked, info.panorama, lookup_changed);
+        if checked != p.lens_checked {
+            ops.push(Op::SetLensChecked { id: p.id, checked });
+        }
     }
     !shared.is_empty()
 }

@@ -325,6 +325,7 @@ pub(super) fn describe(name: &str, bytes: &[u8], raw: RawProbe, content_hash: Op
             preview_only: None,
             frame_orientation: Some(raw.orientation),
             generated_dng,
+            panorama: (detected == lightcraft_raw::RawFormat::Dng).then_some(m.merged_panorama),
         });
     }
     let fmt = lightcraft_codecs::sniff(bytes).ok_or("unrecognized file format")?;
@@ -385,6 +386,7 @@ pub(super) fn describe(name: &str, bytes: &[u8], raw: RawProbe, content_hash: Op
         preview_only: None,
         frame_orientation: Some(o),
         generated_dng: false,
+        panorama: None,
     })
 }
 

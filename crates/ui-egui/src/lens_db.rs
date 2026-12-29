@@ -410,6 +410,9 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
                     crate::i18n::tr("Lens profiles apply to raws LightCraft develops. This one is shown from its embedded preview.").to_string()
                 }
                 Some(NoProfile::Video) => crate::i18n::tr("Lens profiles apply to photos only.").to_string(),
+                Some(NoProfile::MergedPanorama) => {
+                    crate::i18n::tr("Merged panorama. Skipping the lens profile to avoid correcting the frames twice.").to_string()
+                }
                 _ if app.session.lensfun.running() => crate::i18n::tr("Downloading the lens database…").to_string(),
                 _ if matches!(app.session.lensfun.state(), lensfun_download::State::Failed(_)) && lens_profiles::database().is_none() => {
                     crate::i18n::tr("The lens database could not be downloaded. LightCraft tries again the next time it starts.").to_string()
@@ -532,6 +535,8 @@ pub(crate) mod tests {
         if lightcraft_engine::lens_profiles::database().is_none() {
             assert_eq!(super::readout(&app, &p), "The lens database could not be downloaded. LightCraft tries again the next time it starts.");
         }
+        p.lens_checked = "merged-dng:".into();
+        assert_eq!(super::readout(&app, &p), lightcraft_engine::cmd::lens_refresh::NoProfile::MergedPanorama.message());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
