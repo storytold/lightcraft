@@ -1411,7 +1411,9 @@ fn copy_to_unique_new(src: &Path, dir: &Path, stem: &str, ext: &str) -> std::io:
         match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst) {
             Ok(mut out) => {
                 if let Err(e) = std::io::copy(&mut input, &mut out) {
-                    remove_if_ours(&dst, out);
+                    if let Some(left) = remove_if_ours(&dst, out) {
+                        return Err(std::io::Error::new(e.kind(), format!("{e} ({left})")));
+                    }
                     return Err(e);
                 }
                 return Ok((dst, out));
@@ -1424,11 +1426,19 @@ fn copy_to_unique_new(src: &Path, dir: &Path, stem: &str, ext: &str) -> std::io:
     }
 }
 
-fn remove_if_ours(path: &Path, file: std::fs::File) {
+fn remove_if_ours(path: &Path, file: std::fs::File) -> Option<String> {
     let ours = lightcraft_catalog::safe_file::names_handle(path, &file);
     drop(file);
-    if ours {
-        let _ = std::fs::remove_file(path);
+    if !ours {
+        return None;
+    }
+    std::fs::remove_file(path).err().map(|e| format!("could not remove {}: {e}", path.display()))
+}
+
+fn append_error_note(err: crate::EngineError, note: &str) -> crate::EngineError {
+    match err {
+        crate::EngineError::BadParams { cmd, msg } => crate::EngineError::BadParams { cmd, msg: format!("{msg} ({note})") },
+        other => crate::EngineError::Other(format!("{other} ({note})")),
     }
 }
 
@@ -1441,10 +1451,7 @@ fn duplicate_partial_error(s: &mut Session, made: &[lightcraft_catalog::PhotoId]
         s.selection = crate::Selection { ids: made.to_vec(), active: Some(*last) };
     }
     let list = made.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
-    match err {
-        crate::EngineError::BadParams { cmd, msg } => crate::EngineError::BadParams { cmd, msg: format!("{msg} (duplicated: {list})") },
-        other => crate::EngineError::Other(format!("{other} (duplicated: {list})")),
-    }
+    append_error_note(err, &format!("duplicated: {list}"))
 }
 
 /// Duplicate: copy the file next to itself (`<name>-copy`, never overwriting) and add it with the
@@ -1491,8 +1498,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             if added {
                 drop(out);
                 made.push(new);
-            } else {
-                remove_if_ours(&dst, out);
+            } else if let Some(left) = remove_if_ours(&dst, out) {
+                return Err(duplicate_partial_error(s, &made, append_error_note(e, &left)));
             }
             return Err(duplicate_partial_error(s, &made, e));
         }
