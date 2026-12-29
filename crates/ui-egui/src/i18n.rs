@@ -414,6 +414,11 @@ pub fn dropped_file_unreadable(name: &str, error: &str) -> String {
     tr_format!("Could not read {name}: {e}", name = name, e = error)
 }
 
+/// The web build's notice and host error when browser storage refuses an original.
+pub fn original_storage_refused(name: &str, error: &str) -> String {
+    tr_format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.", name = name, e = error)
+}
+
 /// The web build's notice for dropped files the library refused.
 pub fn dropped_import_failed(error: &str) -> String {
     tr_format!("Import failed: {e}", e = error)
