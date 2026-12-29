@@ -1726,6 +1726,15 @@ impl Session {
         Ok(flushed?)
     }
 
+    /// [`Session::persist`], then [`Session::flush_log`]: what the command has changed so far is on
+    /// disk when this returns, not only handed to the catalog log's thread. For a command that has
+    /// changed the disk too (a folder made) and whose library record must not be lost to a stop
+    /// right after: the folder would be there without it, and making it again is refused.
+    pub(crate) fn persist_and_flush(&mut self) -> Result<()> {
+        self.persist()?;
+        self.flush_log()
+    }
+
     /// Request a flush after persisting a command. A worker can wait before publishing files
     /// that depend on the catalog records the command saved.
     pub fn flush_log_later(&mut self) -> Result<lightcraft_catalog::store::FlushLog> {

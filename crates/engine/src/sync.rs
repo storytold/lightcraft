@@ -338,7 +338,12 @@ impl SyncInput {
         if ids.is_empty() && !s.catalog.holds_made_folder(path) {
             return Err(invalid(format!("{path}: no photo in the library was imported from it")));
         }
-        if !disk && (lightcraft_catalog::folders::is_disk_root(path) || crate::cmd::library::covers_other_disks(s, path, &ids)) {
+        // (a folder made through LightCraft above the mounts, empty, has no photo to show its disks)
+        if !disk
+            && (lightcraft_catalog::folders::is_disk_root(path)
+                || lightcraft_catalog::folders::holds_disks(path)
+                || crate::cmd::library::covers_other_disks(s, path, &ids))
+        {
             return Err(invalid(format!("{path} is a whole disk or holds disks: pass `disk: true` to synchronize it")));
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);

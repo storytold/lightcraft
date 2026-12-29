@@ -2524,6 +2524,14 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
+        // a folder made again (redo of New Folder): its record is written before this returns, as for
+        // the command, so a stop right after leaves no folder without its row. A failure stays queued
+        // for the next save, which reports it.
+        if let Some(f) = e.folder.as_ref().filter(|f| f.on_disk && f.from.is_empty())
+            && let Err(err) = self.persist_and_flush()
+        {
+            log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
+        }
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 

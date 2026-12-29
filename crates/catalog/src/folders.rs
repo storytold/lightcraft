@@ -189,6 +189,19 @@ pub fn is_startup_disk(path: &str) -> bool {
     place(path).is_some_and(|p| p.names.is_empty() && p.mount == "/")
 }
 
+/// Whether `path` is a folder of the startup disk that disks are mounted below (`/mnt`, `/media/me`,
+/// `/Volumes`…): it is read as a folder of the startup disk because only the names below it are
+/// read as disks, yet a walk of it reaches them. Told from the names alone, as the library tells
+/// the disk of a photo; an empty folder made through LightCraft there has no photo to show it.
+pub fn holds_disks(path: &str) -> bool {
+    if !place(path).is_some_and(|p| p.mount == "/") {
+        return false;
+    }
+    // a path as deep below it as a disk's own folders go would be on a disk of its own
+    let below = format!("{}/x/x/x/x/x", path.trim_end_matches(['/', '\\']));
+    place(&below).is_some_and(|p| p.mount != "/")
+}
+
 /// A folder named by its last two names (`photos/travel`), so two folders called `travel` are
 /// told apart; the path itself when it has no names (`/`).
 pub fn folder_label(path: &str) -> String {

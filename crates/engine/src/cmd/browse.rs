@@ -445,6 +445,10 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Err(e);
     }
+    // the folder is on disk already: its record is written before this reports success, so a stop
+    // right after leaves neither a folder without its row nor a row without its folder. A failure
+    // is reported as not saved; the change stays applied and queued, as for any command.
+    s.persist_and_flush()?;
     Ok(json!({"path": path}))
 }
 

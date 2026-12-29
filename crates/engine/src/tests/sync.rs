@@ -366,6 +366,18 @@ fn a_kept_scan_of_an_empty_made_folder_is_stale_once_the_folder_is_removed_from_
     assert_eq!(s.catalog.photos().count(), 0, "nothing came into the removed folder");
 }
 
+#[test]
+fn an_empty_made_folder_that_disks_mount_below_is_synchronized_only_with_disk() {
+    let mut s = Session::new().with_fs();
+    // (recorded as made, as folder.create does for a folder it made there: no photo is in it)
+    let made = s.catalog.folder_made_op("/mnt");
+    s.commit("Create Folder “mnt”", made).unwrap();
+    for command in ["folder.scanChanges", "folder.synchronize"] {
+        let e = s.execute(command, &json!({"path": "/mnt"})).unwrap_err().to_string();
+        assert!(e.contains("pass `disk: true`"), "{command}: {e}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn importing_and_synchronizing_with_different_windows_separators_keeps_photo_identity() {
