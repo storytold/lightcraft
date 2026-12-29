@@ -215,8 +215,8 @@ RGB space.
   `fitMemory: true` lowers the floor to 1 MP, as a preview's, and a merge whose memory can't hold even that is refused.
 - A panorama preview's `forecast` says what the full-size merge is expected to make: `megapixels`,
   `nativeMegapixels`, `fullMegapixels` (its size with memory to spare: `nativeMegapixels`, within the longest edge a
-  panorama may have and the `maxMegapixels` asked for), `limit` (as in the result, but `"size"` when memory takes no
-  more than 2% off the size the longest edge allows; always `"memory"` with `fitMemory`), `photoEdge` (the long edge
+  panorama may have and the `maxMegapixels` asked for), `limit` (as in the result, but `"memory"` only when memory
+  takes more than 2% off `fullMegapixels`; always `"memory"` with `fitMemory`), `photoEdge` (the long edge
   its photos are decoded at, `null` for full size) and `fitMemory` (the merge makes that only with it), or `refused`
   with the reason when it can't be made at all. It takes the panorama's canvas from the preview's stitch, scaled to
   the photos' pixels, and runs the full merge's own plan and checks against it, at the 40 MP floor and, only when

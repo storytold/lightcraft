@@ -1474,6 +1474,20 @@ fn a_forecast_held_to_the_longest_edge_is_not_put_down_to_memory() {
     assert_eq!((tight.megapixels, tight.limit), (60.0, Some("size")), "fits 60 MP, not 100: {tight:?}");
 }
 
+/// Nor is one held to the most a panorama may have, or to the size asked for, when memory takes next to nothing off it.
+#[test]
+fn a_forecast_a_little_under_the_size_asked_for_is_not_put_down_to_memory() {
+    let photos = photos_24mp(5);
+    for (asked, limit) in [(lightcraft_merge::pano::MAX_MEGAPIXELS, "size"), (200.0, "asked")] {
+        let kind = crate::merge::MergeKind::Panorama { pano: lightcraft_merge::PanoOptions { max_megapixels: asked, ..Default::default() } };
+        // memory whose stitch holds this share of the size asked for
+        let at = |share: f64| forecast_of(&kind, &photos, 1, 600.0, asked * share * 68e6).unwrap().unwrap();
+        let (near, far) = (at(0.99), at(0.9));
+        assert!(near.megapixels < asked && near.limit == Some(limit), "{near:?}");
+        assert!(far.megapixels < asked && far.limit == Some("memory"), "{far:?}");
+    }
+}
+
 /// The merge checks its memory as it reads each photo's header, those after it still at the size the catalog has: a
 /// forecast is refused where that refuses the merge, though the headers together would fit.
 #[test]
@@ -1603,11 +1617,11 @@ fn a_panorama_shown_at_the_size_its_limit_allows_is_not_made_smaller_unasked() {
     let largest = 100.0;
     let size = |edge| scaled(&photos, 120.0)(edge).min(largest);
     let asked = MergeKind::Panorama { pano: lightcraft_merge::PanoOptions { max_megapixels: 99.0, ..Default::default() } };
-    for (kind, full) in [(panorama(), 100.0), (asked, 99.0)] {
+    for (kind, full, limit) in [(panorama(), 100.0, "size"), (asked, 99.0, "asked")] {
         let laid = Laid { size: &scaled(&photos, 120.0), largest, used: &[0, 1, 2, 3, 4] };
         let shown = 98.5;
         let f = forecast(&kind, &photos, &laid, known(room(shown))).unwrap().unwrap();
-        assert!(f.limit == Some("size") && f.megapixels < full, "{f:?}");
+        assert!(f.limit == Some(limit) && f.megapixels < full, "{f:?}");
         let made = |mp| agreed_size(&kind, &photos, f, &size, room(mp));
         assert!(made(shown).is_ok(), "{f:?}");
         assert!(made(shown * 0.982).is_err(), "made more than a little under {full} MP: {f:?}");

@@ -13,8 +13,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    Agreed, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, check_decoded,
-    fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, size_limit,
+    Agreed, FULL_SIZE, MIN_PANORAMA_MEGAPIXELS, MIN_SMALLER_MEGAPIXELS, Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE,
+    check_decoded, fit_in_memory, fit_with_floor, mb, memory_fit, panorama_floor, size_limit,
 };
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
@@ -553,17 +553,15 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
         let canvas = own.min(laid.largest);
         check_decoded(pano, frame_px, canvas, laid.used, &areas, memory, least)?;
         let megapixels = fit.min(canvas);
-        // smaller frames are memory's doing too (as `pano_info` says it of the result)
-        let fit = if own < native { fit.min(own) } else { fit };
-        let limit = match size_limit(pano.max_megapixels, fit, native, megapixels) {
-            // the longest edge alone makes it that small: more memory wouldn't make it larger
-            Some("memory") if size_limit(pano.max_megapixels, fit, native.min(laid.largest), megapixels).is_none() => Some("size"),
-            limit => limit,
-        };
+        let full = native.min(laid.largest).min(pano.max_megapixels);
         // refused by default for its memory: said, and agreed to, however little smaller it is
         let fit_memory = least < MIN_PANORAMA_MEGAPIXELS;
-        let limit = if fit_memory { Some("memory") } else { limit };
-        let full = native.min(laid.largest).min(pano.max_megapixels);
+        // only memory makes it smaller than `full`; from there more memory wouldn't make it larger
+        let limit = if fit_memory || megapixels < full * FULL_SIZE {
+            Some("memory")
+        } else {
+            size_limit(pano.max_megapixels, pano.max_megapixels, native, megapixels)
+        };
         Ok(Forecast { megapixels, native, full, limit, photo_edge: edge, fit_memory })
     };
     at(MIN_PANORAMA_MEGAPIXELS).or_else(|_| at(MIN_SMALLER_MEGAPIXELS)).map(Some)
