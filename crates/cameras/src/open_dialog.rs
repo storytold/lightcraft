@@ -41,6 +41,12 @@ pub enum Opened {
     Paths(Vec<PathBuf>),
     /// Something chosen has no path: it is on a camera or phone, or no place on a disk at all.
     NoPath,
+    /// Something was chosen, but Windows couldn't say what: its message.
+    Failed(String),
+}
+
+fn message(e: &windows::core::Error) -> String {
+    e.message().trim().to_string()
 }
 
 /// COM in a single-threaded apartment, as the dialog needs it, for as long as this lives.
@@ -67,9 +73,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 impl OpenDialog {
     /// Show the dialog and wait for it, on a thread of the caller's that needn't answer anything else meanwhile. The
-    /// error is Windows' message.
+    /// error is Windows' message, and means that no dialog came up.
     pub fn show(&self) -> Result<Opened, String> {
-        self.run().map_err(|e| e.message().trim().to_string())
+        self.run().map_err(|e| message(&e))
     }
 
     fn run(&self) -> windows::core::Result<Opened> {
@@ -79,11 +85,9 @@ impl OpenDialog {
         self.set_up(&dialog)?;
         let parent = self.parent.map(|hwnd| HWND(hwnd as *mut core::ffi::c_void));
         // SAFETY: the dialog is a live COM object; a window that is gone by now makes the call fail.
-        if let Err(e) = unsafe { dialog.Show(parent) } {
-            return if e.code() == ERROR_CANCELLED.to_hresult() { Ok(Opened::Cancelled) } else { Err(e) };
-        }
-        // SAFETY: the dialog is a live COM object that was closed with a choice.
-        opened(&unsafe { dialog.GetResults() }?)
+        let shown = unsafe { dialog.Show(parent) };
+        // SAFETY: the dialog is a live COM object, and is only asked once it was closed with a choice.
+        answered(shown, || unsafe { dialog.GetResults() })
     }
 
     fn set_up(&self, dialog: &IFileOpenDialog) -> windows::core::Result<()> {
@@ -106,6 +110,16 @@ impl OpenDialog {
         };
         // SAFETY: the dialog is a live COM object.
         unsafe { dialog.SetOptions(dialog.GetOptions()? | kind) }
+    }
+}
+
+/// What a dialog came to. An error after the user has chosen something is no reason to show another dialog: it is
+/// [`Opened::Failed`].
+fn answered(shown: windows::core::Result<()>, chosen: impl FnOnce() -> windows::core::Result<IShellItemArray>) -> windows::core::Result<Opened> {
+    match shown {
+        Ok(()) => Ok(chosen().and_then(|chosen| opened(&chosen)).unwrap_or_else(|e| Opened::Failed(message(&e)))),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(Opened::Cancelled),
+        Err(e) => Err(e),
     }
 }
 
@@ -160,5 +174,15 @@ mod tests {
         assert_eq!(paths.iter().map(|p| p.file_name()).collect::<Vec<_>>(), [folder.file_name()]);
         std::fs::remove_dir(&folder).unwrap();
         assert_eq!(choose("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), Opened::NoPath);
+    }
+
+    /// Only a dialog that never came up is an error (another one is shown then), not a choice that can't be read.
+    #[test]
+    fn a_choice_that_cannot_be_read_is_told_from_no_dialog() {
+        use windows::Win32::Foundation::E_FAIL;
+        let unread = || Err(E_FAIL.into());
+        assert!(matches!(answered(Ok(()), unread), Ok(Opened::Failed(_))));
+        assert_eq!(answered(Err(ERROR_CANCELLED.to_hresult().into()), unread), Ok(Opened::Cancelled));
+        assert!(answered(Err(E_FAIL.into()), unread).is_err());
     }
 }

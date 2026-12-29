@@ -89,18 +89,35 @@ pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
-/// What a dialog came to: the chosen paths (none = cancelled), or why what was chosen can't be used, for the user.
-pub type Answer = Result<Vec<String>, String>;
+/// What a dialog came to: the chosen paths (none = cancelled), or why what was chosen can't be used.
+pub type Answer = Result<Vec<String>, Unusable>;
+
+/// Why what was chosen in a dialog can't be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    /// It has no path: files on a camera or phone that Windows lists without a drive letter (issue #4155).
+    NoPath,
+    /// The system couldn't say what it is: its message.
+    Failed(String),
+}
+
+impl Unusable {
+    /// What the user of `command` is told.
+    fn message(&self, command: &str) -> String {
+        match self {
+            Self::NoPath if matches!(command, "file.addPhotos" | "file.addFolder") => {
+                crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.")
+                    .to_string()
+            }
+            Self::NoPath => crate::i18n::tr("What you chose has no path on this computer. Choose something on one of its drives.").to_string(),
+            Self::Failed(e) => crate::i18n::tr_format!("What you chose couldn't be read: {e}", e = e),
+        }
+    }
+}
 
 /// The host's dialog starter: shows the request without blocking and answers through the
 /// channel. `Err` when no dialog could be started.
 pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<Answer>, String>>;
-
-/// What the user is told when something chosen in a dialog has no path: files on a camera or phone that Windows lists
-/// without a drive letter (issue #4155).
-pub fn no_path() -> String {
-    crate::i18n::tr("What you chose has no path on this computer. To import from a camera or phone, use File → Import from Device.").to_string()
-}
 
 /// A dialog that is up for a command. When it closes, the command runs again with the answer
 /// under `key`.
@@ -196,7 +213,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         match p.rx.try_recv() {
             Ok(Ok(paths)) if paths.is_empty() => {}
             Ok(Ok(paths)) => answered.push((p, paths)),
-            Ok(Err(why)) => app.toast_error(ctx, why),
+            Ok(Err(why)) => app.toast_error(ctx, why.message(&p.command)),
             Err(TryRecvError::Empty) => waiting.push(p),
             Err(TryRecvError::Disconnected) => log::warn!("{}: the file dialog ended without an answer", p.command),
         }
@@ -338,11 +355,20 @@ mod tests {
         asked.lock().unwrap()[0].1.send(Ok(vec![])).unwrap();
         assert!(import_sources(&mut h).is_none(), "cancelled: no import review");
         assert!(h.app.pending_picks.is_empty());
-        // what was chosen can't be used: the user is told why
-        h.app.run("file.addPhotos", json!({})).unwrap();
-        asked.lock().unwrap()[1].1.send(Err("no path".into())).unwrap();
-        assert!(import_sources(&mut h).is_none() && h.app.pending_picks.is_empty());
-        assert!(h.painted_text().iter().any(|t| t == "no path"), "{:?}", h.painted_text());
+        // what was chosen can't be used: the user is told why, and sent to Import from Device only where that helps
+        let unusable = [
+            ("file.addPhotos", Unusable::NoPath, "no path", true),
+            ("app.openLibrary", Unusable::NoPath, "no path", false),
+            ("file.addPhotos", Unusable::Failed("gone".into()), "gone", false),
+        ];
+        for (command, why, said, device) in unusable {
+            h.app.run(command, json!({})).unwrap();
+            asked.lock().unwrap().last().unwrap().1.send(Err(why)).unwrap();
+            assert!(import_sources(&mut h).is_none() && h.app.pending_picks.is_empty(), "{command}");
+            let text = h.painted_text().into_iter().rfind(|t| t.starts_with("What you chose")).unwrap_or_else(|| panic!("{command} says why"));
+            assert!(text.contains(said) && text.contains("Import from Device") == device, "{command}: {text}");
+            h.app.ui.toast = None;
+        }
         // the dialog thread ends without answering (the host dropped the sender)
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(h.app.pending_picks.len(), 1);

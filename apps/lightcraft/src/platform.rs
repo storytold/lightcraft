@@ -426,10 +426,11 @@ impl FileDialog {
     /// Choose what `kind` says to open: nothing when cancelled, and why not when what was chosen can't be opened. On
     /// Windows that is LightCraft's own dialog: `rfd` takes files on a camera or phone, which have no path, for a
     /// cancelled one.
-    pub(crate) fn open(self, kind: PickKind) -> Result<Vec<std::path::PathBuf>, String> {
+    pub(crate) fn open(self, kind: PickKind) -> Result<Vec<std::path::PathBuf>, lightcraft_ui_egui::pick::Unusable> {
         #[cfg(windows)]
         {
             use lightcraft_cameras::open_dialog::{OpenKind, Opened};
+            use lightcraft_ui_egui::pick::Unusable;
             let mut own = self.own.clone();
             own.kind = match kind {
                 PickKind::Files => OpenKind::Files,
@@ -439,7 +440,8 @@ impl FileDialog {
             match own.show() {
                 Ok(Opened::Paths(paths)) => return Ok(paths),
                 Ok(Opened::Cancelled) => return Ok(Vec::new()),
-                Ok(Opened::NoPath) => return Err(lightcraft_ui_egui::pick::no_path()),
+                Ok(Opened::NoPath) => return Err(Unusable::NoPath),
+                Ok(Opened::Failed(e)) => return Err(Unusable::Failed(e)),
                 Err(e) => log::warn!("the Open dialog couldn't be shown ({e}); trying another"),
             }
         }
