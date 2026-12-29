@@ -92,6 +92,116 @@ fn open_with(store: &Flaky, files: Box<dyn Store>, seed: bool) -> Session {
     s
 }
 
+/// A boundary that is only held in memory is not reported as saved by a second export of the same look.
+#[test]
+fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    let dir = super::TestDir::new("history-export-unsaved");
+    let to = Destination { dir: String::new(), exact: Some(dir.join("look.png").to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    let export = |s: &mut Session| {
+        let items = prepare_batch(s, &[id], &options).unwrap();
+        let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+        files.unwrap();
+        s.record_history_exports(history)
+    };
+    store.set_failing(true);
+    assert!(matches!(export(&mut s), Err(EngineError::NotSaved(_))));
+    assert!(!s.catalog.photo(id).unwrap().history_exports.is_empty(), "applied in memory");
+    assert!(matches!(export(&mut s), Err(EngineError::NotSaved(_))), "the same look is not saved yet");
+    store.set_failing(false);
+    export(&mut s).unwrap();
+    assert_eq!(s.unsaved(), None);
+}
+
+/// A drag of several controls is committed by preparing the export but reserves no History look: the commit is still saved
+/// (or reported unsaved) by the export.
+#[test]
+fn an_export_saves_the_drag_it_committed_even_without_a_history_look() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let dir = super::TestDir::new("history-export-mixed-drag");
+    let to = Destination { dir: String::new(), exact: Some(dir.join("mixed.png").to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    s.execute("develop.beginInteraction", &json!({"label": "Tone"})).unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1, "light.contrast": 10}})).unwrap();
+    store.set_failing(true);
+    let items = prepare_batch(&mut s, &[id], &options).unwrap();
+    assert!(s.interaction.is_none(), "preparing committed the drag");
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(history.is_empty(), "a drag of several controls reserves no look");
+    assert!(matches!(s.record_history_exports(history), Err(EngineError::NotSaved(_))), "the committed drag is not saved yet");
+    store.set_failing(false);
+    s.record_history_exports(Vec::new()).unwrap();
+    assert_eq!(s.unsaved(), None);
+}
+
+/// An export that leaves no History boundary unsaved is not failed by an older change that could not be written.
+#[test]
+fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let dir = super::TestDir::new("history-export-older-unsaved");
+    let to = Destination { dir: String::new(), exact: Some(dir.join("plain.png").to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    // a boundary that was saved since does not count against the changes that fail later
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    store.set_failing(true);
+    let items = prepare_batch(&mut s, &[id], &options).unwrap();
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(s.record_history_exports(history).is_err());
+    store.set_failing(false);
+    s.persist().unwrap();
+
+    let other = s.catalog.photos().find(|p| p.id != id).unwrap().id;
+    store.set_failing(true);
+    assert!(s.execute("photo.rate", &json!({"rating": 4})).is_err());
+    let items = prepare_batch(&mut s, &[other], &options).unwrap();
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(history.is_empty(), "an unedited photo reserves no look");
+    s.record_history_exports(history).unwrap();
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    let reply = s.execute("export.contactSheet", &json!({"path": path, "ids": [other.0]})).unwrap();
+    assert!(reply.get("notSaved").is_none(), "{reply}");
+    assert!(s.unsaved().is_some(), "the older change stays queued");
+}
+
+/// The sheet is on disk: a library that can't save its History boundary says so beside the reply, not as an error.
+#[test]
+fn a_contact_sheet_that_cannot_save_its_boundary_still_replies() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    let dir = super::TestDir::new("contact-sheet-unsaved");
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    store.set_failing(true);
+    let reply = s.execute("export.contactSheet", &json!({"path": path})).unwrap();
+    assert!(reply["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{reply}");
+    assert_eq!(reply["path"], json!(path));
+    assert!(std::path::Path::new(&path).is_file());
+    assert!(s.unsaved().is_some(), "the boundary stays queued");
+    // the same sheet again adds no record, but the boundary is still not saved
+    let again = s.execute("export.contactSheet", &json!({"path": path})).unwrap();
+    assert!(again["notSaved"].is_string(), "{again}");
+    store.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None);
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();
@@ -1327,6 +1437,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         sort: None,
         preserve_faces: None,
         leave_sidecars: false,
+        masks_in_place: None,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -1398,6 +1509,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         sort: None,
         preserve_faces: None,
         leave_sidecars: false,
+        masks_in_place: None,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };

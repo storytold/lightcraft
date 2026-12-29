@@ -1274,6 +1274,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.boundary_unsaved = false;
         self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
@@ -1582,6 +1583,7 @@ impl Session {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
+            lib.journal.omit_deferred_history_provenance(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
             if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits
@@ -1617,6 +1619,7 @@ impl Session {
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
+            self.boundary_unsaved = false;
             lib.last_error = None;
         }
         poll_compaction(lib);
@@ -1737,6 +1740,17 @@ impl Session {
         }
     }
 
+    /// Of [`Self::unsaved`] only the catalog's part: the queued ops that couldn't be written and the records held by the
+    /// log's own thread (`None` when the catalog is saved, whatever state presets.json, prefs.json and locations.json
+    /// are in, or when no library is open).
+    pub fn unsaved_catalog(&self) -> Option<(usize, &str)> {
+        let lib = self.library.as_ref()?;
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        let held = lib.log_held.as_ref().map(|(n, why)| (*n, why.as_str()));
+        let n = ops.map_or(0, |_| self.pending_log.len()) + held.map_or(0, |(n, _)| n);
+        ops.or(held.map(|(_, why)| why)).map(|why| (n, why))
+    }
+
     /// Changes applied in memory but not yet written to disk because saving failed: the number of
     /// queued ops (plus one each for presets.json and prefs.json) and why (`None` when everything is saved, or no library
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
@@ -1782,7 +1796,8 @@ impl Session {
     ///
     /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
+    /// thing that's broken). A snapshot wanted only to restate the library's defaults, with everything
+    /// already in the flushed log, may fail without failing the close. Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
     /// Smart Previews folder for more than a moment then fails the close only after everything is saved
     /// and the rest of the cleanup (background preparation, preview sizes) is done.
@@ -1846,7 +1861,18 @@ impl Session {
             }
         }
         let snapshot = if !saved || !flushed || lib.journal.wants_snapshot_on_close() {
-            lib.journal.snapshot_with_unlogged(&self.catalog, unlogged)
+            // a snapshot wanted only to restate the header's defaults saves nothing the log doesn't
+            // hold (whole records, all flushed): its failure doesn't fail the close or a switch. Only
+            // a failure to write the snapshot is let go: one that landed (the header is whole) and
+            // then couldn't empty the log is still an error.
+            let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
+            match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
+                Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
+                    log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
+                    Ok(())
+                }
+                other => other,
+            }
         } else {
             // everything is in the log, which is short: the next open replays it
             Ok(())
@@ -1857,6 +1883,7 @@ impl Session {
             // the snapshot holds the queued ops: they are saved, never append them again
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
+            self.boundary_unsaved = false;
             lib.unsaved_error = None;
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
