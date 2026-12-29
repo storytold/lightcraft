@@ -404,8 +404,7 @@ impl Workers {
             && let Some((cache, key)) = &b.view_cache
             && get(&data, "keepView").is_truthy()
         {
-            // (nothing is kept if the cache was cleared since the job was made)
-            cache.put_at(b.cache_generation, *key, Arc::new(r.image.clone()));
+            crate::wire::keep_view(cache, b.cache_generation, *key, &r.image);
         }
         g.affinity.insert((b.photo, b.level), i);
         // A cleared worker may finish writing after the initial deletion. Its old namespace

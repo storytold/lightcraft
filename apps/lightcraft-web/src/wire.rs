@@ -19,6 +19,7 @@ use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
 use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
+use lightcraft_raster::Rgba8;
 use serde::{Deserialize, Serialize};
 
 use crate::store::hash_of_path;
@@ -294,6 +295,14 @@ pub fn thumb_storage_key(hex: &str) -> String {
 
 /// Decoded sources per worker.
 const WORKER_SOURCE_BYTES: usize = 192 << 20;
+
+/// Keep a worker's render as the photo's view preview, unless the one kept is at least that big already (the key
+/// doesn't hold the size) or the cache was cleared since the job was made.
+pub fn keep_view(cache: &PreviewCache, generation: u64, key: Hash128, image: &Rgba8) {
+    if cache.dims(key).is_none_or(|(w, h)| w < image.width || h < image.height) {
+        cache.put_at(generation, key, Arc::new(image.clone()));
+    }
+}
 
 /// The synchronous part of a worker: decoded-source cache + rendering.
 pub struct WorkerCore {
@@ -770,6 +779,22 @@ mod tests {
         let mut lookless = browsing.clone();
         Arc::make_mut(&mut lookless.settings).profile.id = lightcraft_engine::camera_looks::all()[0].id.clone();
         assert!(!keeps(&lookless), "a demo scene can't have a camera's look");
+    }
+
+    /// Review of #7428: a neighbour prepared at a smaller size doesn't replace a larger view preview.
+    #[test]
+    fn a_smaller_render_does_not_replace_a_larger_view() {
+        let cache = PreviewCache::memory(1 << 20);
+        let (generation, key) = (cache.generation(), Hash128(1));
+        let keep = |w, h| {
+            keep_view(&cache, generation, key, &Rgba8::new(w, h));
+            cache.dims(key)
+        };
+        assert_eq!(keep(64, 48), Some((64, 48)));
+        assert_eq!(keep(32, 24), Some((64, 48)));
+        assert_eq!(keep(128, 96), Some((128, 96)));
+        cache.clear();
+        assert_eq!(keep(128, 96), None, "a job from before the clear keeps nothing");
     }
 
     #[test]
