@@ -7170,13 +7170,17 @@ fn a_content_duplicate_browsed_in_local_is_imported_anyway_only_when_ticked() {
         let (a, b) = (src.join("a.png").to_string_lossy().into_owned(), src.join("b.png").to_string_lossy().into_owned());
         write_png(Path::new(&a), 1);
         std::fs::copy(&a, &b).unwrap();
-        let link = links.join("fav.png").to_string_lossy().into_owned();
+        // links are made only on unix: elsewhere the link part is left out
+        let link = cfg!(unix).then(|| links.join("fav.png").to_string_lossy().into_owned());
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&a, &link).unwrap();
+        if let Some(link) = &link {
+            std::os::unix::fs::symlink(&a, link).unwrap();
+        }
+        let browse: Vec<String> = std::iter::once(b.clone()).chain(link.clone()).collect();
         let mut s = Session::new().with_fs();
         let r = s.execute("library.import", &json!({"paths": [a]})).unwrap();
         let library = PhotoId(r["imported"][0].as_u64().unwrap());
-        s.execute("library.import", &json!({"paths": [b, link], "local": true})).unwrap();
+        s.execute("library.import", &json!({"paths": browse, "local": true})).unwrap();
         let browsed = |s: &Session, path: &str| {
             s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path: q } if q == path)).map(|p| p.id)
         };
@@ -7186,7 +7190,7 @@ fn a_content_duplicate_browsed_in_local_is_imported_anyway_only_when_ticked() {
         let found = crate::import::scan(&mut s, std::slice::from_ref(&b));
         assert_eq!(found[0].duplicate.as_deref(), Some("content"), "{found:?}");
         let records = s.catalog.len();
-        let anyway = if ticked { json!([b, link]) } else { json!([]) };
+        let anyway = if ticked { json!(browse) } else { json!([]) };
         let r = s.execute("library.import", &json!({"paths": [b], "importAnyway": anyway})).unwrap();
         let photo = s.catalog.photo(local).unwrap().clone();
         let base = s.catalog.photo(library).unwrap().content_hash.clone().unwrap();
@@ -7205,10 +7209,12 @@ fn a_content_duplicate_browsed_in_local_is_imported_anyway_only_when_ticked() {
         }
         assert_eq!(s.catalog.len(), records, "no new record: {r}");
         // the library photo's own file through a link
-        let l = browsed(&s, &link).unwrap();
-        let r = s.execute("library.import", &json!({"paths": [link], "importAnyway": anyway})).unwrap();
-        assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (0, 1), "{r}");
-        assert!(s.catalog.photo(l).unwrap().local, "never joins the library: {r}");
+        if let Some(link) = &link {
+            let l = browsed(&s, link).unwrap();
+            let r = s.execute("library.import", &json!({"paths": [link], "importAnyway": anyway})).unwrap();
+            assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (0, 1), "{r}");
+            assert!(s.catalog.photo(l).unwrap().local, "never joins the library: {r}");
+        }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&links);
     }
