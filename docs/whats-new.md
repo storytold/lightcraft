@@ -536,6 +536,12 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### The import review opens sooner for a card of raws
+- Before the review opened, LightCraft read every file on the card in full to look for photos you already have. It now
+  reads only the start of most new raws, and a whole file only where its size or capture time says it could be a copy
+  of another photo. The files you choose are read in full when they are imported, and duplicates are still skipped
+  then. Nikon NEF, Olympus ORF and Pentax PEF files, and JPEGs, are still read in full for the review (issue #3786).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

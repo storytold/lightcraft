@@ -23,8 +23,9 @@
 //!    further renamed files are reported as failed without losing earlier completed transfers.
 //!
 //! The import dialog first calls [`scan`] (`library.importPreview`): the same expansion, probing
-//! and duplicate detection without adding anything, so the user can review the candidates. The
-//! probes are kept and reused by the import that follows.
+//! and duplicate detection without adding anything, so the user can review the candidates. It reads
+//! raws from their headers where that tells enough. The probes are kept and reused by the import
+//! that follows, which reads the files known by their headers alone in full.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ mod naming;
 mod negative_read;
 mod reads;
 mod scan;
+mod scan_headers;
 mod types;
 mod watch;
 

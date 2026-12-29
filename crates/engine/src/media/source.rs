@@ -542,6 +542,8 @@ pub struct ProbeInfo {
     pub file_modified: Option<String>,
     /// Modification time of a native filesystem probe, since the Unix epoch at filesystem precision.
     pub file_modified_stamp: Option<std::time::Duration>,
+    /// The number of the file a native filesystem probe read ([`lightcraft_catalog::file_number::file_number`]).
+    pub file_number: Option<(u64, u64)>,
     /// The native probe successfully read only the raw headers and any required embedded preview.
     pub sparse_header: bool,
     pub meta: lightcraft_catalog::Meta,

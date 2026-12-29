@@ -407,13 +407,64 @@ pub(crate) enum Seen {
     At {
         is_file: bool,
         len: u64,
+        /// When it was modified, since the Unix epoch ([`ProbeInfo::file_modified_stamp`]).
+        modified: Option<std::time::Duration>,
     },
+}
+
+impl Seen {
+    /// Whether the file at `path`, seen as this, is still the one `info` was read from, by its size and, for one known by
+    /// its headers alone (no content hash tells another file of that size later), its modification time and its number on
+    /// the disk ([`is_as_reviewed`]).
+    pub(super) fn is_as_probed(self, path: &str, info: &ProbeInfo) -> bool {
+        let Seen::At { len, modified, .. } = self else { return false };
+        len == info.file_size
+            && !(info.sparse_header && (modified_differs(modified, info.file_modified_stamp) || is_another_file(path, info.file_number)))
+    }
+}
+
+/// Whether two modification times, where both are known, are of different files.
+fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duration>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a != b)
+}
+
+/// Whether the file at `path` has another number than `known`, on a disk whose numbers last. It opens the file.
+fn is_another_file(path: &str, known: Option<(u64, u64)>) -> bool {
+    use lightcraft_catalog::file_number::{file_number, numbers_last};
+    let Some((_, known)) = known else { return false };
+    let now = || {
+        let file = crate::read_file::open_regular(path).ok()?;
+        let meta = file.metadata().ok()?;
+        file_number(&file, &meta)
+    };
+    numbers_last(Path::new(path)) && now().is_some_and(|(_, now)| now != known)
+}
+
+/// Whether the file at `path`, read in full as `now`, is the one a review showed from its headers as `shown`: the same
+/// size, modification time and picture facts, and the same number on the disk. On a disk whose numbers may not last
+/// ([`lightcraft_catalog::file_number::numbers_last`]: many memory cards under Linux, shares) the number is left out, so
+/// a replacement there that agrees in all the rest passes. The number of the volume is left out everywhere: a drive that
+/// was unplugged and is back may have another one.
+pub(super) fn is_as_reviewed(path: &str, shown: &ProbeInfo, now: &ProbeInfo) -> bool {
+    let facts = |i: &ProbeInfo| (i.file_size, i.format.clone(), i.width, i.height, i.captured.clone());
+    let taken = |i: &ProbeInfo| {
+        let m = &i.meta;
+        (m.camera.clone(), m.serial_number.clone(), m.lens.clone(), m.iso, m.shutter.clone(), m.aperture, m.focal_mm)
+    };
+    let another_file = || {
+        shown.file_number.zip(now.file_number).is_some_and(|((_, a), (_, b))| a != b)
+            && lightcraft_catalog::file_number::numbers_last(Path::new(path))
+    };
+    facts(shown) == facts(now)
+        && taken(shown) == taken(now)
+        && !modified_differs(shown.file_modified_stamp, now.file_modified_stamp)
+        && !another_file()
 }
 
 /// [`Seen`] of `path` from the file system.
 fn stat_file(path: &str) -> Seen {
     match std::fs::metadata(path) {
-        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len() },
+        Ok(m) => Seen::At { is_file: m.is_file(), len: m.len(), modified: crate::files::modified_stamp(&m) },
         Err(_) => Seen::Gone,
     }
 }
@@ -488,19 +539,38 @@ pub(super) fn sidecars_of(
     at_once(files, cancel, |f| find(f)).into_iter().map(Option::flatten).collect()
 }
 
-/// The probes in `cache` of `files` that are still true: the file is looked at ([`stat_all`]) and
+/// Take the probes in `cache` of `files` out that describe a raw from its headers alone, without a content hash
+/// ([`ProbeInfo::sparse_header`]), unless `enough` says one will do: those files are then probed again. The probes taken
+/// out, by file.
+pub(super) fn drop_header_probes(
+    files: &[String],
+    cache: &mut HashMap<String, ProbeInfo>,
+    enough: impl Fn(&str, &ProbeInfo) -> bool,
+) -> HashMap<String, ProbeInfo> {
+    let mut dropped = HashMap::new();
+    for f in files {
+        if cache.get(f).is_some_and(|info| info.sparse_header && !enough(f, info))
+            && let Some(info) = cache.remove(f)
+        {
+            dropped.insert(f.clone(), info);
+        }
+    }
+    dropped
+}
+
+/// The probes in `cache` of `files` that are still true: each file is looked at ([`at_once`]) and
 /// `ok` says it is as it was probed. `None` for a file with no probe in `cache`, one that changed,
 /// and one not looked at because `cancel` was set.
 pub(super) fn reusable_probes(
     files: &[String],
     cache: &mut HashMap<String, ProbeInfo>,
     cancel: &std::sync::atomic::AtomicBool,
-    ok: impl Fn(Seen, &ProbeInfo) -> bool,
+    ok: impl Fn(&str, Seen, &ProbeInfo) -> bool + Sync,
 ) -> Vec<Option<ProbeInfo>> {
     let held: Vec<Option<ProbeInfo>> = files.iter().map(|f| cache.remove(f)).collect();
-    let asked: Vec<&str> = files.iter().zip(&held).filter(|(_, h)| h.is_some()).map(|(f, _)| f.as_str()).collect();
-    let mut seen = stat_all(&asked, cancel, stat_file).into_iter();
-    held.into_iter().map(|h| h.filter(|info| seen.next().is_some_and(|s| s != Seen::Unchecked && ok(s, info)))).collect()
+    let asked: Vec<(&str, &ProbeInfo)> = files.iter().zip(&held).filter_map(|(f, h)| Some((f.as_str(), h.as_ref()?))).collect();
+    let mut good = at_once(&asked, cancel, |(f, info)| ok(f, stat_file(f), info)).into_iter();
+    held.into_iter().map(|h| h.filter(|_| good.next().flatten().unwrap_or(false))).collect()
 }
 
 /// What looking at the file of a browsed (Local) record found ([`browsed_files_changed`]).
@@ -533,7 +603,7 @@ pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::a
                 return BrowsedFile::Unchanged;
             }
             match seen.next() {
-                Some(Seen::At { is_file: true, len }) if len != *recorded => BrowsedFile::Changed,
+                Some(Seen::At { is_file: true, len, .. }) if len != *recorded => BrowsedFile::Changed,
                 Some(Seen::Unchecked) | None => BrowsedFile::Unchecked,
                 Some(_) => BrowsedFile::Unchanged,
             }
@@ -1021,10 +1091,10 @@ mod prepared_tests {
             }
             together.fetch_max(active.load(Relaxed), Relaxed);
             active.fetch_sub(1, Relaxed);
-            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX) }
+            Seen::At { is_file: true, len: p.trim_start_matches("file-").parse().unwrap_or(u64::MAX), modified: None }
         });
         assert!(together.load(Relaxed) >= 2, "the files were asked about one at a time");
-        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len }).collect();
+        let lens: Vec<Seen> = (0..6).map(|len| Seen::At { is_file: true, len, modified: None }).collect();
         assert_eq!(seen, lens, "the answers keep the order of the files");
     }
 

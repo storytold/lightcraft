@@ -3,6 +3,7 @@ use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::{describe, probe_bytes, raw_probe};
 use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ProbeInfo, ReducedLoader, fit};
 use crate::media::RawDecode;
+use lightcraft_catalog::file_number::file_number;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
 /// which is what every format [`lightcraft_raw::bounded_preview`] covers keeps its pointer in.
@@ -91,8 +92,10 @@ pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     let meta = file.metadata().ok();
     let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
     let _permit = crate::memory::work_gate().acquire(len);
+    let number = meta.as_ref().and_then(|m| file_number(&file, m));
     let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
     let mut info = probe_bytes(path, &bytes)?;
+    info.file_number = number;
     info.file_modified_stamp = meta.as_ref().and_then(modified_stamp);
     info.file_modified = info.file_modified_stamp.and_then(modified_iso);
     Ok(info)
@@ -109,10 +112,11 @@ const PARTIAL_ROUNDS: usize = 16;
 /// Reading more than this many tenths of a file in part is slower than one read of all of it.
 const PARTIAL_SHARE: u64 = 6;
 
-/// The probe of an import that adds files where they are (a Lightroom catalog's originals): a raw
-/// is described from its headers ([`lightcraft_raw::sparse`]), so its pixel data, nearly all of its
-/// bytes, is never read, and it gets no content hash; a raw shown from its embedded preview (a
-/// coding not decoded yet) is read with that preview. Anything else — other formats, raws whose
+/// The probe of an import that adds files where they are (a Lightroom catalog's originals) and of
+/// the import review ([`crate::import::scan_with`]): a raw is described from its headers
+/// ([`lightcraft_raw::sparse`]), so its pixel data, nearly all of its bytes, is never read, and it
+/// gets no content hash; a raw shown from its embedded preview (a coding not decoded yet) is read
+/// with that preview. Anything else — other formats, raws whose
 /// description needs their samples (NEF, ORF, PEF), a partial read that fails or would read most of
 /// the file — is probed whole, with its hash.
 pub fn fs_header_probe() -> FileProbe {
@@ -155,7 +159,14 @@ pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
     }
     let info = describe(path, &buf, Some(raw), None).ok();
     let stamp = modified_stamp(&meta);
-    Ok(info.map(|info| ProbeInfo { file_modified: stamp.and_then(modified_iso), file_modified_stamp: stamp, sparse_header: true, ..info }))
+    let file_number = file_number(&file, &meta);
+    Ok(info.map(|info| ProbeInfo {
+        file_modified: stamp.and_then(modified_iso),
+        file_modified_stamp: stamp,
+        file_number,
+        sparse_header: true,
+        ..info
+    }))
 }
 
 /// What reading a file in part came to ([`read_planned`]).
@@ -232,7 +243,7 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
-fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
+pub(crate) fn modified_stamp(meta: &std::fs::Metadata) -> Option<std::time::Duration> {
     meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()
 }
 

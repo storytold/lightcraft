@@ -5074,11 +5074,13 @@ fn import_preview_reports_what_the_scan_skipped() {
     }
     // a second preview reuses them: a file that has not changed is not read again
     let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (counted, probe) = (reads.clone(), s.media.file_probe.clone().unwrap());
-    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
-        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        probe(path)
-    }));
+    for hook in [&mut s.media.file_probe, &mut s.media.header_probe] {
+        let (counted, probe) = (reads.clone(), hook.clone().unwrap());
+        *hook = Some(std::sync::Arc::new(move |path: &str| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe(path)
+        }));
+    }
     let again = s.execute("library.importPreview", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     assert_eq!(again["scanned"], 2, "{again}");
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0, "the first preview's probes are reused");
@@ -5897,6 +5899,29 @@ fn a_file_gone_since_the_import_review_is_not_imported() {
     assert_eq!((ids(&r, "imported"), ids(&r, "failed")), (1, 1), "{r}");
     assert_eq!(s.catalog.len(), 1, "no photo for a file that isn't there");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// The review describes a raw from its headers, with the files' own probes: what it shows is there, the preview-only
+/// notice included. The copy the import makes is checked against, and recorded with, the hash of the whole file.
+#[test]
+fn a_raw_reviewed_by_its_headers_is_imported_with_its_content_hash() {
+    let dir = temp_dir("review-headers");
+    let (card, library) = (dir.join("card"), dir.join("photos"));
+    std::fs::create_dir_all(&card).unwrap();
+    let bytes = crate::files::tests::sparse_cr3_with_preview();
+    std::fs::write(card.join("x.cr3"), &bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    let found = crate::import::scan(&mut s, &[card.to_string_lossy().to_string()]);
+    assert_eq!(found.len(), 1);
+    assert!(s.import_probes[&found[0].path].sparse_header, "the file was not read in full");
+    assert!(found[0].preview_only.is_some() && found[0].width > 0 && found[0].error.is_none(), "{found:?}");
+    assert_eq!(found[0].file_size, bytes.len() as u64);
+
+    let r = s.execute("library.import", &json!({"paths": [found[0].path], "mode": "copy", "destination": library.to_string_lossy()})).unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "failed")), (1, 0), "{r}");
+    let photo = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+    assert_eq!(photo.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A HEIC laid out like an iPhone's (a grid of HEVC pictures, a Display P3 profile, a quarter turn

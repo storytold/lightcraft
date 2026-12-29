@@ -1194,6 +1194,27 @@ fn a_cancelled_scan_does_not_check_the_cached_probes_against_the_disk() {
     assert!(new.error.is_some(), "the cached probe was used after ✕: {new:?}");
 }
 
+/// Synchronize Folder tells a moved photo by its content, so it reads a new raw in full, also one an import review
+/// already described from its headers.
+#[test]
+fn a_new_raw_is_read_in_full_after_a_review_read_its_headers() {
+    let dir = Scratch::new("review-first");
+    let mut s = library(&dir);
+    let new = dir.path("trip/new.cr3");
+    std::fs::write(&new, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    crate::import::scan(&mut s, &[dir.path("trip")]);
+    assert!(s.import_probes[&new].content_hash.is_none(), "the review read its headers only");
+    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (noted, probe) = (read.clone(), s.media.file_probe.clone().unwrap());
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        noted.lock().unwrap().push(path.to_string());
+        probe(path)
+    }));
+    let changes = crate::sync::scan(&mut s, &dir.path("trip"), false).unwrap();
+    assert!(changes.new.iter().any(|c| c.path == new), "{:?}", changes.new);
+    assert_eq!(*read.lock().unwrap(), [new], "the new file is read in full, for its hash");
+}
+
 #[test]
 fn removing_missing_photos_takes_them_out_of_their_stacks() {
     let dir = Scratch::new("remove-stacked");
