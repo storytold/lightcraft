@@ -161,6 +161,14 @@
   cut off or hidden. The strip now scrolls just far enough to show all of it; if you had scrolled away from it,
   the strip stays where it was (issue #6870).
 
+### A window whose graphics memory runs out no longer stays blank
+- On Windows with DX12, a graphics card with little free memory could fail on LightCraft's first frame and leave a
+  blank white window. LightCraft now closes such a window, keeping text being typed, and starts again with the
+  next renderer (if changes could not be saved, it stops instead and says which). If the GPU fails later,
+  LightCraft restarts and renders photos on the CPU, as after other GPU failures. If you asked it to quit, also
+  with your Quit key, from the menu or through an agent while the window was going, it quits instead. This works
+  the same on macOS, Linux and Windows (#6901).
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

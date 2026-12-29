@@ -932,6 +932,19 @@ pub fn window_device_lost() -> bool {
     }
 }
 
+/// The host heard the window's device lost (`reason`: wgpu's, as text). The host owns the
+/// window device's lost callback, which egui-wgpu needs too ([`adopt_window_device`] sets none on
+/// it), and calls this from there: when renders run on that device, the GPU stops being used, as
+/// for a device of the renderer's own (issue #6901).
+pub fn window_device_was_lost(reason: &str, message: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if on_window_device() {
+        ctx::device_was_lost(reason, message);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (reason, message);
+}
+
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
 /// call it off the UI thread); the [`warm_up`] thread calls it for the device offered with
@@ -940,6 +953,8 @@ pub fn window_device_lost() -> bool {
 /// before; `Err` says why the window's wasn't used. When the kernel build passed the creation time
 /// limit ([`init::limit`]) no device of its own is tried: that time-out is kept as the GPU's outcome
 /// ([`unavailable_reason`]). Does nothing once a device exists.
+/// It sets no lost callback on the window's device: the host forwards that loss with
+/// [`window_device_was_lost`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Result<(), String> {
     /// Whatever the outcome, renders may create or use a device again afterwards.

@@ -196,7 +196,9 @@ impl LightcraftApp {
             quit_given_up: Default::default(),
             quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
+            quit_closing: false,
             quit_force_trash: false,
+            exit_file_work_wait: std::time::Duration::from_secs(60),
             quit_warned_of_opens: false,
             egui_ctx: None,
             dock_revealed: None,
@@ -1166,12 +1168,15 @@ impl LightcraftApp {
         }
     }
 
-    /// A host is already exiting and can no longer settle Trash work on later frames.
-    pub fn finish_background_file_work_at_exit(&mut self) {
-        trash_run::settle_at_exit(self);
+    /// A host is already exiting and can no longer settle Trash work on later frames: it is settled
+    /// here, by the rule of an ordinary close, before the library closes. `Some`: file work that
+    /// was still under way when the wait for it ended; what to tell the person.
+    pub fn finish_background_file_work_at_exit(&mut self) -> Option<String> {
+        let unfinished = trash_run::settle_at_exit(self);
         // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
         #[cfg(not(target_arch = "wasm32"))]
         self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
+        unfinished
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1671,7 +1676,7 @@ impl LightcraftApp {
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
         if self.trash_run.is_some() {
-            self.finish_background_file_work_at_exit();
+            let _ = self.finish_background_file_work_at_exit();
             if let Err(e) = self.session.close_library() {
                 log::error!("saving the library failed: {e}");
             }

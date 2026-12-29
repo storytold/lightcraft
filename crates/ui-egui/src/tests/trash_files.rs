@@ -126,7 +126,8 @@ fn under(path: &Path, part: &str) -> bool {
 /// A Trash that is a folder. Paths through a `nas` folder are on a disk without a Trash (which
 /// the disk says before anything moves), through a `far` folder on one that says so only when a
 /// file is tried (as on Linux); paths through a `stuck` folder or naming a `stuck` file can't be
-/// moved; paths through a `slow` folder wait at its [`Gate`].
+/// moved; paths through a `slow` folder wait at its [`Gate`], and so do files put back into a
+/// `held` folder.
 struct FolderBin {
     dir: PathBuf,
     next: Mutex<u32>,
@@ -149,6 +150,13 @@ impl Bin for FolderBin {
         let to = self.dir.join(format!("{}-{}", *n, path.file_name().unwrap().to_string_lossy()));
         std::fs::rename(path, &to).map_err(|e| BinError::Failed(e.to_string()))?;
         Ok(Some(to))
+    }
+
+    fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
+        if under(to, "held") {
+            self.gate.pass();
+        }
+        std::fs::rename(at, to)
     }
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
@@ -917,6 +925,8 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T)["ok"], true);
     assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
     assert!(!h.quit_requested() && !has(&h, "button:quitForce"));
+    // #6901: still quitting while it waits, with no question shown
+    assert!(h.app.quitting());
 
     for force in [false, true] {
         h.time += 60.0;
@@ -936,6 +946,7 @@ fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice
         assert!(h.step_until(T, |h| h.app.quit_prompt.is_none()));
         if !force {
             assert!(h.app.quit_waiting_for_trash.is_none() && !h.quit_requested());
+            assert!(!h.app.quitting(), "Cancel Quit took it back");
             h.app.run("app.quit", json!({})).unwrap();
             assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
         }
@@ -963,6 +974,7 @@ fn forced_exit_puts_the_file_in_hand_back() {
     }
     assert_eq!(h.app.session.library_generation(), generation);
     assert!(!other.exists());
+    h.app.quit_force_trash = true;
     h.app.finish_background_file_work_at_exit();
     assert!(h.app.trash_run.is_none());
     gate.open();
@@ -970,6 +982,155 @@ fn forced_exit_puts_the_file_in_hand_back() {
     assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
     assert!(paths.iter().all(|p| exists(p)) && ids.iter().all(|id| in_library(&h, *id)));
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+/// The exit after a lost window device ([`LightcraftApp::finish_background_file_work_at_exit`],
+/// then the library closes) with Move Files to Trash at work, a file held at the gate until a
+/// moment after the exit began; `stopped`: the person had already stopped it with the row's ✕.
+/// The exit stops the run after the file in hand and waits for it: the file that moved is
+/// recorded as trashed, the one not reached stays, and the Trash lease is free before the library
+/// closes.
+fn exit_waits_for_a_run(stopped: bool) {
+    let dir = Scratch::new(if stopped { "exit-run-stopped" } else { "exit-run" });
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1), "the first file is on its way");
+    if stopped {
+        let r = h.request("engine.execute", json!({"command": "activity.cancel", "params": {"all": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    // the window is gone: nothing runs frames from here
+    let opener = std::thread::spawn({
+        let gate = Arc::clone(&gate.0);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.open();
+        }
+    });
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None, "the run ended within the limit");
+    assert!(h.app.trash_run.is_none() && !h.app.session.trash_busy(), "the lease is free before the library closes");
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file in hand went and is recorded as trashed");
+    assert!(in_library(&h, ids[1]) && exists(&paths[1]), "the photo not reached stays with its file");
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1);
+    h.app.session.close_library().unwrap();
+    opener.join().unwrap();
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_a_move_to_trash_run() {
+    exit_waits_for_a_run(false);
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_a_run_already_stopped() {
+    exit_waits_for_a_run(true);
+}
+
+/// Work that does not end (a share that stopped answering) holds the exit only until its limit:
+/// then the exit says what to look for, and the library still closes.
+#[test]
+fn the_exit_after_a_lost_window_gives_up_on_trash_work_at_its_limit() {
+    let dir = Scratch::new("exit-limit");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    h.app.exit_file_work_wait = Duration::from_millis(200);
+    let t0 = std::time::Instant::now();
+    let told = h.app.finish_background_file_work_at_exit().expect("the person is told");
+    assert!(t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(told.contains("Trash") && told.contains("missing"), "{told}");
+    assert!(h.app.session.trash_busy() && exists(&paths[0]), "the work is still held");
+    h.app.session.close_library().unwrap();
+    // (the app's end takes the result once the gate opens)
+    h.app.exit_file_work_wait = Duration::from_secs(60);
+    gate.open();
+}
+
+/// The exit after a lost window device ([`LightcraftApp::finish_background_file_work_at_exit`],
+/// then the library closes), with the file work of an Undo (`undo`) or Redo held at the gate
+/// until a moment after the exit began: the exit waits for it, so the files are where the
+/// catalog says, the Trash lease is free and the history entry's Trash step is recorded before
+/// the library closes.
+fn exit_waits_for_history_file_work(undo: bool) {
+    let dir = Scratch::new(if undo { "exit-undo" } else { "exit-redo" });
+    let folder = if undo { "held" } else { "slow" };
+    let (mut h, ids, paths, gate) = app_gated(&dir, &[&format!("{folder}/a.jpg"), &format!("{folder}/b.jpg")]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none() && !h.app.session.trash_busy()));
+    if !undo {
+        run(&mut h, "edit.undo", json!({}));
+        assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()));
+    }
+    assert_eq!(paths.iter().all(|p| exists(p)), !undo);
+    gate.close();
+    let before = gate.arrived();
+    let r = h.app.run(if undo { "edit.undo" } else { "edit.redo" }, json!({})).unwrap();
+    assert_eq!(r["pending"], true, "{r}");
+    assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is at the first file");
+    assert!(h.app.session.trash_busy());
+    // the window is gone: nothing runs frames from here
+    let opener = std::thread::spawn({
+        let gate = Arc::clone(&gate.0);
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.open();
+        }
+    });
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None, "the work finished within the limit");
+    assert!(!h.app.session.trash_busy(), "the lease is free before the library closes");
+    assert!(h.app.tasks.is_empty(), "the work's result was taken");
+    assert!(paths.iter().all(|p| exists(p) == undo), "the files are where the catalog says");
+    assert!(ids.iter().all(|id| in_library(&h, *id) == undo));
+    // the step that reverses it was recorded: undoing (redoing) it moves the files again at once
+    let (again, files) = h.app.session.execute_trash_history_apart(if undo { "edit.redo" } else { "edit.undo" }, &json!({}));
+    again.unwrap();
+    let files = files.expect("the reversing step has file work, not a pending step");
+    gate.open();
+    files.run().finish(&mut h.app.session);
+    assert!(paths.iter().all(|p| exists(p) != undo), "the recorded step moved the files");
+    h.app.session.close_library().unwrap();
+    opener.join().unwrap();
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_the_file_work_of_an_undo() {
+    exit_waits_for_history_file_work(true);
+}
+
+#[test]
+fn the_exit_after_a_lost_window_waits_for_the_file_work_of_a_redo() {
+    exit_waits_for_history_file_work(false);
+}
+
+/// A quit the person forced past the wait for Trash work does not wait at the exit either.
+#[test]
+fn a_forced_quit_does_not_wait_for_the_file_work_of_an_undo() {
+    let dir = Scratch::new("exit-forced-undo");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["held/a.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none() && !h.app.session.trash_busy()));
+    gate.close();
+    let before = gate.arrived();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.step_until(T, |_| gate.arrived() > before));
+    h.app.quit_force_trash = true;
+    let t0 = std::time::Instant::now();
+    assert_eq!(h.app.finish_background_file_work_at_exit(), None);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(h.app.session.trash_busy() && !exists(&paths[0]), "the work is still held");
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()));
+    assert!(exists(&paths[0]));
 }
 
 #[test]

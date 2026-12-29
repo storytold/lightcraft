@@ -23,6 +23,17 @@ pub const MAX_LINE: usize = 4 * 1024 * 1024;
 /// Connections served at once; further ones get an error line and are closed.
 pub const MAX_CONNECTIONS: usize = 16;
 
+const INTAKE_CLOSED: &str = "lightcraft.control.intake_closed";
+
+/// Stop sending requests to the app before its final drain. Enqueue and close use the same lock.
+pub(super) fn stop_intake(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(INTAKE_CLOSED), true));
+}
+
+pub(super) fn enqueue(ctx: &egui::Context, tx: &Sender<ControlRequest>, req: ControlRequest) -> bool {
+    ctx.data(|data| !data.get_temp::<bool>(egui::Id::unique(INTAKE_CLOSED)).unwrap_or_default() && tx.send(req).is_ok())
+}
+
 pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
     let (tx, rx) = channel::<ControlRequest>();
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
@@ -99,7 +110,9 @@ fn serve(stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, id
     serve_stream(stream, |method, params| {
         let (req, rrx) = ControlRequest::new(method, params);
         let state = Arc::clone(&req.state);
-        tx.send(req).ok()?;
+        if !enqueue(ctx, tx, req) {
+            return Some(json!({"ok": false, "error": "LightCraft's window is closing"}));
+        }
         ctx.request_repaint();
         Some(await_reply(&rrx, &state, || ctx.cumulative_pass_nr(), || ctx.request_repaint(), NO_FRAMES_AFTER, reply_timeout))
     });

@@ -241,7 +241,7 @@ pipeline inside wgpu error scopes, so a driver that cannot compile egui's shader
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
 that worked is remembered in the settings folder (`window-renderer`); a start that dies before the window is up
-leaves the renderer's name in `window-init.marker` (emptied once the window is up), and the next start
+leaves the renderer's name in `window-init.marker` (emptied once the window is up, written again while its first frame is painted), and the next start
 (relaunched automatically, at most 4 times) tries that renderer last. Where the file system supports locks, the
 starting copy holds an
 operating-system lock on the marker until its window is up, so a second copy started on the same settings folder
@@ -282,6 +282,39 @@ photos render on the CPU, and the restarted window says why. A second loss withi
 restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
 dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
 nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
+
+**The window stays blank after "Out of Memory" in the log (Windows DX12, a card with little free memory; issue #6901).**
+wgpu counts an out-of-memory error while it records a frame (`GraphicsCommandList::close failed`) as a
+lost device. egui-wgpu does not panic then: it logs "Dropped frame with error: Validation" for every frame.
+LightCraft now watches the window's own device (`window_gpu::WindowWatch`; the app owns the device's lost
+callback and passes the loss on to egui-wgpu and the photo renderer) and closes the window when it is lost,
+saving text being typed (as the close button does: a value the app refuses is named in the log, not kept),
+then the library by the close's own rule (`notices::save_for_close`: the log, then a snapshot, retried), and
+the settings as on any quit. Lost before the first frame was presented, that is a failed start: the next
+start is relaunched at once and tries that renderer last. Until the first frame's last pass is built and
+handed to the painter, a loss on any thread is a failed start; after that, one heard on another thread is a
+loss while running, also while the painter still draws that first frame. Lost later, it is the GPU loss above.
+One rule decides what follows, on every platform (`window_gpu::after_loss`): a quit asked for and not
+taken back ends quietly (`quit_intent::QuitIntent`: Quit in either menu, `app.quit` on the control
+channel, Finder, the Dock or a close button; read or not, waiting for an answer in the quit prompt or for
+Trash work, or closing; Cancel takes it back). The closing window runs nothing more, but what it would
+have read is still heard, by one rule from the pass that finds the loss to the exit
+(`App::note_quit_while_closing`): the Quit key as the person bound it, `app.quit` over the control channel
+or the agent link (answered; any other request is answered with an error and not run), the menu bar's queue,
+Finder, and the close button in the pass that finds the loss. After waiting for file work and saving, the
+app closes control intake and checks for queued Quit requests before deciding whether to restart.
+Changes still not on disk once the exit's last
+save has run, after Trash work handed back at exit and the library's close (`notices::unsaved_after_close`),
+start nothing (a new copy would open the library without them), and the message names them; a panic before
+that save finished counts as unsaved;
+a loss within two minutes of a GPU-loss restart starts nothing again, not even the next renderer, and shows
+the message; launch files, held for the library chooser or imported straight away, keep the restart from
+starting until their import has finished, and so do Finder opens once handed to the app. Finder opens not
+handed to the app yet (waiting in Finder's queue, taken by the window, being checked, waiting behind a
+notice, or set aside by a quit that can still be cancelled) are kept in one record the window and `main` share (`finder::FinderRecord`), so every way out gives
+them to the retry once, also after a renderer panic took the window with it. A
+renderer chosen after such a failed start is remembered like any other, even when the memory was short
+only for a moment: `LIGHTCRAFT_GPU_BACKEND=dx12` (or `vulkan`, `gl`) picks one by hand.
 
 **The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
 On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,

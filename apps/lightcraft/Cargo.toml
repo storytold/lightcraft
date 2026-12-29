@@ -68,6 +68,8 @@ block2 = { workspace = true }
 craft = { workspace = true, features = ["platform"] }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
+# a catalog store whose writes fail, for the close's save after a lost window (issue #6901)
+lightcraft-catalog = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }

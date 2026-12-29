@@ -228,8 +228,16 @@ pub struct LightcraftApp {
     pub quit_tasks_confirmed: bool,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// The window was told to close for a quit, and the close was not refused (or not answered
+    /// yet): [`Self::quitting`]. [`panels::notices::may_close`] sets it to its answer.
+    pub(crate) quit_closing: bool,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
     pub(crate) quit_force_trash: bool,
+    /// How long an exit that nobody can see (frames have stopped: the window's GPU device was
+    /// lost) waits for Trash file work before it closes the library anyway and says so
+    /// ([`Self::finish_background_file_work_at_exit`]). Long enough for a large batch or a Trash on
+    /// another disk, but not for ever on a share that stopped answering.
+    pub exit_file_work_wait: std::time::Duration,
     /// The host held opens when [`Self::quit_prompt`] was raised, so the prompt covers them.
     pub(crate) quit_warned_of_opens: bool,
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw

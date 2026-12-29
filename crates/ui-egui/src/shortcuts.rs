@@ -104,6 +104,16 @@ pub fn shortcut_of<'a>(keymap: &'a Keymap, id: &str) -> Option<&'a str> {
     find_bindable(id).and_then(|b| binding(keymap, id, b.default))
 }
 
+/// Whether this pass's input holds a press of the person's own key for Quit LightCraft
+/// (`app.quit`), read as [`pressed_in`] reads a binding: a key the native menu bar takes is the
+/// menu's (its Quit comes through the menu's queue). For a window that can no longer run its
+/// shortcuts ([`LightcraftApp::quit_asked_while_closing`], issue #6901).
+pub(crate) fn quit_pressed(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let Some(sc) = shortcut_of(&app.ui.settings.keymap, "app.quit") else { return false };
+    let Some((m, k)) = parse(sc).filter(|_| !app.native_shortcuts.contains(sc)) else { return false };
+    ctx.input(|i| matches(i, m, k))
+}
+
 /// Engine commands that intentionally share a key and are disambiguated by context in [`handle`]:
 /// the X pair by the Crop panel, A by whether it is open (Visualize Spots everywhere, the aspect
 /// lock under the Crop panel).

@@ -112,7 +112,18 @@ impl Agents {
         if let Some(requests) = update.requests {
             self.requests = Some(requests);
         }
-        let Some(requests) = &self.requests else { return Vec::new() };
+        self.requests.as_ref().map_or_else(Vec::new, Self::drain)
+    }
+
+    /// Stop accepting new agent connections and take the requests already queued. The framework
+    /// leaves existing connections alive until the receiver drops, so requests racing this final
+    /// drain can lose their connection without a reply.
+    pub(crate) fn stop_and_drain(&mut self) -> Vec<ControlRequest> {
+        self.link = None;
+        self.requests.take().as_ref().map_or_else(Vec::new, Self::drain)
+    }
+
+    fn drain(requests: &Receiver<craft::automation::ControlRequest>) -> Vec<ControlRequest> {
         requests
             .try_iter()
             .filter(|req| req.dispatch.start())
