@@ -6,6 +6,8 @@
 //! report more. A binary built with a heap profiler installs [`set_heap_stats`] (e.g.
 //! `lightcraft-cli` with `--features dhat-heap`) to add live/peak heap bytes.
 
+pub mod pressure;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
@@ -82,6 +84,76 @@ pub(crate) fn available_ram() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     {
         total_ram().map(|b| b as u64)
+    }
+}
+
+/// A demand-driven sample for loupe look-ahead. Procfs and cgroup reads run off the UI thread.
+#[derive(Debug, Default)]
+pub struct NeighbourMemory {
+    #[cfg(target_os = "linux")]
+    next: Option<web_time::Instant>,
+    #[cfg(target_os = "linux")]
+    sample: Option<std::sync::mpsc::Receiver<Option<u64>>>,
+    available: Option<u64>,
+}
+
+impl NeighbourMemory {
+    /// At most one read every two seconds. The caller can wake for a pending sample or while
+    /// speculative work is limited by pressure, even if the open photo hasn't changed.
+    pub fn poll(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(rx) = &self.sample {
+                match rx.try_recv() {
+                    Ok(available) => self.available = available,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+                self.sample = None;
+            }
+            let now = web_time::Instant::now();
+            if self.next.is_none_or(|next| now >= next) {
+                self.next = Some(now + std::time::Duration::from_secs(2));
+                let (tx, rx) = std::sync::mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("look-ahead-memory".into())
+                    .spawn(move || {
+                        let _ = tx.send(lightcraft_sysmem::available());
+                    })
+                    .is_ok()
+                {
+                    self.sample = Some(rx);
+                }
+            }
+            self.sample.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn available(&self) -> Option<u64> {
+        self.available
+    }
+}
+
+/// The most the neighbours' preparation can hold when headroom is known to be ample: three
+/// eighths of the budget, 576 MiB at the default 1.5 GiB, enough for one decode of a 45 MP raw.
+pub fn neighbour_share(budget: u64) -> u64 {
+    budget / 8 * 3
+}
+
+/// The speculative share leaves the foreground its own decode allowance. When live headroom
+/// is known, reserve at least a quarter of the budget (or the foreground's own, if more) first and
+/// leave half the remainder to other activity, up to [`neighbour_share`]. Where no live sample
+/// exists (every platform but Linux) it is three sixteenths of the budget: below the share that
+/// known headroom allows, yet at the default 1.5 GiB budget (288 MiB) enough for one decode of a
+/// 24 MP raw.
+pub fn neighbour_room(budget: u64, available: Option<u64>, foreground: u64) -> u64 {
+    match available {
+        Some(bytes) => neighbour_share(budget).min(bytes.saturating_sub((budget / 4).max(foreground)) / 2),
+        None => budget / 16 * 3,
     }
 }
 
@@ -180,15 +252,21 @@ impl WorkGate {
 
     /// [`WorkGate::acquire`] that gives up, returning `None`, once `cancel` is set while waiting.
     pub fn acquire_unless(&self, bytes: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Permit<'_>> {
-        use std::sync::atomic::Ordering;
+        self.acquire_until(bytes, || cancel.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`WorkGate::acquire`] that gives up, returning `None`, once `give_up` says so: it is asked
+    /// before each wait (at least every 50 ms, so a change of what it looks at is seen while
+    /// waiting) and once more before the bytes are taken.
+    pub fn acquire_until(&self, bytes: usize, give_up: impl Fn() -> bool) -> Option<Permit<'_>> {
         let mut g = self.lock();
         while g.0 > 0 && g.0.saturating_add(bytes as u128) > g.1 as u128 {
-            if cancel.load(Ordering::Relaxed) {
+            if give_up() {
                 return None;
             }
             g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        if cancel.load(Ordering::Relaxed) {
+        if give_up() {
             return None;
         }
         g.0 = g.0.saturating_add(bytes as u128);
@@ -398,6 +476,33 @@ impl crate::Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbour_room_respects_the_budget_and_reserves_foreground_headroom() {
+        let budget = 512 << 20;
+        let fallback = neighbour_room(budget, None, 0);
+        let recovered = neighbour_room(budget, Some(budget * 4), 0);
+        assert!(fallback < recovered && recovered < budget);
+        assert_eq!(neighbour_room(budget, Some(budget / 8), 0), 0);
+        assert!(neighbour_room(budget, Some(budget), budget - fallback) < neighbour_room(budget, Some(budget), 0));
+        assert!(neighbour_room(budget / 2, Some(budget * 4), 0) < recovered);
+    }
+
+    #[test]
+    fn without_a_live_sample_the_room_holds_a_decode_of_a_common_raw() {
+        let room = neighbour_room(1536 << 20, None, 0);
+        // a 24 MP raw's float plane: 12 bytes a pixel
+        assert!(room >= 24_000_000 * 12, "{room} bytes of room");
+    }
+
+    #[test]
+    fn with_ample_headroom_the_room_holds_a_decode_of_a_45_mp_raw() {
+        let budget = 1536 << 20;
+        assert!(neighbour_room(budget, Some(budget * 4), 0) >= 45_000_000 * 12);
+        assert!(neighbour_room(budget, Some(budget * 4), 0) <= neighbour_share(budget));
+        // the foreground's own allowance is still reserved first
+        assert_eq!(neighbour_room(budget, Some(budget / 4 + budget / 8), 0), budget / 16);
+    }
 
     /// Inside a container or a systemd scope with `MemoryMax`, the budget is sized from the limit,
     /// not the machine's RAM (#3072).

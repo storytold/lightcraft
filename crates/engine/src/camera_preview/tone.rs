@@ -1,5 +1,5 @@
 use super::look_fit::dro_off;
-use super::pairs::{Pair, Pairs, displayed, luma};
+use super::pairs::{FitPolicy, Pair, Pairs, displayed, luma};
 use super::{CameraTone, Rgb32f, ToneMap, luminance_2020};
 
 /// How the per-photo tone curve is fitted ([`fit_pairs_ordered`] tries them in order).
@@ -73,8 +73,10 @@ const MIN_TONE_RANGE: f32 = 1.2;
 /// 0.93.
 const NARROW_TONE_RANGE: f32 = 1.5;
 
-/// What a narrow tone curve is checked against ([`highlights_hold`]).
-pub(super) struct HighlightCheck {
+/// The policy and highlight evidence shared by every attempt to fit a look.
+#[derive(Default)]
+pub(super) struct FitContext {
+    pub(super) policy: FitPolicy,
     /// Effective decoded JPEG primaries. Unknown or unsupported encodings use a conservative check.
     pub(super) jpeg_space: Option<lightcraft_codecs::NamedSpace>,
     /// The frame's [`highlights`].
@@ -89,12 +91,25 @@ pub(super) struct HighlightCheck {
     pub(super) grey: bool,
 }
 
+impl FitContext {
+    pub(super) fn new(
+        sensor: &Rgb32f,
+        reference: &Rgb32f,
+        clipped: &[bool],
+        jpeg_space: Option<lightcraft_codecs::NamedSpace>,
+        dro: bool,
+        policy: FitPolicy,
+    ) -> Self {
+        Self { policy, jpeg_space, pairs: highlights(sensor, reference), clipped: clipped_highlights(sensor, reference, clipped), dro, grey: false }
+    }
+}
+
 /// Whether a look with this `tone` and `colour` (sensor value to the finish stage's input) keeps
 /// the frame's [`highlights`] (camera JPEG luminance 0.85 and up, left out of the fit) no further
 /// from the camera JPEG than the neutral fallback does, with the tone curve as the photo will get
 /// it (lowered for DRO), in luminance alone for a black-and-white JPEG. Only asked of curves narrower than
 /// [`NARROW_TONE_RANGE`]: true for wider ones, and for frames without such pixels.
-pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+pub(super) fn highlights_hold(tone: &CameraTone, check: &FitContext, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     let knots = tone.knots();
     knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE || keeps_highlights(tone, check, colour)
 }
@@ -102,12 +117,12 @@ pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour:
 /// The comparison of [`highlights_hold`], whatever the curve's range: [`fit_partial`]'s second
 /// attempt asks it of every curve, as its bright pairs widen the curve while the clipped part of a
 /// sky stays out of them.
-pub(super) fn keeps_highlights(tone: &CameraTone, check: &HighlightCheck, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+pub(super) fn keeps_highlights(tone: &CameraTone, check: &FitContext, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     keeps(tone, check, &check.pairs, colour)
 }
 
 /// [`keeps_highlights`] for one set of bright pairs (the check's, or its clipped ones).
-pub(super) fn keeps(tone: &CameraTone, check: &HighlightCheck, pairs: &[Pair], colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+pub(super) fn keeps(tone: &CameraTone, check: &FitContext, pairs: &[Pair], colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     // the curve as the photo will get it
     let used = if check.dro { dro_off(tone) } else { *tone };
     let (map, neutral) = (ToneMap::camera(&used, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));

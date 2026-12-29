@@ -94,6 +94,10 @@ impl Metrics {
 }
 
 impl Surface {
+    pub(crate) fn stack_badge_id(self, id: PhotoId) -> egui::Id {
+        egui::Id::unique((self, "stack-badge", id.0))
+    }
+
     pub(crate) fn metrics(self) -> Metrics {
         match self {
             Surface::Grid | Surface::Second => Metrics {
@@ -698,7 +702,7 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     let (shape, w) = stack_layout(th.rect.width() - 2.0 * m.inset, full.size().x, count.size().x, &m);
     let br = Rect::from_min_size(th.rect.min + vec2(m.inset, m.inset), vec2(w, m.badge));
     let hit = br.intersect(th.rect);
-    let resp = ui.interact(hit, egui::Id::unique((th.surface, "stack-badge", id.0)), Sense::click()).on_hover_text(stack_tip(collapsed));
+    let resp = ui.interact(hit, th.surface.stack_badge_id(id), Sense::click()).on_hover_text(stack_tip(collapsed));
     // a button to assistive technology, named as its tooltip (the click is handled by the caller)
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, stack_tip(collapsed)));
     register(ui, th.surface.widget(Mark::Stack, id), hit);

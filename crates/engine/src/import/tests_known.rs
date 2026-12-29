@@ -33,8 +33,8 @@ fn a_scan_knows_the_library_photos_of_the_files_it_found() {
     assert_eq!((as_found.path.as_str(), as_found.existing, as_found.duplicate.as_deref()), ("/pics/007/b.jpg", Some(id.0), Some("path")));
     assert_eq!((as_found.format.as_str(), as_found.width, as_found.height, as_found.file_size), (p.format.as_str(), p.width, p.height, p.file_size));
     assert!(library_files(&c, &[]).is_empty());
-    // two photos of one file (a virtual copy): the later one is the one named, as a table of the
-    // whole library named it
+    // two photos of one file, neither a virtual copy of the other: the later one is the one named,
+    // as a table of the whole library named it
     let mut c = c;
     let copy = c.alloc_photo_id();
     c.apply(Op::AddPhoto { photo: Box::new(Photo::new(copy, Source::File { path: "/pics/007/a.jpg".into() }, "a.jpg", "JPEG", 6, 4, "2026-01-02")) })
@@ -85,7 +85,7 @@ fn a_scan_knows_who_has_the_contents_it_probed() {
     // (the content of /pics/006/a.jpg, which /pics/007/c.jpg has too; and one nobody has)
     let shared = format!("{:032x}", 6 * 3);
     let nobody = format!("{:032x}", 999_999);
-    let known = library_hashes(c.photos(), [shared.as_str(), nobody.as_str()].into_iter());
+    let known = library_hashes(&c, c.photos(), [shared.as_str(), nobody.as_str()].into_iter());
     assert_eq!(known.len(), 1);
     let whole: HashMap<String, PhotoId> = c.photos().filter_map(|p| p.content_hash.clone().map(|h| (h, p.id))).collect();
     assert_eq!(known.get(&shared), whole.get(&shared));
@@ -107,7 +107,7 @@ fn an_import_looks_the_library_up_when_it_prepares_files() {
     assert!(matches!(out.items.as_slice(), [PreparedItem::Duplicate { reason: "path", existing: Some(_), .. }]), "found by its path");
     // what the options said when the import was set up decides, whatever is made of them after
     let id = s.catalog.photos().next().unwrap().id;
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, on_deleted: OnDeleted::Fresh, ..ImportOptions::default() }).unwrap();
     job.opts.on_deleted = OnDeleted::Skip;
     job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
@@ -123,7 +123,7 @@ fn a_trashed_photo_is_not_looked_up_when_imports_replace_it() {
     s.catalog = library(2);
     // (a photo whose content is its own: nobody else in this library has it)
     let id = s.catalog.photos().find(|p| p.file_name == "b.jpg").unwrap().id;
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     for (on_deleted, expected) in [(OnDeleted::Fresh, 5), (OnDeleted::Skip, 6)] {
         let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, on_deleted, ..ImportOptions::default() }).unwrap();
         job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
