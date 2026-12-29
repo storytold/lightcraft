@@ -6,9 +6,9 @@
 //! lens correction and perspective, at the source's size. Everything is sampled in one resample.
 
 use lightcraft_develop::{DevelopSettings, EmbeddedLens};
-use lightcraft_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect};
+use lightcraft_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect, Vec2};
 use lightcraft_raster::resample::{Filter, resize};
-use lightcraft_raster::{Rgb32f, par_rows};
+use lightcraft_raster::{Plane, Rgb32f, par_rows};
 
 use crate::optics::{Warp, reorient_lens};
 
@@ -21,6 +21,9 @@ pub struct Frame {
     /// Source (EXIF-oriented) dimensions in pixels.
     pub src_w: usize,
     pub src_h: usize,
+    /// Dimensions `(w, h)` (px) of the original uncropped photo when the source buffer is a
+    /// smaller preview copy ([`crate::SourceInfo::native_size`]); `None` when the source buffer is the original.
+    pub native_size: Option<(usize, usize)>,
     /// User orientation (Rotate Left/Right, Flip) on top of the source.
     pub orient: Orientation,
     /// Oriented dimensions.
@@ -33,6 +36,9 @@ pub struct Frame {
     pub warp: Option<Warp>,
     /// Set when this frame draws only a window of a larger output (see [`Frame::window`]).
     pub view: Option<ViewWindow>,
+    /// Shows the whole photo whatever its crop (the crop tool's view). The crop is not part of
+    /// the frame, so dragging it reuses the rendered stages; post-crop effects still follow it.
+    pub uncropped: bool,
     /// Mask coordinates are on the photo before the warp ([`Frame::for_mask`],
     /// `lightcraft_develop::Mask::on_photo`); otherwise they are normalized coordinates of this
     /// frame's transformed image, like spots and the crop.
@@ -80,6 +86,7 @@ impl Frame {
         let mut f = Frame {
             src_w,
             src_h,
+            native_size: None,
             orient,
             ow,
             oh,
@@ -89,6 +96,7 @@ impl Frame {
             flip_v: s.crop.flip_v,
             warp: (!warp.is_identity()).then_some(warp),
             view: None,
+            uncropped: !apply_crop,
             masks_on_photo: false,
             brush_flow_per_radius: crate::masks::flow_per_radius(s),
             downscale: Filter::Mitchell,
@@ -147,6 +155,65 @@ impl Frame {
         self.crop.rect = Rect::from_center(r.center(), r.width() * t, r.height() * t);
     }
 
+    /// The frame the post-crop vignette belongs to, for a `w × h` render of this frame with `s`: an
+    /// affine from the render's pixels to that frame's pixels, and its size. It is the whole
+    /// output, of which a windowed render is a part, or, in the crop tool's uncropped view, the
+    /// crop the edit exports (#3484).
+    pub fn vignette_frame(&self, s: &DevelopSettings, w: usize, h: usize) -> (Affine, (f64, f64)) {
+        let whole = self.output_vignette_frame(w, h);
+        let Some((to_crop, size)) = self.crop_vignette_frame(s, whole.1) else { return whole };
+        let a = to_crop * whole.0;
+        if a.0.iter().any(|v| !v.is_finite()) {
+            return whole;
+        }
+        (a, size)
+    }
+
+    /// The crop tool's [`Frame::vignette_frame`] for the whole `fw × fh` output, not a window of it:
+    /// `None` outside the crop tool, or where the crop has no frame.
+    pub(crate) fn crop_vignette_frame(&self, s: &DevelopSettings, (fw, fh): (f64, f64)) -> Option<(Affine, (f64, f64))> {
+        if !self.uncropped {
+            return None;
+        }
+        let cropped = self.export_crop(s);
+        let (cw, ch) = cropped.native_size();
+        // a crop with nothing in it has no frame: the vignette stays on the whole photo
+        if !(cw > 0.0 && ch > 0.0 && cw.is_finite() && ch.is_finite()) {
+            return None;
+        }
+        // the export counts each side of a crop below a pixel as one (`Frame::aspect`, `fit`):
+        // so does its vignette's frame, which keeps the export's shape on the same crop
+        let size = (cw.max(1.0), ch.max(1.0));
+        // the whole uncropped output → oriented pixels (flips included) → the crop's own pixels
+        let to_oriented = Frame { crop: CropGeometry::default(), ..cropped.clone() }.out_to_oriented(fw as usize, fh as usize);
+        let a = cropped.crop.output_to_source(self.ow, self.oh, size.0, size.1).inverse()? * to_oriented;
+        a.0.iter().all(|v| v.is_finite()).then_some((a, size))
+    }
+
+    /// [`Frame::vignette_frame`] of the whole output, of which a windowed `w × h` render is a part.
+    pub fn output_vignette_frame(&self, w: usize, h: usize) -> (Affine, (f64, f64)) {
+        let (vx, vy, fw, fh) = self.view.map_or((0.0, 0.0, w as f64, h as f64), |v| (v.x, v.y, v.full_w, v.full_h));
+        (Affine::translate(Vec2::new(vx, vy)), (fw, fh))
+    }
+
+    /// This frame with the crop the cropped render of `s` has ([`crate::frame_for`]): bounded,
+    /// shrunk inside the corrected lens (and the perspective with Constrain Crop), and shrunk again
+    /// once the automatic lateral CA estimate, which this frame's warp already holds, is added.
+    pub(crate) fn export_crop(&self, s: &DevelopSettings) -> Frame {
+        let mut f = Frame { crop: s.crop.geometry.bounded(self.ow, self.oh), view: None, uncropped: false, ..self.clone() };
+        let estimated = s.optics.remove_ca && s.section_enabled("optics");
+        // `Frame::with_lens` constrains before the estimate is added: only the settings' CA then
+        if estimated && let Some(w) = f.warp.as_mut() {
+            w.ca = Warp::from_settings(self.ow, self.oh, s, None).ca;
+        }
+        f.constrain_to_image(s.geometry.constrain_crop);
+        if estimated {
+            f.warp.clone_from(&self.warp);
+            f.constrain_to_image(s.geometry.constrain_crop);
+        }
+        f
+    }
+
     /// Long edge, in pixels, of the whole output this frame draws (its own size unless it is a
     /// window of a larger one): what size-relative effects (noise reduction, edge refinement)
     /// must scale with, so a window matches the same pixels of the whole render.
@@ -179,6 +246,16 @@ impl Frame {
         let w = self.warp.get_or_insert_with(|| Warp::identity(self.ow, self.oh));
         w.ca[0] += ca[0];
         w.ca[2] += ca[1];
+    }
+
+    /// Constrain a trial crop when the final pixels are not available to
+    /// measure lateral CA. The outermost possible red and blue samples
+    /// protect both edges, since the scale is applied about the image centre.
+    /// `smallest_edge` is the long edge of the smallest source level that
+    /// can supply the estimate. The crop stays in native coordinates.
+    pub fn constrain_for_unmeasured_ca(&mut self, with_persp: bool, smallest_edge: usize) {
+        self.add_lateral_ca([crate::optics::lateral_ca_bound(self.src_w, self.src_h, smallest_edge); 2]);
+        self.constrain_to_image(with_persp);
     }
 
     /// Map a point of the transformed image (normalized) to the lens-corrected, pre-perspective image (normalized).
@@ -421,6 +498,86 @@ impl Frame {
         }
     }
 
+    /// [`Self::sample`] of a source flattened onto white (`lightcraft_codecs::to_working`) together
+    /// with its straight alpha `alpha` (the source's size), for an output that keeps transparency
+    /// (issue #2976). Colour and alpha are resampled with the same weights, and each output pixel
+    /// is unflattened after that, so the colour comes out alpha-weighted: no white from transparent
+    /// pixels is mixed into edges. Lens corrections: red and blue are unflattened with the alpha at
+    /// their own (chromatic aberration) positions, the output alpha follows green, and the vignette
+    /// gain applies to the unflattened colour. What the mapping brings in from outside the source
+    /// has alpha 0. Returns the straight colour and its alpha.
+    pub fn sample_with_alpha(&self, src: &Rgb32f, alpha: &Plane, w: usize, h: usize) -> (Rgb32f, Plane) {
+        let orient = |i: &Rgb32f| if self.orient == Orientation::Normal { None } else { Some(i.oriented(self.orient)) };
+        let (oriented, oriented_a) = (orient(src), if self.orient == Orientation::Normal { None } else { Some(alpha.oriented(self.orient)) });
+        let (o, oa) = (oriented.as_ref().unwrap_or(src), oriented_a.as_ref().unwrap_or(alpha));
+        let plan = self.sample_plan(src.width, src.height, w, h);
+        let (base, base_a) = match plan.prefilter {
+            Some((nw, nh)) => {
+                (std::borrow::Cow::Owned(resize(o, nw, nh, self.downscale)), std::borrow::Cow::Owned(resize(oa, nw, nh, self.downscale)))
+            }
+            None => (std::borrow::Cow::Borrowed(o), std::borrow::Cow::Borrowed(oa)),
+        };
+        // colour and alpha side by side, so one pass fills both
+        let mut both: Vec<[f32; 4]> = vec![[0.0; 4]; w.saturating_mul(h)];
+        let affine = |both: &mut Vec<[f32; 4]>, xf: Affine| {
+            par_rows(both, w, |y, row| {
+                for (x, px) in row.iter_mut().enumerate() {
+                    let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    let a = alpha_at(&base_a, p.x as f32, p.y as f32);
+                    let v = base.sample_bilinear(p.x as f32, p.y as f32).map(|f| unflatten(f, a));
+                    *px = [v[0], v[1], v[2], a];
+                }
+            });
+        };
+        match (plan.mode, self.warp.as_ref()) {
+            (SampleMode::Copy, _) => {
+                for ((px, v), &a) in both.iter_mut().zip(&base.data).zip(&base_a.data) {
+                    let v = v.map(|f| unflatten(f, a));
+                    *px = [v[0], v[1], v[2], a];
+                }
+            }
+            (SampleMode::Warp(o2t), Some(wp)) => {
+                let (per_channel, gain) = (wp.per_channel(), wp.has_gain());
+                let (sx, sy) = (plan.sx, plan.sy);
+                par_rows(&mut both, w, |y, row| {
+                    for (x, px) in row.iter_mut().enumerate() {
+                        let Some((c, g)) = wp.frame(&o2t, x, y) else {
+                            *px = [BLANK[0], BLANK[1], BLANK[2], 0.0];
+                            continue;
+                        };
+                        // (inside the frame: the warp has decided the point shows the image)
+                        let (gx, gy) = ((g.x * sx) as f32, (g.y * sy) as f32);
+                        let a = bilinear(&base_a, gx, gy);
+                        let mut v = base.sample_bilinear(gx, gy).map(|f| unflatten(f, a));
+                        if per_channel {
+                            for ch in [0usize, 2] {
+                                let q = wp.corrected_to_source(c, ch);
+                                let (qx, qy) = ((q.x * sx) as f32, (q.y * sy) as f32);
+                                v[ch] = unflatten(base.sample_bilinear(qx, qy)[ch], bilinear(&base_a, qx, qy));
+                            }
+                        }
+                        if gain {
+                            let k = wp.gain(g);
+                            v = v.map(|c| c * k);
+                        }
+                        *px = [v[0], v[1], v[2], a];
+                    }
+                });
+            }
+            // `sample_plan` plans a warp only when there is one; without it the same mapping is affine
+            (SampleMode::Warp(o2t), None) => affine(&mut both, Affine::scale(plan.sx, plan.sy) * o2t),
+            (SampleMode::Affine(xf), _) => affine(&mut both, xf),
+        }
+        let mut img = Rgb32f::new(w, h);
+        let mut a = Plane::new(w, h);
+        for ((p, o), px) in img.data.iter_mut().zip(a.data.iter_mut()).zip(&both) {
+            *p = [px[0], px[1], px[2]];
+            // The prefilter can ring a little past 0 and 1.
+            *o = if px[3].is_finite() { px[3].clamp(0.0, 1.0) } else { 0.0 };
+        }
+        (img, a)
+    }
+
     /// The crop rectangle as a quad in normalized oriented coordinates (for overlays).
     pub fn crop_quad_norm(&self) -> [Point; 4] {
         let r = self.crop.rect_px(self.ow, self.oh);
@@ -559,6 +716,118 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usi
     out
 }
 
+/// Alpha below this keeps the white a pixel was flattened onto ([`unflatten`]).
+const VISIBLE: f32 = 1.0 / 1024.0;
+
+/// Whether a pixel of alpha `a` shows enough to have a colour of its own.
+#[inline]
+fn visible(a: f32) -> bool {
+    a.is_finite() && a >= VISIBLE
+}
+
+/// Rings [`bleed_colour`] fills: enough for output sharpening and small-radius detail (issue
+/// #3127 tracks the wide-radius stages).
+const BLEED_RINGS: usize = 32;
+
+/// Replace the white hidden under the transparent pixels around the visible ones with their
+/// colour, so that stages that read neighbouring pixels don't mix it into edges. Ring by ring from
+/// the visible pixels, at most [`BLEED_RINGS`], each pixel gets the average of its 8 neighbours
+/// that had a colour before its ring. Visible pixels and `alpha` stay as they are.
+pub(crate) fn bleed_colour(img: &mut Rgb32f, alpha: &Plane) {
+    let (w, h, n) = (img.width, img.height, img.data.len());
+    if (alpha.width, alpha.height) != (w, h) || alpha.data.len() != n || w.checked_mul(h) != Some(n) {
+        return;
+    }
+    let mut coloured: Vec<bool> = alpha.data.iter().map(|&a| visible(a)).collect();
+    if !coloured.contains(&true) || !coloured.contains(&false) {
+        return;
+    }
+    let neighbours = move |i: usize| {
+        let (x, y) = (i % w, i / w);
+        (y.saturating_sub(1)..=(y + 1).min(h - 1))
+            .flat_map(move |ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |nx| ny * w + nx))
+            .filter(move |&j| j != i)
+    };
+    // the pixels already coloured or waiting in a ring
+    let mut queued = coloured.clone();
+    let mut ring: Vec<usize> = (0..n).filter(|&i| !coloured[i] && neighbours(i).any(|j| coloured[j])).collect();
+    for &i in &ring {
+        queued[i] = true;
+    }
+    for _ in 0..BLEED_RINGS {
+        if ring.is_empty() {
+            break;
+        }
+        // all of the ring from the state before it, so the order within it doesn't matter
+        let fills: Vec<[f32; 3]> = ring
+            .iter()
+            .map(|&i| {
+                let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
+                for j in neighbours(i).filter(|&j| coloured[j]) {
+                    let v = img.data[j];
+                    sum = [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]];
+                    count += 1.0;
+                }
+                sum.map(|c| c / count.max(1.0))
+            })
+            .collect();
+        let mut next = Vec::new();
+        for (&i, fill) in ring.iter().zip(fills) {
+            img.data[i] = fill;
+            coloured[i] = true;
+            for j in neighbours(i) {
+                if !queued[j] {
+                    queued[j] = true;
+                    next.push(j);
+                }
+            }
+        }
+        ring = next;
+    }
+}
+
+/// Undo the flatten onto white (`f = c·a + (1 − a)` in linear light) of a value resampled with
+/// its alpha `a` (both with the same weights, so the result is the alpha-weighted colour). Pixels
+/// with almost no alpha keep the white: their colour is not recoverable. A prefilter's signed lobes
+/// next to an edge, divided by a small alpha, would over- and undershoot, so the colour is kept
+/// within what the flattened value allows: not below its own negative part (0 for a positive `f`;
+/// an opaque pixel's negative working-space channel, `a == 1`, passes through unchanged), and not
+/// above the larger of `f` and 1 (the divide can't invent a colour brighter than the flattened
+/// value or white; at `a == 1` the result is `f`).
+#[inline]
+fn unflatten(f: f32, a: f32) -> f32 {
+    if visible(a) { ((f - (1.0 - a)) / a).max(f.min(0.0)).min(f.max(1.0)) } else { f }
+}
+
+/// Bilinear alpha at pixel coordinates `(x, y)` of `a`; 0 off the image, which (as for a warp,
+/// `Warp::edges`) has a half-pixel margin, where its edge pixels extend.
+fn alpha_at(a: &Plane, x: f32, y: f32) -> f32 {
+    const MARGIN: f32 = 0.5;
+    let (w, h) = (a.width as f32, a.height as f32);
+    if !(x >= -MARGIN && y >= -MARGIN && x <= w + MARGIN && y <= h + MARGIN) {
+        return 0.0;
+    }
+    bilinear(a, x, y)
+}
+
+/// Bilinear sample of `a` at pixel coordinates `(x, y)`, with the weights of
+/// `Rgb32f::sample_bilinear` at the same point (the edge pixel past the edge); 0 for an empty
+/// plane or a coordinate that is not finite.
+pub(crate) fn bilinear(a: &Plane, x: f32, y: f32) -> f32 {
+    if a.data.is_empty() || !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
+    let fx = x.clamp(-1.0, a.width as f32 + 1.0) - 0.5;
+    let fy = y.clamp(-1.0, a.height as f32 + 1.0) - 0.5;
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = (fx - x0, fy - y0);
+    let (x0, y0) = (x0 as isize, y0 as isize);
+    let (p, q, r, t) = (a.get_clamped(x0, y0), a.get_clamped(x0 + 1, y0), a.get_clamped(x0, y0 + 1), a.get_clamped(x0 + 1, y0 + 1));
+    let top = p + (q - p) * tx;
+    let bot = r + (t - r) * tx;
+    top + (bot - top) * ty
+}
+
 /// Whole-image rectangle in normalized coordinates.
 pub const FULL: Rect = Rect::UNIT;
 
@@ -672,5 +941,31 @@ mod tests {
         // the whole image, mirrored: output top-left is the image's bottom-right
         let p = f.out_to_norm(400, 200).apply(Point::new(0.0, 0.0));
         assert!((p.x - 1.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+    }
+
+    /// Review of #2976: a fully opaque pixel passes through the unflatten unchanged, including a
+    /// negative working-space channel (a wide-gamut colour the opaque path keeps) and one above 1.
+    #[test]
+    fn unflatten_keeps_opaque_pixels_as_they_are() {
+        for f in [-0.2f32, -0.0001, 0.0, 0.4, 1.0, 3.5] {
+            assert_eq!(unflatten(f, 1.0), f);
+        }
+    }
+
+    /// Review of #2976: at low alpha the divide can't undershoot below the flattened value's own
+    /// negative part, nor overshoot above the larger of it and 1 (a prefilter's ringing, ×1024).
+    #[test]
+    fn unflatten_bounds_the_colour_at_low_alpha() {
+        let a = 1.0 / 512.0;
+        // an error of ±0.01 around white, divided by a: ±5 without the bounds
+        assert_eq!(unflatten(1.01, a), 1.01);
+        assert!((unflatten(0.99, a) - 0.0).abs() < 1e-6);
+        assert_eq!(unflatten(-0.05, a), -0.05);
+        assert!(unflatten(1.0 - a * 0.5 + 0.02, a) <= 1.02);
+        // a colour inside the bounds is the exact inverse of the flatten
+        let (c, a) = (0.6f32, 0.5f32);
+        assert!((unflatten(c * a + (1.0 - a), a) - c).abs() < 1e-6);
+        // almost no alpha keeps the white
+        assert_eq!(unflatten(1.0, 0.0), 1.0);
     }
 }

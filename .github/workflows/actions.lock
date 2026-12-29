@@ -3,6 +3,9 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/cache-prune.yml':
+        - 'step-security/harden-runner@v2.22.4'
+        - 'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
     '.github/workflows/ci-windows.yml': []
     '.github/workflows/ci.yml': []
     '.github/workflows/freebsd.yml': []
@@ -14,23 +17,34 @@ workflows:
     '.github/workflows/nightly-macos.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'step-security/dtolnay-rust-toolchain@v1.0.0'
-        - 'step-security/harden-runner@v2.24.0'
+        - 'step-security/dtolnay-rust-toolchain@v1.0.1'
+        - 'step-security/harden-runner@v2.24.1'
         - 'storytold/craft-common-actions@main'
     '.github/workflows/nightly-sign.yml': []
     '.github/workflows/nightly.yml': []
     '.github/workflows/nix.yml': []
     '.github/workflows/notify-services.yml': []
     '.github/workflows/packaging-lint.yml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
-        - 'step-security/harden-runner@v2.24.0'
+        - 'step-security/harden-runner@v2.24.1'
         - 'storytold/craft-common-actions@main'
     '.github/workflows/release.yml': []
     '.github/workflows/sonarcloud.yml': []
     '.github/workflows/windows-arm64.yml': []
+    '.github/workflows/windows-xwin-gate.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/download-artifact@v8.0.2'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'step-security/harden-runner@v2.24.1'
+        - 'storytold/craft-common-actions@main'
+        - 'taiki-e/install-action@v2.91.6'
 dependencies:
+    'actions/cache@v6.1.0':
+        ref: 'v6.1.0'
+        commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
+        owner_id: 44036562
+        repo_id: 215566462
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -41,35 +55,45 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
+    'actions/download-artifact@v8.0.2':
+        ref: 'v8.0.2'
+        commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
+        owner_id: 44036562
+        repo_id: 192626254
     'actions/upload-artifact@v7.0.2':
         ref: 'v7.0.2'
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'step-security/dtolnay-rust-toolchain@v1.0.0':
-        ref: 'v1.0.0'
-        commit: 'sha1-8dd607977d06adf4ed49b190381e74c17a9dd25f'
+    'step-security/dtolnay-rust-toolchain@v1.0.1':
+        ref: 'v1.0.1'
+        commit: 'sha1-b359fd585504ce357228f3cd44e1f2b184083459'
         owner_id: 88700172
         repo_id: 1249865941
-    'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab':
-        ref: 'v2.24.0'
-        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
-        owner_id: 88700172
-        repo_id: 422287306
     'step-security/harden-runner@v2.22.4':
         ref: 'v2.22.4'
         commit: 'sha1-1d88384fd173af6ecb012dfd0264a306b711241a'
         owner_id: 88700172
         repo_id: 422287306
-    'step-security/harden-runner@v2.24.0':
-        ref: 'v2.24.0'
-        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+    'step-security/harden-runner@v2.24.1':
+        ref: 'v2.24.1'
+        commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
         owner_id: 88700172
         repo_id: 422287306
+    'storytold/craft-common-actions@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9':
+        ref: 'main'
+        commit: 'sha1-b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9'
+        owner_id: 76897702
+        repo_id: 1414429108
     'storytold/craft-common-actions@main':
         ref: 'main'
-        commit: 'sha1-dd782f9a0a81b1a4d5703c18d82964e06feb226a'
+        commit: 'sha1-57cd1c704c770fc9ebf07d0557b5ec673822fad8'
         owner_id: 76897702
         repo_id: 1414429108
         uses:
             - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+    'taiki-e/install-action@v2.91.6':
+        ref: 'v2.91.6'
+        commit: 'sha1-cb21635faa06ceaf680d847699fdb2eecaf38b39'
+        owner_id: 43724913
+        repo_id: 442947557

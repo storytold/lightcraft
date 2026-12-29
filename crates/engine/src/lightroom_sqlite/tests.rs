@@ -23,6 +23,20 @@ fn file_backed(mut db: Database) -> (Scratch, Database) {
     (scratch, db)
 }
 
+// A FIFO swapped in after the pathname check must not stall the open.
+// Observe the actual open flags without racing a writer.
+#[cfg(target_os = "linux")]
+#[test]
+fn database_handle_is_nonblocking() {
+    use std::os::fd::AsRawFd;
+    let scratch = Scratch::new(&[0; 512]);
+    let source = FileSource::open(&scratch.0).unwrap();
+    let fd = source.file.lock().unwrap().as_raw_fd();
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+    let flags = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+    assert_ne!(i32::from_str_radix(flags.trim(), 8).unwrap() & libc::O_NONBLOCK, 0);
+}
+
 #[test]
 fn file_source_bounds_and_mutation_detection() {
     let scratch = Scratch::new(&[0; 512]);

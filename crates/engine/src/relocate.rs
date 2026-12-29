@@ -115,7 +115,7 @@ type FileId = (u64, u64);
 type FileId = PathBuf;
 
 /// What the file or folder at `path` is on disk (links followed), if it is there.
-fn file_id(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<FileId> {
+pub(crate) fn file_id(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -542,7 +542,7 @@ impl Located {
             }
             moving.insert(r.id);
             places.insert(r.to.clone());
-            ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None });
+            ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
         let relinked = ops.len();
         if relinked == 0 {
