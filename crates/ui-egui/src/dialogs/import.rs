@@ -11,6 +11,7 @@
 //! a row and ✕ in the activity stack (issue #345); the whole import is one undo step.
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use lightcraft_engine::import::templates::{ImportTemplate, ImportTemplates};
 use lightcraft_engine::import::{
     ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
 };
@@ -163,6 +164,12 @@ pub struct ImportDialog {
     /// The source is a camera's staging folder: copy or move only.
     #[serde(skip)]
     pub staged: bool,
+    /// The library's saved import templates, as read when the review opened or last changed here.
+    #[serde(skip)]
+    pub templates: ImportTemplates,
+    /// Name typed for saving these choices as a template.
+    #[serde(skip)]
+    pub template_name: String,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -372,6 +379,54 @@ impl ImportDialog {
             && app.session.library.as_ref().is_none_or(|l| l.on_disk)
             && (lightcraft_engine::import::uses_event(&self.rename)
                 || self.organize == "custom" && lightcraft_engine::import::folder_substitutes_event(&self.folder_template, ""))
+    }
+    /// These choices as a template called `name`.
+    fn as_template(&self, name: &str) -> ImportTemplate {
+        ImportTemplate {
+            name: name.into(),
+            copy: self.copy,
+            move_files: self.move_files,
+            destination: self.destination.clone(),
+            backup: self.backup.clone(),
+            organize: self.organize.clone(),
+            folder_template: self.folder_template.clone(),
+            missing_date: self.missing_date,
+            rename: self.rename.clone(),
+            dng: self.dng,
+            preset: self.preset.clone(),
+            metadata_preset: self.metadata_preset.clone(),
+            keywords: self.keywords.clone(),
+            recipe: self.recipe.clone(),
+        }
+    }
+    /// Take the choices of `t` (a default one puts everything back as a new review has it). The photos,
+    /// their check marks, the event and the album stay; typed keywords do too when `t` has none. A preset
+    /// that is gone is left out.
+    fn apply_template(&mut self, session: &lightcraft_engine::Session, t: &ImportTemplate) {
+        self.set_transfer(t.copy, t.move_files);
+        self.destination.clone_from(&t.destination);
+        self.backup.clone_from(&t.backup);
+        self.organize.clone_from(&t.organize);
+        self.folder_template.clone_from(&t.folder_template);
+        self.missing_date = t.missing_date;
+        self.rename.clone_from(&t.rename);
+        self.dng = t.dng;
+        self.preset = if session.presets.iter().any(|p| p.id == t.preset) { t.preset.clone() } else { String::new() };
+        let metadata = session.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(&t.metadata_preset));
+        self.metadata_preset = metadata.map(|m| m.name.clone()).unwrap_or_default();
+        if !t.keywords.trim().is_empty() {
+            self.keywords.clone_from(&t.keywords);
+        }
+        self.recipe.clone_from(&t.recipe);
+        self.template_name.clone_from(&t.name);
+    }
+    /// Start a new review with the library's templates and the choices of its current one.
+    fn load_templates(&mut self, session: &mut lightcraft_engine::Session) -> Result<(), String> {
+        self.templates = session.import_templates()?;
+        if let Some(t) = self.templates.find(&self.templates.current).cloned() {
+            self.apply_template(session, &t);
+        }
+        Ok(())
     }
 
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable

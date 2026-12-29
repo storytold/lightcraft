@@ -7,6 +7,7 @@ mod docking_workflows;
 mod export_dropdown_keys;
 mod filmstrip_names;
 mod grid_names;
+mod import_template_keys;
 mod landmarks;
 mod local_places;
 mod photo_name;

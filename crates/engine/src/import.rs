@@ -86,6 +86,8 @@ pub use types::{
     Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
 };
 
+pub mod templates;
+
 mod listed_folders;
 pub use listed_folders::ListedFolders;
 

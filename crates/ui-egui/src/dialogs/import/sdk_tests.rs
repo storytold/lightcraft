@@ -300,6 +300,59 @@ fn import_missing_date_folder_matches_the_preview_and_keeps_the_file_date() {
     assert!(r.h.app.session.catalog.photos().any(|p| p.file_name == "source-0.png" && p.captured.is_some()));
 }
 
+/// A saved template brings every choice but the event back in the next review, also after the library is
+/// reopened.
+#[test]
+fn a_saved_template_fills_the_next_review() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let library = r.dir.join("Library");
+    r.h.app.session.open_library(&library, false).unwrap();
+    let dest = r.dir.join("Archive");
+    let choice = dest.to_string_lossy().to_string();
+    r.h.app.services.pick_folder = Some(Box::new(move || Some(choice.clone())));
+    r.h.settle(T);
+    click(&mut r.h, "button:importMove");
+    click(&mut r.h, "button:importDest");
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-custom");
+    edit(&mut r.h, "field:importFolderTemplate", "Events/{event}");
+    edit(&mut r.h, "field:importEvent", "Evening");
+    edit(&mut r.h, "field:importTemplateName", "Events");
+    click(&mut r.h, "button:importTemplateSave");
+    let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    let chosen = draft(&r.h).clone();
+
+    // the library is closed and opened again, and a new review starts
+    r.h.app.session.close_library().unwrap();
+    r.h.app.session.open_library(&library, false).unwrap();
+    let mut next = ImportDialog::new(chosen.candidates.to_vec());
+    next.load_templates(&mut r.h.app.session).unwrap();
+    assert!(next.move_files && next.event.is_empty() && next.keywords.is_empty());
+    assert_eq!(next.as_template("Events"), chosen.as_template("Events"));
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(next) });
+    r.h.settle(T);
+    edit(&mut r.h, "field:importEvent", "Evening");
+    assert_eq!(super::example_destination(&r.h.app, draft(&r.h)).unwrap(), example);
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(std::fs::read(&example).unwrap(), r.originals[0], "{example}");
+
+    // None puts a new review's choices back; Delete takes the template away
+    let mut again = ImportDialog::new(chosen.candidates.to_vec());
+    again.load_templates(&mut r.h.app.session).unwrap();
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(again) });
+    r.h.settle(T);
+    click(&mut r.h, "combo:importTemplate");
+    ask(&mut r.h, "ui.clickWidget", json!({"id": "button:importTemplate-"}));
+    assert!(!draft(&r.h).copy && draft(&r.h).folder_template.is_empty());
+    click(&mut r.h, "combo:importTemplate");
+    ask(&mut r.h, "ui.clickWidget", json!({"id": "button:importTemplate-Events"}));
+    assert!(draft(&r.h).move_files);
+    click(&mut r.h, "button:importTemplateDelete");
+    assert!(r.h.app.session.import_templates().unwrap().templates.is_empty());
+    r.h.app.session.close_library().unwrap();
+}
+
 #[test]
 fn import_event_field_follows_active_templates_and_the_example_matches_the_copy() {
     let mut r = Review::new([1600.0, 1500.0]);

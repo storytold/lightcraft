@@ -58,6 +58,10 @@ The Crop to Frame choices are labelled **Film format** (Auto, 35 mm, Half frame,
 
 The Convert Negative panel's Advanced controls for the film model are labelled **Border**, **Color Separation**, **Highlight Hue**, **Highlight Amount**, **Highlight Reach**, **Shadow Hue**, **Shadow Amount**, **Shadow Reach**, **Mid-tone Hue**, **Mid-tone Amount**, **Highlight Roll-off** and **Shadow Roll-off** (under the small headings Highlight Tint, Shadow Tint and Mid-tone Tint). They are plain descriptive words for what each control does to the film model (the measurement border, the colour separation before the tone curve, the colour of the toning, how far it reaches, the roll-off into white and black). Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
 
+## Import templates
+
+The import review's saved sets of choices are labelled **Import template**, with a **Template name** field and the buttons **Save Template** and **Delete Template**. They are plain descriptive words for what the row does, beside the review's existing folder template. No other product's feature name is used. Checked 2026-12-30 against the naming standard's rules and names list; no trademark search was run, since the labels are plain descriptive wording.
+
 ## Film fields
 
 The three metadata fields for scanned film (#5897) are labelled **Film stock**, **Film camera** and **Film lens**, in an Info panel group labelled **Film**, with a **Film stock from library** (and camera, lens) menu under each field. The stored ids are `filmStock`, `filmCamera` and `filmLens`, and the XMP properties `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`. Each label is the plain word for what the field records. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product or feature name is used. The export option that writes the film camera and lens as the file's camera and lens is labelled **Film camera and lens in Exif** (`filmCameraAsExif`); Exif is the name of the metadata standard the fields belong to, not a product name.

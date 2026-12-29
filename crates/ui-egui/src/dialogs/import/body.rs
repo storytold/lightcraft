@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::controls::{self, button, choice, register};
 use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
-use super::{Color32, ImportDialog, LightcraftApp, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, Value, Vec2, pos2, vec2};
+use super::{Color32, ImportDialog, ImportTemplates, LightcraftApp, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, Value, Vec2, pos2, vec2};
 
 /// The review dialog's first size (points), less in a smaller window. It can be resized; the photo grid takes the room.
 pub(crate) const DIALOG_SIZE: [f32; 2] = [1160.0, 760.0];
@@ -375,6 +375,7 @@ fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 .small(),
         );
     }
+    template_row(app, ui, d);
     field(ui, "Transfer", |ui| {
         ui.spacing_mut().item_spacing.x = gap.inline;
         let r = ui.add_enabled_ui(!d.staged, |ui| choice(ui, "importAdd", crate::i18n::tr("Add in place"), !d.copy)).inner;
@@ -645,6 +646,57 @@ fn options(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         controls::text(ui, "field:importKeywords", "Keywords", &mut d.keywords, "comma, separated", f32::INFINITY);
     });
     recipe_section(app, ui, d);
+}
+
+/// Saved import templates: pick one to fill in the choices below, or save these under a name. They are
+/// kept with the library, so there are none without one.
+fn template_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    if app.session.library.is_none() {
+        return;
+    }
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let current = d.templates.find(&d.templates.current).map(|t| t.name.clone()).unwrap_or_default();
+    let mut changed = None;
+    field(ui, "Import template", |ui| {
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let mut options = vec![("", crate::i18n::tr("None"))];
+        options.extend(d.templates.templates.iter().map(|t| (t.name.as_str(), t.name.as_str())));
+        let (picked, picker) = controls::select_face(ui, "importTemplate", "Import template", &current, &options, false);
+        if let Some(name) = picked {
+            let template = d.templates.find(&name).cloned().unwrap_or_default();
+            d.apply_template(&app.session, &template);
+            changed = Some(templates_command(app, json!({"current": name})));
+        }
+        controls::text(ui, "field:importTemplateName", "Template name", &mut d.template_name, "name to save these settings", 200.0);
+        let name = d.template_name.trim().to_string();
+        let save = ui.add_enabled_ui(!name.is_empty(), |ui| button(ui, "importTemplateSave", "Save Template", false)).inner;
+        if save
+            .on_hover_text(crate::i18n::tr(
+                "Save the transfer, folders, names, presets and keywords below. The next import starts with them. A template of the same name is replaced.",
+            ))
+            .clicked()
+        {
+            changed = Some(templates_command(app, json!({"save": d.as_template(&name)})));
+            if matches!(changed, Some(Ok(_))) {
+                app.toast(ui.ctx(), crate::i18n::tr("Import template saved"));
+            }
+        }
+        if !current.is_empty() && button(ui, "importTemplateDelete", "Delete Template", false).clicked() {
+            changed = Some(templates_command(app, json!({"delete": current})));
+            d.template_name.clear();
+            // the button goes away with the template, so the keyboard goes on from the picker
+            picker.request_focus();
+        }
+    });
+    match changed {
+        Some(Ok(all)) => d.templates = all,
+        Some(Err(e)) => app.toast_error(ui.ctx(), e),
+        None => {}
+    }
+}
+
+fn templates_command(app: &mut LightcraftApp, params: serde_json::Value) -> Result<ImportTemplates, String> {
+    serde_json::from_value(app.run("library.importTemplates", params)?).map_err(|e| e.to_string())
 }
 
 /// The remaining caret-aware native editors are never mounted by speculative layout.

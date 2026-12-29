@@ -292,7 +292,7 @@ pub struct Library {
     pub on_disk: bool,
     journal: Journal,
     /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    pub(crate) files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).
