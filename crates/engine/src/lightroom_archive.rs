@@ -58,10 +58,26 @@ impl std::fmt::Display for StoreError {
 pub enum Kept {
     /// The whole archive.
     All(Stored),
+    /// The archive without the skipped images' records: with them it passed [`MAX_ARCHIVE_BYTES`].
+    WithoutSkipped(Stored),
     /// The archive without history-step and snapshot settings (`text`): with them it passed [`MAX_ARCHIVE_BYTES`].
+    /// The catalog has no skipped images' records.
     WithoutSettings(Stored),
-    /// No archive: it passed [`MAX_ARCHIVE_BYTES`] even without them.
+    /// The archive without either: it passed [`MAX_ARCHIVE_BYTES`] even without the skipped images' records.
+    WithoutSkippedAndSettings(Stored),
+    /// No archive: it passed [`MAX_ARCHIVE_BYTES`] even without all that.
     Nothing,
+}
+
+/// What an archive leaves out to stay within [`MAX_ARCHIVE_BYTES`]. The skipped images' ids and reasons
+/// (`skipped`) are always kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveOut {
+    Nothing,
+    /// The skipped images' records (`skipped_photos`).
+    Skipped,
+    /// Those, and the settings (`text`) of history steps and snapshots.
+    SkippedAndSettings,
 }
 
 const FORMAT_VERSION: u8 = 1;
@@ -96,17 +112,17 @@ impl Stored {
 /// `lightroom-import-*.json` files are deliberately ignored and preserved for
 /// an explicit caller warning.
 pub fn store(directory: &Path, data: &CatalogImport) -> Result<Stored, StoreError> {
-    store_with(directory, data, true)
+    store_with(directory, data, LeaveOut::Nothing)
 }
 
-/// [`store`], with the `text` of history steps and snapshots only when `settings`.
-fn store_with(directory: &Path, data: &CatalogImport, settings: bool) -> Result<Stored, StoreError> {
+/// [`store`], without what `leave_out` names.
+fn store_with(directory: &Path, data: &CatalogImport, leave_out: LeaveOut) -> Result<Stored, StoreError> {
     prepare_directory(directory)?;
     let mut managed = managed_files(directory)?;
     managed.sort_by_key(|entry| entry.index);
 
     let temporary = temporary_path(directory)?;
-    write_archive(&temporary, data, settings).inspect_err(|_| {
+    write_archive(&temporary, data, leave_out).inspect_err(|_| {
         let _ = remove_managed_file(&temporary);
     })?;
 
@@ -209,19 +225,28 @@ fn retire(quarantined: &[(PathBuf, PathBuf)]) -> Vec<String> {
 }
 
 /// Store source data when possible, so catalog import can still complete. An archive past
-/// [`MAX_ARCHIVE_BYTES`] is stored again without the history-step and snapshot settings, which
-/// can be most of a catalog's data; one still too big is not stored at all.
+/// [`MAX_ARCHIVE_BYTES`] is stored again without the skipped images' records, so they never cost an
+/// imported photo anything, and then also without the history-step and snapshot settings, which can
+/// be most of a catalog's data; one still too big is not stored at all.
 pub fn store_best_effort(directory: &Path, data: &CatalogImport) -> Result<Kept, String> {
     match store(directory, data) {
         Ok(stored) => return Ok(Kept::All(stored)),
         Err(StoreError::TooBig) => {}
         Err(StoreError::Failed(why)) => return Err(why),
     }
-    match store_with(directory, data, false) {
-        Ok(stored) => Ok(Kept::WithoutSettings(stored)),
-        Err(StoreError::TooBig) => Ok(Kept::Nothing),
-        Err(StoreError::Failed(why)) => Err(why),
+    let smaller: &[(LeaveOut, fn(Stored) -> Kept)] = if data.skipped_photos.is_empty() {
+        &[(LeaveOut::SkippedAndSettings, Kept::WithoutSettings)]
+    } else {
+        &[(LeaveOut::Skipped, Kept::WithoutSkipped), (LeaveOut::SkippedAndSettings, Kept::WithoutSkippedAndSettings)]
+    };
+    for (leave_out, kept) in smaller {
+        match store_with(directory, data, *leave_out) {
+            Ok(stored) => return Ok(kept(stored)),
+            Err(StoreError::TooBig) => {}
+            Err(StoreError::Failed(why)) => return Err(why),
+        }
     }
+    Ok(Kept::Nothing)
 }
 
 #[derive(Clone, Debug)]
@@ -306,12 +331,12 @@ fn next_destination(directory: &Path, mut index: u64) -> Result<PathBuf, String>
     Err("no safe managed archive name available".into())
 }
 
-fn write_archive(path: &Path, data: &CatalogImport, settings: bool) -> Result<(), StoreError> {
+fn write_archive(path: &Path, data: &CatalogImport, leave_out: LeaveOut) -> Result<(), StoreError> {
     lightcraft_catalog::safe_file::write_atomic_with(path, &mut |raw| {
         let mut bounded = BoundedWriter { inner: raw, total: 0 };
         bounded.write_all(HEADER)?;
         let mut compressor = ZlibWriter::new(&mut bounded);
-        serde_json::to_writer(&mut compressor, &ArchiveRef(data, settings)).map_err(json_io)?;
+        serde_json::to_writer(&mut compressor, &ArchiveRef(data, leave_out)).map_err(json_io)?;
         compressor.finish()?;
         Ok(())
     })
@@ -541,16 +566,18 @@ fn remove_managed_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// The archive of a catalog import, with the `text` of history steps and snapshots only when `.1`.
-struct ArchiveRef<'a>(&'a CatalogImport, bool);
+/// The archive of a catalog import, without what `.1` names.
+struct ArchiveRef<'a>(&'a CatalogImport, LeaveOut);
 
 impl Serialize for ArchiveRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let skipped = !self.0.skipped.is_empty();
-        let mut out = serializer.serialize_struct("CatalogImportArchive", if skipped { 9 } else { 7 })?;
+        let skipped_photos = skipped && self.1 == LeaveOut::Nothing;
+        let settings = self.1 != LeaveOut::SkippedAndSettings;
+        let mut out = serializer.serialize_struct("CatalogImportArchive", 7 + usize::from(skipped) + usize::from(skipped_photos))?;
         out.serialize_field("version", &FORMAT_VERSION)?;
         out.serialize_field("source", &self.0.source)?;
-        out.serialize_field("photos", &PhotoSeq(&self.0.photos, self.1))?;
+        out.serialize_field("photos", &PhotoSeq(&self.0.photos, settings))?;
         out.serialize_field("collections", &RowSeq(&self.0.collections, None))?;
         out.serialize_field("members", &RowSeq(&self.0.members, None))?;
         out.serialize_field("collection_content", &RowSeq(&self.0.collection_content, None))?;
@@ -559,15 +586,19 @@ impl Serialize for ArchiveRef<'_> {
         // archives byte for byte as before and reuses its older copy.
         if skipped {
             out.serialize_field("skipped", &self.0.skipped)?;
-            out.serialize_field("skipped_photos", &PhotoSeq(&self.0.skipped_photos, self.1))?;
         } else {
             out.skip_field("skipped")?;
+        }
+        if skipped_photos {
+            out.serialize_field("skipped_photos", &PhotoSeq(&self.0.skipped_photos, settings))?;
+        } else {
             out.skip_field("skipped_photos")?;
         }
         out.end()
     }
 }
 
+/// Photos, with the `text` of their history steps and snapshots only when `.1`.
 struct PhotoSeq<'a>(&'a [CatalogPhoto], bool);
 impl Serialize for PhotoSeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -800,6 +831,41 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    /// `skipped` left out of the import, with their records.
+    fn skip(input: &mut CatalogImport, skipped: Vec<CatalogPhoto>) {
+        use crate::lightroom_catalog::{SkipReason, SkippedImage};
+        input.skipped = skipped.iter().map(|p| SkippedImage { image: p.source_id, reason: SkipReason::MissingFile }).collect();
+        input.skipped_photos = skipped;
+    }
+
+    /// The records of skipped images never cost the imported photos their archive, or their history settings: they are
+    /// the first to go when it is too big, and the images are still listed with why.
+    #[test]
+    fn skipped_images_records_are_the_first_to_go_from_an_archive_too_big() {
+        // about 24 MiB of photos, and 16 MiB of skipped images' records
+        let mut bulky_skipped = large_catalog(false);
+        let skipped = bulky_skipped.photos.split_off(3_000);
+        skip(&mut bulky_skipped, skipped);
+        // photos too big with their history settings, and skipped images' records too big on their own
+        let mut bulky_both = large_catalog(true);
+        skip(&mut bulky_both, large_catalog(false).photos);
+        for (input, settings) in [(bulky_skipped, true), (bulky_both, false)] {
+            let path = tempdir();
+            let archive = match store_best_effort(&path, &input).unwrap() {
+                Kept::WithoutSkipped(archive) if settings => archive,
+                Kept::WithoutSkippedAndSettings(archive) if !settings => archive,
+                kept => panic!("the wrong parts were left out: {kept:?}"),
+            };
+            let decoded = crate::lightroom_fixture::read_archive(&archive.path);
+            assert_eq!(decoded["photos"].as_array().unwrap().len(), input.photos.len(), "every photo is archived");
+            assert_eq!(decoded["photos"][7]["settings"], serde_json::json!(input.photos[7].settings));
+            assert_eq!(decoded["photos"][7]["history"][0].get("text").is_some(), settings, "history settings go only when they must");
+            assert_eq!(decoded["skipped"], serde_json::json!(input.skipped), "every skipped image is still listed with its reason");
+            assert!(decoded.get("skipped_photos").is_none(), "without its records");
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
     /// Only the size limit leads to a smaller archive or none: any other failure is reported as such.
     #[test]
     fn a_write_failure_is_not_taken_for_an_oversize_archive() {
@@ -970,7 +1036,7 @@ mod tests {
         // what writing the temporary alone syncs (the file and its folder)
         let scratch = path.join(".scratch.tmp");
         let before = syncs();
-        write_archive(&scratch, &rich_data(), true).unwrap();
+        write_archive(&scratch, &rich_data(), LeaveOut::Nothing).unwrap();
         let writing = syncs() - before;
         fs::remove_file(scratch).unwrap();
         let before = syncs();

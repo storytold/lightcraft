@@ -121,7 +121,8 @@ Before changing records, the importer attempts to save source image records, dec
 verbatim develop settings, history, snapshots and collection content to compressed
 `Interop/lightroom-import-N.lca` recovery archives in the LightCraft library. The records of skipped images are
 kept there too (`skipped_photos`, with the reasons in `skipped`), as an imported image's are; one skipped for a
-repeated id has only its own row, since the other records under that id are the first image's. Archiving is
+repeated id has only its own row, since the other records under that id are the first image's. An archive too big
+for the size limit leaves these records out first (below). Archiving is
 best-effort: a size limit, or a failure writing the archive itself, produces a warning (naming the
 `Interop` folder) and does not prevent photo import; an `Interop` folder that can't hold the import
 index refuses the import first (below). On a volume without hard links (exFAT, FAT, some network
@@ -131,8 +132,10 @@ process that deletes or replaces the claimed placeholder before the rename is no
 Unchanged source data reuses its existing archive. History-step and snapshot settings that Lightroom
 Classic 13 and later store compressed are decoded into it; one that can't be decoded, or past 32 MiB of
 them in one table, is archived without its settings, with a warning. Other opaque SQL BLOBs are skipped. Each archive is
-capped at 32 MiB (uncompressed and on disk); one past that with its history-step and snapshot settings is
-saved without them, with a warning, and skipped only when still too big. At most eight archives and 128 MiB total are
+capped at 32 MiB (uncompressed and on disk). One past that is saved without the records of skipped images
+(`skipped` still lists each image id with its reason); one still too big, or with no skipped images, is saved
+without its history-step and snapshot settings too; and only one too big even then is not saved. A warning says
+which of these happened. At most eight archives and 128 MiB total are
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
 archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
 removed), the report still names the archive and a separate warning names what was left behind.

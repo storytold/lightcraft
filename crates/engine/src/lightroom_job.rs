@@ -63,9 +63,24 @@ fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate:
     };
     Ok(match crate::lightroom_archive::store_best_effort(dir, data) {
         Ok(Kept::All(stored)) => saved(data, stored),
+        Ok(Kept::WithoutSkipped(stored)) => {
+            let path = saved(data, stored);
+            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived without the records of skipped images"));
+            path
+        }
         Ok(Kept::WithoutSettings(stored)) => {
             let path = saved(data, stored);
             data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived without history-step and snapshot settings"));
+            path
+        }
+        Ok(Kept::WithoutSkippedAndSettings(stored)) => {
+            let path = saved(data, stored);
+            data.warnings.insert(
+                0,
+                format!(
+                    "Lightroom source archive exceeded {limit} MiB; archived without the records of skipped images and without history-step and snapshot settings"
+                ),
+            );
             path
         }
         Ok(Kept::Nothing) => {
