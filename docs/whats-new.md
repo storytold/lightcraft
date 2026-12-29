@@ -37,6 +37,8 @@
   original and from a copy.
 - A photo that merely holds the same bytes as the render (one that is not this photo's edit copy) is never handed to
   the editor, brought back from Recently Deleted or changed, also when Edit In fails (#6114, #6115).
+- Two photos in one folder whose edit copies get the same name (`beach.png` and `beach.tif`) each keep their own
+  copy: Edit In on one never opens the other's, even when the renders are identical, and never joins their stacks.
 - An edit copy whose file was deleted outside LightCraft keeps its name: the new render is added beside it instead
   of taking over the old copy with its old edits and details, and the old copy stays as it was for Find Missing.
 - Edit In of several photos is one undo step.

@@ -4715,3 +4715,56 @@ fn external_edit_compares_a_folder_reached_through_a_link_on_disk() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// Review of #5593: `beach.png` and `beach.tif` in one folder render to the same name and the same bytes. Edit In on
+/// the second must not hand over the first one's copy (its editor would save over the first photo's work, and the two
+/// stacks would be joined): nothing ties that copy to the second photo. The second gets a copy of its own, and that one,
+/// stacked on it, is reused the next time.
+#[test]
+fn external_edit_never_reuses_another_original_s_copy_with_the_same_name_and_bytes() {
+    let dir = temp_dir("extedit-two-originals");
+    let (w, h) = (16usize, 12usize);
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 12) as u8, 9, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let pixels = lightcraft_codecs::EncodeImage::rgba8(&img);
+    let meta = lightcraft_codecs::EncodeMeta::default();
+    let (png, tif) = (dir.join("beach.png"), dir.join("beach.tif"));
+    std::fs::write(&png, lightcraft_codecs::encode_png(&pixels, &meta).unwrap()).unwrap();
+    std::fs::write(&tif, lightcraft_codecs::encode_tiff(&pixels, lightcraft_codecs::TiffCompression::default(), &meta).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [png.to_string_lossy(), tif.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id).unwrap();
+    let (first_orig, second_orig) = (id_of(&s, "beach.png"), id_of(&s, "beach.tif"));
+    let first = s.execute("photo.editExternal", &json!({"ids": [first_orig.0]})).unwrap();
+    let first_path = first["path"].as_str().unwrap().to_string();
+    let first_copy = PhotoId(first["id"].as_u64().unwrap());
+    let again = s.execute("photo.editExternal", &json!({"ids": [second_orig.0]})).unwrap();
+    let again_path = again["path"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read(&again_path).unwrap(), std::fs::read(&first_path).unwrap(), "the same render: {again}");
+    assert_ne!(again["id"], first["id"], "the first photo's copy is not handed over: {again}");
+    assert_ne!(again_path, first_path, "{again}");
+    let second_copy = PhotoId(again["id"].as_u64().unwrap());
+    assert!(s.catalog.stack_of(second_copy).is_some_and(|st| st.top() == second_copy && st.photos.contains(&second_orig)), "{again}");
+    let st = s.catalog.stack_of(first_copy).expect("the first copy stays stacked");
+    assert!(st.photos.contains(&first_orig) && !st.photos.contains(&second_orig), "the stacks are not joined");
+    // each photo's own copy, stacked on it, is still the one to open when its render is unchanged
+    for (orig, copy) in [(second_orig, second_copy), (first_orig, first_copy)] {
+        let next = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        assert_eq!(next["id"].as_u64(), Some(copy.0), "{next}");
+    }
+    // a copy out of its stack (deleted, so it left it) that only one original here can have made is still that one's,
+    // though the original has a virtual copy of the same file
+    let solo = dir.join("solo.png");
+    let mut bytes = lightcraft_codecs::encode_png(&pixels, &meta).unwrap();
+    bytes.extend_from_slice(b"another photo");
+    std::fs::write(&solo, bytes).unwrap();
+    s.execute("library.import", &json!({"paths": [solo.to_string_lossy()]})).unwrap();
+    let solo_orig = id_of(&s, "solo.png");
+    s.execute("photo.virtualCopy", &json!({"ids": [solo_orig.0]})).unwrap();
+    let solo_copy = s.execute("photo.editExternal", &json!({"ids": [solo_orig.0]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("photo.delete", &json!({"ids": [solo_copy]})).unwrap();
+    assert!(s.catalog.stack_of(PhotoId(solo_copy)).is_none(), "a deleted copy leaves its stack");
+    let next = s.execute("photo.editExternal", &json!({"ids": [solo_orig.0]})).unwrap();
+    assert_eq!(next["id"].as_u64(), Some(solo_copy), "restored and reused: {next}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

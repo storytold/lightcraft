@@ -649,8 +649,9 @@ const MAX_EDIT_COPIES: usize = 50;
 /// record is never taken for the render because of its path, and one whose file is gone stays as it was (missing, or
 /// in Recently Deleted), for Find Missing. And a copy of this photo's whose file holds exactly the render's bytes is the copy to open
 /// ([`own_copy`]): it is brought back from Recently Deleted when it is there, and the render, an orphan nobody would
-/// ever see, is removed (#3617). Otherwise the render is a photo of its own, whatever other photo stored the same
-/// content: a copy the editor saved over still has the render's content in its record (#4252), and a photo that is not
+/// ever see, is removed (#3617). A copy is this photo's while it is in its stack, or, out of it, while no other photo
+/// here renders to the same name ([`shares_export_name`]): `beach.tif` never opens `beach.png`'s copy. Otherwise the
+/// render is a photo of its own, whatever other photo stored the same content: a copy the editor saved over still has the render's content in its record (#4252), and a photo that is not
 /// this photo's copy is never restored, reloaded or handed to the editor (#6114, #6115).
 fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: &crate::export::ExportOptions) -> Result<Value> {
     const C: &str = "photo.editExternal";
@@ -662,7 +663,14 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let records = edit_copy_records(s, &opts.file_name_for(&ph, 1), &dir, &mut is_same_file);
+    let export_name = opts.file_name_for(&ph, 1);
+    let mut records = edit_copy_records(s, &export_name, &dir, &mut is_same_file);
+    // Nothing on a copy records its original but its stack: a copy in this photo's stack is its own. Out of it (a
+    // deleted copy left its stack), it is this photo's only while no other photo here renders to the same name.
+    let shared = shares_export_name(s, &ph, opts, &export_name, &dir, &mut is_same_file);
+    for (_, owner) in &mut records {
+        *owner = owner.filter(|o| !shared || s.catalog.stack_of(*o).is_some_and(|st| st.photos.contains(&id)));
+    }
     let held: std::collections::HashSet<String> =
         records.iter().filter_map(|(path, _)| Path::new(path).file_name()).map(|n| fold_name(&n.to_string_lossy())).collect();
     // A name is taken when a file is there or one of those records holds it (all of them are in `dir`).
@@ -738,6 +746,26 @@ fn edit_copy_records(
         records.push((path.clone(), owner));
     }
     records
+}
+
+/// Whether another photo in `dir`, not `ph` or a virtual copy of its file, renders to `export_name` too (letter case
+/// aside): then a copy of that name out of `ph`'s stack may be that photo's, so it is never `ph`'s to open. In the
+/// library or in Recently Deleted. The name is tested first, on the string alone, as [`edit_copy_records`] does.
+fn shares_export_name(
+    s: &Session,
+    ph: &lightcraft_catalog::Photo,
+    opts: &crate::export::ExportOptions,
+    export_name: &str,
+    dir: &str,
+    same: &mut dyn FnMut(&str, &str) -> bool,
+) -> bool {
+    let name = fold_name(export_name);
+    s.catalog.photos().any(|p| {
+        let Source::File { path } = &p.source else { return false };
+        p.source != ph.source
+            && fold_name(&opts.file_name_for(p, 1)) == name
+            && Path::new(path).parent().is_some_and(|f| f == Path::new(dir) || same(&f.to_string_lossy(), dir))
+    })
 }
 
 /// `name` in one case and Unicode form, as a disk may fold it ([`crate::export::fold_key`]).
