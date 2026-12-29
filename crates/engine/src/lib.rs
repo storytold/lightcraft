@@ -935,8 +935,10 @@ pub struct Session {
     pub(crate) shelved_filter: Option<Filter>,
     /// The photos `photo.hide` keeps out of every view; not persisted.
     pub(crate) hidden: std::collections::HashSet<PhotoId>,
-    /// How many of them [`Session::visible`] left out.
-    pub(crate) hidden_here: usize,
+    /// Those of them the source and filter would show.
+    pub(crate) hidden_here: Vec<PhotoId>,
+    /// How many of those [`Session::narrow`] would show too.
+    pub(crate) hidden_narrowed: usize,
     pub sort: Sort,
     /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
     /// date grouping is not used). See [`Session::chosen_sort`].
@@ -1358,7 +1360,8 @@ impl Session {
             filter: Filter::default(),
             shelved_filter: None,
             hidden: Default::default(),
-            hidden_here: 0,
+            hidden_here: Vec::new(),
+            hidden_narrowed: 0,
             sort: Sort::default(),
             deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
@@ -3931,8 +3934,9 @@ impl Session {
         let key = (self.visible_gen, revision, now.as_deref().map(clock_minute).map(str::to_owned), format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some(now.unwrap_or_else(|| (self.clock)())));
-            self.narrowed =
-                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
+            let matches = |id: &PhotoId| cat.photo(*id).is_some_and(|p| rules.matches(p, cat));
+            self.narrowed = self.visible.iter().copied().filter(matches).collect::<Vec<_>>().into();
+            self.hidden_narrowed = self.hidden_here.iter().filter(|id| matches(id)).count();
             self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.narrow_key = Some(key);
         }

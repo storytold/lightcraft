@@ -1,6 +1,7 @@
 //! Hiding photos for a while (`photo.hide`, `library.showHidden`): they leave every view until they are shown again,
-//! another library is opened or the app restarts. Nothing is written to the library or to sidecars, so it is no undo
-//! step either.
+//! another library is opened or the app restarts. What is hidden is written neither to the library nor to sidecars, so it
+//! is no undo step either. (The photo the selection moves on from keeps its edit as an automatic version, as whenever
+//! another photo is chosen.)
 
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
@@ -16,28 +17,31 @@ fn any_hidden(s: &Session) -> std::result::Result<(), String> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(
-            "photo.hide",
-            "Hide Until Restart",
-            ["Photo"],
-            None,
-            "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; nothing is saved, and it is no undo step. A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
-            has_selection,
-            |s, p| {
-                let named = ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
-                let ids = if named { s.targets(p)? } else { s.selected_with_stacks() };
-                if ids.is_empty() || ids.iter().any(|id| s.catalog.photo(*id).is_none()) {
-                    return Err(bad("photo.hide", "no such photo"));
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.hide",
+                "Hide Until Restart",
+                ["Photo"],
+                None,
+                "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; what is hidden is not saved, and it is no undo step. A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
+                has_selection,
+                |s, p| {
+                    let named = ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
+                    let ids = if named { s.targets(p)? } else { s.selected_with_stacks() };
+                    if ids.is_empty() || ids.iter().any(|id| s.catalog.photo(*id).is_none()) {
+                        return Err(bad("photo.hide", "no such photo"));
+                    }
+                    // (an open slider drag is its own step, on the photo it is on)
+                    s.end_interaction()?;
+                    let before = s.visible_cloned();
+                    s.hidden.extend(ids);
+                    s.visible_key = None;
+                    select_after_deletion(s, &before);
+                    Ok(json!({"hidden": s.hidden.len(), "count": s.visible().len()}))
                 }
-                // (an open slider drag is its own step, on the photo it is on)
-                s.end_interaction()?;
-                let before = s.visible_cloned();
-                s.hidden.extend(ids);
-                s.visible_key = None;
-                select_after_deletion(s, &before);
-                Ok(json!({"hidden": s.hidden.len(), "count": s.visible().len()}))
-            }
-        ),
+            )
+        },
         cmd!(
             "library.showHidden",
             "Show Hidden Photos",
@@ -65,7 +69,12 @@ impl Session {
     /// How many photos the view would show if they weren't hidden (`photo.hide`).
     pub fn hidden_in_view(&mut self) -> usize {
         self.visible();
-        self.hidden_here
+        self.left_out()
+    }
+
+    /// [`Session::hidden_in_view`] as [`Session::visible`] last worked the view out.
+    fn left_out(&self) -> usize {
+        if self.narrow.is_some() { self.hidden_narrowed } else { self.hidden_here.len() }
     }
 
     /// Whether photo `id` is hidden (`photo.hide`).
@@ -76,7 +85,7 @@ impl Session {
     /// Everything that keeps photos out of the view, as chips: the filters, then the hidden photos
     /// ([`FilterChip::hidden`]) as [`Session::visible`] last counted them.
     pub fn view_chips(&self) -> Vec<FilterChip> {
-        let hidden = self.hidden_here;
+        let hidden = self.left_out();
         let mut chips = crate::filter_chips(&self.filter, &self.catalog);
         if hidden > 0 {
             chips.push(FilterChip { label: format!("{hidden} hidden"), clear: json!({"hidden": hidden}) });
@@ -84,13 +93,12 @@ impl Session {
         chips
     }
 
-    /// Take the hidden photos out of `visible`, the view's photos, and count them.
+    /// Take the hidden photos out of `visible`, the view's photos, and keep which they were.
     pub(crate) fn leave_out_hidden(&mut self, visible: &mut Vec<PhotoId>) {
-        let all = visible.len();
+        self.hidden_here.clear();
         if !self.hidden.is_empty() {
-            visible.retain(|id| !self.hidden.contains(id));
+            self.hidden_here = visible.extract_if(.., |id| self.hidden.contains(id)).collect();
         }
-        self.hidden_here = all - visible.len();
     }
 }
 
@@ -160,11 +168,47 @@ mod tests {
         }
     }
 
+    /// The count follows the Map's narrowing, also when only the narrowing changes.
+    #[test]
+    fn the_count_is_of_the_narrowed_view() {
+        let mut s = session();
+        s.execute("photo.rate", &json!({"ids": [1, 2], "rating": 5})).unwrap();
+        s.execute("photo.hide", &json!({"ids": [2, 3, 4]})).unwrap();
+        let rated = |n: u8| serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": n}]})).unwrap();
+        for (narrow, left, hidden) in [(None, vec![1, 5], 3), (Some(rated(5)), vec![1], 1), (Some(rated(3)), vec![], 0), (None, vec![1, 5], 3)] {
+            s.narrow = narrow;
+            assert_eq!((shown(&mut s), s.hidden_in_view()), (left, hidden));
+            assert_eq!(s.view_chips().iter().find_map(crate::FilterChip::hidden).unwrap_or(0), hidden as u64);
+        }
+    }
+
+    /// The mask and the spot chosen on the photo that leaves aren't the next photo's: a command for "the active mask"
+    /// would change another photo's. They stay while the active photo does.
+    #[test]
+    fn the_next_photo_does_not_take_over_the_mask_chosen_on_the_one_that_left() {
+        for leave in ["photo.hide", "photo.delete"] {
+            let mut s = session();
+            for id in [3, 2] {
+                s.execute("library.select", &json!({"ids": [id]})).unwrap();
+                s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+            }
+            let chosen = s.active_mask;
+            assert!(chosen.is_some());
+            s.execute(leave, &json!({"ids": [5]})).unwrap();
+            assert_eq!((s.active(), s.active_mask), (Some(PhotoId(2)), chosen), "{leave} of another photo");
+            s.execute(leave, &json!({})).unwrap();
+            assert_eq!((s.active(), s.active_mask, s.active_spot), (Some(PhotoId(3)), None, None), "{leave}");
+        }
+    }
+
     /// Hiding is refused for a photo that isn't there, and hides none of the others then.
     #[test]
     fn a_photo_that_is_not_there_hides_nothing() {
         let mut s = session();
+        assert_eq!(s.active(), None, "named photos need no selection");
         assert!(s.execute("photo.hide", &json!({"ids": [2, 99]})).is_err());
         assert_eq!(shown(&mut s).len(), 5);
+        s.execute("photo.hide", &json!({"ids": [2]})).unwrap();
+        assert_eq!(shown(&mut s), [1, 3, 4, 5]);
     }
 }

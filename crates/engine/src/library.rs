@@ -1284,7 +1284,7 @@ impl Session {
         self.filter = Default::default();
         self.shelved_filter = None;
         self.hidden.clear();
-        self.hidden_here = 0;
+        self.hidden_here.clear();
         self.visible_key = None;
         self.target_album = None;
         self.previous_active = None;

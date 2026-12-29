@@ -411,7 +411,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         };
         if let Some((title, body)) = loop_note {
             super::empty_message(ui, ui.max_rect(), &title, &body);
-        } else if !chips.is_empty() && chips.iter().all(|c| c.hidden().is_some()) {
+        } else if chips.iter().any(|c| c.hidden().is_some()) {
+            // (also with a filter on: these match it)
             super::empty_message(ui, ui.max_rect(), "These photos are hidden", "Choose View → Show Hidden Photos to see them again");
         } else if !chips.is_empty() {
             let body = match total {

@@ -133,7 +133,8 @@ fn remove(app: &mut LightcraftApp, chip: &FilterChip) {
     }
 }
 
-/// Take away everything `chips` stand for.
+/// Take away everything `chips` stand for. (Photos hidden outside what the filters show have no chip among them: they
+/// stay hidden, and get theirs once the filters are gone.)
 pub(crate) fn clear_all(app: &mut LightcraftApp, chips: &[FilterChip]) {
     if chips.iter().any(|c| c.hidden().is_none()) {
         app.ui.search.clear();

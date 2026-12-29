@@ -531,6 +531,8 @@
   Hidden Photos**, to have them back. Nothing is saved: they also return when LightCraft restarts or opens another
   library (issue #7338).
 - Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`.
+- Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
+  where Delete could take away a mask of its own.
 
 ## 0.24.0 (2026-12-24)
 
