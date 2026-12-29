@@ -178,7 +178,8 @@ impl Card {
         }
         fn describe(path: &str, whole: bool) -> Result<ProbeInfo, String> {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
             Ok(ProbeInfo {
                 format: "CR2".into(),
                 width: 6,
@@ -188,6 +189,7 @@ impl Card {
                 content_hash: whole.then(|| lightcraft_preview::hash_bytes(&bytes).to_string()),
                 sparse_header: !whole,
                 file_modified_stamp: crate::files::modified_stamp(&meta),
+                file_number: lightcraft_catalog::file_number::file_number(&file, &meta),
                 ..Default::default()
             })
         }
@@ -275,18 +277,27 @@ fn a_review_of_new_raws_reads_none_of_them_in_full() {
 }
 
 /// Given a raw that was reviewed by its headers, when another one of the same size takes its place before the Copy
-/// (taken at another time, or alike but written at another time), then it is not copied and the report says why; a
-/// review after that shows the new one, and it is copied.
+/// (taken at another time, or alike but written at another time, or alike in that too but another file), then it is not
+/// copied and the report says why; a review after that shows the new one, and it is copied.
 #[test]
 fn a_raw_replaced_after_its_review_is_not_copied() {
     let reviewed = "2026-01-01T10:00:00\nfirst";
-    for (tag, replacement, age) in [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", "2026-01-01T10:00:00\nother", 30)] {
+    let alike = "2026-01-01T10:00:00\nother";
+    for (tag, replacement, age) in [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", alike, 30), ("file", alike, 60)] {
         let mut card = Card::new(&format!("replaced-{tag}"), &[("a.cr2", reviewed), ("b.cr2", "2026-01-01T10:00:01\nsecond")]);
         let dest = card.dir.join("copied");
+        if tag == "file" && !lightcraft_catalog::file_number::numbers_last(&card.dir) {
+            lightcraft_testkit::skip!(System, "the file system of {} is not known to keep a file's number", card.dir.display());
+            continue;
+        }
+        // (written beside it and moved over it, as a program that saves a file safely does)
         let write = |content: &str, age: u64| {
-            let mut file = std::fs::File::create(card.dir.join("a.cr2")).unwrap();
+            let new = card.dir.join("a.tmp");
+            let mut file = std::fs::File::create(&new).unwrap();
             std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
             file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 - age)).unwrap();
+            drop(file);
+            std::fs::rename(&new, card.dir.join("a.cr2")).unwrap();
         };
         write(reviewed, 60);
         let opts = ImportOptions { mode: ImportMode::Copy, destination: Some(dest.to_string_lossy().to_string()), ..Default::default() };
@@ -342,6 +353,31 @@ fn a_review_tells_copies_on_the_card_apart() {
     assert_eq!(mark_of(&found, "c.cr2"), (None, None));
     let count = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!((count(&progress.done), count(&progress.total)), (3, 3));
+}
+
+/// Given many copies of one new raw on a card and a raw of its own, when ✕ comes while the copies are read in full, then
+/// the ones not reached are listed as not read and not vouched for, and the raw of its own is listed as it was found.
+#[test]
+fn a_review_stopped_while_it_tells_copies_apart_keeps_what_it_has() {
+    let names: Vec<String> = (0..200).map(|i| format!("twin-{i:03}.cr2")).collect();
+    let mut files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "2026-01-01T10:00:00\nsame")).collect();
+    files.push(("own.cr2", "2026-01-01T10:00:01\na size of its own"));
+    let mut card = Card::new("stopped", &files);
+    let progress = ScanProgress::default();
+    let (whole, cancel) = (card.s.media.file_probe.take().unwrap(), progress.cancel.clone());
+    card.s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        whole(path)
+    }));
+    let (input, paths) = ScanInput::new(&mut card.s, &[card.dir.to_string_lossy().to_string()]);
+    let out = scan_with(input, &paths, &progress);
+    let read = card.read();
+    assert!(!read.is_empty() && read.len() < names.len(), "{} of the copies were reached", read.len());
+    for c in &out.candidates {
+        let reached = c.name == "own.cr2" || read.contains(&c.name);
+        assert_eq!((c.error.is_none(), c.width > 0, out.probes.contains_key(&c.path)), (reached, reached, reached), "{c:?}");
+    }
+    assert_eq!(out.candidates.len(), files.len());
 }
 
 /// Given a raw that was only browsed in Local and a copy of it beside it, when the folder is reviewed, then the copy is

@@ -91,8 +91,10 @@ pub(super) fn probe_file(path: &str) -> Result<ProbeInfo, String> {
     let meta = file.metadata().ok();
     let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
     let _permit = crate::memory::work_gate().acquire(len);
+    let number = meta.as_ref().and_then(|m| file_number(&file, m));
     let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
     let mut info = probe_bytes(path, &bytes)?;
+    info.file_number = number;
     info.file_modified_stamp = meta.as_ref().and_then(modified_stamp);
     info.file_modified = info.file_modified_stamp.and_then(modified_iso);
     Ok(info)
@@ -156,7 +158,14 @@ pub(super) fn probe_partial(path: &str) -> std::io::Result<Option<ProbeInfo>> {
     }
     let info = describe(path, &buf, Some(raw), None).ok();
     let stamp = modified_stamp(&meta);
-    Ok(info.map(|info| ProbeInfo { file_modified: stamp.and_then(modified_iso), file_modified_stamp: stamp, sparse_header: true, ..info }))
+    let file_number = file_number(&file, &meta);
+    Ok(info.map(|info| ProbeInfo {
+        file_modified: stamp.and_then(modified_iso),
+        file_modified_stamp: stamp,
+        file_number,
+        sparse_header: true,
+        ..info
+    }))
 }
 
 /// What reading a file in part came to ([`read_planned`]).

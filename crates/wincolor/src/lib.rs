@@ -18,7 +18,7 @@
 //!
 //! The Win32 calls (`MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`, the `Wcs…`
 //! profile functions, `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) are in the `win32` module,
-//! along with the Win32 calls for identifying, dating, reopening read-only and discarding an open file. This is the only place besides
+//! along with the Win32 calls for identifying, dating, reopening read-only and discarding an open file, and for naming its file system. This is the only place besides
 //! `crates/sysmem` where LightCraft allows `unsafe`. The APIs are safe: any failure of
 //! [`monitor_color`] gives [`MonitorColor::Unknown`], and `open_file_id` gives `None`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -67,6 +67,13 @@ pub fn open_file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
 #[cfg(windows)]
 pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
     win32::open_file_change_time(file)
+}
+
+/// The name of the file system an opened Windows file is on (`NTFS`, `exFAT`); a share gives the server's. `None` when
+/// Windows doesn't say.
+#[cfg(windows)]
+pub fn open_file_system(file: &std::fs::File) -> Option<String> {
+    win32::open_file_system(file)
 }
 
 /// Discard a newly created output by its open handle, never by a possibly reused name.
@@ -131,7 +138,9 @@ mod win32 {
         CreateDCW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
         MONITORINFOEXW, MonitorFromWindow,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    };
     use windows_sys::Win32::UI::ColorSystem::{
         CPST_NONE, CPT_ICC, GetColorDirectoryW, GetICMProfileW, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE,
         WcsGetDefaultColorProfile, WcsGetDefaultColorProfileSize, WcsGetUsePerUserProfiles,
@@ -170,6 +179,26 @@ mod win32 {
             )
         };
         (ok != 0 && info.ChangeTime != 0).then_some(info.ChangeTime)
+    }
+
+    pub fn open_file_system(file: &std::fs::File) -> Option<String> {
+        use std::ptr::null_mut;
+        let mut name = [0u16; 64];
+        // SAFETY: the open File owns the handle for the call, the buffer is writable and its length in characters is
+        // passed with it, and the null pointers are of answers not asked for.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        (ok != 0).then(|| String::from_utf16_lossy(until_nul(&name)))
     }
 
     pub fn discard_open_output(file: &std::fs::File) -> std::io::Result<()> {

@@ -1585,7 +1585,7 @@ impl ImportJob {
         // no content hash was kept to refuse another raw that took the place of one the person looked at
         for (path, read) in todo.iter().zip(&mut probed) {
             if let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
-                && !is_as_reviewed(shown, now)
+                && !is_as_reviewed(path, shown, now)
             {
                 *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());
             }

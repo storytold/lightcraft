@@ -423,16 +423,22 @@ fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duratio
     a.zip(b).is_some_and(|(a, b)| a != b)
 }
 
-/// Whether the file read in full as `now` is the one a review showed from its headers as `shown`: the same size,
-/// modification time and picture facts. (Not its number on the disk: Linux makes those up for the FAT and exFAT
-/// disks of memory cards, and a file gets another one when it is looked at again later.)
-pub(super) fn is_as_reviewed(shown: &ProbeInfo, now: &ProbeInfo) -> bool {
+/// Whether the file at `path`, read in full as `now`, is the one a review showed from its headers as `shown`: the same
+/// size, modification time and picture facts, and the same number on the disk. On a disk whose numbers may not last
+/// ([`lightcraft_catalog::file_number::numbers_last`]: many memory cards under Linux, shares) the number is left out, so
+/// a replacement there that agrees in all the rest passes.
+pub(super) fn is_as_reviewed(path: &str, shown: &ProbeInfo, now: &ProbeInfo) -> bool {
     let facts = |i: &ProbeInfo| (i.file_size, i.format.clone(), i.width, i.height, i.captured.clone());
     let taken = |i: &ProbeInfo| {
         let m = &i.meta;
         (m.camera.clone(), m.serial_number.clone(), m.lens.clone(), m.iso, m.shutter.clone(), m.aperture, m.focal_mm)
     };
-    facts(shown) == facts(now) && taken(shown) == taken(now) && !modified_differs(shown.file_modified_stamp, now.file_modified_stamp)
+    let another_file =
+        || shown.file_number.zip(now.file_number).is_some_and(|(a, b)| a != b) && lightcraft_catalog::file_number::numbers_last(Path::new(path));
+    facts(shown) == facts(now)
+        && taken(shown) == taken(now)
+        && !modified_differs(shown.file_modified_stamp, now.file_modified_stamp)
+        && !another_file()
 }
 
 /// [`Seen`] of `path` from the file system.
