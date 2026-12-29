@@ -121,21 +121,23 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
     .to_string())
 }
 
-/// What the open Delete Photos question is about ([`crate::state::UiState::delete_asked`]): the command and the photos, for
-/// each of its answers. An error when that isn't known or another library is open, never the selection in its place.
-pub(super) fn delete_asked(app: &LightcraftApp) -> Result<(&'static str, Vec<u64>), String> {
-    let Some(crate::menus::DeleteAsked { library, command, ids, files }) = &app.ui.delete_asked else {
+/// What the open Delete Photos question is about ([`crate::state::UiState::delete_asked`]), for each of its answers. An
+/// error when that isn't known, another library is open, or any file or pair it listed is gone or changed: never the
+/// selection, or another raw, in its place.
+pub(super) fn delete_asked(app: &LightcraftApp) -> Result<&crate::menus::DeleteAsked, String> {
+    let Some(asked) = &app.ui.delete_asked else {
         return Err(crate::i18n::tr("Nothing was deleted: choose Delete again").to_string());
     };
-    if *library != app.session.library_generation() {
+    if asked.library != app.session.library_generation() {
         return Err(crate::i18n::tr("Another library was opened before the photos could be deleted").to_string());
     }
-    let photo = |id: &u64| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id));
-    if files.iter().any(|(id, source, kind)| photo(id).is_some_and(|p| &p.source != source || p.kind != *kind)) {
+    let same = |file: &crate::menus::AskedFile| {
+        app.session.catalog.photo(lightcraft_catalog::PhotoId(file.id)).is_some_and(|p| crate::menus::AskedFile::of(p) == *file)
+    };
+    if !asked.files.iter().all(same) || !asked.raws.iter().all(|k| k.in_library(&app.session)) {
         return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted. Choose Delete again").to_string());
     }
-    let there = |id: &u64| photo(id).is_some();
-    Ok((*command, ids.iter().copied().filter(there).collect()))
+    Ok(asked)
 }
 
 /// [`confirm_dialog`] in the library `dlg` was opened in.
@@ -386,8 +388,12 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::start_import(app, opts),
         Dialog::ConfirmDelete { .. } => {
-            let (command, ids) = delete_asked(app)?;
-            app.run(command, json!({"ids": ids}))
+            let asked = delete_asked(app)?;
+            let mut params = json!({"ids": asked.ids});
+            if asked.command == "photo.deletePairJpegs" {
+                params["reviewed"] = json!(asked.raws.iter().map(|k| (k.jpeg, k.raw)).collect::<Vec<_>>());
+            }
+            app.run(asked.command, params)
         }
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {

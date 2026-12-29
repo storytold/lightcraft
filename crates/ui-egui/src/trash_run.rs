@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use lightcraft_catalog::{PhotoId, Source};
+use lightcraft_engine::KeptRaw;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::trash_job::{FileMarks, HistoryDone, HistoryFiles, ResolvedTrashPlan, Survey, TrashPlan, TrashWork};
 use serde_json::Value;
@@ -125,14 +126,23 @@ pub(crate) fn say(app: &mut LightcraftApp, text: impl Into<String>, secs: f64) {
 
 /// Survey the folders of the approved files, then move them. Refused when there is nothing to
 /// move or another run is at work.
-pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks, local_folder: bool, keep_raws: bool) -> Result<(), String> {
+pub(crate) fn start(
+    app: &mut LightcraftApp,
+    ids: &[u64],
+    marks: FileMarks,
+    local_folder: bool,
+    keep_raws: Option<Vec<KeptRaw>>,
+) -> Result<(), String> {
     if app.trash_run.is_some() {
         return Err(tr("Files are already being moved to the Trash").to_string());
     }
     let photos: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
     let plan = if local_folder { TrashPlan::including_local(&app.session, &photos, COMMAND) } else { TrashPlan::new(&app.session, &photos, COMMAND) }
         .map_err(|e| e.to_string())?;
-    let plan = if keep_raws { plan.keeping_raws() } else { plan };
+    let plan = match keep_raws {
+        Some(reviewed) => plan.keeping_raws(reviewed),
+        None => plan,
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("trash", "Moving files to the Trash", Cancel::Flag(cancel.clone()));
     guard.detail(tr("Checking disks"));

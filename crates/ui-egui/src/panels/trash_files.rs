@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lightcraft_catalog::{Photo, PhotoId, Source, query::in_folder};
-use lightcraft_engine::LibrarySource;
+use lightcraft_engine::{KeptRaw, LibrarySource};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -34,9 +34,10 @@ pub enum TrashAsk {
         library: u64,
         #[serde(skip)]
         local_folder: bool,
-        /// The answer to Delete JPEGs, Keep Raws: a JPEG goes only if its raw can still be opened when it does.
+        /// The answer to Delete JPEGs, Keep Raws, with the pairs that question was about: a JPEG goes only while its
+        /// raw is that one, unchanged, when it does.
         #[serde(skip)]
-        keep_raws: bool,
+        keep_raws: Option<Vec<KeptRaw>>,
         /// The catalog sources reviewed in this question, in id order.
         #[serde(skip)]
         sources: Vec<Source>,
@@ -121,15 +122,20 @@ fn any_in_my_photos(app: &LightcraftApp, ids: &[u64]) -> bool {
 /// Open the first question, for the selected photos or (`recentlyDeleted`) for every photo in
 /// Recently Deleted. Photos only browsed in Local are left out: they are not the library's.
 pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    open_with_scope(app, p, false)
+    open_with_scope(app, p, false, None)
+}
+
+/// The Delete question's second answer: the same question about the files of the photos it was about.
+pub(crate) fn open_after_delete_question(app: &mut LightcraftApp, ids: &[u64], keep_raws: Option<Vec<KeptRaw>>) -> Result<Value, String> {
+    open_with_scope(app, &json!({"settle": true, "ids": ids}), false, keep_raws)
 }
 
 /// Local's Delete action is about the files in the browsed folder, including Local-only records.
 pub(crate) fn open_local(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    open_with_scope(app, p, true)
+    open_with_scope(app, p, true, None)
 }
 
-fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool) -> Result<Value, String> {
+fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool, keep_raws: Option<Vec<KeptRaw>>) -> Result<Value, String> {
     if !available() {
         return Err(crate::i18n::tr("Moving files to the Trash is not available here yet").to_string());
     }
@@ -174,7 +180,6 @@ fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool) -> Re
     // (in place of another question: a second click meant for that one must not answer this)
     let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
-    let keep_raws = p.get("keepRaws").and_then(Value::as_bool).unwrap_or(false);
     app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, local_folder, keep_raws, sources, check }));
     Ok(Value::Null)
 }
@@ -312,7 +317,10 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
                 Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
                 Some(Ok(marks)) => Arc::clone(marks),
             };
-            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder, *keep_raws)?;
+            if keep_raws.iter().flatten().any(|k| !k.in_library(&app.session)) {
+                return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted. Choose Delete again").to_string());
+            }
+            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder, keep_raws.clone())?;
         }
         TrashAsk::Erase { ids, report: asked, library, local_folder, .. } => {
             let r = if *local_folder {

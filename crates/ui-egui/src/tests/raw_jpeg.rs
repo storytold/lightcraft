@@ -33,6 +33,7 @@ fn with_pair(tag: &str) -> (Headless, PhotoId, PhotoId, Shoot) {
         p.captured = Some("2026-05-01T10:00:00".into());
         let path = dir.0.join(name);
         std::fs::write(&path, "x").unwrap();
+        (p.file_size, p.content_hash) = (1, Some(lightcraft_preview::hash_bytes(b"x").to_string()));
         p.source = Source::File { path: path.to_string_lossy().to_string() };
         s.catalog.apply(Op::RemovePhoto { id }).unwrap();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -129,6 +130,32 @@ fn a_raw_that_goes_during_the_delete_question_keeps_its_jpeg() {
     let (mut h, _, jpg, dir) = with_pair("gone");
     crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
     std::fs::remove_file(dir.0.join("DSC_1.NEF")).unwrap();
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(!gone(&h, jpg));
+}
+
+/// The setting on, the menu never deletes unasked, also when the raw's file can't be seen at that moment: it is read when
+/// the answer comes.
+#[test]
+fn deleting_jpegs_asks_even_while_the_raw_is_away() {
+    let (mut h, _, jpg, dir) = with_pair("away");
+    std::fs::remove_file(dir.0.join("DSC_1.NEF")).unwrap();
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }));
+    std::fs::write(dir.0.join("DSC_1.NEF"), "x").unwrap();
+    assert!(!gone(&h, jpg));
+}
+
+/// The reviewed raw leaves the library while the question is open and another of its name is there: nothing is deleted.
+#[test]
+fn another_raw_during_the_delete_question_keeps_the_jpeg() {
+    let (mut h, raw, jpg, _dir) = with_pair("substituted");
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    let catalog = &mut h.app.session.catalog;
+    let mut other = Photo::clone(catalog.photo(raw).unwrap());
+    other.id = catalog.alloc_photo_id();
+    catalog.apply(Op::RemovePhoto { id: raw }).unwrap();
+    catalog.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
     h.request("ui.dialog.confirm", json!({}), T);
     assert!(!gone(&h, jpg));
 }

@@ -57,6 +57,8 @@ pub mod fonts;
 pub mod guard;
 pub mod import;
 mod import_move;
+mod kept_raw;
+pub use kept_raw::KeptRaw;
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;
@@ -370,6 +372,8 @@ pub struct UndoEntry {
     /// are. Told by what made the step, never by its label, which a caller can choose (issue #6954). Only that photo:
     /// the masks Auto Sync carried to the other selected photos in the same step took the place of theirs.
     pub(crate) masks_in_place: Option<PhotoId>,
+    /// Delete JPEGs, Keep Raws: the raws the JPEGs were removed for, so Redo removes them for no other.
+    pub(crate) kept_raws: Vec<KeptRaw>,
 }
 
 impl UndoEntry {
@@ -1908,6 +1912,7 @@ impl Session {
             preserve_faces,
             leave_sidecars: false,
             masks_in_place: self.editing_masks,
+            kept_raws: Vec::new(),
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -2333,6 +2338,7 @@ impl Session {
             preserve_faces: None,
             leave_sidecars,
             masks_in_place,
+            kept_raws: Vec::new(),
         };
         if below {
             self.undo.extend(kept);
@@ -2648,6 +2654,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
+            kept_raws: std::mem::take(&mut e.kept_raws),
         });
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
@@ -2684,6 +2691,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place: e.masks_in_place,
+            kept_raws: e.kept_raws.clone(),
         })
     }
 
@@ -2743,7 +2751,7 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let stands_in = match self.redo.last().filter(|e| e.label == KEEP_RAWS_LABEL) {
-            Some(e) => Some(self.refuse_redo_without_raws(&e.op)?),
+            Some(e) => Some(self.refuse_redo_without_raws(&e.op, &e.kept_raws)?),
             None => None,
         };
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
@@ -2803,6 +2811,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
+            kept_raws: std::mem::take(&mut e.kept_raws),
         });
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
@@ -4368,54 +4377,61 @@ impl Session {
     }
 
     /// [`Self::targets`] as deleting takes them: a RAW+JPEG pair in a collapsed stack shows as one photo and is one
-    /// picture, so both files go with it. Of any other collapsed stack (a burst) only the photo shown goes, and ids named
-    /// outright stay as they are.
+    /// picture, so both files go with it. Only a partner the view holds too goes: not one its source or filter leaves out
+    /// (the healthy JPEG of a raw listed in Missing Photos). Of any other collapsed stack (a burst) only the photo shown
+    /// goes, ids named outright stay as they are, and Local and Recently Deleted show no stacks.
     pub fn delete_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
         let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
         let targets = self.targets(p)?;
-        if named {
+        if named || matches!(self.source, LibrarySource::Folder | LibrarySource::RecentlyDeleted) {
             return Ok(targets);
         }
-        let mut seen = std::collections::HashSet::new();
-        let pair = |id: PhotoId| {
+        let mut seen: std::collections::HashSet<PhotoId> = targets.iter().copied().collect();
+        let mut out = Vec::with_capacity(targets.len());
+        for id in targets {
+            out.push(id);
             let collapsed = self.catalog.stack_of(id).is_some_and(|st| st.collapsed);
-            self.catalog.raw_jpeg_pair_stack(id).filter(|_| collapsed).map(|pair| [pair.raw, pair.jpeg])
-        };
-        Ok(targets.into_iter().flat_map(|id| std::iter::once(id).chain(pair(id).into_iter().flatten())).filter(|id| seen.insert(*id)).collect())
+            let Some(pair) = self.catalog.raw_jpeg_pair_stack(id).filter(|_| collapsed) else { continue };
+            for other in [pair.raw, pair.jpeg] {
+                if !seen.contains(&other) && self.in_view_before_stacking(other) {
+                    seen.insert(other);
+                    out.push(other);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the view lists photo `id` when its stacks are all open.
+    fn in_view_before_stacking(&self, id: PhotoId) -> bool {
+        self.view_matches(id)
+            && self.catalog.photo(id).is_some_and(|p| !p.deleted)
+            && (self.source != LibrarySource::Missing || cmd::missing::is_missing(&self.catalog, &self.media.availability, id))
     }
 
     /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, and how many are
-    /// left whole because the JPEG may be the better picture of the two, or the only one that opens.
-    pub fn pair_jpegs(&self, p: &Value) -> Result<(Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize)> {
-        Ok(self.pairs_that_keep_their_raw(&self.targets(p)?))
+    /// left whole because the JPEG may be the better picture of the two, or the only one that opens. `reviewed`: the pairs
+    /// (JPEG, raw) a question was about; no other goes.
+    pub fn pair_jpegs(&self, p: &Value, reviewed: Option<&[(PhotoId, PhotoId)]>) -> Result<(Vec<KeptRaw>, usize)> {
+        let (mut can, mut kept) = self.kept_raw_candidates(&self.targets(p)?);
+        let n = can.len();
+        if let Some(reviewed) = reviewed {
+            can.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
+        }
+        let can = Self::verify_kept_raws(can);
+        kept += n - can.len();
+        Ok((can, kept))
     }
 
-    /// Of the RAW+JPEG pairs with a photo in `ids`: those whose raw can stand in for the JPEG as things are now, and how
-    /// many cannot. Whatever removes a JPEG and keeps its raw asks this when it does so, not only when it was asked for.
-    fn pairs_that_keep_their_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
-        let (pairs, kept) = self.pairs_with_a_usable_raw(ids);
-        // (what was last seen of a file may be out of date: each is looked at again)
-        let paths = pairs.iter().map(|pair| self.catalog.photo(pair.raw).and_then(|raw| raw.library_file()).map(str::to_string)).collect();
-        let there = files_open_in_time(paths, RAW_LOOK_WAIT, file_opens);
-        let n = pairs.len();
-        let delete: Vec<_> = pairs.into_iter().zip(there).filter_map(|(pair, there)| there.then_some(pair)).collect();
-        let gone = n - delete.len();
-        (delete, kept + gone)
+    /// The pairs a question about Delete JPEGs, Keep Raws lists for `p`'s targets, by what the library knows: the files are
+    /// read when the answer is given.
+    pub fn pair_jpegs_to_ask_about(&self, p: &Value) -> Result<Vec<KeptRaw>> {
+        Ok(self.kept_raw_candidates(&self.targets(p)?).0)
     }
 
-    /// [`Self::pairs_that_keep_their_raw`] by what the library knows, without looking at the files.
-    fn pairs_with_a_usable_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
-        let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(ids);
-        // (only what is already known: a session without background checks would look at the file here, with no time limit)
-        let missing = |raw: &Photo| raw.library_file().is_some_and(|f| self.media.availability.known(f) == Some(false));
-        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw);
-        let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
-        (delete, kept.len())
-    }
-
-    /// Refuse to redo a Delete JPEGs, Keep Raws step (`op`, not applied yet) when a JPEG it removes has no raw to stand in
-    /// for it any more.
-    fn refuse_redo_without_raws(&self, op: &Op) -> Result<trash::Raws> {
+    /// Refuse to redo a Delete JPEGs, Keep Raws step (`op`, not applied yet) unless each JPEG it removes still has the raw
+    /// it was removed for (`reviewed`).
+    fn refuse_redo_without_raws(&self, op: &Op, reviewed: &[KeptRaw]) -> Result<trash::Raws> {
         fn removed(op: &Op, out: &mut Vec<PhotoId>) {
             match op {
                 Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true, .. } => out.push(*id),
@@ -4425,14 +4441,14 @@ impl Session {
         }
         let mut ids = Vec::new();
         removed(op, &mut ids);
-        let pairs = self.pairs_that_keep_their_raw(&ids).0;
-        let jpegs: std::collections::HashSet<PhotoId> = pairs.iter().map(|pair| pair.jpeg).collect();
-        if ids.iter().all(|id| jpegs.contains(id)) {
+        let still = |id: &PhotoId| reviewed.iter().find(|k| k.jpeg == *id && k.in_library(self)).cloned();
+        let kept: Vec<KeptRaw> = ids.iter().filter_map(still).collect();
+        if kept.len() == ids.len() && Self::verify_kept_raws(kept.clone()).len() == ids.len() {
             // (for the files of a step that goes to the Trash: the records are gone by then)
             let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());
-            Ok(pairs.iter().filter_map(|pair| Some((file(pair.jpeg)?.into(), file(pair.raw)?.to_string()))).collect())
+            Ok(kept.into_iter().filter_map(|k| Some((file(k.jpeg)?.into(), k))).collect())
         } else {
-            Err(EngineError::Other("not redone: a JPEG's raw cannot be opened now, so the JPEG stays".into()))
+            Err(EngineError::Other("not redone: a JPEG's raw cannot be opened or has changed, so the JPEG stays".into()))
         }
     }
 
@@ -4451,79 +4467,6 @@ impl Session {
 
 /// The undo step of Delete JPEGs, Keep Raws, also when its JPEGs went to the Trash.
 pub(crate) const KEEP_RAWS_LABEL: &str = "Delete JPEGs of RAW+JPEG Pairs";
-
-/// How long one command may spend looking at raws; those not answered by then count as not there.
-const RAW_LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// `open` of each path (`true` for no file), asked on another thread, so that a disk that is slow or does not answer
-/// holds the caller up for `wait` in all and no longer. A path not answered by then counts as not open.
-fn files_open_in_time(paths: Vec<Option<String>>, wait: std::time::Duration, open: impl Fn(&str) -> bool + Send + 'static) -> Vec<bool> {
-    let look = move |path: &Option<String>| path.as_deref().is_none_or(&open);
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = wait;
-        paths.iter().map(look).collect()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut answers = vec![false; paths.len()];
-        let (tx, rx) = std::sync::mpsc::channel();
-        let job = move || {
-            for path in &paths {
-                if tx.send(look(path)).is_err() {
-                    break;
-                }
-            }
-        };
-        if !answers.is_empty() && std::thread::Builder::new().name("lc-raw-check".into()).spawn(job).is_ok() {
-            let start = web_time::Instant::now();
-            for answer in &mut answers {
-                match rx.recv_timeout(wait.saturating_sub(start.elapsed())) {
-                    Ok(open) => *answer = open,
-                    Err(_) => break,
-                }
-            }
-        }
-        answers
-    }
-}
-
-#[cfg(test)]
-mod raw_look_tests {
-    /// Answers that each come in time do not add up to more than the one wait.
-    #[test]
-    fn slow_looks_share_one_wait() {
-        let wait = std::time::Duration::from_millis(200);
-        let open = |_: &str| {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            true
-        };
-        let answers = super::files_open_in_time(vec![Some("a".to_string()); 8], wait, open);
-        assert_eq!(answers.last(), Some(&false), "{answers:?}");
-    }
-
-    /// A disk that does not answer counts as a raw that is not there, and does not hold the caller.
-    #[test]
-    fn a_look_that_does_not_come_back_counts_as_not_open() {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = std::sync::Mutex::new(held);
-        let paths = ["quick", "hung", "after"].map(|p| Some(p.to_string())).to_vec();
-        let open = move |p: &str| {
-            if p == "hung" {
-                let _ = held.lock().map(|held| held.recv());
-            }
-            true
-        };
-        assert_eq!(super::files_open_in_time(paths, std::time::Duration::from_millis(200), open), [true, false, false]);
-        drop(release);
-    }
-}
-
-/// Whether the file at `path` is there, not empty, and opens for reading (the browser cannot look).
-pub(crate) fn file_opens(path: &str) -> bool {
-    // (asked in this order: opening something that is no file could wait for ever)
-    cfg!(target_arch = "wasm32") || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) && std::fs::File::open(path).is_ok()
-}
 
 /// What [`Session::visible`] (or [`Session::source_total`]) was worked out from. Compared every frame, so without
 /// formatting or copying anything.

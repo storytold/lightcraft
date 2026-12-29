@@ -9,7 +9,8 @@
   HEIF in the same folder with the same name, one of each; letter case doesn't matter. When the raw shows only its
   embedded preview, the JPEG goes on top, unless you edited the raw. When both files are dated (by their capture time,
   or else the file's own date), they must also be within two seconds of each other, so two cards' files of one name
-  copied into one folder stay two photos. Deleting the stacked photo deletes both. Ratings
+  copied into one folder stay two photos. Deleting the stacked photo deletes both, in a view
+  that lists both (in Missing Photos only the missing one goes). Ratings
   and flags still apply to each file on its own. Filters and smart albums go by the photo on top, so an edited raw
   isn't listed as unedited because of its JPEG. A collapsed stack now counts as one photo in the sidebar's numbers, as
   in the grid. Keyword and people counts still count each file.
@@ -17,8 +18,9 @@
   on: those of the selected photos when several are selected, else those of all the photos shown.
 - Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
   Deleted, stacked or not, and leaves every other photo alone. A JPEG stays when its raw shows only its embedded
-  preview, or its raw's file doesn't open at the moment the JPEG would go. That also holds for Move Files to Trash from
-  the question, and for Redo.
+  preview, or its raw's file, read at the moment the JPEG would go, is not the one the library recorded (missing,
+  damaged or replaced). That also holds for Move Files to Trash from the question, erasing, and Redo. Reading the raws
+  takes a while for many pairs; those not read within a minute keep their JPEGs.
 - Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
 
 ### Import review: photos beside the options

@@ -422,8 +422,8 @@ pub(crate) struct Ran {
     pub left: Vec<PathBuf>,
 }
 
-/// The raw file that stands in for each JPEG file.
-pub(crate) type Raws = HashMap<PathBuf, String>;
+/// The raw that stands in for each JPEG file.
+pub(crate) type Raws = HashMap<PathBuf, crate::KeptRaw>;
 
 /// "1 file" / "3 files".
 pub(crate) fn files(n: usize) -> String {
@@ -565,13 +565,13 @@ impl TrashStep {
     /// whole: the catalog step goes ahead, and a photo whose file did not come back shows as
     /// missing.
     ///
-    /// `stands_in` is for Delete JPEGs, Keep Raws: each JPEG's raw file. A redo then takes an original only if its raw
-    /// still opens as it goes, as the first deletion did.
+    /// `stands_in` is for Delete JPEGs, Keep Raws: each JPEG's raw. A redo then takes an original only if its raw
+    /// is unchanged as it goes, as the first deletion did.
     pub(crate) fn run(&self, bin: &dyn Bin, stands_in: Option<&Raws>, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         let raw_gone = |from: &Path, aliases: &[PathBuf]| {
             stands_in.is_some_and(|raws| {
                 let raw = std::iter::once(from).chain(aliases.iter().map(PathBuf::as_path)).find_map(|p| raws.get(p));
-                !raw.is_some_and(|raw| crate::file_opens(raw))
+                !raw.is_some_and(|raw| raw.file_is_still(&mut || true))
             })
         };
         match self {

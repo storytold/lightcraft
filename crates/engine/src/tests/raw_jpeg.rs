@@ -713,7 +713,8 @@ fn pair_in(dir: &Path) -> (Session, PhotoId, PhotoId) {
 /// been surveyed and before they move.
 fn trash_keeping_raws(s: &mut Session, jpg: PhotoId, between: impl FnOnce()) -> crate::Result<Value> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let plan = crate::trash_job::TrashPlan::new(s, &[jpg], "photo.trashFiles").unwrap().keeping_raws();
+    let reviewed = s.pair_jpegs_to_ask_about(&json!({"ids": [jpg.0]})).unwrap();
+    let plan = crate::trash_job::TrashPlan::new(s, &[jpg], "photo.trashFiles").unwrap().keeping_raws(reviewed);
     let survey = plan.survey(&cancel, None);
     between();
     let work = plan.work(s, survey, &Default::default(), &cancel, None).unwrap();
@@ -834,4 +835,133 @@ fn a_flat_copy_does_not_pair_two_cards_files_of_one_name() {
     let r = s.execute("photo.deletePairJpegs", &json!({"ids": s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>()})).unwrap();
     assert_eq!(r["changed"], 1, "{r}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Deleting what a view lists takes only the files of a pair that the view lists: the healthy partner of a missing file
+/// is not in Missing Photos, so it stays.
+#[test]
+fn deleting_in_missing_photos_leaves_the_healthy_partner() {
+    for gone in ["DSC_0001.DNG", "DSC_0001.JPG"] {
+        let dir = temp_dir("missing-view");
+        let (mut s, raw, jpg) = pair_in(&dir);
+        std::fs::remove_file(dir.join(gone)).unwrap();
+        s.source = crate::LibrarySource::Missing;
+        let listed = s.visible_cloned();
+        let (missing, healthy) = if gone.ends_with("DNG") { (raw, jpg) } else { (jpg, raw) };
+        assert_eq!(listed, vec![missing], "{gone}");
+        s.selection = crate::Selection::single(missing);
+        s.execute("photo.trashFiles", &json!({})).unwrap();
+        assert!(s.catalog.photo(missing).is_none() && s.catalog.photo(healthy).is_some(), "{gone}");
+        assert!(dir.join("DSC_0001.DNG").exists() || dir.join("DSC_0001.JPG").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Move Files to Trash from a command takes the same files as Delete: both of a collapsed pair, only those named
+/// outright.
+#[test]
+fn trashing_a_selected_collapsed_pair_takes_both_files() {
+    let dir = temp_dir("trash-both");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    s.selection = crate::Selection::single(raw);
+    assert_eq!(s.execute("photo.trashFiles", &json!({})).unwrap()["trashed"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute("photo.trashFiles", &json!({"ids": [raw.0]})).unwrap()["trashed"], 1);
+    assert!(s.catalog.photo(jpg).is_some() && dir.join("DSC_0001.JPG").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file at the raw's path that is not the raw the library recorded does not stand in for the JPEG: not for Recently
+/// Deleted, the Trash, or erasing on retry.
+#[test]
+fn another_file_at_the_raws_path_keeps_the_jpeg() {
+    let root = temp_dir("raw-replaced");
+    let dir = root.join("nas");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    let (raw_file, jpg_file) = (dir.join("DSC_0001.DNG"), dir.join("DSC_0001.JPG"));
+    let original = std::fs::read(&raw_file).unwrap();
+    let refused = trash_keeping_raws(&mut s, jpg, || {}).unwrap();
+    assert_eq!(refused["noTrash"], json!([jpg.0]), "{refused}");
+    // another size, and the same size with other bytes
+    for replaced in [b"not a raw".to_vec(), vec![7; original.len()]] {
+        std::fs::write(&raw_file, &replaced).unwrap();
+        assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+        assert!(trash_keeping_raws(&mut s, jpg, || {}).is_err());
+        let r = s.execute("photo.trashFiles", &json!({"ids": [jpg.0], "noTrash": "delete", "retryOf": refused["retryOf"]}));
+        assert!(r.is_err() && jpg_file.exists(), "{r:?}");
+    }
+    std::fs::write(&raw_file, original).unwrap();
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap()["changed"], 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Replace the library's raw of the pair in `dir` with another raw of the same name, as removing one and adding the
+/// other would.
+fn substitute_raw(s: &mut Session, dir: &Path, raw: PhotoId) {
+    let mut other = lightcraft_catalog::Photo::clone(s.catalog.photo(raw).unwrap());
+    other.id = s.catalog.alloc_photo_id();
+    other.file_name = "DSC_0001.DNG".into();
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: raw }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    write_raw_n(&dir.join("DSC_0001.DNG"), 9);
+    let hash = crate::cmd::missing::file_hash(&dir.join("DSC_0001.DNG").to_string_lossy()).unwrap();
+    let id = s.catalog.photos().find(|p| p.kind == MediaKind::Raw).unwrap().id;
+    let mut found = lightcraft_catalog::Photo::clone(s.catalog.photo(id).unwrap());
+    found.content_hash = Some(hash);
+    found.file_size = std::fs::metadata(dir.join("DSC_0001.DNG")).unwrap().len();
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(found) }).unwrap();
+}
+
+/// The JPEG goes for the raw that was reviewed, or not at all: another raw of the same name, sound as it is, does not
+/// take its place between the question and the answer, nor at a redo.
+#[test]
+fn another_raw_of_the_same_name_does_not_stand_in_for_the_reviewed_one() {
+    let dir = temp_dir("raw-substituted");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap()["changed"], 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let asked = json!({"ids": [jpg.0], "reviewed": [[jpg.0, raw.0]]});
+    let said = trash_keeping_raws(&mut s, jpg, || {});
+    assert!(said.is_ok(), "{said:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let reviewed = s.pair_jpegs_to_ask_about(&json!({"ids": [jpg.0]})).unwrap();
+    let plan = crate::trash_job::TrashPlan::new(&s, &[jpg], "photo.trashFiles").unwrap().keeping_raws(reviewed);
+    let survey = plan.survey(&cancel, None);
+    substitute_raw(&mut s, &dir, raw);
+    let work = plan.work(&s, survey, &Default::default(), &cancel, None).unwrap();
+    assert!(s.finish_trash(work, "photo.trashFiles").is_err() && dir.join("DSC_0001.JPG").exists());
+    assert_eq!(s.execute("photo.deletePairJpegs", &asked).unwrap(), json!({"changed": 0, "kept": 1}));
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raw added from its headers has no content hash: it stands in only with the date seen then and raw data that
+/// decodes now.
+#[test]
+fn a_raw_without_a_hash_is_decoded_before_its_jpeg_goes() {
+    let dir = temp_dir("unhashed");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    let file = dir.join("DSC_0001.DNG");
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let mut p = lightcraft_catalog::Photo::clone(s.catalog.photo(raw).unwrap());
+    p.content_hash = None;
+    p.header_probe_source = Some(Box::new(lightcraft_catalog::HeaderProbeSource {
+        path: file.to_string_lossy().to_string(),
+        modified: modified.duration_since(std::time::UNIX_EPOCH).unwrap(),
+    }));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: raw }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let original = std::fs::read(&file).unwrap();
+    let write = |bytes: &[u8]| {
+        std::fs::write(&file, bytes).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    };
+    write(&vec![7; original.len()]);
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [jpg.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+    write(&original);
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [jpg.0]})).unwrap()["changed"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
