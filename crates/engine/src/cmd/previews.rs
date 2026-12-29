@@ -1817,6 +1817,13 @@ fn through_link(dir: &std::path::Path, path: &std::path::Path) -> bool {
 /// recreated, and write roots are checked before probing it. `create_if_missing`: create a missing
 /// default folder; false during refresh so a removed default folder is not recreated. With `state`,
 /// progress and cancel.
+/// Returns `Some(dir)` only for a non-custom, non-symlinked default Smart Previews directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_smart_dir(dir: &Path, custom: bool) -> Option<&Path> {
+    (!custom && !is_link(dir)).then_some(dir)
+}
+
+/// Runs a smart-preview build, refresh, or discard batch in `dir` and returns its summary counts.
 #[cfg(not(target_arch = "wasm32"))]
 fn smart_run(
     dir: &Path,
@@ -1840,7 +1847,7 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    Ok(smart_jobs(dir, custom, discard, jobs, state, folder))
+    crate::smart::with_default_folder(default_smart_dir(dir, custom), || Ok(smart_jobs(dir, custom, discard, jobs, state, folder)))
 }
 
 /// A promotion from preview-only to sensor decoding must not leave an offline edit on pixels of
@@ -2350,7 +2357,11 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
     let dir = s.media.smart_dir.clone()?;
-    if !dir.is_dir() || (crate::smart::look_checked(&dir) && crate::smart::source_checked(&dir)) {
+    let custom = s.smart_previews_dir.is_some();
+    let checked = crate::smart::with_default_folder(default_smart_dir(&dir, custom), || {
+        dir.is_dir() && crate::smart::look_checked(&dir) && crate::smart::source_checked(&dir)
+    });
+    if !dir.is_dir() || checked {
         return None;
     }
     let max_edge = crate::media::SourceLevel::Preview.max_edge();
@@ -2374,7 +2385,6 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         .collect();
     let task = s.activity.smart_refresh();
     let folder = FolderEpoch::capture(s);
-    let custom = s.smart_previews_dir.is_some();
     // (the refresh reads originals and writes proxies: under the roots of the session that started it)
     let roots = crate::file_access::handoff();
     std::thread::Builder::new()
@@ -2390,43 +2400,93 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
 fn refresh_stale(dir: &Path, custom: bool, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
-    // Capture the LensDB identity that this scan must still match before marking it checked.
-    let (generation, lens_key) = {
-        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
-    };
-    let stale: Vec<SmartJob> =
-        jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
-    if !stale.is_empty() {
-        // preserve the default-folder exemption while refusing to recreate a missing default folder
-        match smart_run(dir, custom, false, None, stale, None, folder) {
-            Ok(n) if !n.failed.is_empty() => {
-                log::warn!("smart previews: look refresh needs attention: {:?}", n.failed);
-                return;
-            }
-            Ok(n) => log::info!(
-                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline or online only)",
-                n.refreshed,
-                n.stale_kept
-            ),
-            Err(e) => {
-                // not marked: the next opening tries again
-                log::warn!("smart previews: look refresh: {e}");
-                return;
+    crate::smart::with_default_folder(default_smart_dir(dir, custom), || {
+        // Capture the LensDB identity that this scan must still match before marking it checked.
+        let (generation, lens_key) = {
+            let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
+        };
+        let stale: Vec<SmartJob> =
+            jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
+        if !stale.is_empty() {
+            // preserve the default-folder exemption while refusing to recreate a missing default folder
+            match smart_run(dir, custom, false, None, stale, None, folder) {
+                Ok(n) if !n.failed.is_empty() => {
+                    log::warn!("smart previews: look refresh needs attention: {:?}", n.failed);
+                    return;
+                }
+                Ok(n) => log::info!(
+                    "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline or online only)",
+                    n.refreshed,
+                    n.stale_kept
+                ),
+                Err(e) => {
+                    // not marked: the next opening tries again
+                    log::warn!("smart previews: look refresh: {e}");
+                    return;
+                }
             }
         }
-    }
-    // (the markers are writes of their own, also when no proxy needed any)
-    if (custom || is_link(dir)) && crate::file_access::check_write_container(dir).is_err() {
-        return;
-    }
-    let _locks = folder.lock();
-    if folder.check().is_err() || crate::lens_profiles::generation() != generation {
-        return;
-    }
-    if let Err(e) = crate::smart::mark_look_checked_with_lens_key(dir, lens_key).and_then(|()| crate::smart::mark_source_checked(dir)) {
-        log::warn!("smart previews: {e}");
-    }
+        // (the markers are writes of their own, also when no proxy needed any)
+        if (custom || is_link(dir)) && crate::file_access::check_write_container(dir).is_err() {
+            return;
+        }
+        let _locks = folder.lock();
+        if folder.check().is_err() || crate::lens_profiles::generation() != generation {
+            return;
+        }
+        if let Err(e) = crate::smart::mark_look_checked_with_lens_key(dir, lens_key).and_then(|()| crate::smart::mark_source_checked(dir)) {
+            log::warn!("smart previews: {e}");
+        }
+    });
+}
+
+/// A library outside the read roots still reads its default Smart Previews headers and markers
+/// across consecutive refreshes, while a symlinked preview inside that folder remains refused.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn default_smart_previews_outside_read_roots_refresh_and_cache_markers() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let base = crate::tests::TestDir::new("default-smart-outside-roots");
+    let lib_dir = base.join("library");
+    let smart_dir = crate::smart::dir(&lib_dir);
+    let read_root = base.join("allowed-read");
+    let write_root = base.join("allowed-write");
+    std::fs::create_dir_all(&smart_dir).unwrap();
+    std::fs::create_dir_all(&read_root).unwrap();
+    std::fs::create_dir_all(&write_root).unwrap();
+    let original = read_root.join("shot.png");
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[64, 128, 192, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(&original, png).unwrap();
+    let mut s = Session::new();
+    s.media.smart_dir = Some(smart_dir.clone());
+    s.smart_previews_dir = None;
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into_owned() }, "shot.png", "PNG", 8, 8, "");
+    photo.kind = MediaKind::Image;
+    let proxy = crate::smart::PreviewPath::new(&smart_dir, &photo);
+    let proxy_path = proxy.write_path().to_path_buf();
+    std::fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+    let bytes = crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.2; 3]), None).unwrap();
+    std::fs::write(&proxy_path, &bytes).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(Some(&read_root), Some(&write_root)).unwrap().unwrap();
+    crate::file_access::confine(Some(&roots), || {
+        let first = refresh_stale_smart_previews(&mut s).expect("first refresh reads headers and writes markers");
+        first.join().unwrap();
+        assert!(smart_dir.join("look-version").is_file());
+        assert!(smart_dir.join("source-version").is_file());
+        assert!(refresh_stale_smart_previews(&mut s).is_none(), "second refresh sees cached markers");
+        assert!(crate::smart::with_default_folder(Some(&smart_dir), || crate::smart::versions(&proxy_path).is_some()));
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.lcsp");
+            std::fs::write(&outside, &bytes).unwrap();
+            let linked = smart_dir.join("linked.lcsp");
+            std::os::unix::fs::symlink(&outside, &linked).unwrap();
+            assert!(crate::smart::with_default_folder(Some(&smart_dir), || crate::smart::versions(&linked).is_none()));
+        }
+    });
 }
 
 /// The smart previews folder: where it is, whether it is custom, what it holds, whether it can be

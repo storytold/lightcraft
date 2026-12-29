@@ -1433,14 +1433,19 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let dir = src.parent().unwrap_or(Path::new(""));
-        let mut dst = dir.join(format!("{stem}-copy{ext}"));
+        let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut name = format!("{stem}-copy{ext}");
+        let mut dst = dir.join(&name);
+        let mut key = canon_dir.join(&name);
         let mut n = 2;
-        while dst.symlink_metadata().is_ok() || planned.contains(&dst) {
-            dst = dir.join(format!("{stem}-copy-{n}{ext}"));
+        while dst.symlink_metadata().is_ok() || planned.contains(&key) {
+            name = format!("{stem}-copy-{n}{ext}");
+            dst = dir.join(&name);
+            key = canon_dir.join(&name);
             n += 1;
         }
         crate::file_access::check_write(&dst).map_err(|e| bad(C, e))?;
-        planned.insert(dst.clone());
+        planned.insert(key);
         plan.push((id, ph, path, dst));
     }
     let mut made = Vec::new();
@@ -2285,6 +2290,7 @@ mod tests {
         assert!(undone.embedded_lens.is_none() && !undone.develop.optics.lens_profile, "one undo step");
     }
 
+    /// Reload reclassifies only copies that point to the probed file path.
     #[test]
     fn reload_classifies_only_copies_using_the_probed_file() {
         let mut cat = lightcraft_catalog::Catalog::new();
@@ -2310,5 +2316,41 @@ mod tests {
         }
         let other = cat.photo(PhotoId(3)).unwrap();
         assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
+    }
+
+    /// Duplicating two records that name the same directory through a symlink alias creates two distinct files.
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_through_directory_alias_creates_distinct_copies() {
+        let base = crate::tests::TestDir::new("dup-dir-alias");
+        let real_dir = base.join("photos");
+        let alias_dir = base.join("alias");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &alias_dir).unwrap();
+        let src_real = real_dir.join("shot.png");
+        let src_alias = alias_dir.join("shot.png");
+        let img = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[100, 120, 140, 255]; 4] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&src_real, png).unwrap();
+        let mut s = Session::new();
+        let p1 = Photo::new(PhotoId(1), Source::File { path: src_real.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        let mut p2 = Photo::new(PhotoId(2), Source::File { path: src_alias.to_string_lossy().into_owned() }, "shot.png", "PNG", 2, 2, "");
+        p2.copy_of = Some(PhotoId(1));
+        s.catalog.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p1) }, Op::AddPhoto { photo: Box::new(p2) }] }).unwrap();
+        let res = duplicate(&mut s, &json!({"ids": [1, 2]})).unwrap();
+        let made: Vec<PhotoId> = res["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+        assert_eq!(made.len(), 2);
+        let path_a = std::fs::canonicalize(match &s.catalog.photo(made[0]).unwrap().source {
+            Source::File { path } => path,
+            _ => panic!("expected file source"),
+        })
+        .unwrap();
+        let path_b = std::fs::canonicalize(match &s.catalog.photo(made[1]).unwrap().source {
+            Source::File { path } => path,
+            _ => panic!("expected file source"),
+        })
+        .unwrap();
+        assert_ne!(path_a, path_b, "duplicates reached via alias must not overwrite each other");
+        assert!(path_a.is_file() && path_b.is_file());
     }
 }
