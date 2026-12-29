@@ -241,6 +241,8 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         photo.kind = MediaKind::Raw;
         photo.file_size = 24_000_000;
         photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
+        // (what a new photo got from the builds that wrote these fixtures: a later process is not in them)
+        photo.develop = edited(|s| s.process = lightcraft_develop::Process::V41.version());
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
     if version >= crate::journal::MASK_CURVE_FORMAT_VERSION {
