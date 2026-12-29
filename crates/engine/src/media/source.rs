@@ -139,7 +139,7 @@ pub struct RawDecode<'a> {
     pub infrared: bool,
     /// The photo stores the infrared choice ([`crate::media::infrared_photo`]), also under `dcp`, which turns the
     /// infrared look off: the tone the profile keeps is then fitted on the photo's own colour, never a typical camera's.
-    /// Read only with `dcp`.
+    /// So is its starting colour when the chosen profile is gone (no `dcp`), as in its DNG export.
     pub infrared_photo: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file

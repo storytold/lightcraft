@@ -61,16 +61,19 @@ pub(crate) fn starting_colour(
 }
 
 /// [`starting_colour`] for a photo whose camera JPEG may show an infrared rendering, with a flag
-/// for a DNG tone fit skipped because the JPEG may show embedded develop edits.
+/// for a DNG tone fit skipped because the JPEG may show embedded develop edits. `infrared_look`: the fit is for the
+/// infrared camera look; `infrared_photo`: the photo is stored as an infrared one ([`crate::media::infrared_photo`]),
+/// with or without that look, so it never takes a typical camera's colour, as its DNG export doesn't.
 pub(crate) fn starting_colour_for_photo(
     raw: &mut RawImage,
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
-    infrared: bool,
+    infrared_look: bool,
+    infrared_photo: bool,
 ) -> (Xy, CameraTransform, Option<CameraLook>, bool) {
-    let policy = if infrared { FitPolicy::InfraredPhoto } else { FitPolicy::StandardPhoto };
-    starting_colour_for(raw, bytes, lens, embedded, false, PhotoFit { policy, infrared })
+    let policy = if infrared_look { FitPolicy::InfraredPhoto } else { FitPolicy::StandardPhoto };
+    starting_colour_for(raw, bytes, lens, embedded, false, PhotoFit { policy, infrared: infrared_look || infrared_photo })
 }
 
 /// [`starting_colour`] with the file's baseline exposure left on the fit. For a caller that takes only the look's

@@ -1182,7 +1182,7 @@ fn raws_whose_samples_carry_the_white_balance_keep_the_fallback_and_their_as_sho
         assert!(lightcraft_raw::samples_carry_white_balance(&raw), "{format:?}");
         let before = as_shot_white_xy(&raw);
         let mut opened = raw.clone();
-        let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false);
+        let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false, false);
         assert!(t.matrix_is_fallback, "{format:?}: the neutral fallback");
         assert_eq!(opened.color, lightcraft_raw::ColorData::default(), "{format:?}: no typical camera's matrices");
         assert_eq!(xy, before, "{format:?}: As Shot as before");
@@ -1190,7 +1190,7 @@ fn raws_whose_samples_carry_the_white_balance_keep_the_fallback_and_their_as_sho
         // the same samples with multipliers that name the sensor's white are not pre-balanced
         let (raw, bytes) = jpeg_raw(format, Some([2.0, 1.0, 1.5]), grey);
         assert!(!lightcraft_raw::samples_carry_white_balance(&raw), "{format:?}");
-        let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
+        let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false, false);
         assert!(!t.matrix_is_fallback, "{format:?}: a typical camera's colour");
     }
 }
@@ -1209,7 +1209,7 @@ fn a_nearly_black_jpeg_keeps_the_fallback() {
             .expect("the JPEG pairs with the sensor");
     assert!(sensor.data.len() == reference.data.len());
     assert_eq!(Grey::of(&reference), Grey { black_and_white: true, nearly_black: true }, "grey to the test, and nearly black");
-    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
+    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false, false);
     assert!(t.matrix_is_fallback, "no typical camera's colour for a nearly black JPEG");
     // the same judgement through the starting colour's own order: grey and lit takes the typical camera
     let unmeasured = || raw_of(RawFormat::Nef, "Nobody", "Nobody Unmeasured 1", Default::default());
@@ -1233,7 +1233,7 @@ fn a_low_key_black_and_white_jpeg_with_lit_grey_takes_the_typical_camera() {
     let dark = reference.data.iter().filter(|p| luminance_2020(**p) < 0.015).count();
     assert!(dark * 10 >= reference.data.len() * 9, "most of the frame is black: {dark} of {}", reference.data.len());
     assert_eq!(Grey::of(&reference), Grey { black_and_white: true, nearly_black: false }, "black and white, lit enough to tell");
-    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false);
+    let (_, t, _, _) = starting_colour_for_photo(&mut raw.clone(), &bytes, None, None, false, false);
     assert!(!t.matrix_is_fallback, "a typical camera's colour");
 }
 
@@ -1251,13 +1251,13 @@ fn an_estimated_white_keeps_the_fallback_and_a_recorded_one_takes_the_typical_ca
 
     let before = as_shot_white_xy(&estimated);
     let mut opened = estimated.clone();
-    let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false);
+    let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false, false);
     assert!(t.matrix_is_fallback, "{format:?}: an estimated white keeps the neutral fallback");
     assert_eq!(opened.color, estimated.color, "{format:?}: no typical camera's matrices");
     assert_eq!(xy, before, "{format:?}: As Shot as before");
     assert!(look.is_some(), "{format:?}: the grey JPEG still gives its tone");
 
-    let (_, t, _, _) = starting_colour_for_photo(&mut recorded.clone(), &bytes, None, None, false);
+    let (_, t, _, _) = starting_colour_for_photo(&mut recorded.clone(), &bytes, None, None, false, false);
     assert!(!t.matrix_is_fallback, "{format:?}: a recorded white takes a typical camera's colour");
 
     // its DNG: the neutral fallback's colour tags, which still say that their white was estimated
@@ -1302,7 +1302,7 @@ fn an_infrared_photos_kept_tone_is_fitted_without_a_typical_cameras_colour() {
     };
     // as the infrared photo opens without the profile
     let mut opened = raw.clone();
-    let (_, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, true);
+    let (_, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, true, true);
     assert!(t.matrix_is_fallback && opened.color == ColorData::default(), "an infrared photo keeps the neutral fallback");
     let own = tone_at(look);
     // the tone the profile keeps for it: the same
@@ -1317,6 +1317,40 @@ fn an_infrared_photos_kept_tone_is_fitted_without_a_typical_cameras_colour() {
     assert!(!t.matrix_is_fallback, "a typical camera's colour");
     let typical = tone_at(look);
     assert!(typical.iter().zip(&own).any(|(a, b)| (a - b).abs() > 0.005), "{typical:?} vs {own:?}");
+}
+
+/// Review of #6941: a photo stored as infrared whose chosen imported camera profile is gone opens without the profile
+/// and without the infrared look (`files::load`), and with its DNG export's colour: the neutral fallback's, never a
+/// typical camera's, though its camera JPEG is black and white. A photo that isn't infrared takes the typical camera's.
+#[test]
+fn a_stored_infrared_photo_without_its_look_opens_in_its_dng_exports_colour() {
+    let (raw, bytes) = grey_jpeg_raw();
+    // the As Shot it shows, and at As Shot its white-balance gains and colour matrix
+    let develop = |r: &RawImage, file: &[u8], infrared_photo: bool| {
+        let mut opened = r.clone();
+        let (xy, t, _, _) = starting_colour_for_photo(&mut opened, file, None, None, false, infrared_photo);
+        let (temp, tint) = crate::files::as_shot_shown(r, &opened.color, xy);
+        let m: Vec<f64> = t.matrix.0.iter().flatten().copied().collect();
+        ([temp, tint], t.wb, m)
+    };
+    let close = |a: &([f64; 2], [f32; 3], Vec<f64>), b: &([f64; 2], [f32; 3], Vec<f64>)| {
+        a.0.iter().zip(&b.0).all(|(x, y)| (x - y).abs() < 1.0)
+            && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() < 2e-3)
+            && a.2.iter().zip(&b.2).all(|(x, y)| (x - y).abs() < 2e-3)
+    };
+    // the DNG export of each (`with_starting_colour_for`, `neutral` for a photo stored as infrared)
+    let exported = |neutral: bool| {
+        let mut r = raw.clone();
+        with_starting_colour_for(&mut r, &bytes, neutral);
+        let dng = lightcraft_raw::write_dng(&r, &Default::default()).unwrap();
+        develop(&lightcraft_raw::decode(&dng).unwrap(), &dng, false)
+    };
+    let (neutral, typical) = (exported(true), exported(false));
+    assert!(!close(&neutral, &typical), "the two colours differ");
+    let stored = develop(&raw, &bytes, true);
+    assert!(close(&stored, &neutral), "stored as infrared: its DNG export's colour, {stored:?} vs {neutral:?}");
+    let plain = develop(&raw, &bytes, false);
+    assert!(close(&plain, &typical) && !close(&plain, &neutral), "a photo that isn't infrared: the typical camera's, as before");
 }
 
 /// Step 5: a camera outside the table whose fit fails keeps the neutral fallback.

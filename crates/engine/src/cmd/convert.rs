@@ -1548,7 +1548,7 @@ mod tests {
         // colour matrix
         let develop = |r: lightcraft_raw::RawImage, file: &[u8]| {
             let mut opened = r.clone();
-            let (xy, t, _, _) = starting_colour_for_photo(&mut opened, file, None, None, false);
+            let (xy, t, _, _) = starting_colour_for_photo(&mut opened, file, None, None, false, false);
             let (temp, tint) = crate::files::as_shot_shown(&r, &opened.color, xy);
             let m: Vec<f64> = t.matrix.0.iter().flatten().copied().collect();
             ([temp, tint], t.wb, m)
