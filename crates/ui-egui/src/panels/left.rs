@@ -36,8 +36,8 @@ pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, mo
 use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;
 pub(crate) use local::{
-    fs_cached, fs_cached_running, fs_lane_counters, fs_running_counter, local_listing_pending, observe_browse, reset_local_listing_pending,
-    same_folder,
+    fs_cached, fs_cached_running, fs_lane_counters, fs_running_counter, hold_walks_not_drawn, local_listing_pending, observe_browse,
+    reset_local_listing_pending, same_folder,
 };
 use local::{local_now, local_rows};
 pub(crate) use rows::disclosure_name;

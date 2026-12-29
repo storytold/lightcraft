@@ -740,7 +740,9 @@ fn keep_listed(ui: &egui::Ui, tree: &LocalTree) {
 pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &LocalNow) {
     let measuring = super::rows::measuring(ui);
     if !measuring {
-        walks(ui.ctx()).take_found(ui.ctx());
+        let walks = walks(ui.ctx());
+        walks.drawn.store(ui.ctx().cumulative_pass_nr(), Ordering::Release);
+        walks.take_found(ui.ctx());
     }
     let tree = local_tree(app, ui, now);
     if !measuring {
@@ -1501,6 +1503,8 @@ impl Walk {
 /// app closes.
 struct WalkHandle {
     at: u64,
+    /// The origin's folder and its depth: a walk whose rows are not drawn is closed there ([`hold_walks_not_drawn`]).
+    origin: (String, usize),
     walk: Arc<Walk>,
 }
 
@@ -1520,12 +1524,35 @@ struct Walks {
     /// How a walk lists a folder (tests stand in a listing that hangs).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     list: fn(&str) -> Listing,
+    /// The UI pass that last drew Local's rows.
+    drawn: Arc<AtomicU64>,
 }
 
 impl Default for Walks {
     fn default() -> Self {
-        Self { running: Arc::default(), workers: Arc::default(), list: list_subfolders }
+        Self { running: Arc::default(), workers: Arc::default(), list: list_subfolders, drawn: Arc::default() }
     }
+}
+
+/// At the end of a UI pass: a walk lists only the folders drawn open, and none are drawn when Local's rows are not
+/// (its section folded, the panel hidden or out of the layout, full screen). Each walk is then closed at its origin,
+/// as a folder collapsed below it is ([`Walk::close`]): nothing more is read, and the next build that draws the rows
+/// follows the folders open again ([`Walks::follow`]).
+pub(crate) fn hold_walks_not_drawn(ctx: &egui::Context) {
+    let walks = walks(ctx);
+    if walks.drawn.load(Ordering::Acquire) == ctx.cumulative_pass_nr() {
+        return;
+    }
+    let running = walks.lock();
+    if running.is_empty() {
+        return;
+    }
+    for walk in running.values() {
+        walk.walk.close(&HashMap::from([walk.origin.clone()]));
+    }
+    drop(running);
+    // the rows kept would not follow the walks again: the next draw builds them, and so follows
+    ctx.data_mut(|d| d.remove_temp::<LocalTree>(local_tree_id()));
 }
 
 fn walks(ctx: &egui::Context) -> Walks {
@@ -1555,7 +1582,7 @@ impl Walks {
             match running.get(id) {
                 Some(walk) => walk.walk.close(&origin.closed),
                 None => {
-                    running.insert(*id, WalkHandle { at: origin.at, walk: self.start(ctx, origin) });
+                    running.insert(*id, WalkHandle { at: origin.at, origin: (origin.path.clone(), origin.depth), walk: self.start(ctx, origin) });
                 }
             }
         }
@@ -2273,6 +2300,8 @@ mod tests {
         now: super::LocalNow,
         time: f64,
         scroll: f32,
+        /// Local's section is folded: a pass draws none of its rows.
+        folded: bool,
     }
 
     impl Panel {
@@ -2287,7 +2316,7 @@ mod tests {
                 visit: 0,
                 hidden: Vec::new(),
             };
-            Self { view: crate::headless::HeadlessView::new(), app, now, time: 0.0, scroll: 0.0 }
+            Self { view: crate::headless::HeadlessView::new(), app, now, time: 0.0, scroll: 0.0, folded: false }
         }
 
         /// Walks list folders with `list` instead of the disk's own listing.
@@ -2305,9 +2334,13 @@ mod tests {
         fn frame(&mut self) {
             self.time += 0.016;
             let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, self.time, vec![]);
-            let (app, now, scroll) = (&mut self.app, &self.now, self.scroll);
+            let (app, now, scroll, folded) = (&mut self.app, &self.now, self.scroll, self.folded);
             self.view.run(raw, |ui| {
-                egui::ScrollArea::vertical().vertical_scroll_offset(scroll).show(ui, |ui| super::local_rows(app, ui, now));
+                if !folded {
+                    egui::ScrollArea::vertical().vertical_scroll_offset(scroll).show(ui, |ui| super::local_rows(app, ui, now));
+                }
+                // (as the app does at the end of each pass)
+                super::hold_walks_not_drawn(ui.ctx());
             });
         }
 
@@ -2652,6 +2685,73 @@ mod tests {
         close(&g19, true);
         panel.settle();
         assert!(panel.listed_at(&g19.join("s0")).is_some(), "the folders in the reopened g19 are listed");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn folding_local_holds_an_expansion_walk_and_unfolding_goes_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLD_G05: AtomicBool = AtomicBool::new(true);
+        static READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn held(path: &str) -> super::Listing {
+            if path.ends_with("g05") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while HOLD_G05.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
+            READ.lock().unwrap().push(path.to_owned());
+            super::list_subfolders(path)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        let made = big_tree(&root);
+        let big = root.join("Big");
+        let g05 = big.join("g05");
+        let mut panel = Panel::new(&[&root]).listing(held);
+        panel.open(&root, &root);
+        panel.expand(&root, &big);
+        let ctx = panel.ctx();
+        let walk = || super::walks(&ctx).lock().values().next().map(|w| w.walk.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // all is listed but g05, which is in hand, and the rows hold what was found
+        while !(panel.listed_at(&big.join("g19").join("s2")).is_some() && walk().queue().busy == 1 && walk().queue().todo.is_empty()) {
+            assert!(std::time::Instant::now() < deadline, "the walk did not get past g05");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        panel.frame();
+        let held_at_origin = || super::in_closed(&walk().queue().closed, &big.to_string_lossy());
+        panel.folded = true;
+        panel.frame();
+        assert!(held_at_origin(), "the walk holds at its origin while Local is folded");
+        // unfolded while g05 is still in hand (nothing new found): the walk follows the rows drawn again at once
+        panel.folded = false;
+        panel.frame();
+        assert!(!held_at_origin(), "the walk no longer holds at its origin");
+        panel.folded = true;
+        panel.frame();
+        assert!(walk().queue().todo.is_empty(), "nothing is queued while Local is folded");
+        HOLD_G05.store(false, Ordering::Release);
+        while !walk().done() {
+            assert!(std::time::Instant::now() < deadline, "the walk did not end while Local was folded");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        panel.frame();
+        let read = READ.lock().unwrap().clone();
+        assert!(read.iter().any(|p| std::path::Path::new(p) == g05), "the listing in hand answered");
+        assert!(!read.iter().any(|p| std::path::Path::new(p).starts_with(&g05) && std::path::Path::new(p) != g05), "nothing below it is read");
+        let (found, read_before) = (walk().found.lock().unwrap().len(), read.len());
+        panel.frame();
+        assert_eq!(READ.lock().unwrap().len(), read_before, "nothing more is read while Local is folded");
+        assert_eq!(walk().found.lock().unwrap().len(), found, "nothing piles up while Local is folded");
+        // unfolded: the walk follows the rows drawn again, and the tree completes without another click
+        panel.folded = false;
+        panel.settle();
+        for path in made.iter().filter(|p| p.starts_with(&big)) {
+            assert!(panel.listed_at(path).is_some(), "{} is listed once Local is unfolded", path.display());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

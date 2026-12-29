@@ -1609,6 +1609,8 @@ impl LightcraftApp {
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
+        // an expansion's walk reads only while Local's rows are drawn
+        crate::panels::left::hold_walks_not_drawn(&ctx);
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);

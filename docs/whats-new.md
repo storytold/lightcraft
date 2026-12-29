@@ -7,7 +7,8 @@
   many there are (issue #6269). It used to stop silently after 256 folders, shared between places, and could close
   folders again. A few background workers list the branch level by level, so a large branch, a network drive or a
   whole home folder opens without holding up the window, and a folder that doesn't answer holds up only itself.
-  Collapsing the branch, or a folder inside it, stops the work there.
+  Collapsing the branch, or a folder inside it, stops the work there; folding the Local section or hiding the
+  Library panel holds it until Local is shown again.
 - Folders are read again only while they are on screen, instead of every open folder every two seconds. A folder
   added outside LightCraft below a row that is off screen appears when you scroll to it.
 
