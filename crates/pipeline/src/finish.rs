@@ -1382,9 +1382,9 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 /// `baked`, a LUT with Amount `k` in it, as one that gives the same colours when it is blended at `k`. The part of a
 /// colour outside 0–1 (grain near white) then counts as much as it does where the LUT isn't baked, in sRGB.
 fn at_amount(baked: std::sync::Arc<crate::lut::Lut3d>, k: f32) -> (std::sync::Arc<crate::lut::Lut3d>, f32) {
-    // (at next to no Amount the division would only magnify rounding)
-    if k == 1.0 || k < 1e-3 {
-        return (baked, 1.0);
+    // (blending at `k` undoes what the division makes of rounding; at next to no Amount the LUT doesn't show at all)
+    if k == 1.0 || k < 1e-6 {
+        return (baked, k);
     }
     let (n, lo, hi) = (baked.size.max(2), baked.domain_min, baked.domain_max);
     let mut lut = (*baked).clone();

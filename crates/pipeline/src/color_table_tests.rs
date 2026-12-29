@@ -180,17 +180,17 @@ fn a_cube_lut_goes_on_outside_srgb() {
     }
 }
 
-/// Grain takes a white past 1, and at half the Amount half of that shows above what the LUT makes of white. A bake
+/// Grain takes a white past 1, and below full Amount part of that shows above what the LUT makes of white. A bake
 /// looked up at the colour cut to 0–1 lost it, so the grain of a P3 export was cut flat where an sRGB one's was not.
 #[test]
 fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
     let id = "lut:test-cube-grain";
     let white = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [4.0; 3]));
     register_cube(id, |c| c.map(|v| v * 0.6));
-    let of = |space| {
+    let of = |space, amount| {
         let mut s = DevelopSettings::default();
         s.profile.id = id.into();
-        s.profile.amount = 50.0;
+        s.profile.amount = amount;
         s.grain.amount = 100.0;
         // (its grain reaches white itself)
         s.process = lightcraft_develop::Process::V6.version();
@@ -200,12 +200,15 @@ fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
         let Some(DeepSamples::F32(v)) = crate::render(&white, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
         v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
     };
-    // (a neutral colour has the same encoded values in both)
-    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
-    let most = srgb.iter().fold(0.0, |a: f64, b| a.max(*b));
-    assert!(most > 0.805, "the grain goes past what the LUT makes of white: {most}");
-    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-    assert!(off < (most - 0.8) / 4.0, "off by {off}, of {}", most - 0.8);
+    for amount in [50.0, 0.05, 0.0] {
+        // (a neutral colour has the same encoded values in both)
+        let (srgb, p3) = (of(OutputSpace::Srgb, amount), of(OutputSpace::DisplayP3, amount));
+        let past = srgb.iter().fold(0.0, |a: f64, b| a.max(*b)) - (1.0 - 0.4 * amount / 100.0);
+        assert!(past > 0.005, "at {amount} the grain goes past what the LUT makes of white: {past}");
+        assert!(p3.iter().all(|v| v.is_finite()), "at {amount}");
+        let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < past / 4.0, "at {amount} off by {off}, of {past}");
+    }
     unregister(id);
 }
 
