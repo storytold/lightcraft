@@ -7,6 +7,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lightcraft_engine::REDO_WITHOUT_TRASH;
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
@@ -48,6 +49,12 @@ impl ToolResult {
             Ok(v) => Self::json(v),
             Err(e) => Self::error(e),
         }
+    }
+
+    /// A command's result: one that couldn't be saved is an error that keeps what the command did.
+    fn of_command(r: Result<Value, String>) -> Self {
+        let is_error = r.as_ref().map_or(true, crate::result_not_saved);
+        Self { is_error, ..Self::from(r) }
     }
 
     pub fn to_value(&self) -> Value {
@@ -121,7 +128,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -200,7 +207,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "set_develop",
             "Set develop settings",
-            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop).",
+            "Edit a photo (one undo step each for values and settings). `values` sets sliders by control id (see list_controls), e.g. {\"light.exposure\": 0.7, \"light.contrast\": 20}. `settings` deep-merges a partial develop-settings JSON (as returned by get_develop). A change of `orientation` turns the photo's Upright correction with it, also when the settings are sent back whole (a copy read before a turn, or with its numbers rounded, still names the photo's own correction); a different `geometry.upright_transform` is taken as given, and a change of `geometry.upright` drops it to be solved again. To copy edits to other photos, run `develop.copy` and `develop.paste`, or `develop.sync`, with command_run: they keep each photo's own correction, while settings JSON taken from one photo carries that photo's.",
             json!({
                 "id": photo_id,
                 "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "controlId → value"},
@@ -668,6 +675,20 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// [`activate`] for a tool that can still be refused: a photo that is already the only one selected is not selected
+/// again, as selecting commits an edit in progress and a refused export leaves it open. A state that can't be read
+/// is selected as before.
+fn activate_unless_selected(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+    if let Some(id) = args.get("id").and_then(Value::as_u64)
+        && let Ok(state) = exec(b, "library.state", json!({}))
+        && state["selection"]["active"].as_u64() == Some(id)
+        && state["selection"]["ids"].as_array().is_some_and(|ids| ids.len() == 1 && ids[0].as_u64() == Some(id))
+    {
+        return Ok(());
+    }
+    activate(b, args)
+}
+
 /// Where the backend writes a render or screenshot for us to read back: `<tag>.png` in a new
 /// `lightcraft-mcp-<pid>-<random>` folder in the temp dir, private to this user on Unix (0700).
 /// Straight in a shared /tmp, other users could read the PNG, and a name they took first made the
@@ -860,6 +881,27 @@ pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str,
 
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
+    call_tool_with_access(b, name, args, false)
+}
+
+pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
+    // All user-specified command IDs, including generated tools and batch steps, go through here.
+    let run_command = |b: &mut dyn Backend, id: &str, mut params: Value| {
+        if !allow_trash
+            && (matches!(id, "photo.trashFiles" | "dialog.trashFiles") || (id == "library.emptyRecentlyDeleted" && params["files"] == "trash"))
+        {
+            return Err("Removing original files requires starting the MCP server with --allow-trash-files".to_string());
+        }
+        if id == "edit.redo" {
+            let params = params.as_object_mut().ok_or("edit.redo parameters must be an object")?;
+            if allow_trash {
+                params.remove(REDO_WITHOUT_TRASH);
+            } else {
+                params.insert(REDO_WITHOUT_TRASH.into(), Value::Bool(true));
+            }
+        }
+        exec(b, id, params)
+    };
     let (name, args) = match resolve_alias(name, args) {
         Ok(r) => r,
         Err(e) => return ToolResult::error(e),
@@ -884,7 +926,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             crate::command_params::doc_of(name)
         });
         let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
-        return ToolResult::from(exec(b, &rest.replace('_', "."), args));
+        return ToolResult::of_command(run_command(b, &rest.replace('_', "."), args));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]
@@ -909,7 +951,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             }))
         }
         "command_run" => match s("id") {
-            Some(c) => ToolResult::from(exec(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
+            Some(c) => ToolResult::of_command(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
             None => ToolResult::error("missing `id`"),
         },
         "command_batch" => {
@@ -925,7 +967,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     continue;
                 };
-                match exec(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
+                match run_command(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
                     Ok(r) => {
                         let counts_as_failed = crate::result_failed(&r);
                         results.push(json!({"ok": true, "result": r}));
@@ -1043,7 +1085,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             }
         })),
         "render_photo" => render_photo(b, args),
-        "export" => ToolResult::from(activate(b, args).and_then(|_| {
+        "export" => ToolResult::of_command(activate_unless_selected(b, args).and_then(|_| {
             exec(
                 b,
                 "app.export",

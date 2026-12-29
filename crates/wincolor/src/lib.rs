@@ -18,7 +18,7 @@
 //!
 //! The Win32 calls (`MonitorFromWindow`, `GetMonitorInfoW`, `EnumDisplayDevicesW`, the `Wcs…`
 //! profile functions, `QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) are in the `win32` module,
-//! along with the Win32 calls for identifying, reopening read-only and discarding an open output. This is the only place besides
+//! along with the Win32 calls for identifying, dating, reopening read-only and discarding an open file. This is the only place besides
 //! `crates/sysmem` where LightCraft allows `unsafe`. The APIs are safe: any failure of
 //! [`monitor_color`] gives [`MonitorColor::Unknown`], and `open_file_id` gives `None`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -60,6 +60,13 @@ pub fn monitor_color(hwnd: isize) -> MonitorColor {
 #[cfg(windows)]
 pub fn open_file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
     win32::open_file_id(file)
+}
+
+/// When an opened Windows file last changed in any way (its content, its dates, its name), as the file system records
+/// it: unlike the modification time, a copy that keeps the dates can't put it back. `None` when it isn't recorded.
+#[cfg(windows)]
+pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
+    win32::open_file_change_time(file)
 }
 
 /// Discard a newly created output by its open handle, never by a possibly reused name.
@@ -124,7 +131,7 @@ mod win32 {
         CreateDCW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, DeleteDC, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
         MONITORINFOEXW, MonitorFromWindow,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx};
     use windows_sys::Win32::UI::ColorSystem::{
         CPST_NONE, CPT_ICC, GetColorDirectoryW, GetICMProfileW, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER, WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE,
         WcsGetDefaultColorProfile, WcsGetDefaultColorProfileSize, WcsGetUsePerUserProfiles,
@@ -148,6 +155,21 @@ mod win32 {
         };
         let id = info.FileId.Identifier;
         (ok != 0 && id != [0; 16]).then_some((info.VolumeSerialNumber, id))
+    }
+
+    pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: the open File owns the handle for the call, and the writable buffer has exactly
+        // the type and size that GetFileInformationByHandleEx expects for FileBasicInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&mut info as *mut FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        (ok != 0 && info.ChangeTime != 0).then_some(info.ChangeTime)
     }
 
     pub fn discard_open_output(file: &std::fs::File) -> std::io::Result<()> {

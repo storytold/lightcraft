@@ -38,10 +38,16 @@ pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 
 /// Whether a command's result carries `notSaved` (the library couldn't be saved) beside what it did: Edit In's copies,
-/// or the report of files erased for good. The command answers with that instead of an error, so a runner of several
-/// commands counts the step as failed, as it does a failed save of any other command.
+/// an export's files or contact sheet, the report of files erased for good, or the rows of an import. The command answers with that instead of an error, so
+/// a runner of several commands counts the step as failed, and an MCP tool that runs one marks its result as an error,
+/// as for a failed save of any other command.
 fn result_not_saved(result: &serde_json::Value) -> bool {
-    (result["copies"].is_array() || result["erased"].as_u64().is_some_and(|n| n > 0)) && result["notSaved"].is_string()
+    let did = result["copies"].is_array()
+        || result["files"].is_array()
+        || result["pages"].is_u64()
+        || result["imported"].is_array()
+        || result["erased"].as_u64().is_some_and(|n| n > 0);
+    did && result["notSaved"].is_string()
 }
 
 /// Whether an export's result lists a photo that failed (`{photo, file, error}` in `files`) beside the files it wrote.

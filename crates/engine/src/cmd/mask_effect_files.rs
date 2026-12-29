@@ -46,7 +46,6 @@ fn setting_label(key: &str) -> String {
     let k = key.trim_start_matches("Local");
     let lower = k.to_ascii_lowercase();
     match lower.as_str() {
-        "grain" => "Grain".into(),
         "toningluminance" => "Color luminance".into(),
         "pointcolors" => "Point Color".into(),
         "refinesaturation" => "Refine Saturation".into(),
@@ -95,8 +94,7 @@ fn delocalize(t: &str) -> &str {
 }
 
 /// A Lightroom local adjustment preset → an effect named after its title (else `stem`), and the
-/// settings we have no equivalent for (e.g. `Grain`, `Point Color`), which the effect keeps in
-/// `extra`.
+/// settings we have no equivalent for (e.g. `Point Color`), which the effect keeps in `extra`.
 pub fn parse_lr_local_template(text: &str, stem: &str) -> std::result::Result<(MaskEffect, Vec<String>), String> {
     let root = parse_lua(text.trim_start_matches('\u{feff}'))?;
     if root.get("type").and_then(Lua::str) != Some(LR_LOCAL_TYPE) {
@@ -402,15 +400,24 @@ pub fn assign_groups(found: Vec<Found>, group: Option<&str>) -> (Vec<Found>, Vec
     (effects.into_iter().map(|(f, _)| f).collect(), dividers)
 }
 
+/// What [`add_found`] did, as rows for the command's answer.
+pub struct Added {
+    pub imported: Vec<Value>,
+    pub dividers: Vec<Value>,
+    /// Why the preferences that hold the effects could not be written, for the answer's `notSaved`. The effects are in
+    /// the session all the same, and the next save writes them (the one at the command's end takes `notSaved` out).
+    pub not_saved: Option<String>,
+}
+
 /// Add the found effects (grouped; same-named ones replaced; effects left from an earlier import
-/// of a divider dropped) and save → the report rows `(imported, dividers)`.
-pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> Result<(Vec<Value>, Vec<Value>)> {
+/// of a divider dropped) and save.
+pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: bool) -> Added {
     let (effects, dividers) = assign_groups(found, group);
     let rows: Vec<Value> =
         effects.iter().map(|f| json!({"name": f.effect.name, "group": f.effect.group, "file": f.file, "unmapped": f.unmapped})).collect();
     let div_rows: Vec<Value> = dividers.iter().map(|(f, g)| json!({"name": f.effect.name, "group": g, "file": f.file})).collect();
     if dry || (effects.is_empty() && dividers.is_empty()) {
-        return Ok((rows, div_rows));
+        return Added { imported: rows, dividers: div_rows, not_saved: None };
     }
     s.mask_effects.retain(|e| !(e.is_empty() && dividers.iter().any(|(d, _)| d.effect.name.eq_ignore_ascii_case(&e.name))));
     // as `upsert`, with the names indexed once: a file of many effects doesn't scan the list per effect
@@ -433,8 +440,9 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
             }
         }
     }
-    s.save_prefs()?;
-    Ok((rows, div_rows))
+    let not_saved = s.save_prefs().err().map(|e| e.to_string());
+    s.prefs_not_saved_told |= not_saved.is_some();
+    Added { imported: rows, dividers: div_rows, not_saved }
 }
 
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
@@ -498,8 +506,13 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => failed.push((f, e)),
         }
     }
-    let (imported, dividers) = add_found(s, found, group, dry)?;
-    Ok(json!({"imported": imported, "dividers": dividers, "failed": failed.into_iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}))
+    let added = add_found(s, found, group, dry);
+    let failed: Vec<Value> = failed.into_iter().map(|(f, e)| json!([f, e])).collect();
+    let mut v = json!({"imported": added.imported, "dividers": added.dividers, "failed": failed});
+    if let Some(e) = added.not_saved {
+        v["notSaved"] = json!(e);
+    }
+    Ok(v)
 }
 
 pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
@@ -577,8 +590,9 @@ mod tests {
         assert!((e.adjust.texture + 30.0).abs() < 1e-9);
         assert!((e.adjust.noise - 10.0).abs() < 1e-9);
         assert!((e.adjust.amount - 100.0).abs() < 1e-9);
-        assert_eq!(unmapped, vec!["Color luminance".to_string(), "Grain".into(), "Point Color".into()]);
-        assert_eq!(e.extra.get("grain"), Some(&json!(0.25)), "kept for export");
+        assert_eq!(unmapped, vec!["Color luminance".to_string(), "Point Color".into()]);
+        assert_eq!(e.adjust.grain, 25.0, "grain is a local slider now");
+        assert!(!e.extra.contains_key("grain"));
         assert_eq!(e.extra["pointColors"][0]["HueRange"]["UpperFull"], json!(0.6));
         assert!(!e.extra.contains_key("refineSaturation"), "zero settings aren't kept");
     }
@@ -634,7 +648,8 @@ mod tests {
         let (e, unmapped) = parse_local_xmp(ACR, "file").unwrap();
         assert_eq!((e.name.as_str(), e.group.as_str()), ("Lift Shadows", "Faces"));
         assert_eq!((e.adjust.exposure, e.adjust.shadows), (1.0, 40.0));
-        assert_eq!(unmapped, vec!["Grain".to_string()]);
+        assert_eq!(e.adjust.grain, 20.0, "LocalGrain is a fraction, x100");
+        assert!(unmapped.is_empty(), "{unmapped:?}");
         // a develop preset is not one
         let develop = ACR
             .replace(

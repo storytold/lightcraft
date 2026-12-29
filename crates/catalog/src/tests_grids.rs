@@ -78,7 +78,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
         let op = Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{i}")) },
-                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false } },
+                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false, control: None } },
             ],
         };
         c.apply(op.clone()).unwrap();
@@ -114,6 +114,29 @@ fn snapshot_deduplicates_shared_grid() {
         let MaskShape::Object { seg: Some(seg), .. } = &h.settings.masks[0].components[0].shape else { panic!("an Object mask") };
         assert_eq!((&*seg.data, seg.grid), (blob.as_str(), None), "every step's grid is back inline");
     }
+}
+
+/// The stored form of settings works out a difference from the defaults. A record that just stated some settings (an
+/// edit's `SetDevelop`, appended on the thread that then compacts) holds them with their grid inline; a snapshot, whose
+/// masks refer to its own table of grids, must not take that and write the grid again beside the table, for the photo
+/// and for the step equal to them.
+#[test]
+fn a_snapshot_shares_the_grid_of_settings_a_record_just_stated() {
+    let (live, ops, _, blob) = masked_catalog(1);
+    let m = MemStore::new();
+    let (mut j, _, _) = open(&m);
+    j.append(&ops).unwrap();
+    j.snapshot(&live).unwrap();
+    drop(j);
+
+    let snap_bytes = m.get(SNAPSHOT).unwrap();
+    let body = std::str::from_utf8(&snap_bytes).unwrap();
+    assert_eq!(body.match_indices(&blob).count(), 1, "the grid is in the table once; the photo and its step refer to it");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["catalog"]["grids"].as_array().unwrap().len(), 1);
+    let (_, loaded, report) = open(&m);
+    assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
+    assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
 /// A catalog written before the shared table (grids inline everywhere, format v9) loads as it
@@ -251,7 +274,7 @@ fn versions_share_the_grid_too() {
     let settings = Arc::new(settings_with_seg(seg, 0.5));
     let versions =
         Op::SetVersions { id, versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }] };
-    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, start: false } };
+    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, start: false, control: None } };
     let mut live = Catalog::new();
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
@@ -288,7 +311,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut photo = Photo::new(id, Source::File { path: "/p/2.jpg".into() }, "2.jpg", "JPEG", 60, 40, "2026-01-01");
     photo.develop = edit.clone();
     photo.import_look = Some(Arc::new(look));
-    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, start: false });
+    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, start: false, control: None });
     let add = Op::AddPhoto { photo: Box::new(photo) };
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();
@@ -352,6 +375,9 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
     let MaskShape::Object { seg: Some(seg), .. } = &loaded.photo(two).unwrap().develop.masks[0].components[0].shape else { panic!("an Object mask") };
     assert_eq!((&*seg.data, seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
+    // (both in the full form: photo two's settings in `live` carry the stray `grid`, which a difference from the defaults
+    // can't read back, so they are written in full there, where the loaded ones, without it, are written as a difference)
+    let _full = crate::stored::writing_full();
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
@@ -430,7 +456,7 @@ fn resolved_grid_references_share_equal_settings() {
         let name = format!("{n}.jpg");
         ops.push(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, &name, "JPEG", 60, 40, "2026-01-01")) });
         ops.push(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some("t".into()) });
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), start: false } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), start: false, control: None } });
         ops.push(Op::SetVersions {
             id,
             versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }],
@@ -473,7 +499,7 @@ fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
     let mut last = Arc::new(DevelopSettings::default());
     for i in 1..=10u32 {
         last = Arc::new(settings_with_seg(seg.clone(), f64::from(i) * 0.1));
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), start: false } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), start: false, control: None } });
     }
     ops.push(Op::SetDevelop { id, settings: last, label: "Exposure".into(), edited: Some("t".into()) });
     for op in &ops {
