@@ -91,9 +91,11 @@ impl Session {
 /// being edited, those an undo / redo step changes, those with a smart preview and those in `keep`.
 /// Having been looked at keeps nothing: not the selection (a neighbour is selected instead), not
 /// having been the photo before, not the undo step of the browse that added the record (the
-/// record is taken out of it). Nor does being on a disk that is away: Local shows what is there,
-/// and browsing again brings the photos back. Nothing goes while files are on their way to the Trash or
-/// back from it: they are not where their records say yet. Returns how many went.
+/// record is taken out of it). Nor does being on a disk that is away, if the folder can be listed
+/// without it: Local shows what is there, and browsing again brings the photos back. (A folder that
+/// can't be listed fails the browse before this, and keeps its records.) Nothing goes while files
+/// are on their way to the Trash or back from it: they are not where their records say yet.
+/// Returns how many went.
 fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], keep: &[PhotoId]) -> usize {
     if s.trash_busy() {
         return 0;
@@ -134,8 +136,8 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
     let mut forgotten: HashSet<PhotoId> = HashSet::new();
     let forgettable = s.catalog.forgettable_local(&gone);
     // (what the view showed is only needed to select a neighbour)
-    let selected = |s: &Session, id: &PhotoId| s.selection.active == Some(*id) || s.selection.contains(*id);
-    let shown = if forgettable.iter().any(|id| selected(s, id)) { s.visible_cloned() } else { Vec::new() };
+    let selected: HashSet<PhotoId> = s.selection.ids.iter().copied().chain(s.selection.active).collect();
+    let shown = if forgettable.iter().any(|id| selected.contains(id)) { s.visible_cloned() } else { Vec::new() };
     for chunk in forgettable.chunks(2000) {
         let op = Op::Batch { ops: chunk.iter().map(|id| Op::RemovePhoto { id: *id }).collect() };
         match s.catalog.apply(op.clone()) {
@@ -157,7 +159,7 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
         s.media.forget(*id);
     }
     s.previous_active = s.previous_active.filter(|id| !forgotten.contains(id));
-    if forgotten.iter().any(|id| selected(s, id)) {
+    if !forgotten.is_disjoint(&selected) {
         super::library::select_after_deletion(s, &shown);
     }
     log::info!("forgot {} untouched Local record(s) of files gone from {dir}", forgotten.len());

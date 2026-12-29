@@ -6,8 +6,9 @@
 - A photo you opened under Local, then moved or deleted in another app, no longer stays behind as "original offline"
   until LightCraft is restarted. It leaves when you open its folder again, also when it is the selected photo: the
   one next to it is selected instead. Photos you rated, edited or organised stay and are shown as missing.
-- Local photos on a drive that is unplugged go the same way when their folder is opened, and come back when the
-  folder is opened with the drive connected.
+- A folder that can't be opened, such as one on a drive that is unplugged, keeps its Local photos. If the folder does
+  open, files missing from it or its subfolders count as gone, also when they were on a drive that is unplugged. Those
+  photos come back when the folder is opened again with the drive connected.
 
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
