@@ -328,42 +328,29 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     }
 }
 
-/// The photos an Edit In that waits for its editor was asked for ([`pin_targets`]), as they were then.
-struct Pinned {
-    /// Those of them in the library when it was asked: one of these gone when the editor is found
-    /// left the library meanwhile.
-    there: Vec<u64>,
-    /// Whether the call named them (`ids` or `id`) rather than taking the selection.
-    named: bool,
-}
-
 /// `params` names the photos it acts on, as `ids`: those selected now, when it named none (a
 /// command that goes on once a lookup has finished acts on what was selected when it was asked
 /// for). With no photo to act on, it is refused now, in the engine's words, before anything is
 /// looked for.
-fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<Pinned, String> {
-    let ids: Vec<u64> = app.session.targets(params).map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect();
+fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<PinnedPhotos, String> {
+    let ids = app.session.targets(params).map_err(|e| e.to_string())?;
     if ids.is_empty() {
         return Err(no_photo_to_edit(app, params));
     }
-    let catalog = &app.session.catalog;
-    let there = ids.iter().copied().filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_some()).collect();
-    let named = names_photos(params);
+    let pinned = PinnedPhotos::new(app, ids, names_photos(params));
     if let Some(o) = params.as_object_mut() {
         // (`ids` comes before `id` in the engine's reading of a call: one `id` is this list of one)
-        o.insert("ids".into(), json!(ids));
+        o.insert("ids".into(), json!(pinned.ids.iter().map(|id| id.0).collect::<Vec<_>>()));
     }
-    Ok(Pinned { there, named })
+    Ok(pinned)
 }
 
-/// Leave out of `params`' photos ([`pin_targets`]) those that left the library while the editor
-/// was looked for (an undo of their import, a removal); the others go on, whether the call named
-/// them or took the selection. Those it named are returned, for the result's `notMade`; those of
+/// Leave out of `params`' photos ([`pin_targets`]) those gone while the editor was looked for
+/// ([`PinnedPhotos::gone`]); the others go on, whether the call named them or took the selection. Those it named are returned, for the result's `notMade`; those of
 /// the selection are left out silently, as the selection leaves them out. When none is left, it
 /// is refused as with none selected, whatever the removal selected afterwards.
-fn still_there(app: &LightcraftApp, params: &mut Value, pinned: &Pinned) -> Result<Vec<u64>, String> {
-    let catalog = &app.session.catalog;
-    let gone: Vec<u64> = pinned.there.iter().copied().filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_none()).collect();
+fn still_there(app: &LightcraftApp, params: &mut Value, pinned: &PinnedPhotos) -> Result<Vec<u64>, String> {
+    let gone: Vec<u64> = pinned.gone(app).into_iter().map(|id| id.0).collect();
     let left: Vec<u64> =
         params["ids"].as_array().map(|ids| ids.iter().filter_map(Value::as_u64).filter(|id| !gone.contains(id)).collect()).unwrap_or_default();
     if left.is_empty() {
@@ -374,8 +361,7 @@ fn still_there(app: &LightcraftApp, params: &mut Value, pinned: &Pinned) -> Resu
     if let Some(o) = params.as_object_mut() {
         o.insert("ids".into(), json!(left));
     }
-    let mut named = std::collections::HashSet::new();
-    Ok(if pinned.named { gone.into_iter().filter(|id| named.insert(*id)).collect() } else { Vec::new() })
+    Ok(if pinned.named { gone } else { Vec::new() })
 }
 
 /// The engine's refusal of Edit In (`params`) with no photo to copy.
@@ -768,23 +754,54 @@ fn pin_originals(app: &LightcraftApp, p: &Value) -> Result<PinnedPhotos, String>
     if ids.len() > MAX_ORIGINALS {
         return Err(format!("{} photos selected: open at most {MAX_ORIGINALS} originals at a time", ids.len()));
     }
-    Ok(PinnedPhotos { ids, named: names_photos(p) })
+    Ok(PinnedPhotos::new(app, ids, names_photos(p)))
 }
 
-/// Photos an action was asked for ([`pin_originals`]): named by the caller, or taken from the selection.
+/// Photos an Edit In or Open Original was asked for ([`pin_targets`], [`pin_originals`]): named by
+/// the caller, or taken from the selection, with how they were then.
 struct PinnedPhotos {
     ids: Vec<lightcraft_engine::catalog::PhotoId>,
+    /// Those of them in the library when it was asked for, and whether each was in Recently Deleted then.
+    there: Vec<(lightcraft_engine::catalog::PhotoId, bool)>,
     named: bool,
 }
 
+impl PinnedPhotos {
+    fn new(app: &LightcraftApp, ids: Vec<lightcraft_engine::catalog::PhotoId>, named: bool) -> Self {
+        let there = ids.iter().filter_map(|&id| app.session.catalog.photo(id).map(|p| (id, p.deleted))).collect();
+        Self { ids, there, named }
+    }
+
+    /// The photos gone since they were asked for (while the editor was looked for), each once: one
+    /// that left the library (an undo of its import, a removal), and one moved to Recently Deleted.
+    /// One that was in Recently Deleted when it was asked for was chosen there: it goes on.
+    fn gone(&self, app: &LightcraftApp) -> Vec<lightcraft_engine::catalog::PhotoId> {
+        let mut gone = Vec::new();
+        for &(id, was_deleted) in &self.there {
+            let now_gone = app.session.catalog.photo(id).is_none_or(|p| p.deleted && !was_deleted);
+            if now_gone && !gone.contains(&id) {
+                gone.push(id);
+            }
+        }
+        gone
+    }
+}
+
 /// The original files of `photos` as the library has them now, with the photos skipped and why.
-/// A photo not in the library (it left while the editor was looked for: an undo of its import, a
-/// removal) is skipped as "no such photo" when the caller named it, and left out as the selection
-/// leaves it out when it was taken from the selection; with none left it is refused as with none.
+/// A photo not in the library, or gone while the editor was looked for ([`PinnedPhotos::gone`]),
+/// is skipped as "no such photo" when the caller named it, and left out as the selection leaves
+/// it out when it was taken from the selection; with none left it is refused as with none.
 fn originals(app: &LightcraftApp, photos: &PinnedPhotos) -> Result<Originals, String> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let gone = photos.gone(app);
     for &id in &photos.ids {
+        if gone.contains(&id) {
+            if photos.named {
+                skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO}));
+            }
+            continue;
+        }
         // the path may come from an imported catalog: only a photo file LightCraft reads is
         // handed to the opener, never a program (#2135)
         match app.session.catalog.photo(id).map(|ph| (ph.file_name.clone(), ph.source.clone())) {

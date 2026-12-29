@@ -2792,6 +2792,130 @@ fn do_meanwhile(h: &mut Headless, ids: &[u64], meanwhile: Meanwhile) {
     }
 }
 
+/// Which photos a [`trashed_meanwhile_case`] asks for.
+#[derive(Clone, Copy, Debug)]
+enum TrashedTargets {
+    /// x, which the user moves to Recently Deleted while the editor is looked for.
+    Live,
+    /// w, already in Recently Deleted when it was asked for.
+    Deleted,
+    /// x, y and w.
+    Mix,
+}
+
+/// An Edit In or Open Original that waits for its editor (#4609) takes a photo the user moved to Recently Deleted
+/// meanwhile as gone, as it takes one removed for good: no copy of it is made, its original isn't opened, and with
+/// none left it is refused once, in the words it has for none; a photo that was in Recently Deleted when it was
+/// asked for (chosen there) is still copied or opened. Whether the photos were named or selected.
+#[test]
+fn an_editor_lookup_takes_a_photo_deleted_meanwhile_as_gone() {
+    for edit in [true, false] {
+        for named in [true, false] {
+            for targets in [TrashedTargets::Live, TrashedTargets::Deleted, TrashedTargets::Mix] {
+                trashed_meanwhile_case(edit, named, targets);
+            }
+        }
+    }
+}
+
+/// One case of [`an_editor_lookup_takes_a_photo_deleted_meanwhile_as_gone`]: of x, y and w (w in Recently Deleted),
+/// Edit In (`edit`) or Open Original is asked for `targets`, by `ids` or by selecting them (`named`), and x is moved to
+/// Recently Deleted while the editor is looked for.
+fn trashed_meanwhile_case(edit: bool, named: bool, targets: TrashedTargets) {
+    use lightcraft_catalog::PhotoId;
+    let case = format!("{} named={named} {targets:?}", if edit { "Edit In" } else { "Open Original" });
+    let dir = std::env::temp_dir().join(format!("lc-ui-trashed-{}-{edit}-{named}-{targets:?}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, release) = (o.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                let _ = release.lock().unwrap().recv();
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let paths: Vec<String> = ["x.png", "y.png", "w.png"]
+        .iter()
+        .zip(1u8..)
+        .map(|(name, seed)| {
+            let path = dir.join(name);
+            write_test_png(&path, seed);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+    let (x, y, w) = (ids[0], ids[1], ids[2]);
+    session.execute("photo.delete", &json!({"ids": [w]})).unwrap();
+    let deleted = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).is_some_and(|p| p.deleted);
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    assert!(deleted(&h, w), "{case}: w is in Recently Deleted");
+    let asked = match targets {
+        TrashedTargets::Live => vec![x],
+        TrashedTargets::Deleted => vec![w],
+        TrashedTargets::Mix => vec![x, y, w],
+    };
+    exec(&mut h, "library.select", json!({"ids": asked}));
+    let command = if edit { "photo.editInExternal" } else { "photo.openOriginalInExternal" };
+    let params = if named { json!({"ids": asked}) } else { json!({}) };
+    let rx = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup")), "{case}: looked for");
+    exec(&mut h, "photo.delete", json!({"ids": [x]}));
+    assert!(deleted(&h, x), "{case}: x is in Recently Deleted now");
+    let n = h.app.session.catalog.len();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert!(!answered_again(&mut h, &rx), "{case}: one answer");
+    let handed = opened.lock().unwrap().clone();
+    // what goes on: all asked for but x
+    let left: Vec<u64> = asked.iter().copied().filter(|id| *id != x).collect();
+    if left.is_empty() {
+        assert_eq!(r["ok"], false, "{case}: refused, x is gone: {r}");
+        let want = if edit {
+            "no photo selected"
+        } else if named {
+            "nothing to open: no such photo"
+        } else {
+            "no photo selected"
+        };
+        assert!(r["error"].as_str().is_some_and(|e| e.contains(want)), "{case}: {r}");
+        assert!(handed.is_empty(), "{case}: nothing opened: {handed:?}");
+        assert_eq!(h.app.session.catalog.len(), n, "{case}: no copy made");
+    } else if edit {
+        assert_eq!(r["ok"], true, "{case}: {r}");
+        let made_of: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["original"].as_u64()).collect();
+        assert_eq!(made_of, left, "{case}: copies of all but x: {r}");
+        assert_eq!(handed.len(), left.len(), "{case}: {handed:?}");
+        assert!(!handed.iter().any(|p| p.contains("x-Edit")), "{case}: {handed:?}");
+        let not_made: Vec<u64> = r["result"]["notMade"].as_array().map(|n| n.iter().filter_map(|p| p["id"].as_u64()).collect()).unwrap_or_default();
+        assert_eq!(not_made, if named && asked.contains(&x) { vec![x] } else { Vec::new() }, "{case}: {r}");
+    } else {
+        assert_eq!(r["ok"], true, "{case}: {r}");
+        let mut want: Vec<String> = left
+            .iter()
+            .map(|id| std::path::absolute(&paths[ids.iter().position(|i| i == id).unwrap()]).unwrap().to_string_lossy().into_owned())
+            .collect();
+        let mut got = handed.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{case}: the originals of all but x");
+        let skipped: Vec<u64> = r["result"]["skipped"].as_array().map(|s| s.iter().filter_map(|p| p["id"].as_u64()).collect()).unwrap_or_default();
+        assert_eq!(skipped, if named && asked.contains(&x) { vec![x] } else { Vec::new() }, "{case}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// An Edit In of [`meanwhile_case`] that went ahead: the copies (`r`, opened in `handed`) are of
 /// `originals` (named by `stems`), `notMade` names `not_made`, and the selection is the copies when
 /// it was `unchanged`, else the user's (`users`).
