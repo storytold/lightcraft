@@ -113,13 +113,13 @@ impl AutomationRoots {
         one_name(path)
     }
 
-    /// May `path` and its known placed destination be written/removed without another name
+    /// May `path` and its known placed destination be accessed without another name
     /// escaping the roots? A same-file pair is allowed only when those are its exactly two names.
-    pub fn check_write_pair(&self, path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Result<(), String> {
+    fn check_pair(&self, path: impl AsRef<Path>, placed: impl AsRef<Path>, access: Access) -> Result<(), String> {
         let path = path.as_ref();
         let placed = placed.as_ref();
-        self.check_location(path, Access::Write)?;
-        self.check_location(placed, Access::Write)?;
+        self.check_location(path, access)?;
+        self.check_location(placed, access)?;
         // one entry named twice is no pair: its other name, if it has one, is somebody else's
         // (a link to the source is judged below as one: it is a link, not a second name, whatever it resolves to)
         let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
@@ -149,6 +149,18 @@ impl AutomationRoots {
             one_name(path)?;
             one_name(placed)
         }
+    }
+
+    /// May `path` and its known placed destination be written/removed without another name
+    /// escaping the roots? A same-file pair is allowed only when those are its exactly two names.
+    pub fn check_write_pair(&self, path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Result<(), String> {
+        self.check_pair(path, placed, Access::Write)
+    }
+
+    /// May `path` and its known placed destination be read without another name
+    /// escaping the roots? A same-file pair is allowed only when those are its exactly two names.
+    pub fn check_read_pair(&self, path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Result<(), String> {
+        self.check_pair(path, placed, Access::Read)
     }
 
     /// Check root membership and link-entry location without applying the multiple-name rule.
@@ -438,6 +450,11 @@ pub fn check_write_pair(path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Res
     current().map_or(Ok(()), |r| r.check_write_pair(path, placed))
 }
 
+/// Check reading a file when its only other name may be the move's verified destination.
+pub(crate) fn check_read_pair(path: impl AsRef<Path>, placed: impl AsRef<Path>) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_read_pair(path, placed))
+}
+
 /// Refuse `path` when it is a file with another name, even if its folder is the library's own.
 ///
 /// Location is not checked: a library copy outside the automation roots is still the operator's
@@ -513,7 +530,7 @@ impl AutomationRoots {
             std::path::absolute(path).map_err(|e| Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display())))?;
         // before any link on the way is followed: following one that leads to another computer contacts it
         if self.link_leads_to_network(&absolute, MAX_LINK_HOPS) {
-            return Err(Unresolved::Named(format!("automation path rejected: network and device paths are not allowed: {}", path.display())));
+            return Err(Unresolved::Hidden(format!("automation path rejected: network and device paths are not allowed: {}", path.display())));
         }
         // The names below the nearest existing folder, last first.
         let mut missing: Vec<OsString> = vec![];
@@ -1191,10 +1208,12 @@ mod tests {
             lightcraft_testkit::skip!(System, "a symbolic link could not be made: {e}");
             return;
         }
-        for access in [Access::Read, Access::Write] {
+        for (access, needle) in [(Access::Read, "outside the read root"), (Access::Write, "outside the write root")] {
             let e = roots.check(s(link.join("x.jpg")), access).unwrap_err();
-            assert!(e.contains("network and device paths are not allowed") && !e.contains("cannot resolve"), "{access:?}: {e}");
+            assert!(e.contains(needle) && !e.contains("cannot resolve") && !e.contains("network and device paths"), "{access:?}: {e}");
         }
+        let explicit = roots.check(r"\\203.0.113.5\share\x.jpg", Access::Read).unwrap_err();
+        assert!(explicit.contains("network and device paths are not allowed"), "{explicit}");
         let _ = std::fs::remove_dir_all(base);
     }
 

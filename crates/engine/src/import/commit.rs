@@ -309,7 +309,8 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
-    let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    let paired = placed.map(|p| p.src.as_path());
+    let (copy, made) = crate::import_move::backup_copy_paired(Path::new(stored), root, to, expect, paired)?;
     if made {
         written.extend(crate::import_move::Written::made_from(original, &copy, expect));
     }
@@ -317,7 +318,7 @@ fn back_up(
         return Err(refuse(&copy));
     }
     for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
-        let (c, made) = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        let (c, made) = crate::import_move::backup_copy_paired(&sc.dst, root, to, None, Some(&sc.src))?;
         if made {
             written.extend(crate::import_move::Written::copy_of(&sc.src, &c, None));
         }

@@ -569,6 +569,11 @@ pub fn check_command(id: &str, params: &Value) -> Result<(), String> {
                     at = at.and_then(|v| v.get(part));
                 }
                 match (at, first_cells) {
+                    // `library.import` ignores `destination` when adding in place (`mode` omitted or `"add"`).
+                    (Some(_), false)
+                        if id == "library.import"
+                            && name == "destination"
+                            && params.get("mode").is_none_or(|m| m.is_null() || m.as_str() == Some("add")) => {}
                     // a folder that new files are made in: a link to one is judged by where it leads
                     (Some(Value::String(dir)), false) if CONTAINERS.contains(&(id, name)) => {
                         if !dir.is_empty() {
@@ -730,12 +735,19 @@ mod tests {
             for (id, params) in PATHS {
                 for (name, access) in *params {
                     let inside = base.join(if *access == Read { "in/x" } else { "out/x" }).to_string_lossy().into_owned();
-                    assert!(check_command(id, &with_param(name, json!(inside))).is_ok(), "{id} {name} inside");
-                    let refused = with_param(name, json!(outside));
+                    let with_mode = |val: Value| {
+                        let mut p = with_param(name, val);
+                        if *id == "library.import" {
+                            p["mode"] = json!("copy");
+                        }
+                        p
+                    };
+                    assert!(check_command(id, &with_mode(json!(inside))).is_ok(), "{id} {name} inside");
+                    let refused = with_mode(json!(outside));
                     assert!(check_command(id, &refused).unwrap_err().contains("automation"), "{id} {name}");
                     // also in a list, and with the blanks a command trims away
-                    assert!(check_command(id, &with_param(name, json!([[outside]]))).is_err(), "{id} {name} in a list");
-                    assert!(check_command(id, &with_param(name, json!(format!(" {outside}")))).is_err(), "{id} {name} with a blank");
+                    assert!(check_command(id, &with_mode(json!([[outside]]))).is_err(), "{id} {name} in a list");
+                    assert!(check_command(id, &with_mode(json!(format!(" {outside}")))).is_err(), "{id} {name} with a blank");
                 }
             }
         });
@@ -771,11 +783,19 @@ mod tests {
         std::os::unix::fs::symlink(base.join("outside"), &away).unwrap();
         confine(Some(&roots), || {
             for (id, name) in CONTAINERS {
-                let at = |dir: &std::path::Path| with_param(name, json!(dir.to_string_lossy()));
+                let at = |dir: &std::path::Path| {
+                    let mut p = with_param(name, json!(dir.to_string_lossy()));
+                    if *id == "library.import" {
+                        p["mode"] = json!("copy");
+                    }
+                    p
+                };
                 assert!(check_command(id, &at(&alias)).is_ok(), "{id}.{name}: an alias of the write root");
                 let refused = check_command(id, &at(&away)).unwrap_err();
                 assert!(refused.contains("automation"), "{id}.{name}: {refused}");
             }
+            assert!(check_command("library.import", &json!({"paths": [], "mode": "add", "destination": away.to_string_lossy()})).is_ok());
+            assert!(check_command("library.import", &json!({"paths": [], "destination": away.to_string_lossy()})).is_ok());
         });
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -916,10 +936,28 @@ mod tests {
         CHECKS.iter().any(|api| code.contains(api))
     }
 
-    /// Strip trailing test modules (`#[cfg(test)]` or `#[cfg(all(test, ...))]`).
+    /// Strip trailing test modules (`#[cfg(test)]` or `#[cfg(all(test, ...))]` directly preceding a `mod`).
     fn before_tests(code: &str) -> &str {
-        let end = [code.find("\n#[cfg(test)]"), code.find("\n#[cfg(all(test,")].into_iter().flatten().min().unwrap_or(code.len());
-        &code[..end]
+        let mut at = 0usize;
+        let lines: Vec<&str> = code.split('\n').collect();
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(all(test,") {
+                let mut j = i + 1;
+                while let Some(next) = lines.get(j).map(|l| l.trim_start()) {
+                    if next.is_empty() || next.starts_with("//") || next.starts_with("#[") {
+                        j += 1;
+                        continue;
+                    }
+                    if next.starts_with("mod ") || next.starts_with("pub mod ") || next.starts_with("pub(crate) mod ") {
+                        return &code[..at];
+                    }
+                    break;
+                }
+            }
+            at = at.saturating_add(line.len()).saturating_add(1);
+        }
+        code
     }
 
     /// Functions in `code`, each as `(name, body)`. One check in a file does not cover another function.
@@ -1031,9 +1069,20 @@ mod tests {
                     "smart.rs::restore",
                     "smart.rs::recover",
                     "smart.rs::remove_if_second_copy",
-                    // library's own `Profiles/` folder copy writer (called with `profiles_dir(s)`)
+                    // library's own `Profiles/` folder guard (checks `profiles_dir_allowed` before `create_dir_all`)
                     "cmd/lut_profiles.rs::ready_profiles_dir",
-                    "cmd/lut_profiles.rs::write_profile_copy",
+                    // trusted private-copy openers (used only for extracted backup catalogs and verified hard-link pairs)
+                    "read_file.rs::open_for_read_unchecked",
+                    "read_file.rs::open_regular_unchecked",
+                    "lightroom_sqlite.rs::open_private",
+                    // rollback/cleanup helpers gated by `FileId`, `HeldOriginal::open`, `hash_file`, or `open_input_paired`
+                    "import_move.rs::remove_ours",
+                    "import_move.rs::remove_orphan",
+                    "import_move.rs::copy_verified_paired",
+                    "import_move.rs::finish_unidentified_copy",
+                    // `#[cfg(test)] impl Scratch` temp-dir helper in `trash.rs`
+                    "trash.rs::claim",
+                    "trash.rs::drop",
                     // library's own `Interop` import index folder (guarded by `OpenedFolder::check()` + `require_real_directory`)
                     "lightroom_job.rs::require_index_folder",
                     "lightroom_job.rs::finish",

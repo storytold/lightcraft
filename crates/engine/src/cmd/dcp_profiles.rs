@@ -69,16 +69,26 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
     s.media.camera_profiles = loaded.into_iter().collect();
 }
 
+/// Shared folder-ownership check for `Profiles/` itself before creating or writing inside it.
+pub(crate) fn library_folder_unchanged(s: &Session) -> bool {
+    match &s.opening_folder {
+        Some(f) => f.check().is_ok(),
+        None => s.library.as_ref().is_none_or(crate::library::Library::folder_unchanged),
+    }
+}
+
+/// Whether the library's `Profiles/` folder `dir` may be created before any write inside it.
+pub(crate) fn profiles_dir_allowed(s: &Session, dir: &Path) -> std::result::Result<(), String> {
+    let is_link = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link && library_folder_unchanged(s) { Ok(()) } else { crate::file_access::check_write_container(dir) }
+}
+
 /// Whether `file` is the library's own copy: directly in its profiles folder `dir`, neither of them a link. The operator
 /// chose the library, so it isn't confined, wherever the automation roots are; a link there is judged like any other path.
 pub(crate) fn library_owned(s: &Session, dir: Option<&Path>, file: &Path) -> bool {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     // (and the library folder is still the one that was opened: swapped for a link out of the roots, nothing in it is the library's own)
-    dir.is_some_and(|d| file.parent() == Some(d) && !is_link(d) && !is_link(file))
-        && match &s.opening_folder {
-            Some(f) => f.check().is_ok(),
-            None => s.library.as_ref().is_none_or(crate::library::Library::folder_unchanged),
-        }
+    dir.is_some_and(|d| file.parent() == Some(d) && !is_link(d) && !is_link(file)) && library_folder_unchanged(s)
 }
 
 /// Whether the profile file `file` may be written or removed, with `dir` the library's profiles folder.
@@ -94,9 +104,12 @@ pub(super) fn write_allowed(s: &Session, dir: Option<&Path>, file: &Path) -> std
 ///
 /// The folder is recorded before the question is asked and the write goes through that record, which refuses once the
 /// name `dir` leads somewhere else: what was judged is the folder written to, never a path looked up again.
-pub(super) fn write_profile(s: &Session, dir: &Path, file: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+pub(crate) fn write_profile(s: &Session, dir: &Path, file: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
     use lightcraft_catalog::store::Store;
     let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| "not a file name".to_string())?;
+    // Check before `FsStore::open` so an unauthorized link is never passed to `create_dir_all`.
+    profiles_dir_allowed(s, dir)?;
+    write_allowed(s, Some(dir), file)?;
     let mut folder = lightcraft_catalog::store::FsStore::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     write_allowed(s, Some(dir), file)?;
     folder.write_atomic(name, bytes).map_err(|e| e.to_string())
@@ -166,7 +179,7 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
-    let dir_error = super::lut_profiles::ready_profiles_dir(dir.as_deref());
+    let dir_error = super::lut_profiles::ready_profiles_dir(s, dir.as_deref());
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();

@@ -887,6 +887,11 @@ enum Held {
 /// complete preview). The check reads a few bytes, and the header and the JPEG end marker of a
 /// preview.
 fn held(path: &Path) -> std::io::Result<Held> {
+    held_with(path, None)
+}
+
+/// [`held`] allowing an exact two-name preview recovery pair `(path, paired_with)` when `paired_with` is given.
+fn held_with(path: &Path, paired_with: Option<&Path>) -> std::io::Result<Held> {
     use std::io::{Read, Seek, SeekFrom};
     let status = match std::fs::symlink_metadata(path) {
         Ok(status) => status,
@@ -900,7 +905,13 @@ fn held(path: &Path) -> std::io::Result<Held> {
     if !status.is_file() || path.file_name().and_then(preview_name).is_none() {
         return Err(not_ours());
     }
-    let mut file = crate::read_file::open_regular(path)?;
+    let mut file = match paired_with {
+        Some(other) => {
+            crate::file_access::check_read_pair(path, other).map_err(std::io::Error::other)?;
+            crate::read_file::open_regular_unchecked(path)?
+        }
+        None => crate::read_file::open_regular(path)?,
+    };
     let mut head = Vec::with_capacity(MAGIC.len());
     (&mut file).take(MAGIC.len() as u64).read_to_end(&mut head)?;
     if head != MAGIC {
@@ -971,12 +982,14 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         let Some(name) = a.file_name().and_then(|n| n.to_str()).map(|n| a.with_file_name(without_aside(n).0)) else {
             continue;
         };
-        if let Err(err) = crate::file_access::check_write(&a).and_then(|()| crate::file_access::check_write(&name)) {
+        // A crash between the hard link and removing `.aside` leaves an exact two-name pair;
+        // `check_write_pair` allows only that pair while still rejecting links or a third name.
+        if let Err(err) = crate::file_access::check_write_pair(&a, &name) {
             failed.push(format!("{}: {err}", a.display()));
             continue;
         }
         // a file that isn't ours stays, whatever its name, and is reported ([`held`])
-        let back = match held(&a) {
+        let back = match held_with(&a, Some(&name)) {
             Ok(Held::Free) => continue, // gone meanwhile (another session recovered it)
             Ok(kind) => recover(&a, &name, kind == Held::Complete),
             Err(err) => Err(err),

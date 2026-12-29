@@ -312,7 +312,7 @@ fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Va
 
 /// Write `text` as the library's copy of profile `id` in `dir` (the file it had, when it had one
 /// there): the copy's path, or why it couldn't be written (the file's `failed` row).
-fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<String, String> {
+fn write_copy(s: &Session, dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<String, String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
     let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
@@ -325,7 +325,10 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
                 .ok_or_else(|| format!("profile id `{}` can't name a file", id.escape_debug()))?
         )),
     };
-    crate::cmd::lut_profiles::write_profile_copy(&f, text.as_bytes(), dir_error)?;
+    if let Some(e) = dir_error {
+        return Err(e.to_string());
+    }
+    crate::cmd::dcp_profiles::write_profile(s, dir, &f, text.as_bytes()).map_err(|e| format!("{}: {e}", f.display()))?;
     Ok(f.to_string_lossy().to_string())
 }
 
@@ -618,7 +621,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     }
     let dir = crate::cmd::lut_profiles::profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
-    let dir_error = if dry { None } else { crate::cmd::lut_profiles::ready_profiles_dir(dir.as_deref()) };
+    let dir_error = if dry { None } else { crate::cmd::lut_profiles::ready_profiles_dir(s, dir.as_deref()) };
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
     let (looks_with_target, left_out) = with_targets(looks, &s.lut_profiles);
@@ -671,7 +674,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
             }
         };
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
-            let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
+            let written = write_copy(s, d, &p.id, &p.file, &l.text, dir_error.as_deref());
             match written {
                 Ok(f) => p.file = f,
                 // this file only: the profiles before and after it are still added
@@ -780,13 +783,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
+        let s = crate::Session::new();
         let outside = dir.join("..").join("escaped.xmp");
-        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text", None).unwrap();
+        let f = super::write_copy(&s, &dir, "lut:x", &outside.to_string_lossy(), "text", None).unwrap();
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::path::Path::new(&f), dir.join("x.xmp"));
         // the library's own copy (directly in the folder) is rewritten where it is
         let own = dir.join("kept-name.xmp");
-        assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text", None).unwrap(), own.to_string_lossy());
+        assert_eq!(super::write_copy(&s, &dir, "lut:x", &own.to_string_lossy(), "text", None).unwrap(), own.to_string_lossy());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -798,13 +802,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
+        let s = crate::Session::new();
         for id in ["lut:../escaped", "lut:", "lut:..", "lut:a/b", "lut:a\\b", "../escaped"] {
-            assert!(super::write_copy(&dir, id, "", "text", None).is_err(), "{id}");
+            assert!(super::write_copy(&s, &dir, id, "", "text", None).is_err(), "{id}");
         }
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         // ordinary slug ids name it as before
-        assert_eq!(std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text", None).unwrap()), dir.join("pack-name-2.xmp"));
+        assert_eq!(std::path::Path::new(&super::write_copy(&s, &dir, "lut:pack-name-2", "", "text", None).unwrap()), dir.join("pack-name-2.xmp"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1447,10 +1447,11 @@ fn recovery_interrupted_by_a_crash_is_finished_by_the_next_change_of_folder() {
             std::fs::write(a.join("a1").join(name), MAGIC).unwrap();
         }
         let _no_links = (!hard_links).then(lightcraft_catalog::safe_file::without_hard_links);
-        assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()), "{case}");
+        let roots = crate::file_access::AutomationRoots::new(Some(&base), Some(&base)).unwrap().unwrap();
+        assert_eq!(crate::file_access::confine(Some(&roots), || migrate(&a, &b, Existing::Leave)), (0, Vec::new()), "{case}");
         assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), good, "{case}: the preview is under its name");
         assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
-        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{case}");
+        assert_eq!(crate::file_access::confine(Some(&roots), || migrate(&a, &b, Existing::Move)), (1, Vec::new()), "{case}");
         assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), good, "{case}: the complete preview moved");
         assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
         let _ = std::fs::remove_dir_all(&base);

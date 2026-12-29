@@ -396,24 +396,16 @@ pub(crate) fn copy_stem(id: &str, prefix: &str) -> Option<String> {
 }
 
 /// Make the library's Profiles folder `dir` ready for a batch's copies: why it can't be made, if it
-/// can't. That fails each file's copy, reported with the file ([`write_profile_copy`]), never the
-/// whole batch: the files a batch can't copy are `failed` rows whatever the reason, for every kind of
-/// profile.
-pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
+/// can't. Checks ownership and write roots before `create_dir_all` so an unauthorized link cannot
+/// create a directory outside the roots. That fails each file's copy, reported with the file,
+/// never the whole batch: the files a batch can't copy are `failed` rows whatever the reason, for
+/// every kind of profile.
+pub(crate) fn ready_profiles_dir(s: &Session, dir: Option<&Path>) -> Option<String> {
     let d = dir?;
-    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
-}
-
-/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
-/// entry already under the name (a link planted in the folder) is replaced, never written through, and
-/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
-/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
-/// copies.
-pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
-    if let Some(e) = dir_error {
-        return Err(e.to_string());
+    if let Err(e) = super::dcp_profiles::profiles_dir_allowed(s, d) {
+        return Some(e);
     }
-    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
 /// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
@@ -500,9 +492,20 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
         .collect();
     for (p, ok) in s.lut_profiles.iter_mut().zip(allowed) {
         if !ok {
-            if p.look.is_some() {
+            if let Some(look) = p.look.as_mut() {
+                if matches!(look.color_table, ColorTable::Supported | ColorTable::Unreadable) {
+                    look.color_table = ColorTable::Unreadable;
+                    look.table_error = "the profile's file is outside the allowed folders".into();
+                    look.curve_assumed = false;
+                }
                 // Keep saved XMP look settings without reading the denied file.
                 p.publish(&mut catalogue, None, None);
+                if let Some(l) = p.look.as_ref().filter(|l| l.color_table == ColorTable::Unreadable) {
+                    warnings.push(format!(
+                        "Profile “{}”: its colour table can't be read now ({}). It renders without it until its file can be read again.",
+                        p.name, l.table_error
+                    ));
+                }
             }
             continue;
         }
@@ -621,12 +624,21 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed, failed_zips)
 }
 
-/// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
-/// deleted copy is no match, so the file is imported again), else the session's catalogue.
-fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
+/// Whether imported profile `p` holds the table `lut`: with a library on disk (`dir`) its copy in Profiles/ (a
+/// deleted or denied copy is no match, so the file is imported again), else the session's catalogue.
+fn same_copy(s: &Session, dir: Option<&Path>, p: &LutProfile, lut: &Lut3d) -> bool {
     let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
-    if on_disk {
-        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
+    if let Some(d) = dir {
+        if p.file.is_empty() {
+            return false;
+        }
+        let file = Path::new(&p.file);
+        let allowed = if super::dcp_profiles::library_owned(s, Some(d), file) {
+            crate::file_access::reject_other_names(file).is_ok()
+        } else {
+            crate::file_access::check_read_process(file).is_ok()
+        };
+        allowed && read_cube(file).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
     } else {
         s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
     }
@@ -636,11 +648,11 @@ fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
 /// group, else one the user has since given both (a second one would leave presets two to choose from). A LUT that only
 /// shares the table, or the table and the name, is a profile of its own, as presets name it by both. The name already
 /// stands for the title, so a file without a TITLE line, named like it, is the same LUT.
-fn already_imported<'a>(s: &'a Session, on_disk: bool, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
+fn already_imported<'a>(s: &'a Session, dir: Option<&Path>, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
     s.lut_profiles
         .iter()
         .filter(|p| p.look.is_none() && (p.came_as(name, group) || (p.name == name && p.group == group)))
-        .filter(|p| same_copy(s, on_disk, p, lut))
+        .filter(|p| same_copy(s, dir, p, lut))
         .min_by_key(|p| !p.came_as(name, group))
 }
 
@@ -654,7 +666,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
-    let dir_error = ready_profiles_dir(dir.as_deref());
+    let dir_error = ready_profiles_dir(s, dir.as_deref());
     let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
@@ -671,7 +683,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
+        if let Some(p) = already_imported(s, dir.as_deref(), &display, &group, &lut).cloned() {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));

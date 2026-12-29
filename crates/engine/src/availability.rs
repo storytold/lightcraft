@@ -267,8 +267,10 @@ impl Availability {
     /// No effect in synchronous mode, which checks every time.
     pub fn found(&self, path: &str) {
         let Some(wake) = &self.background else { return };
+        let scope = crate::file_access::handoff();
         let changed = {
             let mut st = lock(&self.state);
+            st.adopt(&scope);
             st.invalidate_probes(path);
             let was_gone = st.gone.remove(path);
             if was_gone {

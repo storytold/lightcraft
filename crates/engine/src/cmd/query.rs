@@ -477,6 +477,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if !ph.meta.fuji_recipe_recheck && !lightcraft_meta::might_hold_fuji_recipe(&ph.meta.camera, &ph.format, &ph.file_name) {
                 return Ok(json!({"present": false}));
             }
+            crate::file_access::check_read(path).map_err(|e| super::bad("photo.fujiRecipe", e))?;
             let recipe = if let Some(read) = &s.media.file_bytes {
                 let bytes = read(path).map_err(|e| super::bad("photo.fujiRecipe", e))?;
                 lightcraft_meta::recipe_from_bytes(&bytes)

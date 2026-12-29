@@ -5533,3 +5533,26 @@ fn unknown_catalog_frame_keeps_crop_and_main_mask_mapping() {
     let radii = [&radial["rx"], &radial["ry"]].map(|v| (v.as_f64().unwrap() * 1e9).round() / 1e9);
     assert_eq!(radii, [0.075, 0.1], "the catalog's stored aspect still determines mask radii: {radial}");
 }
+
+/// An `absolutePath` outside the automation read roots must produce identical inspection output
+/// whether that outside directory exists or not.
+#[test]
+fn outside_absolute_root_does_not_change_inspection_output() {
+    let base = std::env::temp_dir().join(format!("lightcraft-lr-reloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside-photos");
+    let rel_photos = root.join("rel-photos");
+    std::fs::create_dir_all(&rel_photos).unwrap();
+    let catalog_path = root.join("catalog.lrcat");
+    let tables = one_row(photo_tables((&outside.to_string_lossy(), "rel-photos")));
+    std::fs::write(&catalog_path, native_catalog_rows(&tables, None)).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(Some(&root), None).unwrap().unwrap();
+    let absent = crate::file_access::confine(Some(&roots), || read(&catalog_path)).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let present = crate::file_access::confine(Some(&roots), || read(&catalog_path)).unwrap();
+    assert_eq!(absent.warnings, present.warnings, "outside dir existence leaked into warnings");
+    assert_eq!(absent.photos.len(), present.photos.len());
+    assert_eq!(absent.photos[0].path, present.photos[0].path);
+    let _ = std::fs::remove_dir_all(&base);
+}

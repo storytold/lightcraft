@@ -607,12 +607,16 @@ fn committed_wal_len(main: &[u8], wal: &[u8]) -> Result<usize, String> {
 /// Where a root folder is when its `absolutePath` isn't a folder here (the catalog came from
 /// another computer): `relativePathFromCatalog`, which Lightroom records for roots on the
 /// catalog's volume, resolved against the catalog's folder, if that is a folder. Both paths are
-/// looked at only when [`crate::doc_path::resolve`] follows them.
+/// probed only when permitted by [`crate::doc_path::resolve`] and [`crate::file_access::may_probe`]
+/// so an outside `absolutePath` yields the same result whether it exists or not.
 fn relocated_root(absolute: &str, relative: &str, catalog: &Path) -> Option<PathBuf> {
-    if relative.is_empty() || !Path::new(relative).is_relative() || crate::doc_path::resolve(absolute, Some(catalog)).is_ok_and(|p| p.is_dir()) {
+    if relative.is_empty() || !Path::new(relative).is_relative() {
         return None;
     }
-    crate::doc_path::resolve(relative, Some(catalog)).ok().filter(|dir| dir.is_dir())
+    if crate::doc_path::resolve(absolute, Some(catalog)).is_ok_and(|p| crate::file_access::may_probe(&p) && p.is_dir()) {
+        return None;
+    }
+    crate::doc_path::resolve(relative, Some(catalog)).ok().filter(|dir| crate::file_access::may_probe(dir) && dir.is_dir())
 }
 
 /// Whether a folder path or file name from the catalog is absolute: `Path::join` would put it in
@@ -705,7 +709,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         crate::file_access::check_read(&wal_path)?;
     }
     let wal_before = std::fs::metadata(&wal_path).ok().map(|m| (m.len(), m.modified().ok()));
-    let main = FileSource::open(path)?;
+    let main = if path == source { FileSource::open(path)? } else { FileSource::open_private(path)? };
     let wal = match std::fs::metadata(&wal_path) {
         Ok(_) => bytes(&wal_path)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),

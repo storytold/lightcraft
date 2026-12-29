@@ -38,6 +38,26 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+/// Opens `path` for reading without waiting for a FIFO's writer and without checking automation
+/// roots. Only for files whose access was already authorized by the caller (a trusted private
+/// extracted copy or a verified two-name Move/recovery pair).
+pub(crate) fn open_for_read_unchecked(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    options.open(path.as_ref())
+}
+
+/// [`open_for_read_unchecked`], refusing anything but a regular file.
+pub(crate) fn open_regular_unchecked(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    let file = open_for_read_unchecked(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
 /// Opens `path` for reading without waiting for a FIFO's writer (a FIFO is refused by [`read_open`], not waited on). A
 /// regular file is unaffected by the flag.
 pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
@@ -45,11 +65,7 @@ pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File>
     // Every read of a named file is held to the automation roots. Callers that already checked
     // pay for a second stat; a caller that forgot cannot skip it.
     crate::file_access::check_read(path).map_err(io::Error::other)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    options.open(path)
+    open_for_read_unchecked(path)
 }
 
 /// [`open_for_read`], refusing anything but a regular file, for a caller that reads only part of it.

@@ -1814,11 +1814,14 @@ fn through_link(dir: &std::path::Path, path: &std::path::Path) -> bool {
 
 /// The file-system half of Build / Discard Smart Previews (runs on a worker thread in the app).
 /// `custom`: the folder was chosen (on another drive, perhaps): it must be there, it is never
-/// recreated. With `state`, progress and cancel.
+/// recreated, and write roots are checked before probing it. `create_if_missing`: create a missing
+/// default folder; false during refresh so a removed default folder is not recreated. With `state`,
+/// progress and cancel.
 #[cfg(not(target_arch = "wasm32"))]
 fn smart_run(
     dir: &Path,
     custom: bool,
+    create_if_missing: bool,
     discard: Option<&Mutex<DiscardRetention>>,
     jobs: Vec<SmartJob>,
     state: Option<(&PreviewBuild, &TaskGuard)>,
@@ -1827,8 +1830,11 @@ fn smart_run(
     if discard.is_none() {
         let _locks = folder.lock();
         folder.check()?;
-        // a chosen folder on another drive must be there: never recreate it on this one
-        if custom {
+        if custom || is_link(dir) {
+            crate::file_access::check_write_container(dir)?;
+        }
+        // a chosen folder on another drive, or an existing-folder refresh, must already be there
+        if custom || !create_if_missing {
             crate::smart::check_writable(dir)?;
         } else {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2261,7 +2267,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
-            if let Err(e) = smart_run(&dir, custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task)), &folder) {
+            if let Err(e) = smart_run(&dir, custom, !custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task)), &folder) {
                 log::warn!("{C}: {e}");
                 *run.state.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             }
@@ -2284,7 +2290,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         s.fit_disk_cache();
         return Ok(state.json());
     }
-    let r = smart_run(&dir, custom, retention.as_deref(), jobs, None, &folder).map_err(|e| bad(C, e))?;
+    let r = smart_run(&dir, custom, !custom, retention.as_deref(), jobs, None, &folder).map_err(|e| bad(C, e))?;
     Ok(
         json!({"built": r.built, "repaired": r.repaired, "refreshed": r.refreshed, "staleKept": r.stale_kept, "newerKept": r.newer_kept, "removed": r.removed, "failed": r.failed}),
     )
@@ -2392,8 +2398,8 @@ fn refresh_stale(dir: &Path, custom: bool, jobs: Vec<SmartJob>, folder: &FolderE
     let stale: Vec<SmartJob> =
         jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
     if !stale.is_empty() {
-        // `custom`: the folder is there already, and must not be recreated if it went away since
-        match smart_run(dir, true, None, stale, None, folder) {
+        // preserve the default-folder exemption while refusing to recreate a missing default folder
+        match smart_run(dir, custom, false, None, stale, None, folder) {
             Ok(n) if !n.failed.is_empty() => {
                 log::warn!("smart previews: look refresh needs attention: {:?}", n.failed);
                 return;
@@ -2863,6 +2869,7 @@ mod smart_provenance_tests {
         }
     }
 
+    /// Moving a smart previews folder drains in-flight reads and refuses late publication.
     #[test]
     fn smart_folder_move_drains_readings_and_refuses_late_publication() {
         let root = crate::tests::TestDir::new("smart-folder-publication");
@@ -2906,7 +2913,7 @@ mod smart_provenance_tests {
         let late_path = crate::smart::sharded_file_path(&dir, &late);
         let pixels = crate::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(32, 24)), None);
         let queued = job(&dir, &late, SourceRef::Loaded(Box::new(pixels)), Ages::of(&late));
-        let result = smart_run(&dir, true, None, vec![queued], None, &old);
+        let result = smart_run(&dir, true, false, None, vec![queued], None, &old);
         assert!(result.err().is_some_and(|e| e.contains("folder changed")));
         assert!(!late_path.exists());
         assert!(super::FolderEpoch::capture(&session).check().is_ok());
@@ -2954,6 +2961,7 @@ mod smart_provenance_tests {
         assert!(crate::smart::source_checked(&dir));
     }
 
+    /// An opening refresh must not recreate a smart preview proxy that was discarded.
     #[test]
     fn opening_refresh_cannot_recreate_a_discarded_proxy() {
         let dir = temp("discard-before-refresh").unwrap();
@@ -2966,7 +2974,7 @@ mod smart_provenance_tests {
         std::fs::write(&path, b"incomplete").unwrap();
         assert!(queued.path.needs_refresh(|_| false));
         std::fs::remove_file(&path).unwrap();
-        let result = smart_run(&dir, true, None, vec![queued], None, &super::FolderEpoch::default()).unwrap();
+        let result = smart_run(&dir, true, false, None, vec![queued], None, &super::FolderEpoch::default()).unwrap();
         assert_eq!(result.built, 0);
         assert!(result.failed.is_empty());
         assert!(!path.exists());
@@ -3014,7 +3022,8 @@ mod smart_provenance_tests {
         let source = session.media.source_ref(&photo, SourceLevel::Preview);
         assert!(matches!(&source, SourceRef::File { fallback: Some(p), .. } if p.candidates().contains(&legacy)));
         assert!(source.load_source().unwrap().from_proxy, "the renderer can still use the offline fallback");
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None, &super::FolderEpoch::default()).unwrap();
+        let counts =
+            smart_run(&dir, false, true, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None, &super::FolderEpoch::default()).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.refreshed, counts.stale_kept, counts.failed.len()), (1, 0, 0, 1, 0));
         assert_eq!(std::fs::read(&shard).unwrap(), b"broken", "a failed repair leaves its destination untouched");
         assert_eq!(std::fs::read(&legacy).unwrap(), old);
@@ -3022,7 +3031,8 @@ mod smart_provenance_tests {
 
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), facts.clone()))));
         let source = session.media.source_ref(&photo, SourceLevel::Preview);
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None, &super::FolderEpoch::default()).unwrap();
+        let counts =
+            smart_run(&dir, false, true, None, vec![job(&dir, &photo, source, Ages::of(&photo))], None, &super::FolderEpoch::default()).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.refreshed, counts.failed.len()), (1, 0, 1, 0));
         assert!(crate::smart::is_valid(&shard));
         assert!(!crate::smart::is_stale_for(&shard, true, true));
@@ -3054,12 +3064,12 @@ mod smart_provenance_tests {
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
-            let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, ages)], None, &super::FolderEpoch::default()).unwrap();
+            let counts = smart_run(&dir, false, true, None, vec![job(&dir, &photo, source, ages)], None, &super::FolderEpoch::default()).unwrap();
             assert_eq!((counts.built, counts.repaired, counts.failed.len()), (0, 0, 1));
             assert!(!target.exists());
         }
         let source = SourceRef::Smart { path: cached_path, decoded: None };
-        let counts = smart_run(&dir, false, None, vec![job(&dir, &cached, source, ages)], None, &super::FolderEpoch::default()).unwrap();
+        let counts = smart_run(&dir, false, true, None, vec![job(&dir, &cached, source, ages)], None, &super::FolderEpoch::default()).unwrap();
         assert_eq!((counts.built, counts.repaired, counts.failed.len()), (1, 0, 0));
         assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3468,7 +3478,7 @@ mod smart_provenance_tests {
                     Ok((pixels.clone(), Default::default()))
                 }));
                 let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
-                let counts = smart_run(&dir, false, None, vec![job(&dir, &photo, source, ages)], None, &super::FolderEpoch::default()).unwrap();
+                let counts = smart_run(&dir, false, true, None, vec![job(&dir, &photo, source, ages)], None, &super::FolderEpoch::default()).unwrap();
                 assert_ne!(crate::lens_profiles::cache_key(), before);
                 if let Some(bytes) = &existing {
                     assert_eq!(std::fs::read(&target).unwrap(), *bytes, "a reload never replaces the previous destination");
@@ -3652,7 +3662,7 @@ mod smart_provenance_tests {
 
         let build = {
             let (dir, job) = (dir.clone(), job(&dir, &photo, build_source, ages));
-            std::thread::spawn(move || smart_run(&dir, false, None, vec![job], None, &super::FolderEpoch::default()))
+            std::thread::spawn(move || smart_run(&dir, false, true, None, vec![job], None, &super::FolderEpoch::default()))
         };
         build_entered.recv_timeout(WAIT).expect("the build is decoding");
         let scan = {
@@ -3687,7 +3697,7 @@ mod smart_provenance_tests {
         scan_entered.recv_timeout(WAIT).expect("the scan is decoding");
         let build = {
             let (dir, job) = (dir.clone(), job(&dir, &photo, build_source, ages));
-            std::thread::spawn(move || smart_run(&dir, false, None, vec![job], None, &super::FolderEpoch::default()))
+            std::thread::spawn(move || smart_run(&dir, false, true, None, vec![job], None, &super::FolderEpoch::default()))
         };
         build_entered.recv_timeout(WAIT).expect("the build is decoding the same proxy");
         drop(scan_go);

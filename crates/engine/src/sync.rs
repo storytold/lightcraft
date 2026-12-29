@@ -733,6 +733,7 @@ impl Listing {
         }
     }
 
+    /// Whether `path`'s current size differs from `recorded`, probing disk only when permitted.
     fn size_changed(&self, path: &Path, recorded: u64) -> bool {
         use crate::walk::EntryKind;
         let known = match self.kind(path) {
@@ -740,7 +741,7 @@ impl Listing {
             Some(None | Some(EntryKind::Folder)) => Some(false),
             _ => None,
         };
-        self.or_ask(known, || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
+        self.or_ask(known, || crate::file_access::may_probe(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() != recorded))
     }
 
     /// The listing's answer, or the disk's where it has none.
@@ -752,6 +753,7 @@ impl Listing {
     }
 }
 
+/// Inspect one catalogued photo against `listing`, sidecars, and `may_probe` before touching disk.
 fn check_photo(
     p: &Photo,
     naming: SidecarLookup,
@@ -762,7 +764,9 @@ fn check_photo(
 ) -> Check {
     let Some(path) = p.library_file() else { return Check::Nothing };
     let file = Path::new(path);
-    if !listing.or_ask(listing.exists(file), || file.exists()) {
+    if !crate::file_access::may_probe(file) {
+        Check::Nothing
+    } else if !listing.or_ask(listing.exists(file), || file.exists()) {
         Check::Missing
     } else if p.copy_of.is_some() {
         Check::Nothing
@@ -1269,6 +1273,11 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
     items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
+/// The first sidecar candidate for `path` that is a regular file and passes `check_read`.
+fn find_readable_sidecar(naming: SidecarLookup, path: &str) -> Option<PathBuf> {
+    naming.candidates(path).find(|c| c.is_file() && crate::file_access::check_read(c).is_ok())
+}
+
 /// Read and parse photo file `path`'s XMP sidecar file, its crop and saved Upright in the frame the
 /// file has now, as import reads them. Also returns the packet's text.
 fn read_sidecar(
@@ -1277,7 +1286,7 @@ fn read_sidecar(
     target: crate::crs::Target,
     probe: Option<&crate::media::FileProbe>,
 ) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
-    let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
+    let file = find_readable_sidecar(naming, path).ok_or_else(|| "no XMP sidecar".to_string())?;
     crate::file_access::check_read(&file)?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
     if len > MAX_SIDECAR_BYTES {

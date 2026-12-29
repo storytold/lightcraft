@@ -192,10 +192,10 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
+    crate::file_access::check_read(&spec.path).map_err(MakeError::Failed)?;
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {
-            crate::file_access::check_read(&spec.path).map_err(MakeError::Failed)?;
             // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
             // for the memory in use to drain before its bytes are allocated
             let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));

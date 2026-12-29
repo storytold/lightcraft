@@ -24,11 +24,28 @@ pub struct FileSource {
 }
 
 impl FileSource {
+    /// Open a SQLite catalog file after checking automation read roots.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, true)
+    }
+
+    /// Open a trusted private copy owned by this process (for example, a backup archive extracted
+    /// after `check_read` verified the archive itself) without re-checking automation roots on the
+    /// temporary extraction directory.
+    pub(crate) fn open_private(path: &Path) -> Result<Self, String> {
+        Self::open_with(path, false)
+    }
+
+    /// Open `path`, checking automation roots unless `check_roots` is false for a private copy.
+    fn open_with(path: &Path, check_roots: bool) -> Result<Self, String> {
         if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
             return Err("SQLite catalog must be a regular file".into());
         }
-        let mut file = crate::read_file::open_for_read(path).map_err(|e| e.to_string())?;
+        let mut file = if check_roots {
+            crate::read_file::open_for_read(path).map_err(|e| e.to_string())?
+        } else {
+            crate::read_file::open_for_read_unchecked(path).map_err(|e| e.to_string())?
+        };
         let before = file.metadata().map_err(|e| e.to_string())?;
         if !before.is_file() {
             return Err("SQLite catalog must be a regular file".into());

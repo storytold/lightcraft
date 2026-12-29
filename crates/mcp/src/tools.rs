@@ -1051,7 +1051,8 @@ fn run_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_tra
                     return ToolResult::error(e);
                 }
             }
-            if let Some(dest) = args.get("destination").and_then(Value::as_str).filter(|d| !d.trim().is_empty())
+            if matches!(args.get("mode").and_then(Value::as_str), Some("copy" | "move"))
+                && let Some(dest) = args.get("destination").and_then(Value::as_str).filter(|d| !d.trim().is_empty())
                 && let Err(e) = lightcraft_engine::file_access::check_write_container(dest)
             {
                 return ToolResult::error(e);

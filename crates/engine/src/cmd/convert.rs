@@ -1422,22 +1422,30 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_while_trashing(C)?;
     let ids = s.targets(p)?;
     check_beside_originals(s, &ids, C)?;
-    let mut made = Vec::new();
+    // Plan and check every destination before copying or committing any photo so a later refusal leaves no partial copies.
+    let mut planned = std::collections::HashSet::new();
+    let mut plan = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
         let Source::File { path } = &ph.source else { return Err(bad(C, "a generated demo photo has no file to duplicate")) };
-        let src = Path::new(path);
+        let path = path.clone();
+        let src = Path::new(&path);
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let dir = src.parent().unwrap_or(Path::new(""));
         let mut dst = dir.join(format!("{stem}-copy{ext}"));
         let mut n = 2;
-        while dst.exists() {
+        while dst.symlink_metadata().is_ok() || planned.contains(&dst) {
             dst = dir.join(format!("{stem}-copy-{n}{ext}"));
             n += 1;
         }
         crate::file_access::check_write(&dst).map_err(|e| bad(C, e))?;
-        std::fs::copy(src, &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
+        planned.insert(dst.clone());
+        plan.push((id, ph, path, dst));
+    }
+    let mut made = Vec::new();
+    for (id, ph, path, dst) in plan {
+        std::fs::copy(Path::new(&path), &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
         let new = s.catalog.alloc_photo_id();
         let mut q = ph.clone();
         q.id = new;

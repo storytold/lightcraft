@@ -1010,6 +1010,23 @@ fn lut_profiles_stay_inside_the_roots() {
     assert_eq!(r["imported"], json!([]), "{r}");
     assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "nothing new outside");
+    // XMP look copies must also go through the write-root check.
+    let look = root.join("look.xmp");
+    std::fs::write(
+        &look,
+        concat!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#,
+            r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" "#,
+            r#"crs:PresetType="Look" crs:UUID="0123456789ABCDEF0123456789ABCDEF" crs:SupportsAmount="True" crs:HasSettings="True" crs:Exposure2012="+0.5">"#,
+            r#"<crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Rooted Look</rdf:li></rdf:Alt></crs:Name>"#,
+            r#"</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        ),
+    )
+    .unwrap();
+    let r = confine(Some(&roots), || s.execute("profile.import", &json!({"paths": [look.to_string_lossy()]}))).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "no XMP copy written outside");
     s.lut_profiles.push(entry("lut:roots-linked", &lib.join("Profiles").join("secret.cube")));
     assert!(confine(Some(&roots), || s.execute("profile.deleteImported", &json!({"id": "lut:roots-linked"}))).is_err());
     assert!(secret.exists());
