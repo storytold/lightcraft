@@ -163,11 +163,6 @@ pub enum Gamut {
     Clip,
     /// Look up the clamped colour and carry the part outside 0–1 over.
     Extend,
-    /// Outside sRGB, look up the colour an sRGB render has there and carry the rest over as far as the table keeps that
-    /// colour: what a `.cube` LUT gives a colour of a wider output space ([`ColorTable::of_cube`]). An identity LUT
-    /// leaves such a colour as it is, and a black-and-white one gives the grey it gives in sRGB, without a tint. No file
-    /// asks for it.
-    Continue,
 }
 
 impl Gamut {
@@ -219,8 +214,11 @@ impl Values {
     }
 }
 
+/// What a LUT keeps allocated: its samples' whole vector (spare capacity included) and its title, which a cache key
+/// that holds the LUT keeps alive with it.
 fn lut_bytes(l: &Lut3d) -> usize {
-    l.data.len().saturating_mul(std::mem::size_of::<[f32; 3]>())
+    let title = l.title.as_ref().map_or(0, String::capacity);
+    l.data.capacity().saturating_mul(std::mem::size_of::<[f32; 3]>()).saturating_add(title)
 }
 
 /// A profile's colour table: what it is (its space, curve, gamut rule and Amount range) and the
@@ -249,18 +247,27 @@ pub struct ColorTable {
 impl ColorTable {
     /// A `.cube` LUT as a colour table, for an SDR render whose output isn't sRGB (an HDR one: [`ContinueSpace`]). The
     /// format doesn't say which space a LUT is for, so every one is read as sRGB: the photo then has the same look in
-    /// every output space.
+    /// every output space. Outside sRGB, a colour gets what the colour an sRGB render maps it to gets, and the rest as
+    /// far as the LUT keeps the colour ([`continued`]): an identity LUT leaves such a colour as it is, and a
+    /// black-and-white one gives the grey it gives in sRGB, without a tint. (What a table of this kind does outside 0–1
+    /// of its space is never read from its [`Self::gamut`].)
     pub(crate) fn of_cube(lut: Arc<Lut3d>) -> ColorTable {
         ColorTable {
             size: lut.size,
             values: Values::Cube(lut),
             primaries: TablePrimaries::Srgb,
             transfer: TableTransfer::Srgb,
-            gamut: Gamut::Continue,
+            gamut: Gamut::Extend,
             amount: [0.0, 2.0],
             content: 0,
             cache: default_cache(),
         }
+    }
+
+    /// Whether this is a `.cube` LUT's table ([`Self::of_cube`]), whose colours outside sRGB are carried on by
+    /// [`continued`] instead of by its [`Self::gamut`].
+    fn is_cube(&self) -> bool {
+        matches!(self.values, Values::Cube(..))
     }
 
     /// A fingerprint of the table's content (stable across runs), for render cache keys: a 128-bit digest, so a table
@@ -352,22 +359,22 @@ impl ColorTable {
         let out: [f64; 3] = std::array::from_fn(|i| base[i] + (target[i] - base[i]) * k);
         match self.gamut {
             Gamut::Clip => out.map(|v| v.clamp(0.0, 1.0)),
-            Gamut::Extend | Gamut::Continue => out,
+            Gamut::Extend => out,
         }
     }
 
-    /// What the Amount blends between, for an encoded input `c`: (at 0, at 1). A LUT's ([`Gamut::Continue`]) are both
-    /// what it gives at Amount `k`: what is cut depends on it.
+    /// What the Amount blends between, for an encoded input `c`: (at 0, at 1). A `.cube` LUT's ([`Self::of_cube`]) are
+    /// both what it gives at Amount `k`: what is cut depends on it. (It looks the LUT up once, in [`continued`].)
     fn ends(&self, lut: &Lut3d, c: [f64; 3], k: f64) -> ([f64; 3], [f64; 3]) {
+        if self.is_cube() {
+            let v = continued(lut, c, k, 1.0);
+            return (v, v);
+        }
         let cl = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         let m = lut.apply(cl.map(|v| v as f32)).map(f64::from);
         match self.gamut {
             Gamut::Clip => (cl, m.map(|v| v.clamp(0.0, 1.0))),
             Gamut::Extend => (c, std::array::from_fn(|i| m[i] + (c[i] - cl[i]))),
-            Gamut::Continue => {
-                let v = continued(lut, c, k, 1.0);
-                (v, v)
-            }
         }
     }
 
@@ -393,7 +400,7 @@ impl ColorTable {
             return Some(l);
         }
         // (a LUT's are for one Amount only: [`Self::ends`])
-        let ends_key = (self.gamut != Gamut::Continue).then(|| CacheKey::Ends(self.values.clone(), m));
+        let ends_key = (!self.is_cube()).then(|| CacheKey::Ends(self.values.clone(), m));
         let ends = if let Some(Cached::Ends(e)) = ends_key.as_ref().and_then(|key| self.cache.get(key)) {
             e
         } else {
@@ -411,9 +418,22 @@ impl ColorTable {
         data.par_chunks_mut(batch::BATCH)
             .zip(ends.pairs.par_chunks(batch::BATCH))
             .for_each(|(out, pairs)| batch::bake_batch(pairs, out, k, clip, transfer, &back));
+        if self.is_cube() {
+            at_amount(&mut data, (n, lo, dom), k);
+        }
         let lut = Arc::new(Lut3d { size: n, data, domain_min: lo, domain_max: dom, title: None });
         self.cache.put(key, Cached::Baked(lut.clone()));
         Some(lut)
+    }
+
+    /// A `.cube` LUT ([`Self::of_cube`]) baked for `to_out` at Amount `k` and the Amount to blend the result with, for
+    /// an SDR render: [`Self::bake`] already has the Amount in the LUT's values, made so that blending at `k` gives the
+    /// same colours ([`at_amount`]), and keeps that final LUT in the cache under the matrix and Amount, so a render
+    /// with the same parameters neither bakes nor rewrites it again.
+    pub(crate) fn bake_cube(&self, to_out: &[[f32; 3]; 3], k: f32) -> Option<(Arc<Lut3d>, f32)> {
+        let lut = self.bake(to_out, f64::from(k), 1.0)?;
+        // (below [`DIRECT_BELOW`] the values aren't rewritten: they are the blend already, used as they are)
+        Some((lut, if f64::from(k) < DIRECT_BELOW { 1.0 } else { k }))
     }
 
     /// [`Self::bake`]'s values worked out one grid point at a time with the platform's `powf` (as bakes were before
@@ -556,10 +576,52 @@ impl ClipSpace {
     }
 }
 
-/// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`Gamut::Continue`]) in a render up to linear
-/// `peak`: in sRGB what an sRGB render has there, which is cut at 0 and 1 in SDR (`peak` 1) and has the part above SDR
-/// white carried over in HDR. Outside it, what the colour an sRGB render maps `c` to gets, and what that mapping took
-/// off `c`, as far as the LUT keeps the colour there.
+/// How far a LUT's result may differ from the colour it was looked up for and still count as leaving it as it is (a
+/// few `f32` steps: the lookup's own rounding), and the least squared chroma (distance from grey, squared) a colour has
+/// for a hue to keep. `lut_continue` in `finish.wgsl` has the same two.
+const UNCHANGED: f64 = 1e-6;
+const NO_CHROMA: f64 = 1e-20;
+
+/// Below this Amount (a fraction) a `.cube` LUT isn't baked for an output space but looked up directly in sRGB
+/// ([`cube_is_baked`]): its colours then differ from the photo's by less than a part in a million, and the bake's
+/// rewrite of its values for the Amount ([`at_amount`]) divides by it.
+pub(crate) const DIRECT_BELOW: f64 = 1e-6;
+
+/// Whether an SDR render to a space other than sRGB bakes the `.cube` LUT `lut` at Amount `k` (a fraction) into a LUT
+/// over its output encoding ([`ColorTable::bake_cube`]). It doesn't when the bake couldn't give what the LUT gives in
+/// sRGB: an Amount with next to no effect ([`DIRECT_BELOW`]), or a LUT with cells narrower than the bake's grid in any
+/// channel (a narrow `DOMAIN_MIN`/`DOMAIN_MAX` span, or more points than the grid has): its steps would fall between
+/// the grid's points. Such a LUT is looked up directly in sRGB, by [`ContinueSpace`].
+pub(crate) fn cube_is_baked(lut: &Lut3d, k: f32) -> bool {
+    let cells = lut.size.saturating_sub(1).max(1) as f32;
+    let grid = 1.0 / LOWER_MAX as f32;
+    // (a span that isn't a number fails the comparison: not baked)
+    let resolved = (0..3).all(|c| (lut.domain_max[c] - lut.domain_min[c]) / cells >= grid);
+    f64::from(k) >= DIRECT_BELOW && resolved
+}
+
+/// The values `data` (a `.cube` LUT's bake at Amount `k`, `n` points per axis over `lo`–`hi`: [`ColorTable::bake`]) as
+/// those of a LUT that gives the same colours when it is blended at `k`. The part of a colour outside 0–1 (grain near
+/// white) then counts as much as it does where the LUT isn't baked, in sRGB. Blending at `k` undoes what the division
+/// makes of rounding; below [`DIRECT_BELOW`] (and at 1, where it changes nothing) the values stay.
+fn at_amount(data: &mut [[f32; 3]], (n, lo, hi): (usize, [f32; 3], [f32; 3]), k: f64) {
+    if k == 1.0 || k < DIRECT_BELOW || n < 2 {
+        return;
+    }
+    let k = k as f32;
+    for (i, out) in data.iter_mut().enumerate() {
+        let at = [i % n, i / n % n, i / (n * n)];
+        *out = std::array::from_fn(|c| {
+            let v = lo[c] + (hi[c] - lo[c]) * at[c] as f32 / (n - 1) as f32;
+            v + (out[c] - v) / k
+        });
+    }
+}
+
+/// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`ColorTable::of_cube`]) in a render up to
+/// linear `peak`: in sRGB what an sRGB render has there, which is cut at 0 and 1 in SDR (`peak` 1) and, in HDR, at 0 and
+/// the encoded `peak`, with the part above SDR white carried over. Outside it, what the colour an sRGB render maps `c`
+/// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there.
 fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32) -> [f64; 3] {
     let sdr = peak <= 1.0;
     let top = if sdr { 1.0 } else { srgb_enc(f64::from(peak)) };
@@ -573,18 +635,26 @@ fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32) -> [f64; 3] {
     let shown = near.map(|v| v.min(1.0));
     let m = lut.apply(shown.map(|v| v as f32)).map(f64::from);
     let m: [f64; 3] = std::array::from_fn(|i| m[i] + (near[i] - shown[i]));
-    let out: [f64; 3] = std::array::from_fn(|i| {
-        let v = near[i] + (m[i] - near[i]) * k;
-        if sdr { v.clamp(0.0, 1.0) } else { v }
-    });
+    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space: a channel an
+    // Amount above 100 takes below black is black in sRGB, whatever the other space has room for)
+    let out: [f64; 3] = std::array::from_fn(|i| (near[i] + (m[i] - near[i]) * k).clamp(0.0, top));
     if inside {
         return out;
     }
     let hue = |v: [f64; 3]| v.map(|x| x - (v[0] + v[1] + v[2]) / 3.0);
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    // (all of it for the same colour or a stronger one, none for grey or an opposite hue)
+    // (all of it for the same colour or a stronger one, none for grey or an opposite hue; a LUT that leaves the colour
+    // as it is keeps all of it, however little chroma it has: the ratio of two tiny chromas is as noisy as the values
+    // are, so that case is decided from the values, and a colour with no chroma at all has no hue to keep)
     let before = dot(hue(near), hue(near));
-    let kept = if before > 1e-6 { (dot(hue(m), hue(near)) / before).clamp(0.0, 1.0) } else { 0.0 };
+    let unchanged = (0..3).all(|i| (m[i] - near[i]).abs() <= UNCHANGED);
+    let kept = if unchanged {
+        1.0
+    } else if before > NO_CHROMA {
+        (dot(hue(m), hue(near)) / before).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     // (at an Amount above 100 no more than all of it goes: the rest never turns into the opposite colour)
     let kept = (1.0 + (kept - 1.0) * k).max(0.0);
     std::array::from_fn(|i| out[i] + (c[i] - near[i]) * kept)
@@ -625,14 +695,15 @@ impl ExtendSpace {
     }
 }
 
-/// What an HDR render whose output isn't sRGB applies a `.cube` LUT with ([`Self::apply`]): the LUT is read as sRGB
-/// there too, and what lies above SDR white is carried over in sRGB, as an HDR render to sRGB carries it. Carried over
-/// in the output's own space, it would give a highlight the LUT colours another colour.
+/// What a render whose output isn't sRGB applies a `.cube` LUT with ([`Self::apply`]) when it doesn't bake it
+/// ([`ColorTable::bake_cube`]): an HDR render, or a LUT the bake's grid can't resolve ([`cube_is_baked`]). The LUT is
+/// read as sRGB there too, and what lies above SDR white is carried over in sRGB, as an HDR render to sRGB carries it.
+/// Carried over in the output's own space, it would give a highlight the LUT colours another colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContinueSpace {
     /// Linear output RGB to linear sRGB and back.
     pub space: ClipSpace,
-    /// The brightest linear output of the render (above 1).
+    /// The brightest linear output of the render (1 for an SDR one).
     pub peak: f32,
 }
 
@@ -647,14 +718,17 @@ impl ContinueSpace {
     pub fn apply(&self, l: &Lut3d, k: f32, e: [f32; 3]) -> [f32; 3] {
         let srgb = |e: [f32; 3]| self.space.linear(e).map(|v| srgb_enc(f64::from(v)));
         let e = e.map(|v| if v.is_finite() { v } else { 0.0 });
-        let top = lightcraft_color::transfer::linear_to_srgb(self.peak);
+        let top = if self.peak > 1.0 { lightcraft_color::transfer::linear_to_srgb(self.peak) } else { 1.0 };
         let held = e.map(|v| v.clamp(0.0, top));
         let c = srgb(held);
         let mut out = continued(l, c, f64::from(k), self.peak);
         if held != e {
-            // what grain takes below black or past the peak isn't a colour for the LUT: all of it is carried over
+            // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried
+            // over, in SDR what the Amount leaves of it (an sRGB render blends the colour with the LUT's, grain
+            // included)
+            let carried = if self.peak > 1.0 { 1.0 } else { 1.0 - f64::from(k) };
             let past = srgb(e);
-            out = std::array::from_fn(|i| out[i] + (past[i] - c[i]));
+            out = std::array::from_fn(|i| out[i] + (past[i] - c[i]) * carried);
         }
         self.space.encoded(out.map(|v| srgb_dec(v) as f32))
     }

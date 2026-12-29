@@ -112,10 +112,18 @@ fn a_table_that_swaps_red_and_green_applies_at_the_amount_in_its_space() {
 
 /// Give profile `id` a `.cube` LUT of `f` in this test's renders.
 fn register_cube(id: &str, f: impl Fn([f64; 3]) -> [f64; 3]) {
-    let n = 33;
+    register_lut(id, cube_of(33, [0.0, 1.0], f));
+}
+
+/// A `.cube` LUT of `n` points per axis over the domain `lo`–`hi` (on every channel), `f` of each point's position in
+/// 0–1 along its axes (not of the colour it stands for).
+fn cube_of(n: usize, [lo, hi]: [f32; 2], f: impl Fn([f64; 3]) -> [f64; 3]) -> crate::lut::Lut3d {
     let at = |i: usize| i as f64 / (n - 1) as f64;
     let data = (0..n * n * n).map(|i| f([at(i % n), at(i / n % n), at(i / (n * n))]).map(|v| v as f32)).collect();
-    let lut = crate::lut::Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    crate::lut::Lut3d { size: n, data, domain_min: [lo; 3], domain_max: [hi; 3], title: None }
+}
+
+fn register_lut(id: &str, lut: crate::lut::Lut3d) {
     PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { lut: Some(lut), ..Default::default() }));
 }
 
@@ -210,6 +218,105 @@ fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
         assert!(off < past / 4.0, "at {amount} off by {off}, of {past}");
     }
     unregister(id);
+}
+
+/// A LUT that changes nothing keeps a dark colour outside sRGB, however little chroma the sRGB colour it is looked up
+/// at has (a dark ProPhoto blue's has next to none: the whole outside part was dropped), and one that takes the colour
+/// out leaves no tint.
+#[test]
+fn a_cube_lut_keeps_a_dark_colour_outside_srgb_whatever_chroma_its_srgb_colour_has() {
+    let space = color_table::ContinueSpace::new(&OutputSpace::ProPhoto.from_working(), 1.0);
+    let identity = cube_of(33, [0.0, 1.0], |c| c);
+    let grey = cube_of(33, [0.0, 1.0], |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+    let dark = 1.0 / 64.0;
+    for e in [[0.0, 0.0, dark], [0.0, dark, 0.0], [dark, 0.0, 0.0], [0.0, 0.002, dark]] {
+        let e = e.map(|v| v as f32);
+        for k in [0.5, 1.0, 2.0] {
+            let out = space.apply(&identity, k, e).map(f64::from);
+            assert!(close(out, e.map(f64::from), 1e-4), "identity at {k}: {out:?} for {e:?}");
+        }
+        let out = space.apply(&grey, 1.0, e).map(f64::from);
+        assert!(close(out, [out[1]; 3], 1e-3), "black and white: {out:?} for {e:?}");
+    }
+}
+
+/// A LUT whose steps are narrower than the bake's grid is looked up as it is, in sRGB: a neutral patch between two of
+/// the grid's points gets the white such a LUT gives it in every output space (a bake took the grid's black below it
+/// for most of it).
+#[test]
+fn a_cube_lut_with_a_narrow_domain_keeps_its_step_in_every_output_space() {
+    let id = "lut:test-cube-narrow";
+    let mut tried = 0;
+    for level in [0.05f32, 0.06, 0.07, 0.08, 0.09, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2] {
+        let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [level; 3]));
+        let plain = enc(render_of(&grey, id, 100.0, OutputSpace::Srgb))[0];
+        // (well inside a cell of the grid's 64: its black below, the step's end above that)
+        if !(0.3..0.7).contains(&(plain * 64.0).fract()) {
+            continue;
+        }
+        tried += 1;
+        let lo = plain as f32 - 0.0015;
+        register_lut(id, cube_of(2, [lo, lo + 0.001], |c| c));
+        let srgb = render_of(&grey, id, 100.0, OutputSpace::Srgb);
+        assert!(close(enc(srgb), [1.0; 3], 4e-3), "the step gives white in sRGB: {srgb:?}");
+        for (space, rgb) in WIDER {
+            let out = rgb.to_space(&SRGB).apply(render_of(&grey, id, 100.0, space));
+            assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+        }
+        unregister(id);
+    }
+    assert!(tried > 0, "a grey that falls inside a cell");
+}
+
+/// At an Amount of next to nothing a LUT with samples past 1 still shows as much as in sRGB: its bake had the Amount
+/// in it, and the render blended it a second time.
+#[test]
+fn a_cube_lut_at_next_to_no_amount_shows_as_much_in_every_output_space() {
+    let id = "lut:test-cube-tiny";
+    let plain = render_of(&source(), id, 100.0, OutputSpace::Srgb);
+    let lut = crate::lut::Lut3d { size: 2, data: vec![[65535.0; 3]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    register_lut(id, lut);
+    let srgb = render_of(&source(), id, 0.00008, OutputSpace::Srgb);
+    assert!(enc(srgb)[0] > enc(plain)[0] + 0.02, "the LUT shows in sRGB: {srgb:?} vs {plain:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_of(&source(), id, 0.00008, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
+/// The cache charges a `.cube` LUT its key keeps alive for all it has allocated, a title and spare room in its samples
+/// included: one past the budget isn't kept, and with its profile gone nothing holds it.
+#[test]
+fn the_cache_charges_a_cube_lut_for_all_it_keeps_allocated() {
+    let to_out = OutputSpace::DisplayP3.from_working();
+    let mut spare = Vec::with_capacity(color_table::CACHE_BUDGET / std::mem::size_of::<[f32; 3]>() + 8);
+    spare.extend([[0.5f32; 3]; 8]);
+    for (title, data) in [(Some("x".repeat(color_table::CACHE_BUDGET)), vec![[0.5f32; 3]; 8]), (None, spare)] {
+        let lut = Arc::new(crate::lut::Lut3d { size: 2, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title });
+        let held = Arc::downgrade(&lut);
+        let table = color_table::ColorTable::of_cube(lut);
+        assert!(table.bake_cube(&to_out, 0.5).is_some());
+        drop(table);
+        assert!(held.upgrade().is_none(), "the cache keeps the LUT of a removed profile alive");
+        assert!(color_table::cache_retained() <= color_table::CACHE_BUDGET);
+    }
+}
+
+/// A `.cube` LUT baked at an Amount is kept as the render uses it (its values rewritten for the Amount), under that
+/// output matrix and Amount: the next render with them neither bakes nor rewrites it.
+#[test]
+fn a_cube_luts_final_bake_is_cached_per_matrix_and_amount() {
+    let table = color_table::ColorTable::of_cube(Arc::new(cube_of(17, [0.0, 1.0], |c| c.map(|v| v * v))));
+    let to_out = OutputSpace::DisplayP3.from_working();
+    let before = color_table::computing::count();
+    let (first, k) = table.bake_cube(&to_out, 0.5).unwrap();
+    let (again, k_again) = table.bake_cube(&to_out, 0.5).unwrap();
+    assert!(Arc::ptr_eq(&first, &again) && k == 0.5 && k_again == 0.5, "the same LUT, to blend at the Amount");
+    assert_eq!(color_table::computing::count() - before, 1, "baked once");
+    let (other, _) = table.bake_cube(&to_out, 0.25).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other), "another Amount, another LUT");
+    assert_eq!(color_table::computing::count() - before, 2);
 }
 
 #[test]
@@ -324,8 +431,13 @@ fn render_hdr(id: &str) -> [f64; 3] {
 }
 
 fn render_hdr_of(colour: [f32; 3], id: &str, space: OutputSpace) -> [f64; 3] {
+    render_hdr_at(colour, id, 100.0, space)
+}
+
+fn render_hdr_at(colour: [f32; 3], id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
     let mut s = DevelopSettings::default();
     s.profile.id = id.into();
+    s.profile.amount = amount;
     s.hdr.enabled = true;
     s.hdr.max_ev = 3.0;
     s.light.exposure = 2.0;
@@ -366,6 +478,15 @@ fn in_hdr_a_cube_lut_gives_a_highlight_one_colour_in_every_output_space() {
     for (space, rgb) in WIDER {
         let out = rgb.to_space(&SRGB).apply(render_hdr_of([0.5; 3], id, space));
         assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    // at 200 % a LUT that takes most of the red out drives it below black: an sRGB export cuts it there, and the other
+    // spaces' have to show that colour, not the other primaries' reading of a negative red
+    register_cube(id, |c| [c[0] * 0.2, c[1], c[2]]);
+    let srgb = render_hdr_at([0.5; 3], id, 200.0, OutputSpace::Srgb);
+    assert!(srgb[0] < 1e-3 && srgb[1] > 1.05, "red is below black before the cut: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_hdr_at([0.5; 3], id, 200.0, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?} at 200 %: {:?} vs {:?}", enc(out), enc(srgb));
     }
     unregister(id);
 }

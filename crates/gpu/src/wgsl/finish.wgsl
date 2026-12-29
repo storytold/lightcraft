@@ -1040,13 +1040,15 @@ fn srgb_exact_odd(v: vec3<f32>) -> vec3<f32> {
     return sign(v) * vec3<f32>(srgb_exact(abs(v.x)), srgb_exact(abs(v.y)), srgb_exact(abs(v.z)));
 }
 
-// (`color_table::ContinueSpace::apply`) a `.cube` LUT in an HDR render whose output isn't sRGB: read as sRGB, with what
-// lies above SDR white carried over there. A colour outside sRGB gets what the colour an sRGB render maps it to gets,
-// and the rest as far as the LUT keeps the colour (`color_table::continued`).
+// (`color_table::ContinueSpace::apply`) a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it (HDR,
+// or a LUT the bake's grid can't resolve): read as sRGB, with what lies above SDR white carried over there. A colour
+// outside sRGB gets what the colour an sRGB render maps it to gets, and the rest as far as the LUT keeps the colour
+// (`color_table::continued`).
 fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
     let into = mat_at(F_LUT_INTO);
     let peak = pf(F_PEAK);
-    let top = srgb_exact(peak);
+    let hdr = peak > 1.0;
+    let top = select(1.0, srgb_exact(peak), hdr);
     let amount = pf(F_LUT_AMT);
     let e = select(vec3<f32>(0.0), e0, abs(e0) <= vec3<f32>(3.4e38));
     let held = clamp(e, vec3<f32>(0.0), vec3<f32>(top));
@@ -1061,19 +1063,27 @@ fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
     }
     let shown = min(near, vec3<f32>(1.0));
     let m = lut_apply(shown) + (near - shown);
-    var out = near + (m - near) * amount;
+    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space)
+    var out = clamp(near + (m - near) * amount, vec3<f32>(0.0), vec3<f32>(top));
     if (outside) {
         let hue_m = m - (m.x + m.y + m.z) / 3.0;
         let hue_near = near - (near.x + near.y + near.z) / 3.0;
         let before = dot(hue_near, hue_near);
+        // (a LUT that leaves the colour as it is keeps all of it, however little chroma it has; a colour with no chroma
+        // has no hue to keep: the CPU's `UNCHANGED` and `NO_CHROMA`)
         var kept = 0.0;
-        if (before > 1e-6) {
+        if (all(abs(m - near) <= vec3<f32>(1e-6))) {
+            kept = 1.0;
+        } else if (before > 1e-20) {
             kept = clamp(dot(hue_m, hue_near) / before, 0.0, 1.0);
         }
         out += (c - near) * max(1.0 + (kept - 1.0) * amount, 0.0);
     }
     if (any(held != e)) {
-        out += srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c;
+        // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried over, in
+        // SDR what the Amount leaves of it
+        let carried = select(1.0 - amount, 1.0, hdr);
+        out += (srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c) * carried;
     }
     return srgb_exact_odd(mul3(mat_at(F_LUT_BACK), srgb_linear_odd(out)));
 }
@@ -1673,7 +1683,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // table is on, SDR and tables that don't clip included)
         if (extend_lut) {
             e = lut_extend(e);
-        } else if (hdr && pu(F_LUT_CONTINUE) != 0u) {
+        } else if (pu(F_LUT_CONTINUE) != 0u) {
             e = lut_continue(e);
         } else {
             var held = e;

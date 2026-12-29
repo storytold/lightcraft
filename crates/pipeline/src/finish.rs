@@ -476,8 +476,8 @@ impl ChromaBound {
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
     /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
-    /// applies is [`Self::lut`] (this one, baked for an output that isn't sRGB, else the profile's
-    /// colour table baked), so no reader can take this field for the whole answer.
+    /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake resolves it, else the
+    /// profile's colour table baked), so no reader can take this field for the whole answer.
     cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
@@ -766,19 +766,18 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output and in HDR
-    /// ([`Self::lut_continue_space`]) and else baked for `to_out` ([`crate::color_table::ColorTable::of_cube`]), or the
-    /// colour table's: its raw 3D LUT in its own encoding for an HDR extending table ([`Self::lut_extends`]), else baked
-    /// for `to_out`
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output, in HDR and for a
+    /// LUT the bake can't resolve ([`Self::lut_continue_space`]) and else baked for `to_out`, with its Amount in it
+    /// ([`crate::color_table::ColorTable::bake_cube`]), or the colour table's: its raw 3D LUT in its own encoding for
+    /// an HDR extending table ([`Self::lut_extends`]), else baked for `to_out`
     /// ([`crate::color_table::ColorTable::bake`]). It is made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        if self.cube.is_some() && (self.peak > 1.0 || self.to_out == OutputSpace::Srgb.from_working()) {
+        if self.cube.is_some() && !self.cube_baked() {
             return self.cube.as_ref();
         }
         let make = || {
             if let Some((l, k)) = &self.cube {
-                let table = crate::color_table::ColorTable::of_cube(l.clone());
-                return table.bake(&self.to_out, f64::from(*k), 1.0).map(|l| at_amount(l, *k));
+                return crate::color_table::ColorTable::of_cube(l.clone()).bake_cube(&self.to_out, *k);
             }
             let t = self.table.as_ref()?;
             if self.lut_extends() {
@@ -826,11 +825,19 @@ impl FinishParams {
             .map(|t| crate::color_table::ExtendSpace { space: t.table.clip_space(&self.to_out), transfer: t.table.transfer })
     }
 
-    /// For a `.cube` LUT in an HDR render whose output isn't sRGB: what applies it in sRGB, as an sRGB render has it;
-    /// `None` for any other LUT.
+    /// For a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it ([`Self::cube_baked`]: HDR, or
+    /// a LUT the bake can't resolve): what applies it in sRGB, as an sRGB render has it; `None` for any other LUT.
     pub fn lut_continue_space(&self) -> Option<crate::color_table::ContinueSpace> {
-        let apart = self.cube.is_some() && self.peak > 1.0 && self.to_out != OutputSpace::Srgb.from_working();
+        let apart = self.cube.is_some() && self.to_out != OutputSpace::Srgb.from_working() && !self.cube_baked();
         apart.then(|| crate::color_table::ContinueSpace::new(&self.to_out, self.peak))
+    }
+
+    /// Whether the `.cube` LUT is baked for `to_out` ([`crate::color_table::ColorTable::bake_cube`]): an SDR render
+    /// to a space other than sRGB, with a LUT the bake's grid resolves ([`crate::color_table::cube_is_baked`]). Else it
+    /// is looked up as it is, in sRGB.
+    fn cube_baked(&self) -> bool {
+        let srgb = self.to_out == OutputSpace::Srgb.from_working();
+        self.cube.as_ref().is_some_and(|(l, k)| self.peak <= 1.0 && !srgb && crate::color_table::cube_is_baked(l, *k))
     }
 }
 
@@ -1377,35 +1384,19 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                     (None, Some(ext)) => ext.apply(l, *k, e),
                     (None, None) => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 },
-                Some((l, k)) => {
-                    let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
-                    [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
-                }
+                Some((l, k)) => match &lut_continue {
+                    Some(cube) => cube.apply(l, *k, e),
+                    None => {
+                        let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
+                        [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
+                    }
+                },
                 None => e,
             };
             *px = store(vx_u + x, vy_u + y, warn.unwrap_or(e));
         }
     });
     out
-}
-
-/// `baked`, a LUT with Amount `k` in it, as one that gives the same colours when it is blended at `k`. The part of a
-/// colour outside 0–1 (grain near white) then counts as much as it does where the LUT isn't baked, in sRGB.
-fn at_amount(baked: std::sync::Arc<crate::lut::Lut3d>, k: f32) -> (std::sync::Arc<crate::lut::Lut3d>, f32) {
-    // (blending at `k` undoes what the division makes of rounding; at next to no Amount the LUT doesn't show at all)
-    if k == 1.0 || k < 1e-6 {
-        return (baked, k);
-    }
-    let (n, lo, hi) = (baked.size.max(2), baked.domain_min, baked.domain_max);
-    let mut lut = (*baked).clone();
-    for (i, out) in lut.data.iter_mut().enumerate() {
-        let at = [i % n, i / n % n, i / (n * n)];
-        *out = std::array::from_fn(|c| {
-            let v = lo[c] + (hi[c] - lo[c]) * at[c] as f32 / (n - 1) as f32;
-            v + (out[c] - v) / k
-        });
-    }
-    (std::sync::Arc::new(lut), k)
 }
 
 /// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT (for sRGB output)
