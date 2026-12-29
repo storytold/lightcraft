@@ -3186,8 +3186,8 @@ fn noisy_look(spread: f32) -> (Rgb32f, Rgb32f) {
 /// A camera rendering with constant colourfulness (no highlight bleaching) of a colourful scene
 /// under a bright neutral sky, whose sensor pixels are clipped: one channel held at the clip
 /// level turns the white sky magenta in the raw while the camera JPEG keeps it white. Returns
-/// the sensor proxy, the JPEG proxy and the clip mask.
-fn clipped_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
+/// the sensor proxy, the JPEG proxy and the clip mask. The sky is one `share`th of the frame.
+fn clipped_sky_scene(share: usize) -> (Rgb32f, Rgb32f, Vec<bool>) {
     let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
     let (w, h) = (96usize, 64usize);
     let mut sensor = Rgb32f::new(w, h);
@@ -3203,10 +3203,10 @@ fn clipped_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
         let o = 1.0 - (-2.5 * y).exp();
         p.map(|v| (v * o / y).clamp(0.0, 0.97))
     };
-    // the sky: a quarter of the frame, white in the scene and in the JPEG
+    // the sky, white in the scene and in the JPEG
     let neutral = known.inverse().unwrap().apply_f32([0.32; 3]);
     for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
-        let scene = if i < w * h / 4 {
+        let scene = if i < w * h / share {
             clipped[i] = true;
             let sky = neutral.map(|v| v * (0.8 + 0.4 * next()));
             *dst = camera(known.apply_f32(sky));
@@ -3248,7 +3248,7 @@ fn colourfulness_ratio(look: &CameraLook, sensor: &Rgb32f, reference: &Rgb32f, c
 /// dulls the colour matrix or makes the chroma curve remove colour at the sky's brightness.
 #[test]
 fn clipped_sky_does_not_dull_the_look() {
-    let (sensor, reference, clipped) = clipped_sky_scene();
+    let (sensor, reference, clipped) = clipped_sky_scene(4);
     let old = fit_pairs(&sensor, &reference).expect("the earlier fit accepts the look");
     let new = fit_look(&sensor, &reference, &clipped, None).expect("look without the clipped pixels");
     let (mid, bright) = (0.1..0.35, 0.35..0.75);
@@ -3270,7 +3270,8 @@ fn clipped_sky_does_not_dull_the_look() {
 /// left), the look fitted on all pixels is kept unchanged.
 #[test]
 fn clipped_fit_falls_back_to_all_pixels() {
-    let (sensor, reference, _) = clipped_sky_scene();
+    // (a larger clipped sky makes the look on all pixels lose a colour, and such a look isn't kept)
+    let (sensor, reference, _) = clipped_sky_scene(8);
     let all = fit_pairs(&sensor, &reference).unwrap();
     // nearly everything clipped: too few pairs remain, the earlier look is used unchanged
     let mut clipped = vec![true; sensor.data.len()];
@@ -5198,6 +5199,45 @@ fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
     }
     assert_eq!(fit_matrix(&skin, FitPolicy::StandardPhoto), None);
     assert!(fit_matrix(&skin, FitPolicy::InfraredPhoto).is_some());
+}
+
+/// #7421: in a D5500 photo of snow and blue shade the fit had only noise to measure red against green by, and skin and
+/// pink turned yellow. Such a scene gives a look that leaves red as red as the sensor sees it; the same scene with a few
+/// red things in it one that strengthens it, as the camera does.
+#[test]
+fn a_scene_without_red_does_not_turn_red_yellow() {
+    let camera = Mat3([[1.8, -0.6, -0.2], [-0.3, 1.45, -0.15], [-0.1, -0.9, 2.0]]);
+    let to_sensor = camera.inverse().unwrap();
+    let scene = |reds: bool| {
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f32::from((seed >> 16) as u16) / 32768.0 - 1.0
+        };
+        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            let (blue, level) = ((next() + 1.0) / 2.0, 0.03 + 0.2 * (next() + 1.0));
+            let hue = if reds && i % 20 == 1 { [1.0, 0.3, 0.35] } else { [1.0 - 0.75 * blue, 1.0 - 0.55 * blue, 1.0] };
+            let light = hue.map(|v: f32| v * level);
+            *src = to_sensor.apply_f32(light).map(|v| v * (1.0 + 0.04 * next()));
+            let y = luminance_2020(light);
+            *dst = light.map(|v| v * (1.0 - (-2.5 * y).exp()) / y);
+        }
+        (sensor, reference)
+    };
+    let red = to_sensor.apply([0.5, 0.15, 0.15]);
+    let against_green = |look: &CameraLook| look.matrix.apply(red)[0] / look.matrix.apply(red)[1] / (red[0] / red[1]);
+
+    let (sensor, reference) = scene(false);
+    let first = fit_pairs(&sensor, &reference).expect("the photo's own fit passes the gates");
+    assert!(against_green(&first) < 0.95, "and turns red toward yellow: {}", against_green(&first));
+    let look = fit_look(&sensor, &reference, &[], None).expect("the photo still gets the camera's tone");
+    assert!(against_green(&look) > 0.99, "{}", against_green(&look));
+
+    let (sensor, reference) = scene(true);
+    let look = fit_look(&sensor, &reference, &[], None).expect("a look");
+    assert!(against_green(&look) > 1.0, "{}", against_green(&look));
 }
 
 #[test]

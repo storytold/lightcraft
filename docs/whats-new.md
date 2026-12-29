@@ -536,6 +536,12 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Skin and red clothes no longer turn yellow in snow photos
+- LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
+  such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
+  or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
+  one, or from the neutral look, whose reds are red but paler than in the camera's JPEG (issue #7421).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

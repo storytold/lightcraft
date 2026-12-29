@@ -1,6 +1,6 @@
 use super::colour::{PROXY, file_local_look};
 use super::mono::{fit_tone_only_with, monochrome};
-use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, search_ordered};
+use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, search_ordered, search_where};
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
 use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
@@ -152,6 +152,10 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
 /// closer to the camera JPEG than the neutral fallback: in the `measured` colour when the model has
 /// one and that passes, else in the generic colour, so a measured colour never costs a photo its look.
 /// An infrared photo tries the full and partial per-photo fits before using the pooled profile.
+///
+/// A look whose own matrix ends up losing a colour ([`FitPolicy::keeps_colours`]) isn't used: the attempts are searched
+/// again for one that doesn't, without the clipped pixels. This looks at the result, not at the first search: clipped
+/// pixels alone can make a colour seem lost there, which the refit puts right.
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -161,7 +165,7 @@ pub(super) fn fit_look_with(
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
-    let full = |colour: Option<(Mat3, Option<HsvTable>)>| {
+    let first = |colour: Option<(Mat3, Option<HsvTable>)>| {
         let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, context) else {
             return unclipped.as_ref().and_then(|u| search_ordered(u, reference, colour, TONE_FITS, context)).map(|(look, _)| look);
         };
@@ -171,6 +175,14 @@ pub(super) fn fit_look_with(
             eprintln!("[profile] camera look: no fit without the clipped pixels on the accepted attempt, keeping the fit on all pixels");
         }
         Some(refit.unwrap_or(look))
+    };
+    let full = |colour: Option<(Mat3, Option<HsvTable>)>| {
+        let given = colour.as_ref().map(|(matrix, _)| *matrix);
+        let keeps = |look: &CameraLook| given == Some(look.matrix) || context.policy.keeps_colours(&look.matrix);
+        first(colour.clone()).filter(&keeps).or_else(|| {
+            let sensor = unclipped.as_ref().unwrap_or(sensor);
+            search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
+        })
     };
     let partial = || fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, measured);
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
