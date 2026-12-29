@@ -150,17 +150,20 @@ fn lookup_file(p: &Photo, automatic: bool) -> Option<&str> {
     if automatic { p.library_file() } else { source_file(p).filter(|_| !p.deleted && p.develops_raw()) }
 }
 
-/// A replacement depends only on eligible photos that share the file. An explicit lookup depends on its file's family.
+/// Replacements, explicit lookups and panorama checks only use photos sharing the file.
+/// A probe of a relinked copy can finish in a later batch than the original.
 /// Duplicating existing lookup inputs leaves the key unchanged.
-fn lookup_key(cat: &Catalog, p: &Photo, copies: &Copies, replacement: bool, automatic: bool) -> String {
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &Copies, item: &Missing) -> String {
     // Ordinary explicit reads protect existing profiles when applying the result to each photo.
-    let include_profile = automatic || replacement;
+    let automatic = item.automatic;
+    let include_profile = automatic || item.replacement;
+    let whole_family = automatic && !item.replacement && !item.verify_panorama;
     let inputs = lookup_inputs(p, automatic, include_profile);
     let path = lookup_file(p, automatic);
     let mut distinct: Vec<_> = copies
-        .other_ids(p, if automatic && !replacement { None } else { path })
+        .other_ids(p, if whole_family { None } else { path })
         .filter_map(|id| cat.photo(id))
-        .filter(|copy| (automatic && !replacement) || lookup_file(copy, automatic) == path)
+        .filter(|copy| whole_family || lookup_file(copy, automatic) == path)
         .map(|copy| lookup_inputs(copy, automatic, include_profile))
         .filter(|copy| *copy != inputs)
         .collect();
@@ -349,16 +352,18 @@ fn list_missing<'a>(
                 seen_files.insert(file);
                 (p, path, replacement)
             };
-            Some(Missing {
+            let mut item = Missing {
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
-                lookup: lookup_key(cat, p, copies, replacement, automatic),
+                lookup: String::new(),
                 complete_only: sweep && !verify_panorama && !replacement && p.embedded_lens.is_some(),
                 verify_panorama,
                 replacement,
                 automatic,
-            })
+            };
+            item.lookup = lookup_key(cat, p, copies, &item);
+            Some(item)
         })
         .collect()
 }
@@ -479,7 +484,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             continue;
         };
         // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
-        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies, item.replacement, item.automatic) != item.lookup;
+        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies, &item) != item.lookup;
         let fresh = !stale && info.preview_only.is_none();
         // Explicit reads must still match the catalog. Retries of working profiles also require a full read.
         if (!item.automatic && stale) || ((item.complete_only || item.replacement || item.verify_panorama) && !fresh) {

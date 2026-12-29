@@ -225,11 +225,13 @@ fn relinked_panorama_copies_share_a_probe_only_for_their_own_file() {
     }
     let jobs = missing(&s.catalog, &db, None, false);
     assert_eq!(jobs.len(), 2);
-    let probes = jobs.into_iter().map(|item| {
+    // Deliver one probe per batch. The first stamp changes the family,
+    // but the probe of the other file must still be current.
+    for item in jobs {
         let merged = item.path == "/photos/relinked.dng";
-        (item, Ok(crate::media::ProbeInfo { panorama: Some(merged), ..Default::default() }))
-    });
-    apply(&mut s, probes.collect()).unwrap();
+        let info = crate::media::ProbeInfo { panorama: Some(merged), ..Default::default() };
+        apply(&mut s, vec![(item, Ok(info))]).unwrap();
+    }
     assert!(lens_of(&s, PhotoId(1)).is_some());
     for id in [PhotoId(2), PhotoId(3)] {
         assert_eq!(no_profile_reason(s.catalog.photo(id).unwrap()), Some(NoProfile::MergedPanorama));
