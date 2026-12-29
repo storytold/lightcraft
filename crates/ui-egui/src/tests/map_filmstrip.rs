@@ -273,3 +273,24 @@ fn a_narrow_map_view_leaves_the_navigator_out() {
         assert_eq!(widget(&h, "map:location:new").is_some(), shown, "{size:?}: navigator drawn");
     }
 }
+
+/// The Map view pulses the pin of a photo hovered in the strip, never one left hovered before the
+/// strip was hidden (or the Detail view's strip) was drawn.
+#[test]
+fn a_stale_strip_hover_does_not_pulse_a_pin() {
+    let mut h = map_at(30.0, 0.0, 3.0);
+    let first = h.app.session.visible_cloned()[0].0;
+    set_gps(&mut h, &[first], 48.85, 2.35);
+    h.app.ui.map.center_lat = 48.85;
+    h.app.ui.map.center_lon = 2.35;
+    h.app.ui.map.zoom = 12.0;
+    h.app.run("view.filmstrip", json!({})).unwrap();
+    frames(&mut h, 3);
+    let s = state(&mut h);
+    assert!(s["pins"].to_string().contains(&format!("{first}")), "its pin is on the map: {}", s["pins"]);
+    // the first frame after the stale hover is the one that would pulse
+    h.app.film_hover = Some(first);
+    frames(&mut h, 1);
+    let s = state(&mut h);
+    assert!(s["stripHover"].is_null(), "a hidden strip's hover is dropped: {}", s["stripHover"]);
+}

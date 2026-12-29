@@ -48,6 +48,17 @@ fn recording_an_alt_digit_assigns_it_to_the_selected_command() {
 }
 
 #[test]
+fn keymap_external155_renamed_photo_server_command_keeps_its_old_search_alias() {
+    let mut h = editor();
+    search(&mut h, "Import from Immich");
+    let widgets = ask(&mut h, "ui.widgets", json!({})).to_string();
+    assert!(widgets.contains("button:shortcut-file.importImmich"), "the old name still finds the command: {widgets}");
+    let painted = h.painted_text();
+    assert!(painted.iter().any(|t| t.contains("Import from Photo Server")), "the row shows the new name: {painted:?}");
+    assert!(!painted.iter().any(|t| t.contains("Import from Immich…")), "the old label is not displayed: {painted:?}");
+}
+
+#[test]
 fn keymap_external155_search_capture_conflict_and_restore() {
     let mut h = editor();
     search(&mut h, "view.survey");
@@ -78,10 +89,16 @@ fn keymap_external155_clear_show_all_restore_and_reset_all() {
     click(&mut h, "button:shortcutClear-view.survey");
     assert_eq!(binding(&h, "view.survey"), None);
     let widgets = ask(&mut h, "ui.widgets", json!({})).to_string();
+    assert!(widgets.contains("button:shortcut-view.survey"), "a non-empty search keeps a matching unbound row: {widgets}");
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:shortcutsSearch"}));
+    ask(&mut h, "ui.key", json!({"key": "A", "cmd": true}));
+    ask(&mut h, "ui.key", json!({"key": "Backspace"}));
+    let widgets = ask(&mut h, "ui.widgets", json!({})).to_string();
     assert!(!widgets.contains("button:shortcut-view.survey"), "unbound row hidden by default: {widgets}");
     click(&mut h, "check:shortcuts.showAll");
     let widgets = ask(&mut h, "ui.widgets", json!({})).to_string();
     assert!(widgets.contains("button:shortcut-view.survey"), "show all reveals unbound row: {widgets}");
+    search(&mut h, "view.survey");
     // Clicking a disabled clear target is a no-op, not a new binding.
     let cleared = h.app.ui.settings.keymap.clone();
     click(&mut h, "button:shortcutClear-view.survey");

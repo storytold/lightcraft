@@ -9,6 +9,7 @@
 //! - [`parse_gpx`] — GPS track logs (GPX) for geotagging by capture time.
 //! - [`extract`] — all of the above for a whole file (JPEG, PNG, WebP, TIFF/DNG/raw, PSD/PSB, Canon CR3,
 //!   HEIF/HEIC/AVIF).
+//! - [`fujifilm_dynamic_range`] — the dynamic range a Fujifilm raw was developed at, from its maker note.
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 //! - [`heif`] — the HEIF/HEIC/AVIF container's Exif and XMP items (no HEVC decoder needed).
 #![forbid(unsafe_code)]
@@ -17,6 +18,7 @@
 mod convert;
 mod exif;
 pub mod focus;
+mod fujifilm;
 pub mod heif;
 mod iptc;
 pub mod mrw;
@@ -27,8 +29,17 @@ pub use craft_metadata::DateTime;
 pub use craft_metadata::cr3;
 pub use craft_metadata::{Embedded, jpeg_segments, png_chunks, webp_chunks};
 pub use craft_metadata::{Flash, Gps, RegionKind};
+pub use craft_metadata::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use craft_metadata::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use craft_metadata::{TagRow, tag_rows};
+
+/// Legacy catalog entries may lack a camera name even when a DNG retains the
+/// original MakerNote. Include those files in the bounded TIFF lookup.
+pub fn might_hold_fuji_recipe(camera: &str, format: &str, file_name: &str) -> bool {
+    craft_metadata::might_hold_fuji_recipe(camera, format, file_name)
+        || (camera.trim().is_empty()
+            && (format.eq_ignore_ascii_case("dng") || file_name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dng"))))
+}
 
 /// Collect all EXIF/TIFF tag rows from a file (including PSD/PSB and HEIF containers).
 pub fn file_tag_rows(bytes: &[u8]) -> Vec<TagRow> {
@@ -58,9 +69,10 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
+pub use fujifilm::fujifilm_dynamic_range;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_KEEP_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,7 +85,7 @@ pub struct MergeRules<'a> {
 
 /// Merge `fresh` into `existing` following `rules`.
 pub fn merge_xmp(existing: &str, fresh: &str, rules: MergeRules) -> Result<String, XmpError> {
-    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }, xmp::LC_KEEP];
     craft_metadata::merge_xmp(
         existing,
         fresh,
@@ -95,6 +107,54 @@ pub struct Region {
     /// `mwg-rs:Name` (e.g. the person's name).
     pub name: Option<String>,
     pub description: Option<String>,
+}
+
+macro_rules! fill {
+    ($self:ident, $o:ident, $($f:ident),*) => { $( if $self.$f.is_none() { $self.$f = $o.$f.clone(); } )* };
+}
+macro_rules! overlay {
+    ($self:ident, $o:ident, $($f:ident),*) => { $( if $o.$f.is_some() { $self.$f = $o.$f.clone(); } )* };
+}
+
+/// What was shot on a film photo, kept in LightCraft's own XMP namespace (`lc:filmStock`, `lc:filmCamera`,
+/// `lc:filmLens`): no standard property names these. Exif `Make`, `Model` and `LensModel` name the device that made
+/// the file. An export that writes the film camera into `Model` and `LensModel` keeps the device it replaced in
+/// `scan_camera` and `scan_lens` (`lc:scanCamera`, `lc:scanLens`), so reading the file back restores them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilmNotes {
+    pub stock: Option<String>,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub scan_camera: Option<String>,
+    pub scan_lens: Option<String>,
+    /// The makers of the replaced camera and lens (`lc:scanMake`, `lc:scanLensMake`), kept apart as the catalog keeps them.
+    pub scan_make: Option<String>,
+    pub scan_lens_make: Option<String>,
+}
+
+impl FilmNotes {
+    /// The `lc:` properties these notes are written as: the name after `lc:` and the text, for the ones set. The
+    /// `scan*` ones are written when set to an empty text too: that records the replaced device had no such field,
+    /// so a re-import does not take the film camera written in its place for the device.
+    pub fn properties(&self) -> Vec<(&'static str, &str)> {
+        let notes = [("filmStock", &self.stock), ("filmCamera", &self.camera), ("filmLens", &self.lens)];
+        let scanner =
+            [("scanCamera", &self.scan_camera), ("scanLens", &self.scan_lens), ("scanMake", &self.scan_make), ("scanLensMake", &self.scan_lens_make)];
+        notes
+            .into_iter()
+            .filter_map(|(name, text)| text.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (name, t)))
+            .chain(scanner.into_iter().filter_map(|(name, text)| text.as_deref().map(|t| (name, t.trim()))))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Fill every unset member from `other`, keeping the ones already set.
+    fn fill_missing(&mut self, other: &FilmNotes) {
+        fill!(self, other, stock, camera, lens, scan_camera, scan_lens, scan_make, scan_lens_make);
+    }
 }
 
 /// Everything LightCraft shows or searches about a photo. All fields are optional; unknown = `None`/empty.
@@ -167,13 +227,15 @@ pub struct Metadata {
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
-}
-
-macro_rules! fill {
-    ($self:ident, $o:ident, $($f:ident),*) => { $( if $self.$f.is_none() { $self.$f = $o.$f.clone(); } )* };
-}
-macro_rules! overlay {
-    ($self:ident, $o:ident, $($f:ident),*) => { $( if $o.$f.is_some() { $self.$f = $o.$f.clone(); } )* };
+    /// Fujifilm in-camera film recipe from the MakerNote. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuji_recipe: Option<FujiRecipe>,
+    /// What was shot on film, written to and read from XMP as `lc:` properties.
+    #[serde(default, skip_serializing_if = "FilmNotes::is_empty")]
+    pub film: FilmNotes,
+    /// Whether XMP marks this file as a merged panorama (`aux:IsMergedPanorama`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged_panorama: bool,
 }
 
 /// How far (relative) a duration may be from an exact `1/n` second and still be shown as `1/n`:
@@ -227,7 +289,8 @@ impl Metadata {
             orientation,
             gps,
             width,
-            height
+            height,
+            fuji_recipe
         );
         self.fill_missing_descriptive(other);
     }
@@ -265,6 +328,8 @@ impl Metadata {
         if self.focus.is_none() {
             self.focus = other.focus.clone();
         }
+        self.film.fill_missing(&other.film);
+        self.merged_panorama |= other.merged_panorama;
     }
 
     /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS) with
@@ -368,6 +433,9 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>, frame: R
         if let (Some(drawn_on), Some(orientation)) = (xmp.region_frame_hint(), exif_orientation) {
             upright_regions(&mut m.regions, frame, drawn_on, orientation, stored);
         }
+    }
+    if let Some(exif) = e.exif.as_deref() {
+        m.fuji_recipe = recipe_from_exif(exif);
     }
     m
 }
@@ -821,5 +889,73 @@ mod tests {
         let m = extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
         assert_eq!(m.orientation, Some(Orientation::Rotate90));
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
+    }
+
+    /// Released versions merge with only `lc` as their own namespace: their save replaces `lc:` and leaves `lcKeep:`.
+    #[test]
+    fn a_released_versions_save_leaves_the_keep_namespace() {
+        let kept = "<lcKeep:maskCurves>[{\"id\":1}]</lcKeep:maskCurves>";
+        let ours = write_xmp_lc(&Metadata::default(), &[("settings", "{\"a\":1}")])
+            .replacen("<rdf:Description", &format!("<rdf:Description xmlns:lcKeep=\"{LC_KEEP_NS}\""), 1)
+            .replacen("</rdf:Description>", &format!("{kept}</rdf:Description>"), 1);
+        let theirs = write_xmp_lc(&Metadata { rating: Some(2), ..Default::default() }, &[("settings", "{}")]);
+        let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+        let rules = craft_metadata::MergeRules { owned: &["xmp:Rating", "lc:*"], owned_if_present: &[], namespaces: &namespaces };
+        let saved = craft_metadata::merge_xmp(&ours, &theirs, rules).unwrap();
+        assert!(saved.contains(kept), "{saved}");
+        let read = parse_xmp(&saved).unwrap();
+        assert_eq!((read.lc_settings.as_deref(), read.metadata.rating), (Some("{}"), Some(2)));
+        assert_eq!(read.properties["lcKeep:maskCurves"], ["[{\"id\":1}]"]);
+    }
+
+    /// Film notes in a file's embedded XMP come back from `extract`, each filling a member the file's other
+    /// metadata leaves unset.
+    #[test]
+    fn embedded_film_notes_are_extracted() {
+        let meta = Metadata {
+            film: FilmNotes { stock: Some("Portra 400".into()), scan_lens_make: Some("Optik".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let packet = write_xmp(&meta, None);
+        let mut j = vec![0xff, 0xd8, 0xff, 0xe1];
+        let payload = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat();
+        j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        j.extend(payload);
+        j.extend([0xff, 0xd9]);
+        let film = extract(&j).film;
+        assert_eq!((film.stock.as_deref(), film.scan_lens_make.as_deref(), film.camera), (Some("Portra 400"), Some("Optik"), None));
+
+        let mut set = Metadata { film: FilmNotes { stock: Some("Ektar 100".into()), ..Default::default() }, ..Default::default() };
+        set.fill_missing(&meta);
+        assert_eq!((set.film.stock.as_deref(), set.film.scan_lens_make.as_deref()), (Some("Ektar 100"), Some("Optik")));
+    }
+
+    /// `aux:IsMergedPanorama` in embedded XMP (including TIFF/DNG tag 700, element form, and
+    /// alternate namespace prefixes) sets `Metadata::merged_panorama`.
+    #[test]
+    fn merged_panorama_is_read_from_xmp() {
+        let tiff_with_xmp = |packet: &str| {
+            let mut ifd0 = craft_tiff::IfdBuilder::new();
+            ifd0.set(craft_tiff::tags::XMP, craft_tiff::Value::Byte(packet.as_bytes().to_vec()));
+            extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap())
+        };
+        let wrap = |ns_and_attrs: &str, body: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" {ns_and_attrs}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        assert!(tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" aux:IsMergedPanorama="True""#, "")).merged_panorama);
+        assert!(
+            tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/""#, "<aux:IsMergedPanorama>true</aux:IsMergedPanorama>"))
+                .merged_panorama
+        );
+        assert!(tiff_with_xmp(&wrap(r#"xmlns:a="http://ns.adobe.com/exif/1.0/aux/" a:IsMergedPanorama="TRUE""#, "")).merged_panorama);
+        assert!(!tiff_with_xmp(&wrap(r#"xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" aux:IsMergedPanorama="False""#, "")).merged_panorama);
+        assert!(!tiff_with_xmp(&wrap("", "")).merged_panorama);
+
+        let mut base = Metadata::default();
+        assert!(!base.merged_panorama);
+        base.fill_missing(&Metadata { merged_panorama: true, ..Default::default() });
+        assert!(base.merged_panorama);
     }
 }
