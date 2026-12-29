@@ -202,6 +202,8 @@ pub(crate) enum WheelMode {
     /// Index of the first brush event, after any hand glide in this pass.
     Brush(usize),
     Pan,
+    /// A labelled swipe pans by its own events, without any remaining wheel glide.
+    Swipe,
     WheelZoom {
         hand: bool,
     },
@@ -220,6 +222,31 @@ struct Scroll {
 
 fn scroll_id() -> egui::Id {
     egui::Id::unique("photo-scroll")
+}
+
+// A real trackpad Start latches egui's modifiers for the whole contact, but
+// does not clear a wheel's pending delta. End the old photo scroll first,
+// before egui can turn part of it into a Command-swipe zoom.
+pub(super) fn swipe_boundary(ctx: &egui::Context, events: &[egui::Event]) -> Option<usize> {
+    use egui::{Event::MouseWheel, MouseWheelSource::Trackpad, TouchPhase::Start};
+    let start = events.iter().rposition(|e| matches!(e, MouseWheel { source: Trackpad, phase: Start, .. }))?;
+    // A native logic pass can replay the same events. An existing End or
+    // Cancel already cleared the delta, including one we inserted ourselves.
+    let pending = events[..start]
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            MouseWheel { phase, .. } => Some(matches!(phase, Start | egui::TouchPhase::Move)),
+            _ => None,
+        })
+        .unwrap_or_else(|| ctx.input(|i| i.is_scrolling()));
+    if !pending {
+        return None;
+    }
+    let old = ctx.data(|d| d.get_temp::<Scroll>(scroll_id()))?;
+    let target = ctx.read_response(old.target)?;
+    let p = events.iter().rev().find_map(super::brush::pointer_motion).unwrap_or_else(|| ctx.input(|i| i.pointer.hover_pos()))?;
+    (target.rect.contains(p) && !ctx.read_response(egui::Id::unique("navigator")).is_some_and(|nav| nav.rect.contains(p))).then_some(start)
 }
 
 pub(crate) fn forget_scroll(ctx: &egui::Context) {
@@ -379,7 +406,17 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             .unwrap_or(first);
         let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e));
         let hand = app.space_hand.is_some();
-        let mode = if brush && !hand {
+        let mode = if !hand && fresh.clone().any(|e| matches!(e, MouseWheel { source: egui::MouseWheelSource::Trackpad, unit: Unit::Point, .. })) {
+            // With a Start, egui owns the whole contact, including modifier
+            // changes. A Move without a Start may still share a wheel glide.
+            if !matches!(i.raw.events[start], MouseWheel { phase: TouchPhase::Start, .. })
+                && (matches!(previous, WheelZoom { .. } | Brush(_) | Swipe) || i.raw.events[..start].iter().any(|e| matches!(e, MouseWheel { .. })))
+            {
+                Swipe
+            } else {
+                Pan
+            }
+        } else if brush && !hand {
             // A new swipe takes over once it moves. A zero-delta Start alone
             // must not hide an earlier brush notch in this frame.
             let moved = fresh.clone().any(|e| matches!(e, MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO));
@@ -417,12 +454,49 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         Some(Scroll { target, mode, contact: if hand { contact } else { None }, trackpad: hand && trackpad == Some(true) })
     });
     if let Some(next) = next {
-        let stored = if matches!(next.mode, Brush(_)) { Scroll { mode: Brush(0), ..next } } else { next };
+        let stored = match next.mode {
+            Brush(_) => Scroll { mode: Brush(0), ..next },
+            // End and Cancel also clear egui's remaining wheel delta.
+            Swipe if ui.input(|i| !i.is_scrolling()) => Scroll { mode: Pan, ..next },
+            _ => next,
+        };
         ui.data_mut(|d| d.insert_temp(scroll_id(), stored));
         Some(next.mode)
     } else {
         Some(previous)
     }
+}
+
+/// The points a two-finger swipe, or its glide, moved by in this frame's events, mapped as egui maps a scroll (Shift:
+/// all sideways, ⌥: all up and down; ⌘-swipe zooms instead). `None` without a swipe. Only macOS says a scroll is one.
+fn swiped(ui: &egui::Ui) -> Option<egui::Vec2> {
+    let (sideways, upright) = ui.ctx().options(|o| (o.input_options.horizontal_scroll_modifier, o.input_options.vertical_scroll_modifier));
+    ui.input(|i| {
+        // The last hand movement can precede a new swipe in the same frame.
+        let start = i
+            .events
+            .iter()
+            .rposition(|e| matches!(e, egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad, phase: egui::TouchPhase::Start, .. }))
+            .or_else(|| i.events.iter().position(crate::space_hand::fresh_scroll))
+            .unwrap_or(0);
+        i.events[start..]
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
+                } if delta.is_finite() && !modifiers.command => Some(match (modifiers.matches_any(sideways), modifiers.matches_any(upright)) {
+                    (true, false) => vec2(delta.x + delta.y, 0.0),
+                    (false, true) => vec2(0.0, delta.x + delta.y),
+                    _ => *delta,
+                }),
+                _ => None,
+            })
+            .reduce(|a, b| a + b)
+    })
 }
 
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
@@ -444,17 +518,17 @@ pub(crate) fn navigate_gesture(
     let scroll = ui.input(|i| i.smooth_scroll_delta);
     let (mut factor, mut delta, anchor) =
         ui.input(|i| (i.zoom_delta(), i.translation_delta(), i.multi_touch().map(|t| t.center_pos).or(i.pointer.hover_pos())));
-    if scroll != egui::Vec2::ZERO {
-        match mode {
-            WheelMode::Pan | WheelMode::HandPan => {}
-            WheelMode::WheelZoom { .. } if scroll.y == 0.0 => {}
-            WheelMode::WheelZoom { .. } | WheelMode::HandZoom => {
-                let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-                factor *= (speed * scroll.y).exp();
-                delta = egui::Vec2::ZERO;
-            }
-            WheelMode::Outside | WheelMode::Brush(_) => delta = egui::Vec2::ZERO,
+    match mode {
+        WheelMode::Swipe if ui.input(|i| i.multi_touch().is_none()) => delta = swiped(ui).unwrap_or_default(),
+        _ if scroll == egui::Vec2::ZERO => {}
+        WheelMode::Pan | WheelMode::HandPan | WheelMode::Swipe => {}
+        WheelMode::WheelZoom { .. } if scroll.y == 0.0 => {}
+        WheelMode::WheelZoom { .. } | WheelMode::HandZoom => {
+            let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+            factor *= (speed * scroll.y).exp();
+            delta = egui::Vec2::ZERO;
         }
+        WheelMode::Outside | WheelMode::Brush(_) => delta = egui::Vec2::ZERO,
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;

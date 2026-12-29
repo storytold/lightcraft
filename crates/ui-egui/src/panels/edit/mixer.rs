@@ -509,7 +509,16 @@ fn point_color_block(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTa
     let field = |app: &mut LightcraftApp, ui: &mut egui::Ui, k: &str| {
         let Some(spec) = controls::find(&format!("pointColor.{sel}.{k}")) else { return };
         let out = crate::widgets::slider_salted(ui, spec, sample_field(sample, k), true, None, salt);
-        apply_slider_out(app, spec, out, |app, v| target.set(app, sel, k, v));
+        let ended = out.drag_stopped || out.cancelled;
+        if apply_slider_out(app, spec, out, |app, v| target.set(app, sel, k, v)) {
+            // Capture even without Alt: the modifier can change while the pointer is still.
+            app.ui.point_color_drag = match target {
+                PointTarget::Develop => app.ui.dragging_interaction.clone().map(|drag| (sel, drag)),
+                PointTarget::Mask(_) => None,
+            };
+        } else if ended {
+            app.ui.point_color_drag = None;
+        }
     };
     for k in ["hueShift", "satShift", "lumShift", "variance"] {
         field(app, ui, k);

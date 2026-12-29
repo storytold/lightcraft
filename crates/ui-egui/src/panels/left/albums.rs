@@ -494,7 +494,7 @@ fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
 /// Whether the pointer is over `rect` and over what the panel shows of it (a row scrolled out of
 /// sight is not a drop target).
 fn pointer_over(ui: &egui::Ui, rect: Rect) -> bool {
-    crate::docking::drop_target(ui, rect, ui.input(|i| i.pointer.latest_pos()))
+    crate::docking::panel_drop_target(ui, rect, ui.input(|i| i.pointer.latest_pos()))
 }
 
 /// [`pointer_over`] for a row: a row scrolled beneath the pinned header is covered by it, so the

@@ -389,6 +389,16 @@ fn scrolling_before_space_up_in_one_frame_is_not_a_tap_or_a_brush_edit() {
     assert!(h.app.ui.remove_size > size, "the next notch goes to the brush");
 }
 
+// A fresh labelled swipe after the hand pans by its own movement, even in
+// the same frame as the tail of the old gesture or a separate wheel turn.
+fn check_swipe_pan(h: &mut Headless, dy: f32) {
+    let (zoom, before) = (h.app.ui.zoom, h.app.image_rect.unwrap().min);
+    h.step();
+    let moved = h.app.image_rect.unwrap().min - before;
+    assert_eq!(h.app.ui.zoom, zoom);
+    assert!((moved - egui::vec2(0.0, dy)).abs().max_elem() <= 1.0, "swipe {dy}, moved {moved:?}");
+}
+
 fn hand_momentum(release_first: bool, phase: egui::TouchPhase) {
     use egui::MouseWheelSource::{Momentum, Trackpad};
     use egui::TouchPhase::{Move, Start};
@@ -425,8 +435,8 @@ fn hand_momentum(release_first: bool, phase: egui::TouchPhase) {
     h.step();
     assert_eq!(h.app.ui.pan, pan, "sideways drift at the end of a zoom panned the photo");
     h.events.extend([scroll(0.0, Start, Trackpad), scroll(12.0, Move, Trackpad)]);
-    h.step();
-    assert!(h.app.ui.remove_size > size, "a fresh scroll must reach the brush");
+    check_swipe_pan(&mut h, 12.0);
+    assert_eq!(h.app.ui.remove_size, size);
 }
 
 #[test]
@@ -723,11 +733,9 @@ fn the_same_trackpad_swipe_cannot_edit_the_brush_after_space_up() {
     h.events.extend([scroll(0.0, Start, Momentum), scroll(-24.0, Move, Momentum)]);
     h.step();
     assert_eq!(h.app.ui.remove_size, size);
-    // The old tail and a new swipe can arrive in one frame. Only the new
-    // upward movement should change the size.
     h.events.extend([scroll(-16.0, Move, Momentum), scroll(0.0, End, Momentum), scroll(0.0, Start, Trackpad), scroll(8.0, Move, Trackpad)]);
-    h.step();
-    assert!(h.app.ui.remove_size > size);
+    check_swipe_pan(&mut h, 8.0);
+    assert_eq!(h.app.ui.remove_size, size);
 }
 
 #[test]
@@ -884,8 +892,9 @@ fn a_final_hand_move_before_release_and_finger_lift_cannot_edit_the_brush() {
         assert!(h.app.session.interaction.is_none());
         assert_eq!(h.app.session.undo.len(), undo);
         h.events.extend([scroll(0.0, Start, Trackpad), scroll(14.0, Move, Trackpad)]);
-        h.step();
-        assert!(h.app.ui.remove_size > size, "a new swipe belongs to the brush");
+        check_swipe_pan(&mut h, 14.0);
+        assert_eq!(h.app.ui.remove_size, size);
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 }
 
@@ -1855,8 +1864,8 @@ fn a_wheel_notch_after_release_leaves_labelled_momentum_with_the_hand() {
             h.step();
             assert_eq!(size(&h), edited);
             h.events.extend([scroll(0.0, Start, Trackpad), scroll(16.0, Move, Trackpad)]);
-            h.step();
-            assert!(size(&h) > edited, "a fresh swipe must reach the tool");
+            check_swipe_pan(&mut h, 16.0);
+            assert_eq!(size(&h), edited);
         }
     }
 }
@@ -2048,6 +2057,35 @@ fn a_sidebar_wheel_turn_does_not_give_pending_hand_momentum_to_the_brush() {
     assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan));
     let resized = h.app.ui.remove_size;
     h.events.extend([scroll(0.0, Start, Trackpad), scroll(18.0, Move, Trackpad)]);
-    h.step();
-    assert!(h.app.ui.remove_size > resized);
+    check_swipe_pan(&mut h, 18.0);
+    assert_eq!(h.app.ui.remove_size, resized);
+}
+
+#[test]
+fn a_new_swipe_keeps_its_modifiers_without_the_previous_wheel_delta() {
+    use egui::{
+        Modifiers,
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{Move, Start},
+    };
+    for key in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        let mut h = over_brush();
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        let (size, zoom, pan) = (h.app.ui.remove_size, h.app.ui.zoom, h.app.ui.pan);
+        let mut start = scroll(0.0, Start, Trackpad);
+        if let egui::Event::MouseWheel { modifiers, .. } = &mut start {
+            *modifiers = key;
+        }
+        h.events.push(start);
+        h.step();
+        assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan));
+        // Let go of the key with the fingers still down.
+        h.events.push(scroll(16.0, Move, Trackpad));
+        h.step();
+        assert_eq!(h.app.ui.remove_size, size);
+        assert_eq!(h.app.ui.zoom != zoom, key.command);
+        assert_eq!(h.app.ui.pan.0 != pan.0, key.shift);
+        assert_eq!(h.app.ui.pan.1, pan.1);
+    }
 }

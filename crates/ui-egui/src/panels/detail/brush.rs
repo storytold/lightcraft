@@ -17,8 +17,9 @@ fn brush_wheel_id() -> egui::Id {
 
 pub(super) fn brush_delta(e: &egui::Event, line: f32) -> Option<(f32, f32)> {
     match e {
+        egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum, .. } => None,
         egui::Event::MouseWheel { unit, delta, modifiers, .. } if delta.is_finite() => {
-            // macOS reports most mice in points (Magic Mouse, smooth-scrolling wheels), a notched wheel in lines
+            // macOS reports a smooth-scrolling wheel in points, a notched one in lines
             let notches = if *unit == egui::MouseWheelUnit::Point { *delta / line } else { *delta };
             if *modifiers == egui::Modifiers::NONE {
                 (notches.y != 0.0).then_some((notches.y, 0.0))
@@ -48,6 +49,14 @@ struct ReleasedNotches {
     feather: f32,
 }
 
+pub(super) fn pointer_motion(e: &egui::Event) -> Option<Option<Pos2>> {
+    match e {
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
+        egui::Event::PointerGone => Some(None),
+        _ => None,
+    }
+}
+
 // egui smooths all notches together before drawing the photo. Keep brush notches
 // before Space-down and after Space-up out of the hand's delta, even when they cancel it.
 fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -63,13 +72,19 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     let brush = brush_in_use(app, app.ui.right) && !app.ui.fullscreen && !app.mask_effects_hidden();
     let transition = raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e)));
     // Keep an independent notch out of both a hand glide and a new swipe.
-    // The swipe can pan horizontally while the wheel still sizes the brush.
+    // The swipe can pan while the wheel still sizes the brush.
     let trackpad = brush
         && (super::geometry::hand_glide(ctx)
-            || raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad, phase: egui::TouchPhase::Start, .. })));
+            || raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
+                        phase: egui::TouchPhase::Start | egui::TouchPhase::Move,
+                        ..
+                    }
+                )
+            }));
     if !transition && app.space_hand.is_none() && !trackpad {
         return;
     }
@@ -89,14 +104,9 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     // at the new position when the canvas did not already own hover.
     let was_hovered = pointer.is_some();
     let on_photo = |p: &Pos2| over_photo(&target, *p) && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id));
-    let motion = |e: &egui::Event| match e {
-        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
-        egui::Event::PointerGone => Some(None),
-        _ => None,
-    };
     // Ordinary turns use the frame's final hover. Only a turn after Space-up
     // anchors the adjustment at the pointer position of the turn itself.
-    let hover = raw.events.iter().rev().find_map(motion).unwrap_or(pointer).filter(on_photo);
+    let hover = raw.events.iter().rev().find_map(pointer_motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
     let mut change = pending.unwrap_or(ReleasedNotches { pass, photo: app.session.active(), panel: app.ui.right, ..Default::default() });
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
@@ -104,7 +114,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
         // The previous response predates pointer movement in this batch.
-        if let Some(pos) = motion(e) {
+        if let Some(pos) = pointer_motion(e) {
             pointer = pos;
         }
         if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
@@ -155,17 +165,18 @@ fn space_press(e: &egui::Event) -> bool {
 /// it adds the first hand notch, even if Space and that notch arrive together.
 pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     split_notches(app, ctx, raw);
+    let cancel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::Vec2::ZERO,
+        phase: egui::TouchPhase::Cancel,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    };
+    if let Some(start) = super::geometry::swipe_boundary(ctx, &raw.events) {
+        raw.events.insert(start, cancel.clone());
+    }
     if raw.events.iter().any(space_press) && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false)) {
-        raw.events.insert(
-            0,
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::Vec2::ZERO,
-                phase: egui::TouchPhase::Cancel,
-                source: egui::MouseWheelSource::Unknown,
-                modifiers: egui::Modifiers::NONE,
-            },
-        );
+        raw.events.insert(0, cancel);
     }
 }
 
@@ -173,8 +184,10 @@ pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw:
 /// notch) and Shift+wheel feathers it (+5 a notch). Over a Remove spot it resizes and feathers that
 /// spot instead (selecting it), so a stroke just painted can still be adjusted; elsewhere it lets go
 /// of the selected spot, whose settings the brush otherwise follows.
-/// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
-/// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
+/// A smooth-scrolling mouse does the same (a line's worth of points a notch). A two-finger swipe (a trackpad's, or a
+/// Magic Mouse's) and the glide after it are not the wheel's: they pan the photo as with no brush open (issue #7215).
+/// Only macOS says which of them a scroll came from; elsewhere a swipe is taken for the wheel.
+/// Pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
