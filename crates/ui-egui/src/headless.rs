@@ -356,6 +356,14 @@ pub(crate) fn coverage_run() -> bool {
     std::env::var_os("LLVM_PROFILE_FILE").is_some()
 }
 
+/// `text`, a number with a decimal point, as a user types it on this machine. The number fields read the
+/// decimal mark of the system's region, so a test that types `12.5` as it stands is refused in Prague or Berlin.
+#[cfg(test)]
+pub(crate) fn typed_decimal(text: &str) -> String {
+    let format = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Locale);
+    text.replace('.', &format.separators().0.to_string())
+}
+
 /// A headless run (`lightcraft-cli snapshot`, tests) is a one-shot process: however it ends, it
 /// first waits for an Apple Photos import its script left running (`export.addToPhotos {wait:
 /// false}`), bounded, so it never abandons osascript or the import's result.
@@ -421,6 +429,12 @@ impl Headless {
 
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// The app's control channel, for a transport that queues requests on it as the desktop control server does
+    /// (its tests): each is run by the next [`Self::step`], as a window's frame runs it.
+    pub fn control_sender(&self) -> Sender<ControlRequest> {
+        self.control.clone()
     }
 
     /// The simulated clock (seconds) the next frame runs at.
@@ -492,6 +506,7 @@ impl Headless {
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
                 ViewportCommand::CancelClose
                 | ViewportCommand::Minimized(_)
+                | ViewportCommand::Fullscreen(_)
                 | ViewportCommand::StartDrag
                 | ViewportCommand::CursorPosition(_)
                 | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
@@ -535,6 +550,7 @@ impl Headless {
             || self.app.trash_run.is_some()
             || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
+            || self.app.lightroom.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts

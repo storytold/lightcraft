@@ -1,4 +1,4 @@
-use super::batch::run_batch;
+use super::batch::{PublishedBatch, run_batch_with_history};
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
@@ -50,6 +50,7 @@ pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoI
 /// thread.
 pub struct PreparedExport {
     pub photo: lightcraft_catalog::PhotoId,
+    pub(super) history: Option<super::HistoryExport>,
     pub file_name: String,
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
@@ -284,8 +285,9 @@ fn album_warning(
     Some(w.to_string())
 }
 
-/// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
-/// [`prepare_batch`]: it looks at the library's originals once.)
+/// Set up the export of photo `id` at 1-based position `seq` of a batch, as the catalog holds it. An edit in progress
+/// on it stays open: files to be published are prepared with [`prepare_batch`], which commits it and looks at the
+/// library's originals once.
 pub fn prepare_export(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
@@ -297,13 +299,16 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
+/// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
+/// on one of them; a batch that can't be prepared leaves it open.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    session.prepare_settled(ids, |session| {
+        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    })
 }
 
 fn prepare_guarded(
@@ -423,7 +428,8 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    let history = session.prepare_history_export(id);
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -823,7 +829,10 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order, stopping at the first error and recording the files already written.
+/// A boundary that can't be recorded doesn't fail the export: its files are written, so they are
+/// reported, and the record is logged (a change that was applied but not written stays queued, and
+/// is retried like any other).
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -832,6 +841,12 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // (refused here too, before preparing commits an edit in progress)
+    to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+    let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    if let Err(e) = session.record_history_exports(history) {
+        log::warn!("export: the History boundaries of the written files were not saved: {e}");
+    }
+    files
 }

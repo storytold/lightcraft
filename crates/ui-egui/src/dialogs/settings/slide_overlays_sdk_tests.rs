@@ -7,7 +7,7 @@ use lightcraft_catalog::MemStore;
 use lightcraft_engine::{Session, library::LibraryStores, slide_overlay::TextOverlay};
 use serde_json::{Value, json};
 
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 use crate::{LightcraftApp, Services};
 
 #[derive(Clone, Copy)]
@@ -274,7 +274,7 @@ fn overlays_placement_and_number_field_commit_exact_units_and_payloads() {
     f.click("button:slideshowText1Anchor-0");
     f.click("button:slideshowText1RelativeTo-1");
     f.enter_number("sliderValue:slideshowText1Opacity", "45");
-    f.enter_number("sliderValue:slideshowText1OffsetX", "12.5");
+    f.enter_number("sliderValue:slideshowText1OffsetX", &typed_decimal("12.5"));
     assert_eq!(f.app.session.slide_overlays.texts[1].place.anchor, lightcraft_engine::export::Anchor::TopLeft);
     assert_eq!(f.app.session.slide_overlays.texts[1].place.relative_to, lightcraft_engine::slide_overlay::RelativeTo::Photo);
     assert!((f.app.session.slide_overlays.texts[1].opacity - 0.45).abs() < 1e-9);

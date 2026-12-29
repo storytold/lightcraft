@@ -393,6 +393,7 @@ pub(crate) struct Planes {
     pub pre_nr: u64,
     pub log_l: Option<Arc<Plane>>,
     pub base: Option<(BaseKey, Arc<Plane>)>,
+    pub starting_base: Option<(BaseKey, Arc<Plane>)>,
     pub clarity: Option<(u32, Arc<Plane>)>,
     pub texture: Option<(u32, Arc<Plane>)>,
     pub sharpen: Option<(SharpenKey, Arc<Plane>)>,
@@ -479,7 +480,14 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
 /// computed side by side (each one alone scales poorly: the guided filters work on small
 /// subsampled grids). On Apple ProRAW a windowed render reads Highlights / Shadows' neighbourhood
 /// from the whole frame ([`Plan::frame_context`]).
-pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mut Planes, alphas: Option<&mut masks::AlphaCache>) -> Prepared {
+pub(crate) fn prepare(
+    img: Arc<Rgb32f>,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    q: Quality,
+    planes: &mut Planes,
+    alphas: Option<&mut masks::AlphaCache>,
+) -> Prepared {
     let (s, frame, px_per_long, mattes) = (&*plan.settings, &plan.frame, plan.px_per_long, plan.mattes.as_ref());
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let sigmas = plane_sigmas(s, px_per_long, plan.native_long as f64, q, plan.lr_tone);
@@ -496,7 +504,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     } = sigmas;
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
-    let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
+    let Planes { base: sb, starting_base: ssb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| {
         let weighted = chroma_weighted(s, sg, img.width, img.height);
         let key = chroma_key(sg, weighted);
@@ -510,6 +518,12 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         }
     });
     let l = &log_l;
+    // The luminance of a source decoded for a look can lie at or below 0, where it says nothing of the light: Shadows reads
+    // the tones of the starting colour, whatever the look and its amount, as a plain decode has them (review on #6877).
+    let starting = crate::looks::Starting::of(s, info).filter(|_| crate::hs_range::shadows_relative(s, plan.lr_tone));
+    let starting_base = starting.zip(base_sigma.zip(base_key)).map(|(starting, (sg, key))| {
+        plane_at(ssb, key, || timed("starting base", || tone_base(&img.map(|c| log_lum(starting.apply(c))), sg, base_detail, base_keeps_gaps(s))))
+    });
     let (base, (clarity_blur, ((texture_blur, sharpen_blur), dark))) = par_join(
         || {
             base_sigma.zip(base_key).map(|(sg, key)| {
@@ -569,6 +583,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         img,
         log_l,
         base,
+        starting_base,
         clarity_blur,
         texture_blur,
         sharpen_blur,
@@ -662,12 +677,13 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
 /// `lin_cpu`). The light that Shadows reads is measured on the tones after Dehaze and Exposure's compression too.
 ///
 /// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
-/// white balance, the local tone map, Convert Negative, whether Whites reads the tones and, where Shadows reads the light, the source's transparency and the
-/// stages that move the light), so the renders of one slider drag measure it once (review on #4100), but for a drag of Dehaze,
-/// or of Exposure on a rendered source, with Shadows set.
+/// white balance, the local tone map, what a decode for a look left out, Convert Negative, whether Whites reads the tones and, where Shadows reads the light,
+/// the source's transparency and the stages that move the light), so the renders of one slider drag measure it once (review on
+/// #4100), but for a drag of Dehaze, or of Exposure on a rendered source, with Shadows set.
 pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Option<crate::hs_range::FrameRange> {
     type Light = ((f32, f32), Option<(u64, bool)>);
-    type Key = (Frame, usize, usize, Process, usize, bool, Option<Option<u64>>, Option<[[u32; 3]; 3]>, Option<u64>, Option<String>, Option<Light>);
+    type Key =
+        (Frame, usize, usize, Process, usize, bool, Option<Option<u64>>, Option<[[u32; 3]; 3]>, [Option<u64>; 2], Option<String>, Option<Light>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), of.frame.downscale), ..of.frame.clone() };
     let of = Measured { frame, ..of };
@@ -682,7 +698,7 @@ pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, 
         base_keeps_gaps(s),
         whites.then(|| info.metering.as_ref().map(id_of)),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
-        crate::local_tone::id(info, s),
+        [crate::local_tone::id(info, s), crate::looks::deferred_id(info)],
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
         reads_light(info, s).then(|| (stages, info.alpha_of(src.image()).map(|alpha| (id_of(alpha), of.straight)))),
     );
@@ -740,6 +756,9 @@ fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of
     if !reads_light && !whites {
         return Some(range);
     }
+    // A source decoded for a look lacks part of the photo's starting colour, and its channels may lie below 0. The light and
+    // the tones are those of the completed colour, whatever the look and its amount (review on #6877).
+    let starting = crate::looks::Starting::of(s, info);
     let light = reads_light.then(|| {
         // A transparent source comes flattened onto white. The light is that of its own colours, as far as they cover the frame, and
         // not of that white (review on #6877). All outputs measure it so: a preview stays flattened, but keeps the Shadows of an
@@ -747,16 +766,20 @@ fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of
         let proxy = info.alpha_of(src.image()).map(|alpha| straight_proxy(src, alpha, frame, w, h));
         let own = proxy.as_ref().map(|p| prepared(p.0.clone()));
         let cover = proxy.as_ref().map(|p| p.1.map(|a| if crate::geometry::visible(a) { a } else { 0.0 }));
+        let own = match (&starting, own) {
+            (Some(starting), own) => Some(own.as_ref().unwrap_or(&img).map(|c| starting.apply(c))),
+            (None, own) => own,
+        };
         let photo = own.as_ref().unwrap_or(&img);
         let mean = layer(&photo.map(log_mean));
         let to_mean = match &own {
-            Some(own) if of.straight => mean.zip_map(&layer(&own.map(log_lum)), |m, l| m - l),
+            Some(own) if of.straight || starting.is_some() => mean.zip_map(&layer(&own.map(log_lum)), |m, l| m - l),
             Some(_) => layer(&img.map(log_mean)).zip_map(&base, |m, l| m - l),
             None => mean.zip_map(&base, |m, l| m - l),
         };
         // Shadows reads the tones that Exposure and Dehaze leave, so its light is measured on them.
         let haze = (stages.1 != 0.0).then(|| of.haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
-        let shift = crate::finish::uneven_shift(photo, stages, haze.as_deref(), crate::looks::keeps_negatives(info));
+        let shift = crate::finish::uneven_shift(photo, stages, haze.as_deref());
         let shifted = shift.map(|shift| mean.zip_map(&shift, |t, d| t + d));
         let tones = shifted.as_ref().unwrap_or(&mean);
         crate::hs_range::FrameLight::of(&mean.data, &tones.data, cover.as_ref().map(|c| c.data.as_slice()), to_mean)
@@ -764,12 +787,14 @@ fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of
     // (Whites' tones are those before Dehaze, see docs/levels.md; Exposure compresses no raw)
     let tones = whites.then(|| {
         // (`of` is the whole photo here, so this is the same frame on the other source)
-        let metering = info.metering.as_ref().map(|m| (m, Frame { downscale: frame.downscale, ..crate::photo_frame(m, info, s) }));
+        let metering =
+            info.metering.as_ref().map(|m| (m, Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..crate::photo_frame(m, info, s) }));
         let (src, frame) = metering.as_ref().map_or((src, frame), |(m, frame)| (Src::Shared(m), frame));
         let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
         let img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w.max(1), h.max(1))));
         let base = layer_at(&img.map(log_lum), frame.px_per_long(w.max(1)));
-        Arc::new(crate::levels::FrameTones::of(&img.map(log_mean), &base))
+        let mean = |c| log_mean(starting.as_ref().map_or(c, |s| s.apply(c)));
+        Arc::new(crate::levels::FrameTones::of(&img.map(mean), &base))
     });
     Some(crate::hs_range::FrameRange { light: light.flatten(), tones, ..range })
 }
@@ -930,7 +955,9 @@ mod tests {
         Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
         let (after, new) = warm(&info);
         assert!(before.hi - after.hi > 1.0, "{before:?} -> {after:?}");
-        assert!(old != new && new == crate::render(&src, &info, &s, &req).image, "the render keeps pixels of the map before");
+        // (a copy of the pixels: nothing measured on `src` is kept for it)
+        let fresh = crate::render(&Rgb32f::clone(&src), &info, &s, &req).image;
+        assert!(old != new && new == fresh, "the render keeps pixels of the map before");
     }
 
     /// The cached frame range is always the one the settings would measure: a white balance or crop change measures

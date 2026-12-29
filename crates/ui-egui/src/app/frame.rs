@@ -164,6 +164,9 @@ impl LightcraftApp {
         self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
         self.expire_full_sources(ctx);
         merge::poll(self, ctx);
@@ -462,6 +465,7 @@ impl LightcraftApp {
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
@@ -778,9 +782,11 @@ impl LightcraftApp {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on the theme's photo shade, or on the chosen loupe
+            // background (a slideshow composes its own slides on the photo shade)
+            let fixed = if self.ui.slideshow.is_some() { None } else { self.ui.settings.loupe_background.color() };
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
+                .frame(egui::Frame::NONE.fill(fixed.unwrap_or_else(|| crate::theme::Tokens::get(&ctx).photo_shade)))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
@@ -805,7 +811,9 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
-            // the docking pass, which says so otherwise, doesn't run: no map is drawn, stop fetching its tiles
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, clear its
+            // state and stop fetching its tiles
+            self.mini_map = None;
             panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;

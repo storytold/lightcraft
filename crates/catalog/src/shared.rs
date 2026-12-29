@@ -35,7 +35,7 @@ const RECENT: usize = 4;
 /// Whether a value holds a -0.0 anywhere (a float the saved JSON writes as `-0.0`): found by
 /// walking it as `Serialize` does, so no text is built (writing every float out costs as much as
 /// reading the library did).
-fn has_negative_zero<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+pub(crate) fn has_negative_zero<T: serde::Serialize + ?Sized>(value: &T) -> bool {
     value.serialize(Walk).is_err()
 }
 
