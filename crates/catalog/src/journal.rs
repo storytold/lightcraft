@@ -1744,7 +1744,7 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33 and mask Curves
-    /// before v38, and a photo's as-shot white before v41. Check each change against its own minimum version.
+    /// before v38, and a photo's as-shot white before v42. Check each change against its own minimum version.
     /// In this build's format, this always returns false. Other format changes can still be written when an
     /// upgrade is deferred. History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]).

@@ -467,7 +467,7 @@ pub struct Photo {
     /// The physical white the file recorded (Kelvin, tint): on a relative-WB camera
     /// `as_shot_wb` is that scale's 6500 / 0 reference, and this is what a Lightroom custom
     /// white balance shifts from when the packet carries no reference (#4432).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_shot_physical: Option<(f64, f64)>,
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
