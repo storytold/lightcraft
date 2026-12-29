@@ -145,13 +145,21 @@ fn raw_dng_is_disabled_for_a_mixed_selection() {
     assert_eq!(raw_node.role(), Role::RadioButton);
     assert_eq!(raw_node.label(), Some("Raw data"));
     assert!(raw_node.is_disabled());
-    assert!(raw_node.description().is_some_and(|reason| reason.contains("Rendered photo")));
+    let reason = raw_node.description().expect("the radio explains why it is disabled");
+    assert!(reason.contains("Rendered photo"));
+    assert!(h.painted_text().iter().any(|text| text == reason), "the explanation is visible without hovering");
+    assert!(
+        tree.nodes.iter().any(|(_, node)| node.role() == Role::Label
+            && node.live() == Some(egui::accesskit::Live::Polite)
+            && node.label().or(node.value()) == Some(reason)),
+        "the explanation is announced without focusing Raw data"
+    );
 
     click(&mut h, "button:exportDngKind-0");
     assert_eq!(opts(&h).format, F::RenderedDng);
-    click(&mut h, "button:exportDngKind-1");
+    assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
     h.step();
-    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, rendered_radio);
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, rendered_radio, "Tab reaches Rendered photo");
     assert_eq!(h.request("ui.key", json!({"key": "ArrowLeft"}), T)["ok"], true);
     h.step();
     assert_eq!(h.view.accesskit.as_ref().unwrap().focus, rendered_radio, "arrows skip Raw data");
@@ -171,6 +179,50 @@ fn raw_dng_uses_the_active_photo_fallback_and_respects_held_photos() {
     *photos = Some((library, vec![jpeg]));
     h.step();
     assert_eq!(opts(&h).format, F::RenderedDng, "the held JPEG takes precedence over the active RAW");
+}
+
+#[test]
+fn raw_dng_is_disabled_for_a_preview_only_raw() {
+    let mut h = export_dialog();
+    let id = mark_active_raw(&mut h);
+    let catalog = &mut h.app.session.catalog;
+    let photo = catalog.photo(id).unwrap();
+    let preview_only = Some("Unsupported RAW variant".into());
+    let op = Op::SetContent {
+        id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: photo.content_hash.clone(),
+        preview_checked: lightcraft_catalog::preview_stamp_for(&photo.format, &preview_only),
+        preview_only,
+    };
+    catalog.apply(op).unwrap();
+    choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).format, F::RenderedDng);
+    click(&mut h, "button:exportDngKind-0");
+    assert_eq!(opts(&h).format, F::RenderedDng);
+}
+
+#[test]
+fn raw_dng_requires_a_catalog_photo_and_skips_missing_targets() {
+    let mut h = export_dialog();
+    let raw = mark_active_raw(&mut h);
+    let catalog = &mut h.app.session.catalog;
+    let missing = catalog.photos().find(|photo| photo.id != raw).unwrap().id;
+    catalog.apply(Op::RemovePhoto { id: missing }).unwrap();
+    h.app.session.selection = Selection { ids: vec![missing, raw], active: Some(raw) };
+    choose(&mut h, "dropdown", "exportFormat", "dng");
+    assert_eq!(opts(&h).format, F::Dng, "a missing selected photo does not disqualify the RAW");
+
+    let library = h.app.session.library_generation();
+    for (ids, expected) in [(vec![raw, missing], F::Dng), (vec![missing], F::RenderedDng), (vec![], F::RenderedDng)] {
+        let Some(Dialog::Export { opts: draft, photos, .. }) = &mut h.app.ui.dialog else { panic!("the Export dialog is open") };
+        *photos = Some((library, ids));
+        draft.format = F::Dng;
+        h.step();
+        assert_eq!(opts(&h).format, expected);
+    }
 }
 
 #[test]

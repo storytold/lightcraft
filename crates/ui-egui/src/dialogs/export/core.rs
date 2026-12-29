@@ -8,7 +8,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
-use lightcraft_catalog::{MediaKind, PhotoId};
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
@@ -302,14 +302,23 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
     if matches!(opts.format, F::Dng | F::RenderedDng) {
         let selection = &app.session.selection;
         let ids = held.unwrap_or(if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids });
-        let all_raw = !ids.is_empty() && ids.iter().all(|id| app.session.catalog.photo(*id).is_some_and(|photo| photo.kind == MediaKind::Raw));
-        let disabled = if all_raw {
+        let mut targets = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).peekable();
+        let reason = if targets.peek().is_none() {
+            Some(crate::i18n::tr("Rendered photo is selected. There are no export photos in the catalog."))
+        } else if targets.all(|photo| photo.develops_raw()) {
             None
         } else {
-            opts.format = F::RenderedDng;
-            Some((F::Dng, crate::i18n::tr("Raw data is available only when every selected photo is a RAW file. Choose Rendered photo instead.")))
+            Some(crate::i18n::tr("Rendered photo is selected. Raw data requires readable RAW sensor data for every photo in the batch."))
         };
+        let disabled = reason.map(|reason| (F::Dng, reason));
+        if disabled.is_some() {
+            opts.format = F::RenderedDng;
+        }
         choices_with_disabled(ui, "DNG of", "exportDngKind", &[(F::Dng, "Raw data"), (F::RenderedDng, "Rendered photo")], &mut opts.format, disabled);
+        if let Some((_, reason)) = disabled {
+            let note = ui.label(egui::RichText::new(reason).color(t.text_dim));
+            crate::widgets::announce_live(&note);
+        }
     }
     if !opts.format.is_rendered() {
         let note = if opts.format == F::Dng {
