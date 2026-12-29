@@ -43,8 +43,8 @@ pub struct PublishedBatch {
     pub files: Result<Vec<serde_json::Value>, String>,
     /// Looks that were actually published, even when a later file failed or the batch was cancelled.
     pub history: Vec<super::HistoryExport>,
-    /// What was written, for [`crate::Session::record_written_exports`].
-    pub written: Vec<super::Written>,
+    /// How many photos were made and recorded in the library: with Update, one that was up to date isn't made.
+    pub recorded: usize,
 }
 
 /// Run a catalog export and return the successful publications for the owning session to record.
@@ -62,9 +62,8 @@ pub fn run_batch_with_history(
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     let files = run_batch_with(items, &mut placer, progress, lanes);
-    placer.known.save(&placer.written);
     let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
-    PublishedBatch { files, history, written: placer.written }
+    PublishedBatch { files, history, recorded: placer.recorded }
 }
 
 /// How many photos of a batch were `written`, are `upToDate`, were `skipped` for another reason, and `failed`, from its
@@ -397,7 +396,6 @@ mod tests {
         let items = prepare_batch(&mut s, &ids, &options).unwrap();
         let mut write = crate::export::write_file;
         let batch = super::run_batch_with_history(items, &options, &to, &mut write, Disk::native(), false, &mut |_, _| true);
-        s.record_written_exports(batch.written);
 
         let file = batch.files.unwrap()[0]["path"].as_str().unwrap().to_owned();
         let ours = std::fs::read(&file).unwrap();

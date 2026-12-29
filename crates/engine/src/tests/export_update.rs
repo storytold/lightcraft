@@ -11,7 +11,7 @@ use crate::Session;
 use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, counts, prepare_batch, run_batch_with_history, write_file};
 use crate::media::SourceLevel;
 
-/// Export `ids` to `dir`. The results, and how many files the library was told of: none for a photo that wasn't rendered.
+/// Export `ids` to `dir`. The results, and how many exports were recorded: none for a photo that wasn't rendered.
 fn export(s: &mut Session, ids: &[PhotoId], dir: &Path, options: Value) -> (Vec<Value>, usize) {
     let mut all = json!({"format": "jpeg", "longEdge": 48, "conflict": "update"});
     all.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
@@ -19,10 +19,8 @@ fn export(s: &mut Session, ids: &[PhotoId], dir: &Path, options: Value) -> (Vec<
     let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
     let items = prepare_batch(s, ids, &options).unwrap();
     let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
-    let PublishedBatch { files, written, .. } = batch;
-    let told = written.len();
-    s.record_written_exports(written);
-    (files.unwrap(), told)
+    let PublishedBatch { files, recorded, .. } = batch;
+    (files.unwrap(), recorded)
 }
 
 fn reasons(files: &[Value]) -> Vec<Option<&str>> {
@@ -229,7 +227,6 @@ fn update_finishes_an_export_whose_sidecar_failed() {
     let disk = Disk { publish_new: None, ..Disk::native() };
     let batch = run_batch_with_history(items, &options, &to, &mut full, disk, false, &mut |_, _| true);
     assert_eq!(counts(&batch.files.unwrap())["failed"], 1);
-    s.record_written_exports(batch.written);
 
     let before = std::fs::read(out.join("shot.xmp")).unwrap();
     let (files, _) = export(&mut s, &ids, &out, original.clone());
@@ -281,7 +278,6 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
     std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
     let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
     let path = batch.files.unwrap()[0]["path"].as_str().unwrap().to_owned();
-    s.record_written_exports(batch.written);
     let before = std::fs::read(&path).unwrap();
 
     let (files, _) = export(&mut s, &ids, &out, json!({}));
@@ -303,11 +299,10 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
         let items = prepare_batch(&mut s, &ids, &options).unwrap();
         std::fs::remove_file(&source).unwrap();
         let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
-        assert_eq!(batch.written.len(), rendered);
+        assert_eq!(batch.recorded, rendered);
         let files = batch.files.unwrap();
         assert!(files[0]["error"].is_null(), "{files:?}");
         assert_eq!(reasons(&files), [reason]);
-        s.record_written_exports(batch.written);
     }
 }
 
@@ -342,8 +337,7 @@ fn an_export_is_of_the_smart_preview_as_it_is_not_of_an_older_one_in_memory() {
     let run = |s: &mut Session, name: &str, between: &dyn Fn()| {
         let items = prepare_batch(s, &ids, &options).unwrap();
         between();
-        let batch = run_batch_with_history(items, &options, &to(name), &mut write_file, Disk::native(), false, &mut |_, _| true);
-        s.record_written_exports(batch.written);
+        run_batch_with_history(items, &options, &to(name), &mut write_file, Disk::native(), false, &mut |_, _| true);
         std::fs::read(dir.join(name).join("shot.jpg")).unwrap()
     };
     let before = run(&mut s, "before", &|| {});
@@ -385,8 +379,7 @@ fn an_export_is_recorded_in_the_library_it_was_started_in() {
     let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
     let items = prepare_batch(&mut s, &ids, &options).unwrap();
     s.open_library(&other, false).unwrap();
-    let batch = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
-    s.record_written_exports(batch.written);
+    run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true);
     assert!(!other.join("exports.jsonl").exists());
 
     s.open_library(&library, false).unwrap();
@@ -413,4 +406,76 @@ fn update_knows_the_library_s_exports_after_it_is_opened_again() {
     std::fs::write(&source, [picture(200, "jpeg"), vec![0]].concat()).unwrap();
     let (files, _) = export(&mut s, &ids, &out, json!({}));
     assert!(files[0]["path"].is_string(), "{files:?}");
+}
+
+/// A link someone put in the place of an export is theirs, also when it leads to the same content: it and its target stay.
+#[test]
+fn update_keeps_a_link_in_the_place_of_its_file() {
+    let dir = TestDir::new("export-update-link");
+    let (mut s, ids) = demo(1);
+    let out = dir.join("out");
+    let (first, _) = export(&mut s, &ids, &out, json!({}));
+    let path = std::path::PathBuf::from(first[0]["path"].as_str().unwrap());
+    let ours = std::fs::read(&path).unwrap();
+    let moved = dir.join("moved.jpg");
+    std::fs::rename(&path, &moved).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&moved, &path);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&moved, &path);
+    if let Err(e) = made {
+        lightcraft_testkit::skip!(System, "this account can't make symbolic links: {e}");
+        return;
+    }
+    expose(&mut s, ids[0], 1.5);
+    let (files, _) = export(&mut s, &ids, &out, json!({}));
+    assert_eq!(reasons(&files), [Some("changed")], "{files:?}");
+    assert_eq!(std::fs::read_link(&path).unwrap(), moved);
+    assert_eq!(std::fs::read(&moved).unwrap(), ours);
+}
+
+/// Two exports at once write the same file: the record is of the one that wrote it last, not of the batch that ended last.
+#[test]
+fn the_record_is_of_the_export_that_wrote_a_file_last() {
+    let dir = TestDir::new("export-update-order");
+    for on_disk in [true, false] {
+        let out = dir.join(if on_disk { "out" } else { "out-demo" });
+        let (mut s, ids) = if on_disk {
+            let sources = [("a.jpg", 90), ("b.jpg", 160)].map(|(name, shade)| {
+                let source = dir.join(name);
+                std::fs::write(&source, picture(shade, "jpeg")).unwrap();
+                source
+            });
+            let mut s = Session::new().with_fs();
+            s.open_library(dir.join("library"), false).unwrap();
+            s.execute("library.import", &json!({"paths": sources.map(|source| source.to_string_lossy().into_owned())})).unwrap();
+            let ids = s.catalog.photos().map(|p| p.id).collect();
+            (s, ids)
+        } else {
+            demo(2)
+        };
+        let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48}));
+        let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+        let items = prepare_batch(&mut s, &ids, &options).unwrap();
+        let second = items[1].file_name.clone();
+        expose(&mut s, ids[0], 1.5);
+        let later = std::cell::RefCell::new(Some(&mut s));
+        // asked about the second photo's name once the first is in place: the other export runs here
+        let exists = |path: &str| {
+            let session = if path.ends_with(&second) { later.borrow_mut().take() } else { None };
+            if let Some(s) = session {
+                let (files, _) = export(s, &ids[..1], &out, json!({"conflict": "overwrite"}));
+                assert!(files[0]["path"].is_string(), "{files:?}");
+            }
+            Path::new(path).exists()
+        };
+        let disk = Disk { exists: &exists, ..Disk::native() };
+        let files = run_batch_with_history(items, &options, &to, &mut write_file, disk, false, &mut |_, _| true).files.unwrap();
+        assert_eq!(counts(&files)["written"], 2, "{files:?}");
+        assert!(later.borrow().is_none());
+
+        assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate"); 2]);
+        expose(&mut s, ids[0], 0.5);
+        assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [None, Some("upToDate")]);
+    }
 }

@@ -68,8 +68,6 @@ pub struct PreparedExport {
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
-    /// The library it is an export of ([`crate::Session::library_generation`]).
-    library: u64,
     /// What the files depend on, but for the files read when they are made ([`Self::made_from`]).
     recipe: lightcraft_preview::Hasher128,
     /// The library's exports so far (shared by a batch).
@@ -490,8 +488,7 @@ fn prepare_guarded(
     let history = session.prepare_history_export(id);
     let recipe = recipe(session, id, o, &work);
     let known = session.known_exports();
-    let library = session.library_generation();
-    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, library, recipe, known, found: None })
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, recipe, known, found: None })
 }
 
 /// Everything the files of an export of photo `id` with `o` depend on: when it is the same, an export would write the
@@ -617,10 +614,6 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
-    pub(super) fn library(&self) -> u64 {
-        self.library
-    }
-
     /// The extensions of the sidecars the photo's file comes with.
     pub(super) fn sidecars(&self) -> &'static [&'static str] {
         if matches!(self.work, Work::File { dng: None, .. }) { &[XMP] } else { &[] }
@@ -664,7 +657,7 @@ impl PreparedExport {
                 false
             }
         };
-        MadeFrom { library: self.library, hash: k.finish(), proxy }
+        MadeFrom { hash: k.finish(), proxy }
     }
 
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
@@ -993,8 +986,7 @@ pub fn export_batch(
     // (refused here too, before preparing commits an edit in progress)
     to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
-    let PublishedBatch { files, history, written } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
-    session.record_written_exports(written);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
     if let Err(e) = session.record_history_exports(history) {
         log::warn!("export: the History boundaries of the written files were not saved: {e}");
     }

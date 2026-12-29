@@ -261,14 +261,19 @@ enum Put {
 }
 
 /// Write `files` (path and content, the image first) over those of the export `known`, each only while it is still as
-/// that export left it; over anything without one. A file that comes out as it is keeps its date.
+/// that export left it; over anything without one. The first goes in place only while all of them are as it left them, so
+/// one that another program saved in the meantime keeps the whole photo as it is. A file that comes out the same keeps its
+/// date.
 fn put_group(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, files: &[(&str, &[u8])], known: Option<&Written>) -> Put {
     let mut wrote = false;
     for (done, (path, bytes)) in files.iter().enumerate() {
         let put = match known {
             None => write(path, bytes).map(|()| true),
             Some(known) if known.has(path, bytes) => continue,
-            Some(known) => replace_untouched(path, bytes, known),
+            Some(known) => {
+                let of: Vec<_> = if wrote { &files[done..=done] } else { files }.iter().map(|(path, _)| (*path).to_owned()).collect();
+                replace_untouched(path, bytes, known, &of)
+            }
         };
         match put {
             Ok(true) => wrote = true,
@@ -280,13 +285,14 @@ fn put_group(write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>, files: &[
     Put::All
 }
 
-/// Put `bytes` at `path`, unless the file there isn't as `known` says any more (`false`). It is looked at when the new file
-/// is ready to take its place, before each try of the rename. Only what another program saves between that and the rename,
-/// an instant later, isn't seen: file systems have no way to rename over a file only while it has a certain content.
-fn replace_untouched(path: &str, bytes: &[u8], known: &Written) -> Result<bool, String> {
+/// Put `bytes` at `path`, unless one of the files `of` the export isn't as `known` says any more (`false`). They are looked
+/// at when the new file is ready to take its place, before each try of the rename. Only what another program saves between
+/// that and the rename, an instant later, isn't seen: file systems have no way to rename over a file only while it has a
+/// certain content.
+fn replace_untouched(path: &str, bytes: &[u8], known: &Written, of: &[String]) -> Result<bool, String> {
     let mut untouched = true;
     let put = lightcraft_catalog::safe_file::write_atomic_nosync_if_unchanged(std::path::Path::new(path), bytes, &mut || {
-        untouched = known.untouched(&[path.to_owned()]);
+        untouched = known.untouched(of);
         untouched
     });
     match put {
@@ -341,8 +347,8 @@ pub(super) struct Placer<'a> {
     taken: Names,
     /// The library's exports: those [`Conflict::Update`] may replace.
     pub(super) known: KnownExports,
-    /// What was written, for the library's record.
-    pub(super) written: Vec<Written>,
+    /// How many exports went into the library's record.
+    pub(super) recorded: usize,
     pub(super) out: Vec<serde_json::Value>,
     /// How many photos were placed so far (their results arrive in the order of the batch's items).
     placed: usize,
@@ -481,8 +487,8 @@ impl<'a> Placer<'a> {
         disk: Disk<'a>,
         stop_on_error: bool,
     ) -> Placer<'a> {
-        let (taken, known, written) = Default::default();
-        Placer { o, to, taken, known, written, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+        let (taken, known) = Default::default();
+        Placer { o, to, taken, known, recorded: 0, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
     pub(super) fn disk(&self) -> Disk<'a> {
@@ -585,6 +591,13 @@ impl<'a> Placer<'a> {
         let group = |main: &str| group(main, e.sidecars.iter().map(|(ext, _)| *ext), is_separator);
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
+        // (while the folder is locked, so that the record has two exports of a file in the order they wrote it)
+        let mut record = |files: &[String]| {
+            if let Some(written) = Written::new(photo, made_from, &contents(files, &e)) {
+                self.known.save(written);
+                self.recorded += 1;
+            }
+        };
         let written = (|| {
             if exact.is_some() {
                 exact_target_refusal(&requested, guard, is_separator)?;
@@ -625,20 +638,26 @@ impl<'a> Placer<'a> {
                         }
                         // the same after all: the file keeps its date, and the record says what it is up to date with
                         if written.complete(&file) && written.same_content(&contents(&files, &e)) {
-                            self.written.extend(Written::new(photo, made_from, &contents(&files, &e)));
+                            record(&files);
                             return Ok(Err(Left::UpToDate));
                         }
                     }
                     if let Some(publish) = self.disk.publish_new.filter(|_| !replace) {
                         match publish_group(publish, &file, &files[1..], &e) {
-                            Ok(()) => return Ok(Ok(files)),
+                            Ok(()) => {
+                                record(&files);
+                                return Ok(Ok(files));
+                            }
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                             Err(err) => return Err(format!("{file}: {err}")),
                         }
                     } else {
                         let new = contents(&files, &e);
                         match put_group(self.write, &new, known.filter(|_| self.disk.publish_new.is_some())) {
-                            Put::All => return Ok(Ok(files)),
+                            Put::All => {
+                                record(&files);
+                                return Ok(Ok(files));
+                            }
                             Put::Changed => return Ok(Err(Left::Changed)),
                             Put::Stopped(0, err) => return Err(err),
                             // The image is there: its names stay this photo's, so a later photo of the batch
@@ -649,7 +668,9 @@ impl<'a> Placer<'a> {
                                 files.iter().for_each(|f| self.taken.add(f));
                                 let known = self.known.clone().read();
                                 let before = known.get(&file).filter(|before| before.is_of(photo));
-                                self.written.extend(Written::unfinished(photo, made_from.library, &new[..done], before));
+                                if let Some(written) = Written::unfinished(photo, &new[..done], before) {
+                                    self.known.save(written);
+                                }
                                 return Err(err);
                             }
                         }
@@ -677,7 +698,6 @@ impl<'a> Placer<'a> {
                 for f in &files {
                     self.taken.add(f);
                 }
-                self.written.extend(Written::new(photo, made_from, &contents(&files, &e)));
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
@@ -708,14 +728,37 @@ mod tests {
     #[test]
     fn a_file_saved_by_another_program_as_it_is_replaced_stays() {
         let file = std::env::temp_dir().join(format!("lc-export-replace-{}", std::process::id()));
-        let path = file.to_string_lossy();
+        let path = file.to_string_lossy().into_owned();
         std::fs::write(&file, b"ours").unwrap();
-        let known =
-            Written::new(PhotoId(1), MadeFrom { library: 0, hash: lightcraft_preview::Hash128(0), proxy: false }, &[(&path, b"ours")]).unwrap();
-        assert_eq!(replace_untouched(&path, b"new", &known), Ok(true));
-        assert_eq!(replace_untouched(&path, b"newer", &known), Ok(false));
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        let known = Written::new(PhotoId(1), made_from, &[(&path, b"ours")]).unwrap();
+        let of = std::slice::from_ref(&path);
+        assert_eq!(replace_untouched(&path, b"new", &known, of), Ok(true));
+        assert_eq!(replace_untouched(&path, b"newer", &known, of), Ok(false));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Another program saves the sidecar while the new image is written beside the old one: both stay.
+    #[test]
+    fn a_sidecar_saved_as_its_image_is_replaced_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("lc-export-replace-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [image, sidecar] = ["shot.jpg", "shot.xmp"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(&sidecar, b"sidecar").unwrap();
+        let made_from = MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false };
+        let known = Written::new(PhotoId(1), made_from, &[(&image, b"image"), (&sidecar, b"sidecar")]).unwrap();
+        let put = |files: &[(&str, &[u8])]| put_group(&mut |_, _| Err("not over anything".into()), files, Some(&known));
+
+        std::fs::write(&sidecar, b"retouched elsewhere").unwrap();
+        assert!(matches!(put(&[(&image, b"new"), (&sidecar, b"new sidecar")]), Put::Changed));
+        assert_eq!(std::fs::read(&image).unwrap(), b"image");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"retouched elsewhere");
+        std::fs::write(&sidecar, b"sidecar").unwrap();
+        assert!(matches!(put(&[(&image, b"new"), (&sidecar, b"new sidecar")]), Put::All));
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"new sidecar");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

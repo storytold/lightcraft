@@ -41,7 +41,6 @@ struct ExportOutcome {
     photos: Option<Value>,
     cancelled: bool,
     history: Vec<HistoryExport>,
-    written: Vec<lightcraft_engine::export::Written>,
 }
 
 impl ExportTask {
@@ -157,7 +156,6 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
         let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
         let total = items.len();
         lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
-        app.session.refresh_known_exports(&mut items);
         match start_now(app, items, opts, to, None, warning.clone()) {
             Ok(_) => break,
             Err(e) => {
@@ -207,7 +205,7 @@ fn start_now(
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history, written } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
+        let PublishedBatch { files, history, .. } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -224,7 +222,7 @@ fn start_now(
             }
             after.run(files, c.load(Ordering::Relaxed))
         });
-        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history, written });
+        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -272,7 +270,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
             });
         // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
         let history = if result.is_ok() { history } else { Vec::new() };
-        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history, written: Vec::new() });
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -326,8 +324,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                 }
                 Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
             });
-        let _ =
-            tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new(), written: Vec::new() });
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new() });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -470,7 +467,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     };
     match task.rx.try_recv() {
-        Ok(ExportOutcome { files, photos, cancelled, history, written }) => {
+        Ok(ExportOutcome { files, photos, cancelled, history }) => {
             let total = task.total;
             let warning = task.warning.clone();
             let limit_from = task.limit_from;
@@ -479,7 +476,6 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // it on screen longer
             let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
             let warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
-            app.session.record_written_exports(written);
             let save_error = app.session.record_history_exports(history).err();
             let mut msg = match files {
                 Ok(files) => {

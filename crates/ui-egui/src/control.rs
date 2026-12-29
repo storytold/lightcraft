@@ -1030,9 +1030,8 @@ fn export_here(
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let PublishedBatch { files, history, written } =
+    let PublishedBatch { files, history, .. } =
         run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
-    app.session.record_written_exports(written);
     let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
     if let Some(error) = &not_saved {
         log::warn!("export: the History boundaries of the written files were not saved: {error}");

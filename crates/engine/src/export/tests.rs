@@ -3,7 +3,7 @@ use serde_json::json;
 
 /// A photo's files, as [`Placer::place`] takes them.
 fn made(files: Exported) -> super::place::Made {
-    super::place::Made::Files(files, super::record::MadeFrom { library: 0, hash: lightcraft_preview::Hash128(0), proxy: false })
+    super::place::Made::Files(files, super::record::MadeFrom { hash: lightcraft_preview::Hash128(0), proxy: false })
 }
 
 fn test_image() -> Rgba8 {

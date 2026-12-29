@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_preview::{Hash128, hash_bytes};
@@ -28,8 +28,6 @@ const MAX_READ: u64 = 256 << 20;
 /// What an export was made from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MadeFrom {
-    /// The library ([`crate::Session::library_generation`]).
-    pub library: u64,
     /// A hash of everything the files depend on: the edit, the options, the metadata, the original.
     pub hash: Hash128,
     /// The pixels came from the photo's Smart Preview, so the original makes other files.
@@ -53,9 +51,6 @@ pub struct Written {
     made_from: String,
     /// Each file's name and the hash of its content, the image first.
     files: Vec<(String, String)>,
-    /// [`MadeFrom::library`], until it is recorded.
-    #[serde(skip)]
-    library: u64,
 }
 
 fn hex(hash: Hash128) -> String {
@@ -83,13 +78,13 @@ impl Written {
     pub(super) fn new(photo: PhotoId, made_from: MadeFrom, files: &[(&str, &[u8])]) -> Option<Self> {
         let (path, _) = files.first()?;
         let files = files.iter().map(|(path, bytes)| (name_of(path), hex(hash_bytes(bytes)))).collect();
-        Some(Self { path: key(path), photo, made_from: made_from.name(), files, library: made_from.library })
+        Some(Self { path: key(path), photo, made_from: made_from.name(), files })
     }
 
     /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
     /// left them. It is of nothing the photo could be made from, so it is out of date.
-    pub(super) fn unfinished(photo: PhotoId, library: u64, written: &[(&str, &[u8])], before: Option<&Self>) -> Option<Self> {
-        let mut now = Self::new(photo, MadeFrom { library, hash: Hash128(0), proxy: false }, written)?;
+    pub(super) fn unfinished(photo: PhotoId, written: &[(&str, &[u8])], before: Option<&Self>) -> Option<Self> {
+        let mut now = Self::new(photo, MadeFrom { hash: Hash128(0), proxy: false }, written)?;
         now.made_from.clear();
         let others = before.into_iter().flat_map(|before| &before.files).filter(|(name, _)| now.files.iter().all(|(new, _)| new != name));
         let others: Vec<_> = others.cloned().collect();
@@ -105,8 +100,12 @@ impl Written {
         self.made_from == made_from.name()
     }
 
-    /// Whether the file at `path` has the content written then.
+    /// Whether the file at `path` has the content written then. An export writes files: a link someone put in its place is
+    /// theirs, whatever it leads to.
     fn holds(&self, path: &Path) -> bool {
+        if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
         let name = path.file_name().map(|n| n.to_string_lossy());
         self.files
             .iter()
@@ -138,11 +137,25 @@ impl Written {
     }
 }
 
-/// The library's exports when a batch is prepared, and where to record what it writes.
+/// Where a library's exports are recorded.
+#[derive(Clone, Debug)]
+enum Store {
+    /// [`FILE`].
+    File(PathBuf),
+    /// A library that isn't on disk has this for as long as it is open.
+    Memory(Arc<Mutex<HashMap<String, Written>>>),
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::Memory(Arc::default())
+    }
+}
+
+/// The library's exports, as [`Self::read`] found them, and where to record new ones.
 #[derive(Clone, Debug, Default)]
 pub struct KnownExports {
-    /// The library's record. `None` for a library that isn't on disk: [`Self::known`] is all of it.
-    file: Option<PathBuf>,
+    store: Store,
     known: Arc<HashMap<String, Written>>,
     /// Every file of [`Self::known`] and the photo it is of, by [`fold_key`]. Built when it is first asked for.
     names: Arc<OnceLock<Names>>,
@@ -153,14 +166,17 @@ type Names = HashMap<String, Vec<(String, PhotoId)>>;
 impl KnownExports {
     /// Read the library's record, on the export's own thread: a long one takes a moment.
     pub(super) fn read(mut self) -> Self {
-        if let Some(file) = &self.file {
-            let all = read_and_shorten(file).unwrap_or_else(|e| {
-                log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
-                Vec::new()
-            });
-            self.known = Arc::new(all.into_iter().map(|written| (written.path.clone(), written)).collect());
-            self.names = Arc::default();
-        }
+        self.known = Arc::new(match &self.store {
+            Store::File(file) => {
+                let all = read_and_shorten(file).unwrap_or_else(|e| {
+                    log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
+                    Vec::new()
+                });
+                all.into_iter().map(|written| (written.path.clone(), written)).collect()
+            }
+            Store::Memory(exports) => exports.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        });
+        self.names = Arc::default();
         self
     }
 
@@ -198,13 +214,19 @@ impl KnownExports {
         names.get(&fold_key(&path)).is_some_and(|files| files.iter().any(|(file, of)| *of != photo && is(file)))
     }
 
-    /// Record `exports` in their library, on the export's own thread too. That is the library the batch was prepared in,
-    /// whichever is open by now. Not being able to is no failure of the export: a later Update then leaves these files
-    /// alone, and says so.
-    pub(super) fn save(&self, exports: &[Written]) {
-        let Some(file) = self.file.as_ref().filter(|_| !exports.is_empty()) else { return };
-        if let Err(e) = append(file, exports) {
-            log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
+    /// Record `export` in its library as soon as its files are there: another export may write the same ones next, and the
+    /// last of a path counts. That is the library the batch was prepared in, whichever is open by now. Not being able to is
+    /// no failure of the export: a later Update then leaves these files alone, and says so.
+    pub(super) fn save(&self, export: Written) {
+        match &self.store {
+            Store::File(file) => {
+                if let Err(e) = append(file, &[export]) {
+                    log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
+                }
+            }
+            Store::Memory(exports) => {
+                exports.lock().unwrap_or_else(PoisonError::into_inner).insert(export.path.clone(), export);
+            }
         }
     }
 }
@@ -214,7 +236,7 @@ impl KnownExports {
 pub(crate) struct ExportRecord {
     /// The library ([`crate::Session::library_generation`]).
     library: u64,
-    known: Arc<HashMap<String, Written>>,
+    exports: Arc<Mutex<HashMap<String, Written>>>,
 }
 
 /// The exports in the record at `file`, in the order they were made, and how many lines it has. A line that can't be
@@ -253,11 +275,11 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
 }
 
 /// Held while the record is changed: an export's thread may shorten it as another export is added.
-static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
 fn read_and_shorten(file: &Path) -> std::io::Result<Vec<Written>> {
-    let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let (all, lines) = read(file)?;
     if lines > 2 * all.len() + 1000 {
         lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&all)?)?;
@@ -269,7 +291,7 @@ fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
     if std::fs::metadata(file).is_ok_and(|m| m.len() > SHORTEN_AT) {
         read_and_shorten(file)?;
     }
-    let _changing = CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut opened = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // (a line cut off by a crash ends here, so it spoils no other)
     let mut lines = vec![b'\n'];
@@ -278,41 +300,17 @@ fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
 }
 
 impl crate::Session {
-    /// The exports kept in memory, for a library that isn't on disk.
-    fn export_record(&mut self) -> &mut Arc<HashMap<String, Written>> {
+    /// The record of the open library's exports.
+    pub(super) fn known_exports(&mut self) -> KnownExports {
         let library = self.library_generation();
         if self.export_record.library != library {
-            self.export_record = ExportRecord { library, known: Arc::default() };
+            self.export_record = ExportRecord { library, exports: Arc::default() };
         }
-        &mut self.export_record.known
-    }
-
-    fn export_record_file(&self) -> Option<PathBuf> {
-        self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(FILE))
-    }
-
-    /// What the library's exports wrote so far.
-    pub(super) fn known_exports(&mut self) -> KnownExports {
-        KnownExports { file: self.export_record_file(), known: self.export_record().clone(), names: Arc::default() }
-    }
-
-    /// Exports that waited for another one look for their files among those it wrote, too.
-    pub fn refresh_known_exports(&mut self, items: &mut [super::PreparedExport]) {
-        let library = self.library_generation();
-        for item in items.iter_mut().filter(|item| item.library() == library) {
-            item.known = self.known_exports();
-        }
-    }
-
-    /// Remember the files an export wrote ([`super::PublishedBatch::written`]) in a library that isn't on disk. In one
-    /// that is, the export has recorded them itself.
-    pub fn record_written_exports(&mut self, mut exports: Vec<Written>) {
-        // (an export can end after its library was closed)
-        let library = self.library_generation();
-        exports.retain(|written| written.library == library);
-        if !exports.is_empty() && self.export_record_file().is_none() {
-            Arc::make_mut(self.export_record()).extend(exports.into_iter().map(|written| (written.path.clone(), written)));
-        }
+        let store = match self.library.as_ref().filter(|l| l.on_disk) {
+            Some(l) => Store::File(l.dir.join(FILE)),
+            None => Store::Memory(self.export_record.exports.clone()),
+        };
+        KnownExports { store, ..Default::default() }
     }
 }
 
@@ -321,13 +319,13 @@ mod tests {
     use super::*;
 
     fn written(path: &str, made_from: u128) -> Written {
-        Written::new(PhotoId(1), MadeFrom { library: 0, hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
+        Written::new(PhotoId(1), MadeFrom { hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
     }
 
     /// On a disk that takes `SHOT.xmp` for `shot.xmp`, the names of another photo's export are taken in either spelling.
     #[test]
     fn a_name_in_another_letter_case_is_taken_when_the_disk_says_so() {
-        let made_from = MadeFrom { library: 0, hash: Hash128(1), proxy: false };
+        let made_from = MadeFrom { hash: Hash128(1), proxy: false };
         let ours = Written::new(PhotoId(1), made_from, &[("shot.jpg", b"x"), ("shot.xmp", b"y")]).unwrap();
         let known = KnownExports { known: Arc::new([(ours.path.clone(), ours)].into()), ..Default::default() };
         let (one, other): (&dyn Fn(&str, &str) -> bool, &dyn Fn(&str, &str) -> bool) = (&|_, _| true, &|_, _| false);
