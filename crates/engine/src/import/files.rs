@@ -429,15 +429,18 @@ fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duratio
 /// Whether the file at `path`, read in full as `now`, is the one a review showed from its headers as `shown`: the same
 /// size, modification time and picture facts, and the same number on the disk. On a disk whose numbers may not last
 /// ([`lightcraft_catalog::file_number::numbers_last`]: many memory cards under Linux, shares) the number is left out, so
-/// a replacement there that agrees in all the rest passes.
+/// a replacement there that agrees in all the rest passes. The number of the volume is left out everywhere: a drive that
+/// was unplugged and is back may have another one.
 pub(super) fn is_as_reviewed(path: &str, shown: &ProbeInfo, now: &ProbeInfo) -> bool {
     let facts = |i: &ProbeInfo| (i.file_size, i.format.clone(), i.width, i.height, i.captured.clone());
     let taken = |i: &ProbeInfo| {
         let m = &i.meta;
         (m.camera.clone(), m.serial_number.clone(), m.lens.clone(), m.iso, m.shutter.clone(), m.aperture, m.focal_mm)
     };
-    let another_file =
-        || shown.file_number.zip(now.file_number).is_some_and(|(a, b)| a != b) && lightcraft_catalog::file_number::numbers_last(Path::new(path));
+    let another_file = || {
+        shown.file_number.zip(now.file_number).is_some_and(|((_, a), (_, b))| a != b)
+            && lightcraft_catalog::file_number::numbers_last(Path::new(path))
+    };
     facts(shown) == facts(now)
         && taken(shown) == taken(now)
         && !modified_differs(shown.file_modified_stamp, now.file_modified_stamp)
