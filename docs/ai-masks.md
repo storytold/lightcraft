@@ -297,7 +297,8 @@ match is deleted, never used. If the download fails, the dialog says why and Lig
 
 **Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
 If a file is empty, or the weights are cut off or damaged, the tab says the model can't be read and offers to download
-it again or remove it.
+it again or remove it. If only `vocab.json` or `merges.txt` is missing, empty or damaged, the download fetches those
+two files (1.4 MB) and leaves the weights in place.
 
 Agents and scripts use the same commands (control channel, `lightcraft-cli mcp --connect`):
 `segment.model.status`, `segment.model.download {"acknowledged": true, "sizeBytes": …}` (refused without the

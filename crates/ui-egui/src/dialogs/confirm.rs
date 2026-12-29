@@ -158,6 +158,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             // (what the dialog showed: should the mirrors have changed since, the engine refuses)
             let bytes = app.ui.sam_offered.unwrap_or_else(|| sam.download_bytes());
             let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes}));
+            // (refused or started, the next press agrees to what is shown from now on)
+            app.ui.sam_offered = None;
             if r.is_ok() {
                 app.ui.sam_downloading = true;
             }

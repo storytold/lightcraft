@@ -812,3 +812,21 @@ fn a_partial_name_of_its_own_leaves_the_others_alone() {
     assert_eq!(std::fs::read(&other).unwrap(), vec![0u8; 100_000]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cancel while the finished file is checked leaves the file in place as it was, and keeps the partial one.
+#[test]
+fn a_cancel_during_the_check_keeps_the_installed_file() {
+    let dir = tmp("cancel-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = dir.join("model.bin");
+    std::fs::write(&place, b"the installed one").unwrap();
+    // (a complete partial file: nothing is fetched, only checked)
+    let part = part_path(&dir, "model.bin", "part");
+    std::fs::write(&part, payload()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let r = download(&[pinned()], &["https://mirror.invalid".to_string()], &dir, &quick(), &cancel, &mut |_| cancel.store(true, Ordering::SeqCst));
+    assert_eq!(r, Err(DownloadError::Cancelled));
+    assert_eq!(std::fs::read(&place).unwrap(), b"the installed one");
+    assert_eq!(std::fs::read(&part).unwrap(), payload());
+    let _ = std::fs::remove_dir_all(&dir);
+}

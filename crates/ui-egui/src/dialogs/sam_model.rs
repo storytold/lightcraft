@@ -118,7 +118,8 @@ fn sam_license(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// What a download of `bytes` takes, and where it goes.
 fn sam_size(app: &LightcraftApp, ui: &mut egui::Ui, bytes: u64) {
     let dir = app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    ui.label(format!("{} {:.1} GB, {} {dir}", crate::i18n::tr("A one-time download of about"), bytes as f64 / 1e9, crate::i18n::tr("saved in")));
+    let size = lightcraft_engine::segment::size_text(bytes);
+    ui.label(format!("{} {size}, {} {dir}", crate::i18n::tr("A one-time download of about"), crate::i18n::tr("saved in")));
 }
 
 /// Getting the whole model from Meta, step by step, with the page, the folder and the guide a click away.
@@ -186,7 +187,8 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: O
         } else {
             "Subject, Sky and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it. Object masks need a larger download from Meta."
         }));
-        app.ui.sam_offered = Some(bytes);
+        // (kept from the first look: a press agrees to what was on screen, not to what this very frame found)
+        app.ui.sam_offered.get_or_insert(bytes);
         sam_size(app, ui, bytes);
         sam_license(app, ui);
     } else {

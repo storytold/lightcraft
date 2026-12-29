@@ -24,6 +24,9 @@ const MERGES: FileSpec = FileSpec {
     max: 4 << 20,
 };
 
+/// The tokenizer files alone, the same in both downloads: what a repair of them fetches.
+pub const TOKENIZER_FILES: &[FileSpec] = &[VOCAB, MERGES];
+
 /// The `facebook/sam3` checkpoint files [`crate::Sam3::load`] needs.
 ///
 /// All three are pinned (exact size + SHA-256) to the official `facebook/sam3` checkpoint files,

@@ -192,7 +192,7 @@ fn download_source(
     // what's left to fetch
     let mut todo = Vec::new();
     for f in files {
-        if !verified(f, &dir.join(f.name))? {
+        if !verified(f, &dir.join(f.name), cancel)? {
             todo.push(f);
         }
     }
@@ -309,7 +309,7 @@ fn short(m: &str) -> String {
 }
 
 /// Whether `path` is already the right file (exact size and hash when pinned).
-fn verified(f: &FileSpec<'_>, path: &Path) -> Result<bool, DownloadError> {
+fn verified(f: &FileSpec<'_>, path: &Path, cancel: &AtomicBool) -> Result<bool, DownloadError> {
     let Ok(meta) = std::fs::metadata(path) else { return Ok(false) };
     if !meta.is_file() || meta.len() == 0 {
         return Ok(false);
@@ -318,23 +318,27 @@ fn verified(f: &FileSpec<'_>, path: &Path) -> Result<bool, DownloadError> {
         return Ok(false);
     }
     match f.sha256 {
-        Some(want) => Ok(sha256_file(path).map_err(DownloadError::Disk)? == want),
+        Some(want) => Ok(sha256_file(path, cancel).map_err(DownloadError::Disk)?.ok_or(DownloadError::Cancelled)? == want),
         None => Ok(true),
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+/// The file's SHA-256; `None` when the download was cancelled meanwhile (a large file takes a while).
+fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<Option<String>, String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
         h.update(buf.get(..n).unwrap_or_default());
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect()))
 }
 
 /// A new, empty partial download at `part`, created exclusively after removing whatever was there (a link itself,
@@ -501,7 +505,9 @@ fn fetch_file(
         return Err(Fail::NextMirror("the server sent an empty file".into()));
     }
     if let Some(want) = f.sha256 {
-        let got = sha256_file(&part).map_err(Fail::Disk)?;
+        // (all bytes are here: said before the check, so a cancel asked for from now on is seen by it)
+        report(len, f.size.unwrap_or(len));
+        let got = sha256_file(&part, cancel).map_err(Fail::Disk)?.ok_or(Fail::Cancelled)?;
         if got != want {
             std::fs::remove_file(&part).map_err(disk)?;
             let why = format!("the file is damaged or not the official one (SHA-256 {got})");
@@ -510,11 +516,16 @@ fn fetch_file(
         }
     }
     let place = dir.join(f.name);
+    // once cancelled nothing is put in place; the complete partial file stays for the next run
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Fail::Cancelled);
+    }
     if stamp(&place) != there {
         std::fs::remove_file(&part).map_err(disk)?;
         // (another download may have brought this very file)
-        return match verified(f, &place) {
+        return match verified(f, &place, cancel) {
             Ok(true) => Ok(()),
+            Err(DownloadError::Cancelled) => Err(Fail::Cancelled),
             _ => Err(Fail::Disk(format!("{}: another file was put here during the download, and was kept", place.display()))),
         };
     }

@@ -845,8 +845,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad(
                         c,
                         format!(
-                            "the SAM 3 model is a {:.1} GB download under Meta's {} ({}): pass `acknowledged: true` once the user has agreed to download it",
-                            s.segmenter.download_bytes() as f64 / 1e9,
+                            "the SAM 3 model is a {} download under Meta's {} ({}): pass `acknowledged: true` once the user has agreed to download it",
+                            crate::segment::size_text(s.segmenter.download_bytes()),
                             crate::segment::LICENSE_NAME,
                             crate::segment::LICENSE_URL
                         ),

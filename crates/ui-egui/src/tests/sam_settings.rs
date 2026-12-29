@@ -258,3 +258,25 @@ fn settings_offers_a_way_out_of_a_model_that_cannot_be_read() {
         assert!(has(&h, "button:dialogOk"), "{name}: a download to replace it");
     }
 }
+
+/// A mirror set while the offer is open: the press that was aimed at the smaller download starts nothing, and the new
+/// size takes a press of its own.
+#[test]
+fn a_press_never_agrees_to_an_offer_that_changed_under_it() {
+    let (mut h, dir) = without_model("changed");
+    if !applies(&h) {
+        return;
+    }
+    h.app.open_sam_setup();
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::DETECTOR_BYTES));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let list = dir.0.join("mirrors.txt");
+    std::fs::write(&list, "https://mirror.invalid/sam3\n").unwrap();
+    h.app.session.segmenter.mirrors_file = Some(list);
+    click(&mut h, "button:dialogOk");
+    assert!(!h.app.ui.sam_downloading && !h.app.session.segmenter.download_status().running);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::SamModel { error: Some(e), .. }) if e.contains("changed")), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.ui.sam_offered, Some(lightcraft_engine::segment::MODEL_BYTES));
+}

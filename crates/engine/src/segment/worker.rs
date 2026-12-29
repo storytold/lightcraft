@@ -471,7 +471,12 @@ fn identity(_: &std::fs::Metadata) -> (u64, i64, i64) {
 }
 
 pub(super) fn stamp(dir: &Path) -> Stamp {
-    let m = std::fs::metadata(dir.join(lightcraft_segment::WEIGHTS_FILE)).ok()?;
+    file_stamp(&dir.join(lightcraft_segment::WEIGHTS_FILE))
+}
+
+/// The same for any one file.
+pub(super) fn file_stamp(path: &Path) -> Stamp {
+    let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?, identity(&m)))
 }
 

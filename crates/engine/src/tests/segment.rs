@@ -690,3 +690,47 @@ fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A missing, empty or malformed tokenizer is repaired on its own: weights that can be read stay, whole or not.
+#[cfg(feature = "sam")]
+#[test]
+fn repairing_the_tokenizer_keeps_the_weights() {
+    use crate::segment::{DETECTOR_BYTES, MODEL_BYTES};
+    if std::env::var_os(lightcraft_segment::fetch::MIRRORS_ENV).is_some() || Session::with_demo().segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
+        return;
+    }
+    // a header naming a tensor of the backbone and one of the click decoder
+    let header = br#"{"detector_model.vision_encoder.backbone.a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"tracker_model.b":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let whole_weights = [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat();
+    for (name, weights) in [("whole", whole_weights), ("detector", crate::segment::detector_stand_in())] {
+        for (case, vocab) in [("missing", None), ("empty", Some("")), ("malformed", Some("{\"a\":"))] {
+            let dir = damaged_model(&format!("repair-{name}-{case}"));
+            std::fs::write(dir.join("model.safetensors"), &weights).unwrap();
+            match vocab {
+                Some(v) => std::fs::write(dir.join("vocab.json"), v).unwrap(),
+                None => std::fs::remove_file(dir.join("vocab.json")).unwrap(),
+            }
+            let mut s = Session::with_demo();
+            s.segmenter.dir = Some(dir.clone());
+            s.segmenter.public_download = true;
+            assert!(!s.segmenter.ready(false), "{name} {case}");
+            let plan = s.segmenter.download_plan().unwrap();
+            let files: Vec<_> = plan.files.iter().map(|f| f.name).collect();
+            assert_eq!(files, ["vocab.json", "merges.txt"], "{name} {case}");
+            assert!(plan.bytes < DETECTOR_BYTES / 100, "{name} {case}: {}", plan.bytes);
+            assert_eq!(s.segmenter.downloadable(true), name == "whole", "{name} {case}");
+            // a mirror for the whole model: it replaces the detector alone, and leaves whole weights
+            let list = dir.join("mirrors.txt");
+            std::fs::write(&list, "https://mirror.invalid/sam3\n").unwrap();
+            s.segmenter.mirrors_file = Some(list);
+            let plan = s.segmenter.download_plan().unwrap();
+            assert_eq!(plan.files.iter().any(|f| f.name == "model.safetensors"), name == "detector", "{name} {case}");
+            assert_eq!(plan.bytes == MODEL_BYTES, name == "detector", "{name} {case}");
+            // repaired, it is usable again
+            std::fs::write(dir.join("vocab.json"), "{}").unwrap();
+            assert!(s.segmenter.ready(false), "{name} {case}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

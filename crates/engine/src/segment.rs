@@ -35,6 +35,8 @@ pub const INPUT_EDGE: usize = 1008;
 pub const MODEL_BYTES: u64 = 3_439_938_512;
 /// Download size of the text detector alone, the public download (`lightcraft_segment::fetch::DETECTOR_FILES`).
 pub const DETECTOR_BYTES: u64 = 1_680_935_372;
+/// Download size of the tokenizer files alone (`lightcraft_segment::fetch::TOKENIZER_FILES`).
+const TOKENIZER_BYTES: u64 = 1_386_947;
 /// The model's licence (not LightCraft's): shown before downloading.
 pub const LICENSE_NAME: &str = "SAM License (Meta)";
 pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/main/LICENSE";
@@ -244,6 +246,9 @@ pub struct Segmenter {
     memo: paste::Memo,
     /// Whether the weights at a stamp ([`worker::stamp`]) have the click decoder (`None`: they can't be read): read from
     /// the file once.
+    /// Whether the tokenizer files load, and which files that was found for.
+    #[cfg(feature = "sam")]
+    tokenizer: std::sync::Mutex<Option<([worker::Stamp; 2], bool)>>,
     #[cfg(feature = "sam")]
     click_decoder: std::sync::Mutex<Option<(worker::Stamp, Option<bool>)>>,
     #[cfg(feature = "sam")]
@@ -277,6 +282,8 @@ impl Default for Segmenter {
             paste_queue: std::collections::VecDeque::new(),
             #[cfg(feature = "sam")]
             memo: paste::Memo::default(),
+            #[cfg(feature = "sam")]
+            tokenizer: std::sync::Mutex::new(None),
             #[cfg(feature = "sam")]
             click_decoder: std::sync::Mutex::new(None),
             #[cfg(feature = "sam")]
@@ -359,8 +366,17 @@ impl Segmenter {
         if self.remote_endpoint().is_some() {
             return None;
         }
+        if self.installed() {
+            return self.weights_select_objects();
+        }
+        Some(false)
+    }
+
+    /// What the weights file in the model folder holds, whether or not the other files are there: `None` when there is
+    /// none that can be read.
+    fn weights_select_objects(&self) -> Option<bool> {
         #[cfg(feature = "sam")]
-        if let Some(dir) = self.dir.as_ref().filter(|_| self.installed()) {
+        if let Some(dir) = &self.dir {
             let stamp = worker::stamp(dir);
             let mut known = self.click_decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             return match *known {
@@ -368,13 +384,36 @@ impl Segmenter {
                 _ => known.insert((stamp, lightcraft_segment::has_click_decoder(dir))).1,
             };
         }
-        Some(false)
+        None
     }
 
-    /// The model's files are there but can't be used: one is empty, or the weights are cut off, damaged or not SAM 3's.
+    /// Whether `vocab.json` and `merges.txt` load, by the loader's own rules.
+    fn tokenizer_loads(&self) -> bool {
+        #[cfg(feature = "sam")]
+        if let Some(dir) = &self.dir {
+            let stamps = ["vocab.json", "merges.txt"].map(|n| worker::file_stamp(&dir.join(n)));
+            let mut known = self.tokenizer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match *known {
+                Some((of, loads)) if of == stamps => loads,
+                _ => known.insert((stamps, lightcraft_segment::tokenizer::Tokenizer::load(dir).is_ok())).1,
+            };
+        }
+        false
+    }
+
+    /// Whether a download leaves the weights in place and brings the tokenizer files alone: the model can't be used,
+    /// but its weights can be read and do all that the download would. `whole`: a mirror has the whole model.
+    fn tokenizer_only(&self, whole: bool) -> bool {
+        !self.ready(false) && self.weights_select_objects().is_some_and(|objects| objects || !whole)
+    }
+
+    /// The model's files are there but can't be used: one is empty, the tokenizer files don't load, or the weights are
+    /// cut off, damaged or not SAM 3's.
     pub fn unreadable(&self) -> bool {
         let empty = |dir: &PathBuf| MODEL_FILES.iter().any(|n| std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() == 0));
-        self.remote_endpoint().is_none() && self.installed() && (self.objects().is_none() || self.dir.as_ref().is_some_and(empty))
+        self.remote_endpoint().is_none()
+            && self.installed()
+            && (self.objects().is_none() || self.dir.as_ref().is_some_and(empty) || !self.tokenizer_loads())
     }
 
     /// The model can do what is asked: it is there, can be read, and selects at a point when `objects` is wanted.
@@ -546,12 +585,44 @@ impl Segmenter {
 
     /// Whether a download can bring what is asked: anything at all, or the whole model when `objects` is wanted.
     pub fn downloadable(&self, objects: bool) -> bool {
-        if objects { !self.whole_mirrors().is_empty() } else { !self.mirrors().is_empty() }
+        // (the public download brings no click decoder, but installed weights that have one stay)
+        !self.whole_mirrors().is_empty() || (self.public_download && (!objects || self.weights_select_objects() == Some(true)))
     }
 
-    /// Size of what [`Segmenter::start_download`] fetches (the weights).
+    /// Size of what [`Segmenter::start_download`] fetches: the weights, or the tokenizer files when they are all that
+    /// is left to get.
     pub fn download_bytes(&self) -> u64 {
-        if self.public_download && self.whole_mirrors().is_empty() { DETECTOR_BYTES } else { MODEL_BYTES }
+        self.offer_bytes(&self.whole_mirrors())
+    }
+
+    fn offer_bytes(&self, whole: &[String]) -> u64 {
+        if self.tokenizer_only(!whole.is_empty()) {
+            TOKENIZER_BYTES
+        } else if self.public_download && whole.is_empty() {
+            DETECTOR_BYTES
+        } else {
+            MODEL_BYTES
+        }
+    }
+
+    /// What a download fetches, from where and how. The place, the files and the token are chosen together, from one look
+    /// at the user's mirrors: their token is for their own mirror, never for the public repository.
+    #[cfg(feature = "sam")]
+    pub(crate) fn download_plan(&self) -> Result<DownloadPlan, String> {
+        use lightcraft_segment::fetch;
+        let whole = self.whole_mirrors();
+        let bytes = self.offer_bytes(&whole);
+        let tokenizer_only = self.tokenizer_only(!whole.is_empty());
+        let (mirrors, files, options) = if !whole.is_empty() {
+            (whole, fetch::SAM3_FILES, fetch::Options { part: WHOLE_PART, ..fetch::options() })
+        } else if self.public_download {
+            let public = fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            (public, fetch::DETECTOR_FILES, fetch::Options { part: DETECTOR_PART, ..Default::default() })
+        } else {
+            return Err(fetch::no_mirrors_message());
+        };
+        let files = if tokenizer_only { fetch::TOKENIZER_FILES } else { files };
+        Ok(DownloadPlan { mirrors, files, options, bytes })
     }
 
     /// The locations of the whole model: the user's.
@@ -591,8 +662,8 @@ impl Segmenter {
             format!("{NOT_INSTALLED} yet: it is downloading ({pct} %).")
         } else {
             format!(
-                "{NOT_INSTALLED}. Download it (about {:.1} GB, {LICENSE_NAME}) when LightCraft offers it, with `segment.model.download {{\"acknowledged\": true}}`, or put model.safetensors, vocab.json and merges.txt in {}.",
-                self.download_bytes() as f64 / 1e9,
+                "{NOT_INSTALLED}. Download it (about {}, {LICENSE_NAME}) when LightCraft offers it, with `segment.model.download {{\"acknowledged\": true}}`, or put model.safetensors, vocab.json and merges.txt in {}.",
+                size_text(self.download_bytes()),
                 dir.display()
             )
         };
@@ -622,21 +693,8 @@ impl Segmenter {
         }
         #[cfg(feature = "sam")]
         {
-            // the place, the files and the token are chosen together, from one look at the user's mirrors: their token is
-            // for their own mirror, never for the public repository
-            let whole = self.whole_mirrors();
-            let (mirrors, files, options) = if !whole.is_empty() {
-                let options = lightcraft_segment::fetch::Options { part: WHOLE_PART, ..lightcraft_segment::fetch::options() };
-                (whole, lightcraft_segment::fetch::SAM3_FILES, options)
-            } else if self.public_download {
-                let public = lightcraft_segment::fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
-                let options = lightcraft_segment::fetch::Options { part: DETECTOR_PART, ..Default::default() };
-                (public, lightcraft_segment::fetch::DETECTOR_FILES, options)
-            } else {
-                return Err(lightcraft_segment::fetch::no_mirrors_message());
-            };
-            let bytes = files.iter().filter(|f| f.name == lightcraft_segment::WEIGHTS_FILE).find_map(|f| f.size);
-            if agreed.is_some() && agreed != bytes {
+            let DownloadPlan { mirrors, files, options, bytes } = self.download_plan()?;
+            if agreed.is_some_and(|size| size != bytes) {
                 return Err(
                     "the download locations changed: another SAM 3 model would be downloaded than the one offered. Look at the offer again.".into()
                 );
@@ -657,6 +715,21 @@ impl Segmenter {
         #[cfg(not(feature = "sam"))]
         false
     }
+}
+
+/// What [`Segmenter::start_download`] fetches.
+#[cfg(feature = "sam")]
+pub(crate) struct DownloadPlan {
+    pub mirrors: Vec<String>,
+    pub files: &'static [lightcraft_segment::fetch::FileSpec<'static>],
+    pub options: lightcraft_segment::fetch::Options,
+    /// What the user agrees to ([`Segmenter::download_bytes`]).
+    pub bytes: u64,
+}
+
+/// A download's size for messages: `1.7 GB`, or `1.4 MB` for the tokenizer files alone.
+pub fn size_text(bytes: u64) -> String {
+    if bytes < 100_000_000 { format!("{:.1} MB", bytes as f64 / 1e6) } else { format!("{:.1} GB", bytes as f64 / 1e9) }
 }
 
 /// Weights that hold the name of one tensor of the text detector and no click decoder (tests here and in the UI).
