@@ -388,7 +388,8 @@
   set one yourself.
 - **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
   smaller on one with less. A merge that can't fit is refused with a message.
-- An export enlarged past the photo's own size is refused when it needs more memory than that.
+- An export enlarged past the photo's own size is refused when it needs more memory than that. The 32-bit version doesn't
+  refuse one on a computer with more than 4 GB.
 
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
