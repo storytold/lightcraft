@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
-use crate::panels::library_problem::{ALT_SECONDS, Launch, LibraryProblem, launch_plan, remember_default_library};
+use crate::panels::library_problem::{ALT_SECONDS, Launch, LibraryProblem, launch_plan, launch_plan_on, remember_default_library};
 use crate::state::{AppSettings, LaunchLibrary};
 use crate::{LightcraftApp, Services};
 
@@ -146,7 +146,8 @@ fn a_library_opened_from_the_default_location_keeps_opening_when_the_pictures_fo
 
 /// With `LIGHTCRAFT_CONFIG_DIR` the settings folder may be one computer's or shared: the computer
 /// that remembered the default library still reports it missing, another one finds its own (unless
-/// its default location is that same folder, which is reported), and neither an existing folder nor a library the user chose is dropped.
+/// its default location is that same folder, which is reported), and neither an existing folder nor a
+/// library the user chose is dropped.
 #[test]
 fn a_default_library_another_computer_remembered_is_not_reported_missing_here() {
     let dir = temp("computers");
@@ -164,14 +165,38 @@ fn a_default_library_another_computer_remembered_is_not_reported_missing_here() 
 
     // this computer's default location is the folder the other one remembered: it can't be told
     // from an unmounted drive's path, so it is reported missing, not made anew
-    let same = launch_plan(false, None, None, Some(&settings), || path(&gone));
+    let mut asked = false;
+    let same = launch_plan_on("laptop", false, None, None, Some(&settings), || {
+        asked = true;
+        path(&gone)
+    });
     assert_eq!(same, Launch::Open { dir: path(&gone), alt_asks: true, remembered: true });
+    assert!(asked, "the saved library was skipped for this computer's default location");
 
     let there = AppSettings { library_path: dir.to_string_lossy().into_owned(), ..settings.clone() };
     assert_eq!(there.remembered_library("laptop"), Some(dir.clone()), "a folder that exists here is used");
     let chosen = AppSettings { default_library_computer: String::new(), ..settings };
     assert_eq!(chosen.remembered_library("laptop"), path(&gone), "a library the user chose");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ui.set` of the library path is a choice: the computer name saved with the old one goes, unless
+/// the request names one too.
+#[test]
+fn a_library_path_set_by_ui_set_drops_the_computer_name() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.ui.settings.default_library_computer = "studio".into();
+    let r = h.request("ui.set", json!({"settings": {"libraryPath": "/chosen"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((h.app.ui.settings.library_path.as_str(), h.app.ui.settings.default_library_computer.as_str()), ("/chosen", ""));
+    let r = h.request("ui.set", json!({"settings": {"libraryPath": "/other", "defaultLibraryComputer": "laptop"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.settings.default_library_computer, "laptop");
+    // a request that leaves the path alone leaves the name too
+    let r = h.request("ui.set", json!({"leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.settings.default_library_computer, "laptop");
 }
 
 /// Each listed library is checked when the window opens; the last one opened is selected.

@@ -313,6 +313,18 @@ pub fn launch_plan(
     settings: Option<&AppSettings>,
     default: impl FnOnce() -> Option<PathBuf>,
 ) -> Launch {
+    launch_plan_on(&lightcraft_engine::config::computer_name(), memory, flag, env, settings, default)
+}
+
+/// [`launch_plan`] on the computer named `computer`.
+pub(crate) fn launch_plan_on(
+    computer: &str,
+    memory: bool,
+    flag: Option<PathBuf>,
+    env: Option<PathBuf>,
+    settings: Option<&AppSettings>,
+    default: impl FnOnce() -> Option<PathBuf>,
+) -> Launch {
     if memory {
         return Launch::Open { dir: None, alt_asks: false, remembered: false };
     }
@@ -322,7 +334,7 @@ pub fn launch_plan(
     if settings.is_some_and(|s| s.at_launch == LaunchLibrary::Ask) {
         return Launch::Ask;
     }
-    match settings.and_then(|s| s.remembered_library(&lightcraft_engine::config::computer_name())) {
+    match settings.and_then(|s| s.remembered_library(computer)) {
         Some(last) => Launch::Open { dir: Some(last), alt_asks: true, remembered: true },
         None => {
             let dir = default();

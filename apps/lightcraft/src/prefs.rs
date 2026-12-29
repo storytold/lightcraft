@@ -122,6 +122,8 @@ pub(crate) struct PrefsWriter {
     /// A legacy file still needs rewriting even if the UI matches the startup snapshot.
     pub(crate) migration: bool,
     pub(crate) library: String,
+    /// The library and the computer name saved with it, as this session last read or wrote them.
+    pub(crate) choice: (String, String),
     pub(crate) checked: f64,
     /// The last write failed (reported once until a write works).
     pub(crate) failing: bool,
@@ -237,6 +239,24 @@ impl PrefsWriter {
         } else {
             None
         };
+        // a default library saved with a computer's name and not changed here since may be out of
+        // date: a newer choice another computer saved in the meantime stays (issue #6582)
+        let choice = (ui.settings.library_path.clone(), ui.settings.default_library_computer.clone());
+        let newer = (!choice.1.is_empty() && choice == self.choice)
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .and_then(|saved| lightcraft_ui_egui::docking::decode_prefs(&saved).ok())
+            .map(|(saved, _)| (saved.settings.library_path, saved.settings.default_library_computer))
+            .filter(|saved| *saved != choice);
+        let merged = match newer {
+            Some((library_path, computer)) => {
+                let mut kept = ui.clone();
+                kept.settings.library_path = library_path;
+                kept.settings.default_library_computer = computer;
+                Some(lightcraft_ui_egui::docking::encode_prefs(&kept).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| match &migration {
@@ -246,12 +266,13 @@ impl PrefsWriter {
                 Some((current, migrated)) => {
                     write_atomic_if_unchanged(&path, migrated, &mut || std::fs::read(&path).is_ok_and(|now| now == *current))
                 }
-                None => write_atomic(&path, &bytes),
+                None => write_atomic(&path, merged.as_deref().unwrap_or(&bytes)),
             })
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
         self.migration = false;
         self.written = bytes;
         self.library = ui.settings.library_path.clone();
+        self.choice = choice;
         Ok(())
     }
 

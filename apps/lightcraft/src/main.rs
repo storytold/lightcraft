@@ -847,6 +847,7 @@ fn main() -> eframe::Result {
                     path: if in_memory { None } else { prefs_path() },
                     written: lightcraft_ui_egui::docking::encode_prefs(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
+                    choice: (app.ui.settings.library_path.clone(), app.ui.settings.default_library_computer.clone()),
                     keep_file: keep_prefs_file,
                     start: Some(
                         lightcraft_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))

@@ -414,6 +414,37 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Issue #6582: a computer sharing the settings folder that still holds another one's default
+/// library doesn't write it back over a newer choice when it saves something else.
+#[test]
+fn a_save_keeps_a_newer_library_choice_over_a_stale_default() {
+    let d = dir("stale-library");
+    let path = d.join("ui.json");
+    let choice = |ui: &UiState| (ui.settings.library_path.clone(), ui.settings.default_library_computer.clone());
+    let saved = || load_prefs_at(&path, false).0.unwrap();
+    let mut here = UiState::default();
+    here.settings.library_path = "/studio/Lib".into();
+    here.settings.default_library_computer = "studio".into();
+    let mut writer = PrefsWriter { path: Some(path.clone()), choice: choice(&here), ..Default::default() };
+    // the other computer chose another library since this one read the file
+    let mut there = here.clone();
+    there.settings.library_path = "/studio/Chosen".into();
+    there.settings.default_library_computer.clear();
+    std::fs::write(&path, serde_json::to_vec_pretty(&there).unwrap()).unwrap();
+    for recent in ["/a", "/b"] {
+        here.settings.recent_libraries = vec![recent.into()];
+        writer.save_ui(&here, false).unwrap();
+        assert_eq!(choice(&saved()), choice(&there), "the newer choice stays");
+        assert_eq!(saved().settings.recent_libraries, [recent], "the rest is saved");
+    }
+    // a library chosen here is the newest choice
+    here.settings.library_path = "/laptop/Lib".into();
+    here.settings.default_library_computer.clear();
+    writer.save_ui(&here, false).unwrap();
+    assert_eq!(choice(&saved()), choice(&here));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
 /// written as the app quits.
 #[test]
