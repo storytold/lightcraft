@@ -1,6 +1,6 @@
 //! Pixel tests of the local (mask) adjustment sliders.
 
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_develop::{DevelopSettings, GrainStyle, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
 use lightcraft_geom::Point;
 use lightcraft_raster::{Rgb32f, Rgba8};
 use std::sync::Arc;
@@ -217,9 +217,14 @@ fn local_grain_over_the_whole_frame_matches_the_global_grain() {
     let mut local = left_mask(LocalAdjustments { grain: 40.0, ..Default::default() });
     // the gradient starts past the right edge, so the mask is full everywhere
     local.masks[0].components[0].shape = MaskShape::Linear { start: Point::new(2.0, 0.5), end: Point::new(2.01, 0.5) };
-    let (plain, global, local) = (shot(&src, &DevelopSettings::default()), shot(&src, &global), shot(&src, &local));
-    assert!(max_diff(&plain, &global, 0, W) > 1, "the grain changes the photo");
-    assert!(max_diff(&global, &local, 0, W) <= 1, "full-frame local grain matches the global grain");
+    let plain = shot(&src, &DevelopSettings::default());
+    for style in [GrainStyle::Classic, GrainStyle::Fine] {
+        global.grain.style = style;
+        local.grain.style = style;
+        let (global, local) = (shot(&src, &global), shot(&src, &local));
+        assert!(max_diff(&plain, &global, 0, W) > 1, "{style:?}: the grain changes the photo");
+        assert!(max_diff(&global, &local, 0, W) <= 1, "{style:?}: full-frame local grain matches the global grain");
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Film grain through the whole pipeline: which model each process renders with, and the crystal
 //! grain's resolution independence (`crate::crystal`).
 
-use lightcraft_develop::{DevelopSettings, Process};
+use lightcraft_develop::{DevelopSettings, Grain, GrainStyle, Process};
 use lightcraft_raster::Rgb32f;
 
 use crate::finish::GrainModel;
@@ -71,13 +71,45 @@ fn without_grain_v7_renders_as_v6() {
     assert_eq!(luma(&src, &on(Process::V6, 0.0), 160, 120), luma(&src, &on(Process::V7, 0.0), 160, 120));
 }
 
+#[test]
+fn fine_grain_is_finer_and_repeatable() {
+    let (w, h) = (1536, 192);
+    let src = Rgb32f::filled(w, h, [0.18; 3]);
+    let mut s = on(Process::LATEST, 60.0);
+    s.grain.size = 75.0;
+    s.grain.roughness = 75.0;
+    s.grain.seed = 13;
+    let classic = luma(&src, &s, w, h);
+    s.grain.style = GrainStyle::Fine;
+    let fine = luma(&src, &s, w, h);
+    assert_ne!(fine, classic);
+    // Neighbors in a finer texture vary more relative to the overall variation.
+    let neighbor_variation = |pixels: &[f64]| {
+        let differences: Vec<_> = pixels.chunks_exact(w).flat_map(|row| row.windows(2).map(|p| p[1] - p[0])).collect();
+        std(&differences) / std(pixels)
+    };
+    assert!(neighbor_variation(&fine) > neighbor_variation(&classic));
+
+    for grain in [Grain { seed: 14, ..s.grain }, Grain { size: 25.0, ..s.grain }, Grain { roughness: 25.0, ..s.grain }] {
+        let changed = DevelopSettings { grain, ..s.clone() };
+        assert_ne!(luma(&src, &changed, w, h), fine);
+    }
+    assert_eq!(luma(&src, &s, w, h), fine);
+
+    s.process = Process::V6.version();
+    assert!(matches!(GrainModel::new(&s, w as f64, false), Some(GrainModel::Crystal(_))), "an explicit Fine choice works on older photos");
+    s.grain.amount = 0.0;
+    assert!(GrainModel::new(&s, w as f64, false).is_none());
+}
+
 /// A preview shows what the export shows, box-downscaled to its size (whole pipeline).
 #[test]
 fn small_render_matches_the_downscaled_large_render() {
     let src = Rgb32f::filled(300, 200, [0.18; 3]);
     let (w, h, k) = (1200, 800, 4);
-    for size in [0.0, 25.0, 100.0] {
+    for (style, size) in [(GrainStyle::Classic, 0.0), (GrainStyle::Classic, 25.0), (GrainStyle::Classic, 100.0), (GrainStyle::Fine, 25.0)] {
         let mut s = on(Process::V7, 60.0);
+        s.grain.style = style;
         s.grain.size = size;
         let base = luma(&src, &on(Process::V7, 0.0), w, h);
         let big: Vec<f64> = luma(&src, &s, w, h).iter().zip(&base).map(|(a, b)| a - b).collect();
@@ -89,7 +121,7 @@ fn small_render_matches_the_downscaled_large_render() {
             .collect();
         let small = luma(&src, &s, w / k, h / k);
         let ratio = std(&small) / std(&down);
-        assert!((0.95..1.05).contains(&ratio), "size {size}: preview / export grain {ratio:.3}");
+        assert!((0.95..1.05).contains(&ratio), "{style:?}, size {size}: preview / export grain {ratio:.3}");
         // and the same grain pixel by pixel, not just as strong: the preview's grain (less its
         // no-grain render) against the downscaled export's
         let small_base = luma(&src, &on(Process::V7, 0.0), w / k, h / k);
@@ -97,7 +129,7 @@ fn small_render_matches_the_downscaled_large_render() {
         // (measured: at most 0.003 of 255 levels apart, the 16-bit output's rounding; the grain's
         // standard deviation is 1.4–2.9 levels, so a shifted or reseeded pattern is far outside)
         let worst = delta.iter().zip(&down).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        assert!(worst < 0.01, "size {size}: preview grain {worst:.4} levels from the downscaled export's");
+        assert!(worst < 0.01, "{style:?}, size {size}: preview grain {worst:.4} levels from the downscaled export's");
     }
 }
 

@@ -6,7 +6,7 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::{ControlSpec, DevelopSettings, Section, Track, WbMode, controls};
+use lightcraft_develop::{ControlSpec, DevelopSettings, GrainStyle, Section, Track, WbMode, controls};
 use lightcraft_engine::cmd::dcp_profiles::is_dcp_id;
 use lightcraft_geom::Point;
 use lightcraft_pipeline::{PARAM_AMOUNTS, ParametricGraph};
@@ -253,6 +253,26 @@ fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
     // the mark and its gap take less than a control's height
     let mark = craft::ui::runtime::env::Env::of(ui).tokens.size.control.md;
     if rest >= mark { texts.map(|text| text + rest) } else { [width / 3.0; 3] }
+}
+
+fn grain_style(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, current: GrainStyle) {
+    use crate::i18n::tr;
+    use craft::ui::choice::Segmented;
+    use craft::ui::contract::Entry;
+
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        let styles = [Entry::new(GrainStyle::Classic, tr("Classic")), Entry::new(GrainStyle::Fine, tr("Fine"))];
+        let shown = Segmented::new(tr("Grain"), Bind::given(current), &styles).id_salt(("grain-style", owner)).show(ui);
+        if ui.is_enabled()
+            && !ui.is_sizing_pass()
+            && !craft::ui::runtime::measure::active(ui.ctx())
+            && app.session.active() == Some(owner)
+            && let Some(style) = shown.events.committed()
+            && let Err(e) = app.run("develop.merge", json!({"settings": {"grain": {"style": style}}, "label": "Grain Style"}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
 }
 
 /// The camera photo `id` was taken with, maker and model ([`lightcraft_catalog::Meta::camera_name`]), on its own line
@@ -572,6 +592,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             control(app, ui, d, c, enabled);
         }
         sub_title(ui, crate::i18n::tr("Grain"));
+        grain_style(app, ui, id, d.grain.style);
         // Size and Roughness also shape the grain a mask adds
         let grainy = d.grain.amount != 0.0
             || d.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.section_enabled("effects") && m.adjust.grain > 0.0);
@@ -768,6 +789,9 @@ mod optics_checkbox_port_tests;
 
 #[cfg(test)]
 mod vignette_style_flow_tests;
+
+#[cfg(test)]
+mod grain_style_tests;
 
 #[cfg(test)]
 #[path = "edit/camera_local_tone_flow_tests.rs"]
