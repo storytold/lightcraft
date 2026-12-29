@@ -192,7 +192,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 - **Embedding (`?host=parent`).** A same-origin page framing LightCraft in an `<iframe>` speaks
   to it over `postMessage`, the protocol PdfCraft, GridCraft and DeckCraft share
   (`apps/lightcraft-web/src/host.rs`, issue #2270). LightCraft posts `lightcraft:ready`
-  `{version}` once it listens (`lightcraft:failed` `{error}` if it couldn't start); the page sends
+  `{version}` once it listens. If startup fails it sends `lightcraft:failed` `{error}`. The page sends
   `lightcraft:open` `{name, bytes}` to add a photo (as one dropped on the window; `name` gives the
   format) and `lightcraft:cmd` `{id, params}` to run a command, answered by `lightcraft:response`
   `{ok, value}` (no request id, as in the sibling bridges: responses come back in the order the
@@ -215,6 +215,11 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   and LightCraft share one document, so any script on the page can drive the app and receive what it saves: use it
   only on a page you control. A photo handed in is held to the same size limit as in the iframe mode and refused
   before its bytes are copied.
+- **Handling a refused photo in either bridge.** After `lightcraft:ready`, LightCraft can also
+  send `lightcraft:failed` `{error}` when it refuses a `lightcraft:open`. The file can be too large,
+  browser storage can fail to save it, or the originals can exceed the session's memory budget.
+  Show the error and keep the editor open. Earlier photos remain available. The error carries
+  no request ID, so concurrent opens can be hard to tell apart.
 - **The page title names the open photo**: `<file name> — LightCraft`, with ` •` after the name while
   changes are not yet written to browser storage (`LightcraftApp::page_title`). eframe's web runner
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to
