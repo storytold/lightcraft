@@ -1,7 +1,7 @@
 //! Hiding photos for a while (`photo.hide`, `library.showHidden`): they leave every view until they are shown again,
 //! another library is opened or the app restarts. What is hidden is written neither to the library nor to sidecars, so it
-//! is no undo step either. (The photo the selection moves on from keeps its edit as an automatic version, as whenever
-//! another photo is chosen.)
+//! is no undo step either. Nor does the photo the selection moves on from get an automatic version, as it does whenever
+//! another photo is chosen: it gets that one the next time it is left.
 
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Hide Until Restart",
                 ["Photo"],
                 None,
-                "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; what is hidden is not saved, and it is no undo step (an edited photo the selection moves on from keeps an automatic version, as with `library.next`). A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
+                "{ids?} — takes photos out of every view until `library.showHidden`, another library or a restart; what is hidden is not saved, and it is no undo step. A collapsed stack that is selected goes whole → {hidden: how many are now, count}",
                 has_selection,
                 |s, p| {
                     let named = ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
@@ -35,6 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // (the view first, then an open slider drag ends, as its own step on the photo it is on)
                     let (before, active) = (s.visible_shared().1, s.active());
                     s.end_interaction()?;
+                    s.skip_auto_version = true;
                     s.hidden.extend(ids);
                     s.visible_key = None;
                     select_after_deletion(s, &before);
@@ -203,6 +204,31 @@ mod tests {
             s.execute(leave, &json!({})).unwrap();
             assert_eq!((s.active(), s.active_mask, s.active_spot), (Some(PhotoId(3)), None, None), "{leave}");
         }
+    }
+
+    /// Hiding an edited photo writes nothing to its library, not even the automatic version that leaving it makes. That
+    /// one comes when the photo is left after it was shown again.
+    #[test]
+    fn hiding_an_edited_photo_writes_nothing_to_the_library() {
+        let dir = crate::tests::TestDir::new("hide-writes-nothing");
+        let mut s = Session::new();
+        s.open_library(dir.join("library"), false).unwrap();
+        let demo = session();
+        for photo in demo.catalog.photos() {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new((**photo).clone()) }).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": [2]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+        let written = |s: &Session| (s.catalog.revision, s.pending_log.len(), s.library.as_ref().unwrap().journal().seq());
+        let versions = |s: &Session| s.catalog.photo(PhotoId(2)).unwrap().versions.len();
+        let (before, none) = (written(&s), versions(&s));
+        s.execute("photo.hide", &json!({})).unwrap();
+        assert_ne!(s.active(), Some(PhotoId(2)));
+        assert_eq!((written(&s), versions(&s)), (before, none));
+        s.execute("library.showHidden", &json!({})).unwrap();
+        s.execute("library.select", &json!({"ids": [2]})).unwrap();
+        s.execute("library.select", &json!({"ids": [4]})).unwrap();
+        assert_eq!(versions(&s), none + 1);
     }
 
     /// A drag that is under way ends first, as its own step. When its edit already took the photo out of the view, a

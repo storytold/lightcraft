@@ -1014,6 +1014,9 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// Set by a command that takes the active photo out of the view and must not write to the library: the edits of that
+    /// photo get no automatic version then ([`Session::auto_version`]); consumed when the command ends.
+    pub(crate) skip_auto_version: bool,
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
@@ -1398,6 +1401,7 @@ impl Session {
             last_cancel_component_slots: Vec::new(),
             last_cancel_photo: None,
             skip_auto_write: false,
+            skip_auto_version: false,
             not_saved_in_result: false,
             boundary_to_save: false,
             boundary_unsaved: false,
@@ -1742,9 +1746,10 @@ impl Session {
                 other => other,
             });
         }
+        let skip_auto_version = self.depth == 0 && std::mem::take(&mut self.skip_auto_version);
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
-            if let Some(left) = was_active {
+            if let Some(left) = was_active.filter(|_| !skip_auto_version) {
                 self.auto_version(left);
             }
         }
