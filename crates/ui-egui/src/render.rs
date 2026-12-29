@@ -670,6 +670,9 @@ pub struct Renderer {
     /// The context the pool's workers wake (see [`Self::wake_pool_for`]).
     #[cfg(not(target_arch = "wasm32"))]
     woken: Option<egui::Context>,
+    /// Existence alone doesn't change when a cloud client downloads a placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    local_originals: lightcraft_engine::availability::Availability,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
     queue: Vec<Queued>,
@@ -921,6 +924,8 @@ impl Renderer {
             pool: JobPool::new(threads),
             #[cfg(not(target_arch = "wasm32"))]
             woken: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_originals: Default::default(),
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
             cameras_seen: HashMap::new(),
@@ -1031,6 +1036,33 @@ impl Renderer {
             } else if let Some(pixel) = t.first_pixel {
                 t.tex.set_partial([0, 0], egui::ColorImage::filled([1, 1], pixel), options);
             }
+        }
+    }
+
+    /// Only recheck provisional pictures a view asks for. A metadata worker answers and
+    /// wakes the window; until then the old picture stays, even across a resize.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn follow_download(&mut self, session: &Session, id: PhotoId) {
+        if self.thumb(id).and_then(|t| t.quick) != Some(QuickSource::Previous) {
+            return;
+        }
+        let Some(lightcraft_catalog::Source::File { path }) = session.catalog.photo(id).map(|p| &p.source) else { return };
+        let Some(ctx) = &self.woken else { return };
+        if !self.local_originals.is_background() {
+            let online_only = session.media.online_only;
+            self.local_originals.set_probe(Arc::new(move |path| {
+                let path = std::path::Path::new(path);
+                path.is_file() && !online_only(path)
+            }));
+            let wake = ctx.clone();
+            self.local_originals.run_in_background(Arc::new(move || wake.request_repaint_of(egui::ViewportId::ROOT)));
+        }
+        if self.local_originals.known(path) == Some(true) {
+            self.local_originals.invalidate(path);
+            session.media.availability.found(path);
+            self.retry_online_only(Some(id));
+        } else {
+            ctx.request_repaint_after(lightcraft_engine::availability::RECHECK);
         }
     }
 
@@ -1965,6 +1997,10 @@ impl Renderer {
         self.shown_ids.clear();
         self.epoch = lightcraft_preview::next_tick();
         self.preview_generation = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.local_originals = Default::default();
+        }
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
         self.embedded_thumbs.clear();

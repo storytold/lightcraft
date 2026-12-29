@@ -112,7 +112,7 @@ impl QuickJob {
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
                 None if cache_only() => {
-                    let kept = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept(cache, *edge));
+                    let kept = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept(cache, *edge, true));
                     if let Some((image, source)) = kept {
                         return done(rendered(image), Some(source));
                     }

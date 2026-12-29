@@ -949,6 +949,8 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
 pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32, fallback: bool) {
     // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
     app.renderer.thumb_asked(id);
+    #[cfg(not(target_arch = "wasm32"))]
+    app.renderer.follow_download(&app.session, id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {

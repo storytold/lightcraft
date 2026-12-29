@@ -894,7 +894,7 @@ fn a_smaller_grid_thumbnail_of_an_online_only_original_shows_the_larger_one_kept
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
     let job = s.thumb_job(PhotoId(1), 256).unwrap();
     let largest = s.thumb_job(PhotoId(1), 512).unwrap();
-    assert!(largest.cache_only.is_some_and(|c| c.larger.is_none()), "nothing larger than the largest");
+    assert!(largest.cache_only.as_ref().is_some_and(|c| c.larger.is_none()), "nothing larger than the largest");
     let (cache, _) = job.cache.clone().unwrap();
     let (_, kept) = largest.cache.clone().unwrap();
     cache.put(kept, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[1, 2, 3, 255]; 512 * 340] }));
@@ -1068,4 +1068,75 @@ fn a_kept_camera_jpeg_of_a_raw_with_the_camera_local_tone_keeps_its_key() {
     cache.put(super::quick::embedded_thumb_key(kept), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok(), "the kept camera JPEG answers");
     assert_eq!(READ.load(SeqCst), 0, "the original was not read");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn previous_camera_jpeg_answers_only_the_quick_grid_job() {
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_, _| panic!("the cloud original must not be opened")));
+    s.media.online_only = |_| true;
+    let id = PhotoId(1);
+    let mut raw = Photo::new(id, Source::File { path: "cloud/old.dng".into() }, "old.dng", "DNG", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.proraw_local_tone = true;
+    raw.develop = Arc::new(raw.camera_defaults());
+    // The camera JPEG predates the local tone correction (#7278). Its key never included the sensor's new salt.
+    let mut hash = Hasher128::new();
+    hash.str(&content_key(&raw)).u64(raw.develop.hash64() ^ crate::files::hot_pixel_key(&raw.develop)).u64(512).u64(RENDER_CACHE_VERSION - 1);
+    let old = super::settings_hash::with_process(&mut hash, &raw.develop).u64(crate::camera_profiles::cache_key()).finish();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let cache = s.media.rendered.clone();
+    let tile = Arc::new(Rgba8::new(512, 340));
+    cache.put(super::quick::embedded_thumb_key(old), tile.clone());
+    for edge in [256, 512] {
+        let grid = s.grid_thumb_job(id, edge).unwrap();
+        let quick = s.quick_thumb_job(&grid).unwrap();
+        let current = quick.embedded_cache.as_ref().unwrap().1;
+        let result = quick.run();
+        assert_eq!(result.quick, Some(QuickSource::Previous));
+        assert_eq!(result.rendered.unwrap().image.width, edge);
+        assert!(cache.get(current).is_none());
+        assert_eq!(grid.run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+    }
+    let job = s.thumb_job(id, 512).unwrap();
+    assert_eq!(s.quick_thumb_job(&job).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+    cache.put(old, tile);
+    assert_eq!(s.grid_thumb_job(id, 512).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY), "the old sensor render stays invalid");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn previous_original_survives_a_smart_preview_route_to_a_returned_placeholder() {
+    let dir = crate::tests::TestDir::new("returned-placeholder");
+    let file = dir.join("old.dng");
+    let path = file.to_string_lossy().into_owned();
+    let id = PhotoId(1);
+    let mut raw = Photo::new(id, Source::File { path: path.clone() }, "old.dng", "DNG", 6000, 4000, "2026-01-01");
+    raw.kind = MediaKind::Raw;
+    raw.develop = Arc::new(raw.camera_defaults());
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_, _| panic!("the placeholder was opened")));
+    s.media.online_only = |path| path.is_file();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    let old = s.grid_thumb_job(id, 512).unwrap().cache_only.unwrap().previous.unwrap()[0].0;
+    let proxies = dir.join("previews");
+    let proxy = crate::smart::PreviewPath::new(&proxies, s.catalog.photo(id).unwrap());
+    std::fs::create_dir_all(proxy.write_path().parent().unwrap()).unwrap();
+    let bytes = crate::smart::encode(&lightcraft_raster::Rgb32f::new(2, 2), Some(&SourceInfo { raw: true, ..Default::default() })).unwrap();
+    std::fs::write(proxy.write_path(), bytes).unwrap();
+    s.media.smart_dir = Some(proxies);
+    let job = s.grid_thumb_job(id, 256).unwrap();
+    assert!(job.original_keys.cache.is_some(), "the job was prepared with the proxy's WB");
+    std::fs::write(&file, []).unwrap();
+    let tile = |colour| Arc::new(Rgba8 { width: 512, height: 340, data: vec![colour; 512 * 340] });
+    s.media.rendered.put(old, tile([220, 0, 0, 255]));
+    for r in [s.quick_thumb_job(&job).unwrap().run(), job.clone().run()] {
+        assert_eq!(r.quick, Some(QuickSource::Previous));
+        assert_eq!(r.rendered.unwrap().image.width, 256);
+    }
+    let salted = job.cache_only.as_ref().unwrap().previous.unwrap()[0].1.unwrap();
+    s.media.rendered.put(salted, tile([0, 220, 0, 255]));
+    let pixel = job.run().rendered.unwrap().image.data[0];
+    assert!(pixel[1] > pixel[0], "the proxy's own previous render wins");
 }

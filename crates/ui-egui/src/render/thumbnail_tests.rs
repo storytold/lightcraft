@@ -3977,3 +3977,36 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn previous_grid_texture_retries_an_external_download() {
+    use lightcraft_raster::Rgba8;
+    let path = std::env::temp_dir().join(format!("lc-hydration-{}-{}.jpg", std::process::id(), lightcraft_preview::next_tick()));
+    let mut p = (*photo()).clone();
+    p.source = Source::File { path: path.to_string_lossy().into_owned() };
+    let id = p.id;
+    std::fs::write(&path, []).unwrap();
+    let (mut app, _, ctx) = fixture_with(Session::new(), p);
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.online_only = |path| path.metadata().unwrap().len() == 0;
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let old = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let (cache, current) = job.cache.unwrap();
+    cache.put(old, Arc::new(Rgba8::new(256, 128)));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(1), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+    std::fs::write(&path, b"downloaded").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < until && cache.get(current).is_none() {
+        request(&mut app);
+        app.renderer.pool.run_inline(1);
+        app.renderer.poll(&ctx, &mut app.session);
+        std::thread::yield_now();
+    }
+    std::fs::remove_file(path).unwrap();
+    assert!(cache.get(current).is_some(), "the grid itself asks for the downloaded original");
+    assert_ne!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+}

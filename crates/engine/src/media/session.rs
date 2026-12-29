@@ -299,12 +299,19 @@ impl crate::Session {
         let cache_only = thumb_bucket.map(|b| {
             let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
             let larger = |version| (b.edge < largest).then(|| key_for(largest, version));
+            let versions = [RENDER_CACHE_VERSION - 1, RENDER_CACHE_VERSION - 2];
+            let originals = |identity| {
+                Arc::new(
+                    versions.map(|version| (thumb_key(b.edge, version, identity), (b.edge < largest).then(|| thumb_key(largest, version, identity)))),
+                )
+            };
             super::render::CacheOnly {
                 check: self.media.online_only,
                 larger: larger(RENDER_CACHE_VERSION),
-                previous: b
-                    .grid
-                    .then(|| [RENDER_CACHE_VERSION - 1, RENDER_CACHE_VERSION - 2].map(|version| (key_for(b.edge, version), larger(version)))),
+                // Keep #7278's invalidation of pre-fix sensor pixels even for a provisional image.
+                previous: b.grid.then(|| versions.map(|version| (key_for(b.edge, version), larger(version)))),
+                previous_original: (b.grid && smart_wb != 0).then(|| originals(decoder)),
+                previous_camera: (b.grid && camera_decoder != decoder).then(|| originals(camera_decoder)),
             }
         });
         Some(RenderJob {
@@ -875,7 +882,7 @@ impl crate::Session {
             embedded_on_disk: true,
             minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
-            cache_only: job.cache_only.zip(match &job.origin {
+            cache_only: job.cache_only.clone().zip(match &job.origin {
                 Source::File { path } => Some(path.clone()),
                 _ => None,
             }),
