@@ -2019,7 +2019,7 @@ fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<Ph
 #[derive(Default)]
 struct RowResults {
     ids: HashMap<i64, PhotoId>,
-    copy_master_states: HashMap<i64, Photo>,
+    copy_master_states: HashMap<i64, CopyMaster>,
     repeated: HashMap<PhotoId, PriorRow>,
     missing_listed: HashSet<String>,
     missing: Vec<String>,
@@ -2126,7 +2126,7 @@ impl LightroomApply {
         let mut kelvin_rows = HashMap::new();
         let mut in_trash = HashSet::new();
         let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
-        let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
+        let mut copy_master_states: HashMap<i64, CopyMaster> = HashMap::new();
         let mut repeated_rows: HashMap<PhotoId, PriorRow> = HashMap::new();
         let mut default_denoiser = None;
         let mut added = AddedRecords::default();
@@ -2171,9 +2171,11 @@ impl LightroomApply {
             // composes onto what the earlier rows gave it)
             let mut staged_record = false;
             let mut restored = false;
+            let mut inherited_kelvin = None;
             let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
                 offline = was_offline;
                 staged_record = true;
+                restored = src.untouched;
                 staged
             } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
                 if id.deleted {
@@ -2215,9 +2217,10 @@ impl LightroomApply {
                     .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
                     .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
                 // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
-                let mut p = copy_master_states
-                    .get(&master)
-                    .or_else(|| self.rows.copy_master_states.get(&master))
+                let snapshot = copy_master_states.get(&master).or_else(|| self.rows.copy_master_states.get(&master));
+                inherited_kelvin = snapshot.and_then(|row| row.custom_kelvin).filter(|_| !src.untouched);
+                let mut p = snapshot
+                    .map(|row| &row.photo)
                     .or(planned.get(&master_id))
                     .cloned()
                     .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
@@ -2287,12 +2290,12 @@ impl LightroomApply {
             }
             let mut notes = Vec::new();
             // A later metadata-only row can keep an earlier edit, even across batches.
-            let custom_kelvin = kelvin_rows
-                .get(&p.id)
-                .or_else(|| self.rows.custom_kelvin.get(&p.id))
-                .copied()
-                .flatten()
-                .filter(|wb| !restored && !reset && *wb == p.develop.wb);
+            let custom_kelvin = if restored || reset {
+                None
+            } else {
+                inherited_kelvin.or_else(|| kelvin_rows.get(&p.id).or_else(|| self.rows.custom_kelvin.get(&p.id)).copied().flatten())
+            }
+            .filter(|wb| *wb == p.develop.wb);
             let mut merge = RowMerge { now: &now, kept: &mut kept, custom_kelvin, warnings: &mut warnings, notes: &mut notes };
             let read_xmp = apply_row_xmp(s, &mut p, src, mapped.sidecar.take(), offline, &mut merge);
             // Lightroom's own caption, over the cached packet's (which can lack it or be older)
@@ -2351,7 +2354,10 @@ impl LightroomApply {
                 row.develop.clone_from(&p.develop);
                 row.edited.clone_from(&p.edited);
             }
-            keep_copy_master(&mut copy_master_states, &self.copy_masters, src.source_id, &p);
+            if self.copy_masters.contains(&src.source_id) {
+                let custom_kelvin = kelvin_rows.get(&p.id).copied().flatten();
+                copy_master_states.insert(src.source_id, CopyMaster { photo: p.clone(), custom_kelvin });
+            }
             let earlier = if self.copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
             if let Some(stored) = s.catalog.photo(p.id).cloned() {
                 // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
@@ -2461,11 +2467,11 @@ impl LightroomApply {
     }
 }
 
-/// Keeps `p`, the state the row `source_id` gave its record, when virtual copies name that row as their master.
-fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64>, source_id: i64, p: &Photo) {
-    if copy_masters.contains(&source_id) {
-        states.insert(source_id, p.clone());
-    }
+/// A virtual copy inherits the edit from its specific master row, even
+/// when a later row for the same file has since replaced that edit.
+struct CopyMaster {
+    photo: Photo,
+    custom_kelvin: Option<lightcraft_develop::WhiteBalance>,
 }
 
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through

@@ -1671,6 +1671,93 @@ fn an_untouched_repeat_keeps_a_library_photos_catalog_balance_unless_reset() {
 }
 
 #[test]
+fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
+    for (untouched, replace_master, count) in [(false, false, "2 raw photos "), (true, false, "1 raw photo "), (false, true, "1 raw photo ")] {
+        let mut data = custom_wb_catalog();
+        let master = &mut data.photos[0];
+        master.path = "/missing/test.DNG".into();
+        master.image.insert("fileFormat".into(), json!("DNG"));
+        let mut copy = master.clone();
+        copy.source_id = 2;
+        copy.uuid = "virtual-wb".into();
+        copy.image = row(json!({"id_local":2, "masterImage":1, "copyName":"Proof"}));
+        copy.settings.clear();
+        copy.xmp.clear();
+        copy.untouched = untouched;
+        if replace_master {
+            let mut alias = master.clone();
+            alias.source_id = 3;
+            alias.uuid = "newer-master".into();
+            alias.settings = "s = { Exposure2012 = 1 }".into();
+            data.photos.push(alias);
+        }
+        data.photos.push(copy);
+        let mut s = crate::Session::new();
+        let report = apply(&mut s, data, false).unwrap();
+        let copy = s.catalog.photo(PhotoId(report["mapping"]["2"].as_u64().unwrap())).unwrap();
+        assert_eq!(copy.develop.wb.mode == lightcraft_develop::WbMode::Custom, !untouched, "{report}");
+        if replace_master {
+            assert_eq!(report["mapping"]["1"], report["mapping"]["3"]);
+            let master = s.catalog.photo(PhotoId(report["mapping"]["1"].as_u64().unwrap())).unwrap();
+            assert_eq!(master.develop.wb.mode, lightcraft_develop::WbMode::AsShot);
+        }
+        assert!(warnings_naming(&report, "Custom white balance").iter().any(|w| w.contains(count)), "{report}");
+    }
+}
+
+#[test]
+fn restoring_identical_kelvin_values_from_the_file_drops_the_catalog_warning() {
+    let mut s = crate::Session::new();
+    let original = library_photo(&mut s, "/elsewhere/original.DNG", |p| {
+        p.format = "DNG".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+    });
+    let mut data = custom_wb_catalog();
+    let master = &mut data.photos[0];
+    master.path = "/missing/test.DNG".into();
+    master.image.insert("fileFormat".into(), json!("DNG"));
+    let mut twin = master.clone();
+    twin.source_id = 3;
+    twin.uuid = "sidecar-repeat".into();
+    twin.untouched = true;
+    twin.settings.clear();
+    data.photos.push(twin);
+    let wb = json!({"wb":{"mode":"custom","scale":"kelvin","temp":5050,"tint":32}});
+    let sidecar = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Partial(wb)), ..Default::default() };
+    let files = crate::import::ImportReport {
+        duplicates: vec![crate::import::Duplicate {
+            path: data.photos[0].path.clone(),
+            existing: Some(original.0),
+            reason: "content",
+            existing_deleted: false,
+            file: Some(Box::new(crate::import::FileFacts { sidecar: Some(sidecar), ..Default::default() })),
+        }],
+        ..Default::default()
+    };
+    let undo0 = s.undo.len();
+    let report = apply_prepared(
+        &mut s,
+        data,
+        ApplyPrepared {
+            update_existing: false,
+            files,
+            index: &mut ImportIndex::default(),
+            archive_path: None,
+            missing_sources: &HashSet::new(),
+            undo0,
+        },
+    )
+    .unwrap()
+    .report;
+    assert_eq!(report["mapping"]["1"], report["mapping"]["3"], "{report}");
+    let id = PhotoId(report["mapping"]["1"].as_u64().unwrap());
+    assert_ne!(id, original);
+    let wb = s.catalog.photo(id).unwrap().develop.wb;
+    assert_eq!((wb.mode, wb.temp, wb.tint), (lightcraft_develop::WbMode::Custom, 5050.0, 32.0));
+    assert!(warnings_naming(&report, "Custom white balance").is_empty(), "{report}");
+}
+
+#[test]
 fn a_user_white_balance_edit_before_the_report_removes_the_catalog_warning() {
     // With no later row only finish can notice the edit. With a repeat,
     // the later batch must not reattach the first row's warning.
