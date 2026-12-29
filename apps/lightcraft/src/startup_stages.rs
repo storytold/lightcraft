@@ -568,23 +568,7 @@ fn take_leftovers(dir: &Path, lock: TryLock) -> Vec<Leftover> {
                 continue;
             }
         }
-        let mut bytes = Vec::new();
-        // through the locked handle: on Windows a lock refuses reads through any other. A file
-        // that can't be read can't be told from someone else's: left alone
-        if (&mut file).take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        // a name like ours but bytes that aren't a marker (too long, or another program's): not
-        // ours to empty; a marker any version wrote starts with the journal's word
-        let empty = bytes.is_empty();
-        if !empty && (bytes.len() as u64 > MAX_MARKER_BYTES || !bytes.starts_with(MAGIC_WORD.as_bytes())) {
-            continue;
-        }
-        // (a marker is plain text, a torn last line too: a prefix of an ASCII record, or the zeros
-        // a file system may leave after a crash)
-        if std::str::from_utf8(&bytes).is_err() {
-            continue;
-        }
+        let Some(bytes) = read_own(&mut file) else { continue };
         if let Some(leftover) = Leftover::parse(&bytes) {
             found.push(leftover);
         }
@@ -606,15 +590,30 @@ fn is_journal_file(path: &Path, extension: &str) -> bool {
     !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A `.new` file a copy died with before renaming it: removed once it is old and its lock can be
-/// had.
+/// The contents of a journal-named file, read through `file` (its locked handle: on Windows a
+/// lock refuses reads through any other), when they are what this journal writes; `None` for
+/// anything else, which is someone else's and stays, and for a file that can't be read (it can't
+/// be told from someone else's). Ours: empty (a start that finished, or a `.new` file made and not
+/// yet written), or text of at most [`MAX_MARKER_BYTES`] that starts with the journal's word, or
+/// that is the start of that word (a header write cut short). A marker is plain text, a torn last
+/// line too: a prefix of an ASCII record, or the zeros a file system may leave after a crash.
+fn read_own(file: &mut File) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    let word = MAGIC_WORD.as_bytes();
+    let ours = bytes.len() as u64 <= MAX_MARKER_BYTES && (bytes.starts_with(word) || word.starts_with(&bytes)) && std::str::from_utf8(&bytes).is_ok();
+    ours.then_some(bytes)
+}
+
+/// A `.new` file a copy died with before renaming it: removed once it is old, its lock can be
+/// had and its contents are the journal's (see [`read_own`]).
 fn remove_stale_new(path: &Path, lock: TryLock) {
     let old = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE_NEW);
     if !old {
         return;
     }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else { return };
-    if lock(&file).is_err() {
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else { return };
+    if lock(&file).is_err() || read_own(&mut file).is_none() {
         return;
     }
     drop(file);
@@ -844,6 +843,46 @@ mod tests {
             assert_eq!(std::fs::read_to_string(kept).unwrap(), "someone else's notes", "{kept:?} is untouched");
         }
         assert!(unrelated_new.exists(), "an old .new file the journal did not name stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `.new` file with the journal's name shape is removed only when its bytes are the
+    /// journal's: empty, a whole header, or a header cut short at any point. Anything else stays.
+    #[test]
+    fn a_stale_new_file_is_removed_only_with_the_journals_bytes() {
+        let d = dir("new-bytes");
+        let folder = d.join("startup");
+        std::fs::create_dir_all(&folder).unwrap();
+        let header = marker_header("1", 9);
+        let mut own = vec![String::new(), header.clone()];
+        // every cut of the header write, the first byte and one short of the journal's word too
+        own.extend((1..header.len()).map(|n| header[..n].to_owned()));
+        let foreign = [
+            "someone else's notes".to_owned(),
+            "lightcraft".to_owned() + "-notes",
+            "x".repeat(MAX_MARKER_BYTES as usize + 1),
+            MAGIC.to_owned() + &"x".repeat(MAX_MARKER_BYTES as usize),
+        ];
+        let write_old = |i: usize, bytes: &[u8]| {
+            let path = folder.join(format!("{i}-{i:016x}.new"));
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+            path
+        };
+        let own_paths: Vec<_> = own.iter().enumerate().map(|(i, t)| write_old(i + 1, t.as_bytes())).collect();
+        let foreign_paths: Vec<_> = foreign.iter().enumerate().map(|(i, t)| (write_old(1000 + i, t.as_bytes()), t)).collect();
+        let binary = write_old(2000, &[0xff, 0xfe, 0x00, 0x80]);
+        for path in &own_paths {
+            remove_stale_new(path, File::try_lock);
+            assert!(!path.exists(), "{path:?} holds the journal's own bytes and is cleared");
+        }
+        for (path, text) in &foreign_paths {
+            remove_stale_new(path, File::try_lock);
+            assert_eq!(&std::fs::read_to_string(path).unwrap(), *text, "{path:?} holds someone else's bytes and stays");
+        }
+        remove_stale_new(&binary, File::try_lock);
+        assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x80], "bytes that aren't text stay");
         let _ = std::fs::remove_dir_all(&d);
     }
 
