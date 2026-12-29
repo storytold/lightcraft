@@ -209,6 +209,19 @@ fn started(h: &mut Headless) -> (bool, Option<f64>) {
     started
 }
 
+/// Merge in the dialog, and what it [`started`]: read in the frame that answers, before a frame after it can
+/// find the merge done already.
+fn confirmed(h: &mut Headless) -> (bool, Option<f64>) {
+    let rx = h.send("ui.dialog.confirm", json!({})).unwrap();
+    let r = (0..100).find_map(|_| {
+        h.step();
+        rx.try_recv().ok()
+    });
+    let r = r.expect("Merge answers");
+    assert_eq!(r["result"]["started"], true, "{r}");
+    started(h)
+}
+
 /// A forecast of 2.4 MP from 6.1 MP of photos, which the merge makes only under 40 MP.
 fn smaller() -> serde_json::Value {
     json!({"megapixels": 2.4, "nativeMegapixels": 6.1, "limit": "memory", "fitMemory": true})
@@ -226,9 +239,7 @@ fn a_panorama_made_smaller_for_memory_is_agreed_to_before_it_merges() {
     let forecast = h.app.merge.preview.as_ref().map(|p| p.3["forecast"].clone()).unwrap_or_default();
     assert!(forecast["limit"].is_null(), "the full size fits here: {forecast}");
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "check:merge.fitMemory"), "no notice");
-    let r = h.request("ui.dialog.confirm", json!({}), T);
-    assert_eq!(r["result"]["started"], true, "nothing to agree to: {r}");
-    assert_eq!(started(&mut h), (false, forecast["megapixels"].as_f64()), "held to the size the preview named");
+    assert_eq!(confirmed(&mut h), (false, forecast["megapixels"].as_f64()), "held to the size the preview named");
 
     crate::merge::open(&mut h.app, "merge.panorama").unwrap();
     assert!(crate::merge::holdup(&h.app, &opts).is_some(), "Merge waits for the preview's size");
@@ -240,10 +251,8 @@ fn a_panorama_made_smaller_for_memory_is_agreed_to_before_it_merges() {
     assert!(r["error"].as_str().is_some_and(|e| e.contains("agree to its size first")), "not agreed: {r}");
     assert!(h.app.merge.final_task.is_none() && h.app.ui.dialog.is_some(), "nothing merged, the dialog still open");
     agree(&mut h);
-    let r = h.request("ui.dialog.confirm", json!({}), T);
-    assert_eq!(r["result"]["started"], true, "{r}");
-    assert!(h.app.ui.dialog.is_none(), "the merge runs in the background");
-    assert_eq!(started(&mut h), (true, smaller()["megapixels"].as_f64()), "made smaller to fit, no smaller than agreed");
+    assert_eq!(confirmed(&mut h), (true, smaller()["megapixels"].as_f64()), "made smaller to fit, no smaller than agreed");
+    assert!(h.app.ui.dialog.is_none(), "the merge ran in the background");
 
     crate::merge::start_last(&mut h.app, "merge.panorama").unwrap();
     assert_eq!(started(&mut h), (false, None), "Merge with Last Settings: never under 40 MP, and no size agreed to");

@@ -141,6 +141,9 @@ pub struct Agreed {
     /// The long edge the forecast has the photos decoded at (`None`: full size), so a panorama
     /// smaller because its photos overlap more than the preview's is told from one memory made smaller.
     pub photo_edge: Option<usize>,
+    /// The panorama's size at its photos' own resolution (megapixels), as the forecast estimated it,
+    /// if it said: what decoding them smaller still leaves is told from it.
+    pub native: Option<f64>,
 }
 
 /// The memory a merge may use (bytes). An allowance based only on guessed RAM guides sizing,
@@ -332,7 +335,8 @@ impl MergeJob {
             edge => Some(edge.as_u64().filter(|e| *e > 0).ok_or("forecast: photoEdge is not a number of pixels")? as usize),
         };
         self.fit_memory |= forecast.get("fitMemory").and_then(Value::as_bool).unwrap_or(false);
-        self.agreed = Some(Agreed { megapixels, photo_edge });
+        let native = forecast.get("nativeMegapixels").and_then(Value::as_f64);
+        self.agreed = Some(Agreed { megapixels, photo_edge, native });
         Ok(())
     }
 
@@ -576,7 +580,7 @@ fn forecast_json(kind: &MergeKind, r: &lightcraft_merge::PanoResult, frame_px: &
     let largest = lightcraft_merge::pano::MAX_EDGE * lightcraft_merge::pano::MAX_EDGE * short / long.max(1.0) / 1e6;
     match forecast(kind, photos, &Laid { native, largest, used: &r.used }, memory) {
         Ok(Some(f)) => {
-            json!({"megapixels": f.megapixels, "nativeMegapixels": native, "limit": f.limit, "photoEdge": f.photo_edge, "fitMemory": f.fit_memory})
+            json!({"megapixels": f.megapixels, "nativeMegapixels": f.native, "limit": f.limit, "photoEdge": f.photo_edge, "fitMemory": f.fit_memory})
         }
         Ok(None) => Value::Null,
         Err(e) => json!({"refused": e}),

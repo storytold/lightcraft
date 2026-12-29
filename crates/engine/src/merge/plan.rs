@@ -388,16 +388,42 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 }
 
 /// The edge a merge held to a size `agreed` to decodes its photos at, `planned` ([`plan_memory`]) in
-/// today's `memory`: the forecast's own while it still makes that size, or as much of it as `planned`
-/// would. The plan takes photos at full size as soon as they fit by the sizes the catalog has, which
-/// leaves the stitch less room than smaller ones did, and a photo whose header needs more is refused
-/// ([`holds`]); and it takes smaller ones as soon as memory shrinks a little. Any of these could miss a
-/// size this memory allows, where the forecast went through the headers at its own edge.
+/// today's `memory`: the forecast's own while it still makes that size, else the largest that does
+/// ([`smaller_edge`]), else the forecast's if it makes as much as `planned` would. The plan takes photos
+/// at full size as soon as they fit by the sizes the catalog has, which leaves the stitch less room than
+/// smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
+/// ones as soon as memory shrinks a little. Any of these could miss a size this memory allows, where the
+/// forecast went through the headers at its own edge.
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
     let fits = |edge| memory_fit(need(kind, sizes, edge).1.unwrap_or(0.0), memory.bytes);
     let forecast = agreed.photo_edge;
-    let enough = (agreed.megapixels * (1.0 - AGREED_SLACK)).min(fits(planned));
-    if holds(kind, sizes, memory, forecast, None).is_ok() && fits(forecast) >= enough { forecast } else { planned }
+    let least = agreed.megapixels * (1.0 - AGREED_SLACK);
+    let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
+    if makes(forecast, least) {
+        return forecast;
+    }
+    let smaller = smaller_edge(kind, sizes, agreed, least, |edge| makes(Some(edge), least));
+    smaller.or(if makes(forecast, least.min(fits(planned))) { forecast } else { planned })
+}
+
+/// The largest edge under the forecast's whose frames leave memory for the panorama `agreed` to (`makes`),
+/// if there is one and the canvas its frames make, taken from the preview's, still has `least` megapixels.
+fn smaller_edge(kind: &MergeKind, sizes: &[PhotoSize], agreed: Agreed, least: f64, makes: impl Fn(usize) -> bool) -> Option<usize> {
+    let long = sizes.iter().map(|s| s.long()).max().unwrap_or(0);
+    let (mut lo, mut hi) = (MIN_PLANNED_EDGE, agreed.photo_edge.map_or(long, |edge| edge.min(long)));
+    if lo >= hi || !makes(lo) {
+        return None;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if makes(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let pixels = |edge| need(kind, sizes, edge).1.unwrap_or(0.0);
+    (agreed.native? * pixels(Some(lo)) >= least * pixels(None)).then_some(lo)
 }
 
 /// Plan a preview (its frames are [`PREVIEW_EDGE`] px, but each photo is decoded at full size
@@ -461,6 +487,8 @@ pub(crate) struct Laid<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Forecast {
     pub(crate) megapixels: f64,
+    /// [`Laid::native`] it was made from.
+    pub(crate) native: f64,
     /// Why it is smaller than its photos' resolution (`memory`, `asked`, `size`: [`size_limit`]).
     pub(crate) limit: Option<&'static str>,
     /// The long edge its photos are decoded at (`None`: full size).
@@ -505,7 +533,7 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
         // refused by default for its memory: said, and agreed to, however little smaller it is
         let fit_memory = least < MIN_PANORAMA_MEGAPIXELS;
         let limit = if fit_memory { Some("memory") } else { limit };
-        Ok(Forecast { megapixels, limit, photo_edge: edge, fit_memory })
+        Ok(Forecast { megapixels, native: laid.native, limit, photo_edge: edge, fit_memory })
     };
     at(MIN_PANORAMA_MEGAPIXELS).or_else(|_| at(MIN_SMALLER_MEGAPIXELS)).map(Some)
 }

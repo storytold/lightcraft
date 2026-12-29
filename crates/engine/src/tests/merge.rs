@@ -1493,7 +1493,7 @@ fn agreed_stitch_of(
     room: f64,
 ) -> Result<(), String> {
     use crate::merge::{Agreed, Photos, check_agreed, fit_in_memory};
-    let agreed = Agreed { megapixels: forecast.megapixels, photo_edge: forecast.photo_edge };
+    let agreed = Agreed { megapixels: forecast.megapixels, photo_edge: forecast.photo_edge, native: Some(forecast.native) };
     let (mut job, _) = counted_job(kind.clone(), photos.iter().copied().map(Some).collect(), None, room);
     (job.fit_memory, job.agreed) = (forecast.fit_memory, Some(agreed));
     let edge = job.plan(known(room), &|_, _| true)?.0.edge;
@@ -1550,6 +1550,28 @@ fn a_panorama_agreed_to_from_smaller_photos_is_made_with_other_memory_too() {
     }
 }
 
+/// Photos that take most of the memory at full size: with a little less of it than the preview had they
+/// still fit, but leave their stitch too little for the size agreed to. Decoded smaller they leave
+/// enough, and it is made. Photos that overlap so much that smaller ones can't make it stay as planned.
+#[test]
+fn a_panorama_agreed_to_is_made_from_smaller_photos_when_memory_shrinks_a_little() {
+    let photos = photos_24mp(3);
+    let (canvas, before) = (60.0, 1.55e9);
+    let f = forecast_of(&panorama(), &photos, 1, canvas, before).unwrap().unwrap();
+    assert_eq!(f.photo_edge, None, "{f:?}");
+    let edge = |native, room| {
+        let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room);
+        let agreed = crate::merge::Agreed { megapixels: f.megapixels, photo_edge: None, native };
+        (job.fit_memory, job.agreed) = (f.fit_memory, Some(agreed));
+        job.plan(known(room), &|_, _| true).unwrap().0.edge
+    };
+    let less = before * 0.95;
+    assert_eq!(edge(Some(canvas), before), None, "the memory the preview had");
+    assert!(edge(Some(canvas), less).is_some(), "a little less");
+    assert_eq!(agreed_stitch(&photos, f, canvas, less), Ok(()), "{f:?}");
+    assert_eq!(edge(Some(f.megapixels), less), None, "no canvas to spare");
+}
+
 /// Raws whose sensor is larger than their picture, which the catalog keeps: with a little more memory
 /// than the preview had, the catalog's sizes say they fit at full size and their headers that they
 /// don't. A size agreed to is still made: its photos are decoded as the forecast had them.
@@ -1570,7 +1592,7 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
         job.fit_memory = true;
         let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
         unagreed_refused |= holds(&panorama(), &headers, room, edge(&job), None).is_err();
-        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge });
+        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native) });
         assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{percent} % of the memory");
     }
     assert!(unagreed_refused, "the headers never mattered");
