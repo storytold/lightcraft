@@ -569,3 +569,37 @@ fn a_photo_cropped_to_an_unnamed_remembered_ratio_drops_its_old_name() {
     assert!(h.app.session.develop_of(first).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()), "the remembered ratio was applied");
     assert!(!shows(&h, "Client B"), "nobody picked Client B for this crop");
 }
+
+/// An Original lock turned with X, or unlocked and locked again, is still Original on the next photo of that size: the
+/// ratio remembered for it must not become a fixed one, which a paste would keep on a photo of another shape.
+#[test]
+fn a_turned_or_relocked_original_lock_stays_original_on_the_next_photo() {
+    for commands in
+        [&[("crop.rotateAspect", json!({}))][..], &[("crop.aspect", json!({"aspect": "toggle"})), ("crop.aspect", json!({"aspect": "toggle"}))]]
+    {
+        let mut h = crop_panel();
+        let first = h.app.session.active().expect("a photo");
+        let size = |h: &Headless, id: lightcraft_catalog::PhotoId| h.app.session.catalog.photo(id).map(|p| (p.width, p.height)).unwrap();
+        let (w, hh) = size(&h, first);
+        let second = h
+            .app
+            .session
+            .catalog
+            .photos()
+            .map(|p| p.id)
+            .find(|&id| {
+                id != first && size(&h, id) == (w, hh) && h.app.session.develop_of(id).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
+            })
+            .expect("an untouched second photo of the same size");
+        h.app.run("crop.aspect", json!({"aspect": "original"})).unwrap();
+        for (id, params) in commands {
+            h.app.run(id, params.clone()).unwrap();
+        }
+        exec(&mut h, "library.select", json!({"ids": [second.0]}));
+        h.app.run("develop.beginInteraction", json!({"label": "Crop"})).unwrap();
+        h.app.begin_crop().unwrap();
+        let lock = h.app.session.develop_of(second).unwrap().crop.aspect;
+        let (w, hh) = (f64::from(w), f64::from(hh));
+        assert_eq!(lock, Some(lightcraft_develop::Crop::original_aspect(w, hh)), "{commands:?}: the photo's own Original lock");
+    }
+}

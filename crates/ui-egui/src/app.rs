@@ -819,10 +819,16 @@ impl LightcraftApp {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
             } else {
-                self.session
-                    .active()
-                    .and_then(|photo| self.session.develop_of(photo))
-                    .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
+                self.session.active().and_then(|id| Some((self.session.catalog.photo(id)?, self.session.develop_of(id)?))).map(|(p, d)| {
+                    let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
+                    let original = [lightcraft_develop::Crop::original_aspect(w, h), lightcraft_develop::Crop::original_aspect(h, w)];
+                    match d.crop.aspect {
+                        None => serde_json::json!("free"),
+                        // (turned, or locked again; as numbers it would be a fixed ratio on the next photo)
+                        Some(lock) if original.contains(&lock) => serde_json::json!("original"),
+                        Some((w, h)) => serde_json::json!([w as f64 / 100.0, h as f64 / 100.0]),
+                    }
+                })
             };
         }
         if r.is_ok() && id == "library.toggleFilters" {
