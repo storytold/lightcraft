@@ -1672,7 +1672,12 @@ fn an_untouched_repeat_keeps_a_library_photos_catalog_balance_unless_reset() {
 
 #[test]
 fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
-    for (untouched, replace_master, count) in [(false, false, "2 raw photos "), (true, false, "1 raw photo "), (false, true, "1 raw photo ")] {
+    for (untouched, replace_master, separate_batches, count) in [
+        (false, false, false, "2 raw photos "),
+        (true, false, false, "1 raw photo "),
+        (false, true, false, "1 raw photo "),
+        (false, true, true, "1 raw photo "),
+    ] {
         let mut data = custom_wb_catalog();
         let master = &mut data.photos[0];
         master.path = "/missing/test.DNG".into();
@@ -1693,7 +1698,19 @@ fn an_edited_copy_inherits_the_balance_of_its_own_catalog_row() {
         }
         data.photos.push(copy);
         let mut s = crate::Session::new();
-        let report = apply(&mut s, data, false).unwrap();
+        let report = if separate_batches {
+            let photos = std::mem::take(&mut data.photos);
+            let mut import = LightroomApply::new(data, &photos, false, ImportIndex::default());
+            for src in photos {
+                let missing = HashSet::from([key(&src.path)]);
+                let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+                let row = MappedPhoto::new(src, shape, s.xmp.region_frame);
+                import.batch(&mut s, vec![row], crate::import::ImportReport::default(), &missing, 0).unwrap();
+            }
+            import.finish(&mut s, true, None, 0).unwrap()
+        } else {
+            apply(&mut s, data, false).unwrap()
+        };
         let copy = s.catalog.photo(PhotoId(report["mapping"]["2"].as_u64().unwrap())).unwrap();
         assert_eq!(copy.develop.wb.mode == lightcraft_develop::WbMode::Custom, !untouched, "{report}");
         if replace_master {
