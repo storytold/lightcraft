@@ -1596,7 +1596,8 @@ fn catalog_and_sidecar_routes_anchor_a_custom_white_the_same() {
     let settings =
         "s = { WhiteBalance = \"Custom\", Temperature = 6000, Tint = 10, CustomTemperature = 6000.0, CustomTint = 10.0, Exposure2012 = 0.5 }";
     let MappedSettings { partial, unknown, .. } =
-        mapped_settings_with_as_shot(settings, crate::crs::Target::RawRelative, 1.5, frame(Orientation::Normal, 1.5), Orientation::Normal, as_shot).unwrap();
+        mapped_settings_with_as_shot(settings, crate::crs::Target::RawRelative, 1.5, frame(Orientation::Normal, 1.5), Orientation::Normal, as_shot)
+            .unwrap();
     assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "the anchor reads the custom white: {unknown:?}");
     assert_eq!(partial["wb"]["mode"].as_str(), Some("custom"), "{partial}");
 

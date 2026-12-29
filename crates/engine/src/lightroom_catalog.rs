@@ -1751,13 +1751,7 @@ pub(crate) struct Shape {
 
 impl Shape {
     pub(crate) fn of(p: &Photo) -> Self {
-        Self {
-            target: crate::crs::Target::for_photo(p),
-            width: p.width,
-            height: p.height,
-            user: p.develop.orientation,
-            as_shot: p.as_shot_physical,
-        }
+        Self { target: crate::crs::Target::for_photo(p), width: p.width, height: p.height, user: p.develop.orientation, as_shot: p.as_shot_physical }
     }
 
     fn map_settings(self, src: &CatalogPhoto) -> Result<MappedSettings, String> {
@@ -1886,7 +1880,7 @@ fn apply_row_xmp(
     let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched, crop_frame };
     let before = p.develop.profile.clone();
     let key = (crate::crs::Target::for_photo(p), stored_frame, p.as_shot_physical);
-    match sidecar.get(key, || CatalogPacket::parse(src, key, p.as_shot_physical)) {
+    match sidecar.get(key, || CatalogPacket::parse(src, key)) {
         Ok(packet) => {
             let (merged, xmp_notes) = merge_catalog_xmp(p, packet.data, shape, &s.lut_profiles, now);
             notes.extend(xmp_notes);
@@ -2201,7 +2195,7 @@ impl LightroomApply {
                                 || mapped.sidecar.as_mut().is_some_and(|sidecar| {
                                     let key = (crate::crs::Target::for_photo(id), s.xmp.region_frame, p.as_shot_physical);
                                     if sidecar.0 != key {
-                                        *sidecar = Parsed(key, CatalogPacket::parse(src, key, p.as_shot_physical));
+                                        *sidecar = Parsed(key, CatalogPacket::parse(src, key));
                                     }
                                     sidecar.1.as_ref().is_ok_and(|packet| packet.has_edit)
                                 }))

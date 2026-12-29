@@ -1125,9 +1125,11 @@ fn import_sidecar(
             sc.upright = None;
             sc.warnings.clear();
         }
-        let external = found_sidecar
-            .and_then(|f| crate::sidecar::read_import_sidecar(&f))
-            .and_then(|x| crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_physical).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok());
+        let external = found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(&f)).and_then(|x| {
+            crate::sidecar::parse_sidecar_with_as_shot(&x, target, frame, info.as_shot_physical)
+                .inspect_err(|e| log::warn!("import {path}: XMP: {e}"))
+                .ok()
+        });
         let mut sidecar = match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);
