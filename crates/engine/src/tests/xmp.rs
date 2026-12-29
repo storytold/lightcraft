@@ -408,6 +408,33 @@ fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Startup keyword repair keeps a sidecar queued when its original is outside the write root.
+#[test]
+fn the_keyword_repair_does_not_write_sidecars_outside_the_write_root() {
+    let src = temp_dir("split-keywords-outside-write-root");
+    let lib = temp_dir("split-keywords-outside-write-root-library");
+    let write = temp_dir("split-keywords-write-root");
+    write_png(&src.join("frame.png"), 6);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.keywords = vec!["Bride\r\nGroom".into()];
+    s.catalog.apply(lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let roots = crate::file_access::AutomationRoots::new(Some(&src), Some(&write)).unwrap().unwrap();
+
+    let changed = crate::file_access::confine(Some(&roots), || s.split_multiline_keywords());
+
+    assert_eq!(changed, 1);
+    assert!(!src.join("frame.xmp").exists(), "the original is outside the write root");
+    assert_eq!(s.unsaved_sidecars(), 1, "the refused sidecar remains queued");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&write);
+}
+
 /// Edit Capture Time is written to the sidecar with auto-write on, like every other change the
 /// sidecar carries: another app sees the corrected time, and so does a library rebuilt from the
 /// sidecars for a file with no capture time of its own (a time embedded in the file is kept over
@@ -2129,6 +2156,7 @@ fn a_batch_with_a_refused_photo_writes_nothing() {
             file_name: "shot.dng".into(),
             source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
             format: Some("NEF".into()),
+            kind: None,
         })
         .unwrap();
     s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();

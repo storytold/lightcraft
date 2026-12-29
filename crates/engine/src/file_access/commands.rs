@@ -243,6 +243,11 @@ const NO_PATHS: &[&str] = &[
     "geometry.constrainCrop",
     "geometry.guides",
     "geometry.upright",
+    "geometry.upright.auto",
+    "geometry.upright.full",
+    "geometry.upright.level",
+    "geometry.upright.off",
+    "geometry.upright.vertical",
     "grading.copyWheel",
     "grading.pasteWheel",
     "grading.resetWheel",
@@ -651,6 +656,11 @@ mod tests {
         "keyword.merge",
         "photo.rename",
         "photo.renamePreview",
+        // `files` is `keep|trash` (trash mode calls `trash_files`, which checks write roots)
+        "library.emptyRecentlyDeleted",
+        // `folder` is a saved-location folder id, not a filesystem path
+        "map.location.add",
+        "map.location.update",
         // `folder` is a Template Browser label, not a path
         "print.template.move",
         "print.template.save",
@@ -824,16 +834,13 @@ mod tests {
         "face_download.rs",
         "faces_index.rs",
         "guard.rs",
-        "import/commit.rs",
         "lens_profiles.rs",
         "lensfun_download.rs",
         "lightroom_archive.rs",
         // test fixtures (`#[cfg(test)]` in lib.rs)
         "lightroom_fixture.rs",
-        "lightroom_sqlite.rs",
         // the map tile cache, in the app's own cache folder
         "map/cache.rs",
-        "memory.rs",
         "model_download.rs",
         "preset_import.rs",
         "slide_template.rs",

@@ -1397,20 +1397,28 @@ pub fn has_multiple_links(path: &Path) -> bool {
 /// collisions cannot alias distinct files.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WindowsIdentity {
-    full: Option<(u64, [u8; 16])>,
-    legacy: (u64, u64),
+pub(crate) struct WindowsIdentity {
+    pub(crate) full: Option<(u64, [u8; 16])>,
+    pub(crate) legacy: (u64, u64),
 }
 
 /// Compare two Windows file identities, preferring full 128-bit `FileIdInfo` when both handles
 /// provide it; otherwise fall back to the non-zero legacy 64-bit volume/index pair.
 #[cfg(any(windows, test))]
-fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
+pub(crate) fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
     match (a.full, b.full) {
         (Some(fa), Some(fb)) => Some(fa == fb),
         (None, None) => (a.legacy.1 != 0 && b.legacy.1 != 0).then_some(a.legacy == b.legacy),
         _ => None,
     }
+}
+
+/// The full and legacy Windows identity of one path, read while its handle is open.
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(path: &Path) -> io::Result<WindowsIdentity> {
+    use winapi_util::Handle;
+    let handle = Handle::from_path_any(path)?;
+    Ok(WindowsIdentity { full: lightcraft_wincolor::open_file_id(handle.as_file()), legacy: windows_file_id(&handle)? })
 }
 
 /// The full and legacy Windows file identities of `a` and `b`, read while both handles are open.

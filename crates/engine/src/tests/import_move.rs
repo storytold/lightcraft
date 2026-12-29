@@ -857,7 +857,7 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
 #[test]
 fn a_confined_move_removes_its_placed_photo_and_sidecar_hard_links() {
     use crate::file_access::{AutomationRoots, confine};
-    use crate::import_move::{finish, place};
+    use crate::import_move::{finish, finish_sidecars, place};
     let base = temp_dir("move-hard-links-confined");
     let root = base.join("root");
     let src = root.join("card/a.png");
@@ -869,10 +869,11 @@ fn a_confined_move_removes_its_placed_photo_and_sidecar_hard_links() {
     std::fs::write(&sidecar, xmp(1)).unwrap();
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 
-    let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png")).unwrap();
+    let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png", true)).unwrap();
     assert!(lightcraft_catalog::safe_file::same_file(&src, &placed.dst), "the photo was linked on the same volume");
     assert!(lightcraft_catalog::safe_file::same_file(&sidecar, &placed.sidecars[0].dst), "the sidecar was linked too");
-    assert!(confine(Some(&roots), || finish(&placed)).unwrap().is_empty());
+    confine(Some(&roots), || finish(&placed)).unwrap();
+    assert!(confine(Some(&roots), || finish_sidecars(&placed, None)).is_empty());
     assert!(!src.exists() && !sidecar.exists(), "both source names were removed");
     assert!(placed.dst.exists() && placed.sidecars[0].dst.exists(), "both placed files remain");
     let _ = std::fs::remove_dir_all(&base);
@@ -882,7 +883,7 @@ fn a_confined_move_removes_its_placed_photo_and_sidecar_hard_links() {
 #[test]
 fn a_confined_move_keeps_a_sidecar_with_an_unknown_hard_link_name() {
     use crate::file_access::{AutomationRoots, confine};
-    use crate::import_move::{finish, place};
+    use crate::import_move::{finish, finish_sidecars, place};
     let base = temp_dir("move-hard-link-escape");
     let root = base.join("root");
     let outside = base.join("outside");
@@ -896,10 +897,11 @@ fn a_confined_move_keeps_a_sidecar_with_an_unknown_hard_link_name() {
     std::fs::write(&sidecar, xmp(1)).unwrap();
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 
-    let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png")).unwrap();
+    let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png", true)).unwrap();
     let unknown = outside.join("a.png.xmp");
     std::fs::hard_link(&sidecar, &unknown).unwrap();
-    let kept = confine(Some(&roots), || finish(&placed)).unwrap();
+    confine(Some(&roots), || finish(&placed)).unwrap();
+    let kept = confine(Some(&roots), || finish_sidecars(&placed, None));
     assert!(!src.exists(), "the photo pair is wholly inside the roots and is removed");
     assert!(sidecar.exists() && unknown.exists(), "the sidecar's untrusted third name is preserved");
     assert!(kept.iter().any(|(_, why)| why.contains("has 3 names")), "{kept:?}");
@@ -924,7 +926,7 @@ fn a_sidecar_link_out_of_the_roots_stops_the_move_and_leaves_nothing() {
     let a = root.join("src/a.png");
     write_png(&a, 1);
     std::os::unix::fs::symlink(&secret, root.join("src/a.png.xmp")).unwrap();
-    assert!(confine(Some(&roots), || place(&a, &dst, "a.png")).is_err());
+    assert!(confine(Some(&roots), || place(&a, &dst, "a.png", true)).is_err());
     assert!(!dst.exists(), "refused before anything is placed");
 
     // a sidecar is already at the destination, and it's the link
@@ -933,7 +935,7 @@ fn a_sidecar_link_out_of_the_roots_stops_the_move_and_leaves_nothing() {
     std::fs::write(root.join("src/b.png.xmp"), xmp(1)).unwrap();
     std::fs::create_dir_all(&dst).unwrap();
     std::os::unix::fs::symlink(&secret, dst.join("b.png.xmp")).unwrap();
-    assert!(confine(Some(&roots), || place(&b, &dst, "b.png")).is_err());
+    assert!(confine(Some(&roots), || place(&b, &dst, "b.png", true)).is_err());
     assert!(!dst.join("b.png").exists(), "the placed photo is rolled back");
 
     assert!(a.is_file() && b.is_file(), "the sources stay");
@@ -956,10 +958,10 @@ fn a_link_from_outside_the_roots_is_not_moved_or_removed() {
     std::os::unix::fs::symlink(root.join("target.png"), &link).unwrap();
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 
-    assert!(confine(Some(&roots), || place(&link, &dst, "a.png")).is_err());
+    assert!(confine(Some(&roots), || place(&link, &dst, "a.png", true)).is_err());
     assert!(!dst.exists(), "nothing is placed");
     // placed before the roots came into force: the removal is still refused
-    let placed = place(&link, &dst, "a.png").unwrap();
+    let placed = place(&link, &dst, "a.png", true).unwrap();
     assert!(confine(Some(&roots), || finish(&placed)).is_err());
     assert!(link.symlink_metadata().is_ok(), "the link stays");
     let _ = std::fs::remove_dir_all(&base);
@@ -1380,7 +1382,7 @@ fn a_sidecar_name_outside_the_roots_is_not_a_candidate() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
-    let lookup = SidecarLookup { naming: SidecarNaming::Full, owns_stem: true };
+    let lookup = SidecarLookup { naming: SidecarNaming::Full, owns_stem: true, region_frame: Default::default() };
     let count = |dir: &Path| lookup.candidates(&dir.join("a.png").to_string_lossy()).count();
     assert!(confine(Some(&roots), || count(&root)) > 0, "inside the roots the names are candidates");
     assert_eq!(confine(Some(&roots), || count(&outside)), 0, "outside them none is");

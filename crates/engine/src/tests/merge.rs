@@ -1081,7 +1081,7 @@ fn counted_job(
         Err(format!("{path}: read"))
     });
     let sources = (0..sizes.len()).map(|i| (lightcraft_catalog::PhotoId(i as u64 + 1), format!("/photos/{i}.ARW"))).collect();
-    let job = crate::merge::MergeJob { kind, finish: Default::default(), sources, preview, read, sizes, memory: Some(known(room)) };
+    let job = crate::merge::MergeJob::for_test(kind, Default::default(), sources, preview, read, sizes, Some(known(room)));
     (job, reads)
 }
 
@@ -1190,7 +1190,7 @@ fn counted(
         counter.fetch_add(1, Ordering::SeqCst);
         if garbage { Ok(b"not a photo".to_vec()) } else { inner(path) }
     });
-    (crate::merge::MergeJob { read, sizes, memory: Some(known(room)), ..job.clone() }, reads)
+    (job.with_test_inputs(read, sizes, Some(known(room))), reads)
 }
 
 /// A photo the catalog has no size for is sized from its file's header, read but not decoded, and
@@ -1370,14 +1370,16 @@ fn a_jpeg_xl_is_planned_from_its_headers_and_an_unplanned_preview_decodes_one_at
     let jxl = encode_jxl(&EncodeImage::rgba8(&img), &JxlOptions::default(), &EncodeMeta::default()).unwrap();
     let size = crate::merge::PhotoSize::from_header(&jxl).expect("sized from its headers");
     assert_eq!((size.width, size.height, size.bytes), (600, 400, jxl.len() as u64));
-    let job = |bytes: Vec<u8>| crate::merge::MergeJob {
-        kind: panorama(),
-        finish: Default::default(),
-        sources: (1..=3).map(|i| (lightcraft_catalog::PhotoId(i), format!("/photos/{i}.jxl"))).collect(),
-        preview: Some(crate::merge::PREVIEW_EDGE),
-        read: Arc::new(move |_: &str| Ok(bytes.clone())),
-        sizes: vec![None; 3],
-        memory: None,
+    let job = |bytes: Vec<u8>| {
+        crate::merge::MergeJob::for_test(
+            panorama(),
+            Default::default(),
+            (1..=3).map(|i| (lightcraft_catalog::PhotoId(i), format!("/photos/{i}.jxl"))).collect(),
+            Some(crate::merge::PREVIEW_EDGE),
+            Arc::new(move |_: &str| Ok(bytes.clone())),
+            vec![None; 3],
+            None,
+        )
     };
     let (load, planned) = job(jxl).plan(known(1e12), &|_, _| true).unwrap();
     assert_eq!(planned, vec![size; 3]);

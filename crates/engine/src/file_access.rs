@@ -367,13 +367,24 @@ pub(crate) fn check_read_process(path: impl AsRef<Path>) -> Result<(), String> {
     effective_roots().map_or(Ok(()), |r| r.check(path, Access::Read))
 }
 
+/// May `path` be written here? In an unconfined operator-library open, the process's write root
+/// still applies to files that are not library stores, such as photo sidecars.
+pub(crate) fn check_write_process(path: impl AsRef<Path>) -> Result<(), String> {
+    effective_roots().map_or(Ok(()), |r| r.check(path, Access::Write))
+}
+
 /// The roots that judge a path that is not the operator's own choice: this thread's, or the process's when this thread is
 /// [`unconfined`].
 fn effective_roots() -> Option<Arc<AutomationRoots>> {
-    match SCOPE.with(|s| s.borrow().clone()) {
+    effective_roots_from(SCOPE.with(|s| s.borrow().clone()), PROCESS.get().cloned())
+}
+
+/// Use process roots when configured, otherwise keep any confined thread roots.
+fn effective_roots_from(scope: Option<Scope>, process: Option<Arc<AutomationRoots>>) -> Option<Arc<AutomationRoots>> {
+    match scope {
         // (process roots set after the scope began still win: the order of the two doesn't decide)
-        Some(Scope::Confined(r)) => Some(PROCESS.get().cloned().unwrap_or(r)),
-        Some(Scope::Unconfined) | None => PROCESS.get().cloned(),
+        Some(Scope::Confined(r)) => Some(process.unwrap_or(r)),
+        Some(Scope::Unconfined) | None => process,
     }
 }
 
@@ -649,6 +660,23 @@ mod tests {
             assert!(inside(Path::new(r"c:\data\Photos\file"), root), "a drive letter is one drive in either case");
             assert!(!inside(Path::new(r"C:\data\PHOTOS\file"), root));
         }
+    }
+
+    /// Process write roots still constrain sidecar-like writes in an unconfined scope.
+    #[test]
+    fn process_roots_judge_writes_during_unconfined_work() {
+        let base = std::env::temp_dir().join(format!("lc-access-process-root-{}", std::process::id()));
+        let write = base.join("write");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&write).unwrap();
+        let roots = AutomationRoots::new(None, Some(&write)).unwrap().unwrap();
+
+        let effective = effective_roots_from(Some(Scope::Unconfined), Some(roots)).unwrap();
+        let error = effective.check(&outside, Access::Write).unwrap_err();
+        assert!(error.contains("outside the write root"), "{error}");
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// In a case-sensitive folder a missing `PHOTOS` is not the root `Photos`, and creating it would leave the root.

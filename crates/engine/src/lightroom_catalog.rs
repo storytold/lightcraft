@@ -466,11 +466,8 @@ pub(crate) fn load_index_checked(path: Option<&Path>, library: Option<&lightcraf
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let intact = library.is_none_or(|f| f.check().is_ok());
     let dir_is_link = path.parent().is_some_and(is_link);
-    let allowed = if !intact || dir_is_link || is_link(path) {
-        crate::file_access::check_read(path)
-    } else {
-        crate::file_access::reject_other_names(path)
-    };
+    let allowed =
+        if !intact || dir_is_link || is_link(path) { crate::file_access::check_read(path) } else { crate::file_access::reject_other_names(path) };
     allowed.map_err(error)?;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,

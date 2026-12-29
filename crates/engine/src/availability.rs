@@ -629,7 +629,7 @@ mod tests {
         a.run_in_background(Arc::new(|| {}));
         {
             let mut st = lock(&a.state);
-            st.queued.insert("/orphan".into());
+            st.queued.insert("/orphan".into(), false);
             st.queue.push_back("/orphan".into());
         }
         let mut answer = None;

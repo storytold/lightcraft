@@ -3562,7 +3562,7 @@ mod smart_provenance_tests {
             .iter()
             .map(|photo| job(&dir, photo, session.media.origin_ref_of(photo, SourceLevel::Preview.max_edge()), ages))
             .collect::<Vec<_>>();
-        let counts = super::smart_jobs(&dir, None, jobs, None, &folder);
+        let counts = super::smart_jobs(&dir, false, None, jobs, None, &folder);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "only the photo under way was decoded");
         assert_eq!(counts.failed.len(), 2, "that one and one for all the rest: {:?}", counts.failed);
         assert_eq!(counts.built, 0);

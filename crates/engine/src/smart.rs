@@ -1025,7 +1025,7 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
                     },
                 })
             }
-        });
+        };
         match r {
             Ok(true) => done += 1,
             Ok(false) => {} // the destination is this preview: it stays in use, not counted

@@ -197,6 +197,26 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl MergeJob {
+    /// Build a merge job for tests without capturing automation roots.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        kind: MergeKind,
+        finish: MergeFinish,
+        sources: Vec<(PhotoId, String)>,
+        preview: Option<usize>,
+        read: ByteReader,
+        sizes: Vec<Option<PhotoSize>>,
+        memory: Option<Memory>,
+    ) -> Self {
+        Self { kind, finish, sources, preview, read, roots: Default::default(), sizes, memory }
+    }
+
+    /// Replace the reader and planning inputs of a merge job in tests.
+    #[cfg(test)]
+    pub(crate) fn with_test_inputs(&self, read: ByteReader, sizes: Vec<Option<PhotoSize>>, memory: Option<Memory>) -> Self {
+        Self { read, sizes, memory, ..self.clone() }
+    }
+
     /// Decode the sources, each held to `edge` on its long side (`None`: full size), several at
     /// once when `parallel` (the demosaic is parallel inside), each read under the roots the job
     /// was planned with. `check(i, bytes)` runs on each file before it is decoded.

@@ -575,7 +575,13 @@ impl<'a> HeldOriginal<'a> {
         if fs::canonicalize(copy).ok()? == real {
             return None;
         }
-        let (file, _) = open_input(&real).ok()?;
+        let file = match open_input(&real) {
+            Ok((file, _)) => file,
+            Err(_) if crate::file_access::check_write_pair(path, copy).is_ok() => {
+                lightcraft_catalog::safe_file::open_regular_max(&real, u64::MAX).ok()?.0
+            }
+            Err(_) => return None,
+        };
         let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
         Some(HeldOriginal { path, real, file, stamp })
     }
@@ -728,7 +734,7 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     crate::file_access::check_write_pair(&p.src, &p.dst)?;
     // compare the bytes now: either file may have changed since the copy was verified
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
+        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_pair_bytes(&p.src, &p.dst).unwrap_or(false),
         _ => false,
     };
     if !same {
@@ -754,7 +760,7 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
             kept.push((path, format!("could not remove the sidecar ({e})")));
             continue;
         }
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !same_pair_bytes(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
@@ -937,6 +943,16 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     same_probed_bytes(a, b, None)
+}
+
+/// Compare two files after their paths have passed `check_write_pair`, which permits an exact two-name hard-link pair.
+fn same_pair_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut fa, len_a) = lightcraft_catalog::safe_file::open_regular_max(a, u64::MAX)?;
+    let (mut fb, len_b) = lightcraft_catalog::safe_file::open_regular_max(b, u64::MAX)?;
+    if len_a != len_b {
+        return Ok(false);
+    }
+    same_open_bytes(&mut fa, &mut fb, None)
 }
 
 /// When the probe supplied a hash, verify it in the same pass. Two matching

@@ -121,7 +121,7 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
             Some((*id, [m.city.trim().is_empty(), m.state.trim().is_empty(), m.country.trim().is_empty()]))
         })
         .collect();
-    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    let dir = dataset_dir(p, C)?.ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
     let names = s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Download Place Names)")))?;
     let total = todo.len();
     let task = s.activity.start("geocode", "Filling locations", Cancel::Yes);
@@ -458,7 +458,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((lat, lon)) = super::library::gps::parse_gps(query) {
         return Ok(json!({"coordinates": {"lat": lat, "lon": lon}, "places": []}));
     }
-    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    let dir = dataset_dir(p, C)?.ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
     let names =
         s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")))?;
     Ok(json!({"places": names.search(query, limit), "attribution": GEONAMES_ATTRIBUTION}))

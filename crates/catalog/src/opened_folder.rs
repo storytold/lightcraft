@@ -28,9 +28,9 @@
 //!   folder made while it was open does, and counts as the library (the log in it is checked when
 //!   it is written to: [`crate::FsStore`]); a share mounted over the folder, with a library of its
 //!   own or none, never does.
-//! - **Windows:** `std` offers the volume serial number and the file index only on nightly
-//!   (`windows_by_handle`, rust-lang/rust#63010), so there is no identity to compare yet. The check
-//!   only asks that the path is still a folder, and a share mounted over a folder isn't noticed.
+//! - **Windows:** the check compares the folder's 128-bit `FileIdInfo` when available, or otherwise
+//!   its non-zero volume serial number and file index. If neither gives a usable identity, opening
+//!   or checking the library folder fails rather than allowing a write to an unverified location.
 //! - A check is not a lock: a folder replaced between the `stat` and the write that follows it is
 //!   still written to. Closing that window takes I/O relative to an open directory handle
 //!   (`openat`, `renameat`), which the library doesn't use.
@@ -41,14 +41,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-/// Which folder a path named: the device and the inode number the system reports for it, and when
-/// the folder was made where the file system keeps that.
+/// The filesystem identity of the folder a path named when the library opened.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct FolderId {
     dev: u64,
     ino: u64,
     born: Option<SystemTime>,
+    #[cfg(windows)]
+    identity: crate::safe_file::WindowsIdentity,
 }
 
 impl FolderId {
@@ -58,17 +59,29 @@ impl FolderId {
         Some(FolderId { dev: folder.dev(), ino: folder.ino(), born: made_at(folder.created()) })
     }
 
-    #[cfg(not(unix))]
+    /// Reads a usable Windows identity for the folder named by `path`.
+    #[cfg(windows)]
+    fn of(path: &Path) -> io::Result<FolderId> {
+        let identity = crate::safe_file::windows_file_identity(path)?;
+        if crate::safe_file::same_windows_identity(identity, identity).is_none() {
+            return Err(io::Error::other("folder identity is unavailable"));
+        }
+        Ok(FolderId { dev: identity.legacy.0, ino: identity.legacy.1, born: None, identity })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn of(_: &std::fs::Metadata) -> Option<FolderId> {
         None
     }
 
-    /// Whether `other` is the same folder: the same inode number, and then, where both creation
-    /// times are known, the same creation time, else the same device number. A volume that is mounted
-    /// again gets another device number, and saving went on there before there was a check; two
-    /// creation times that differ are two folders, also on one device (an inode number is given
-    /// again to a folder made later). Without both times another device is another folder: a
-    /// refused save is better than a write into another volume's folder with that inode number.
+    /// Whether these IDs identify the same folder on Windows.
+    #[cfg(windows)]
+    fn is(&self, other: &FolderId) -> bool {
+        crate::safe_file::same_windows_identity(self.identity, other.identity) == Some(true)
+    }
+
+    /// Whether these IDs identify the same folder on non-Windows platforms.
+    #[cfg(not(windows))]
     fn is(&self, other: &FolderId) -> bool {
         self.ino == other.ino
             && match (self.born, other.born) {
@@ -96,7 +109,7 @@ pub struct OpenedFolder {
 #[derive(Debug)]
 struct Inner {
     path: PathBuf,
-    /// `None` where the system gives a folder no identity (Windows, for now).
+    /// `None` only on platforms that provide no usable folder identity.
     id: Option<FolderId>,
     /// The last check refused: a change is logged when it starts and when it ends, not at every write.
     refused: AtomicBool,
@@ -105,13 +118,20 @@ struct Inner {
 }
 
 impl OpenedFolder {
-    /// The folder `path` names now (a link is followed). Fails when it names no folder.
+    /// Records the identity of the folder `path` names now (a link is followed). Fails when it
+    /// names no folder or Windows cannot provide a usable identity.
     pub fn at(path: &Path) -> io::Result<OpenedFolder> {
         let folder = std::fs::metadata(path)?;
         if !folder.is_dir() {
             return Err(io::Error::other(format!("{} is not a folder", path.display())));
         }
-        Ok(OpenedFolder::new(path, FolderId::of(&folder)))
+        #[cfg(unix)]
+        let id = FolderId::of(&folder);
+        #[cfg(windows)]
+        let id = Some(FolderId::of(path)?);
+        #[cfg(not(any(unix, windows)))]
+        let id = FolderId::of(&folder);
+        Ok(OpenedFolder::new(path, id))
     }
 
     fn new(path: &Path, id: Option<FolderId>) -> OpenedFolder {
@@ -123,8 +143,8 @@ impl OpenedFolder {
         &self.inner.path
     }
 
-    /// `other` was recorded for the same folder (always, where folders have no identity). A folder
-    /// that holds the note this session's lock wrote is the same whatever its numbers say
+    /// `other` was recorded for the same folder (always on platforms without folder identities).
+    /// A folder that holds the note this session's lock wrote is the same whatever its numbers say
     /// ([`OpenedFolder::vouch`]): the library opened again after a drive was mounted again keeps its lock.
     pub fn same_folder(&self, other: &OpenedFolder) -> bool {
         match (self.inner.id, other.inner.id) {
@@ -165,7 +185,16 @@ impl OpenedFolder {
         if !now.is_dir() {
             return Err(self.refuse("it isn't a folder now"));
         }
-        if let (Some(was), Some(is)) = (inner.id, FolderId::of(&now))
+        #[cfg(unix)]
+        let current_id = FolderId::of(&now);
+        #[cfg(windows)]
+        let current_id = match FolderId::of(&inner.path) {
+            Ok(id) => Some(id),
+            Err(e) => return Err(self.refuse(&format!("can't identify the folder now: {e}"))),
+        };
+        #[cfg(not(any(unix, windows)))]
+        let current_id = FolderId::of(&now);
+        if let (Some(was), Some(is)) = (inner.id, current_id)
             && !was.is(&is)
             && !self.holds_note(&inner.path)
         {
@@ -218,7 +247,7 @@ impl OpenedFolder {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lc-opened-folder-unit-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -226,6 +255,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn id(dev: u64, ino: u64, born: Option<u64>) -> FolderId {
         FolderId { dev, ino, born: born.map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s)) }
     }
@@ -234,6 +264,7 @@ mod tests {
     /// both creation times are known, its creation time: a volume that is mounted again has another
     /// device number, and an inode number is given again to a folder made later. Anything less sure
     /// is another folder.
+    #[cfg(unix)]
     #[test]
     fn a_folder_on_a_volume_mounted_again_is_the_same_folder_only_when_it_was_made_at_the_same_time() {
         let was = id(7, 100, Some(1_000));
@@ -247,6 +278,24 @@ mod tests {
         assert!(id(7, 100, None).is(&id(7, 100, Some(1_000))), "a creation time known for one folder only is no reason to refuse");
         assert!(!was.is(&id(7, 101, Some(1_000))), "another folder on the volume");
         assert!(!was.is(&id(9, 101, Some(1_000))), "another folder on another volume");
+    }
+
+    /// A replacement at the same path has a different Windows file identity and must not be written.
+    #[cfg(windows)]
+    #[test]
+    fn a_check_refuses_a_folder_replaced_at_the_same_path() {
+        let dir = scratch("windows-replacement");
+        std::fs::create_dir_all(&dir).unwrap();
+        let opened = OpenedFolder::at(&dir).unwrap();
+        let away = dir.with_extension("away");
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+
+        let error = opened.check().expect_err("the replacement is another folder").to_string();
+        assert!(error.contains("it was moved or replaced"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&away);
     }
 
     /// The same rule in a check, with the device number recorded at open made different from the

@@ -704,7 +704,9 @@ fn a_shard_link_does_not_take_a_migration_out_of_the_roots() {
     std::fs::create_dir_all(old.join("ab")).unwrap();
     std::fs::create_dir_all(&new).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(old.join("ab").join(&name), b"preview").unwrap();
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let preview = encode(&img, None).unwrap();
+    std::fs::write(old.join("ab").join(&name), &preview).unwrap();
     std::os::unix::fs::symlink(&outside, new.join("ab")).unwrap();
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 

@@ -905,8 +905,6 @@ pub struct Session {
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
     pub(crate) library_identity: Arc<()>,
-    /// This session's number, stable for its life; tells whose registrations in process-wide registries are whose.
-    pub(crate) session_id: u64,
     /// The folder of the library being opened, while its profiles are registered (it is not `library` yet).
     pub(crate) opening_folder: Option<lightcraft_catalog::OpenedFolder>,
     /// XMP sidecar preferences (persisted with the library).
@@ -1095,12 +1093,6 @@ pub struct Session {
     pub apple_photos_background: bool,
 }
 
-/// A fresh session number (never reused within the process).
-fn next_session_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 impl Default for Session {
     fn default() -> Self {
         Session::new()
@@ -1219,7 +1211,6 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
-            session_id: next_session_id(),
             opening_folder: None,
             trash_busy: Arc::default(),
             trash_library: Arc::default(),
