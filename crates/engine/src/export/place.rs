@@ -516,7 +516,7 @@ impl<'a> Placer<'a> {
                     files.iter().for_each(|f| taken.add(f));
                     break;
                 }
-                if self.known.of_another(&files, (self.disk.exists)(&file), item.photo) {
+                if self.known.of_another(&files, self.disk, item.photo) {
                     continue;
                 }
                 let written = self.known.get(&file).cloned();
@@ -603,7 +603,7 @@ impl<'a> Placer<'a> {
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
                 let known = match self.known.get(&file) {
                     _ if conflict != Conflict::Update || !busy => None,
-                    _ if self.known.of_another(&files, (self.disk.exists)(&file), photo) => continue,
+                    _ if self.known.of_another(&files, self.disk, photo) => continue,
                     None => return Ok(Err(Left::Unknown)),
                     known => known,
                 };

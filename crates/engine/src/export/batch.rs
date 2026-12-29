@@ -413,6 +413,37 @@ mod tests {
         }
     }
 
+    /// The HDR rendition of a gain map is decoded by itself: when only that one came from the Smart Preview, the export
+    /// did.
+    #[test]
+    fn an_original_lost_between_the_two_renditions_marks_the_export_as_of_the_smart_preview() {
+        let dir = crate::tests::TestDir::new("export-update-hdr");
+        let source = dir.join("shot.png");
+        let image = lightcraft_raster::Rgba8::from_fn(16, 16, |x, y| [x as u8 * 9, y as u8 * 9, 90, 255]);
+        let png = ExportOptions::from_json(&json!({"format": "png"}));
+        std::fs::write(&source, crate::export::encode_image(&image, &png).unwrap()).unwrap();
+        let mut s = crate::Session::new().with_fs();
+        s.media.smart_dir = Some(dir.join("smart"));
+        s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        assert_eq!(s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap()["built"], 1);
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("develop.hdr", &json!({"enabled": true})).unwrap();
+        let options = ExportOptions::from_json(&json!({"hdr": true}));
+        let from_proxy = |s: &mut crate::Session, lost: bool| {
+            let item = prepare_batch(s, &[id], &options).unwrap().remove(0);
+            let rendered = item.render_for_batch(&mut || {
+                if lost {
+                    std::fs::remove_file(&source).unwrap();
+                }
+                Ok(false)
+            });
+            rendered.unwrap()().unwrap().from_proxy
+        };
+        assert!(!from_proxy(&mut s, false));
+        assert!(from_proxy(&mut s, true));
+    }
+
     /// Stages as when the GPU renders: no device is needed to test the order of the stages.
     fn with_gpu(encoders: usize) -> Stages {
         Stages { gpu: || true, ..Stages::new(encoders) }

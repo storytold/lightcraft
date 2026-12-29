@@ -8,11 +8,13 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_preview::{Hash128, hash_bytes};
 use serde::{Deserialize, Serialize};
+
+use super::place::{Disk, fold_key};
 
 /// The record's file in the library.
 pub const FILE: &str = "exports.jsonl";
@@ -103,12 +105,6 @@ impl Written {
         self.made_from == made_from.name()
     }
 
-    /// Whether a file named as `path` is was written.
-    fn names(&self, path: &Path) -> bool {
-        let name = path.file_name().map(|n| n.to_string_lossy());
-        self.files.iter().any(|(file, _)| name.as_deref() == Some(file.as_str()))
-    }
-
     /// Whether the file at `path` has the content written then.
     fn holds(&self, path: &Path) -> bool {
         let name = path.file_name().map(|n| n.to_string_lossy());
@@ -148,7 +144,11 @@ pub struct KnownExports {
     /// The library's record. `None` for a library that isn't on disk: [`Self::known`] is all of it.
     file: Option<PathBuf>,
     known: Arc<HashMap<String, Written>>,
+    /// Every file of [`Self::known`] and the photo it is of, by [`fold_key`]. Built when it is first asked for.
+    names: Arc<OnceLock<Names>>,
 }
+
+type Names = HashMap<String, Vec<(String, PhotoId)>>;
 
 impl KnownExports {
     /// Read the library's record, on the export's own thread: a long one takes a moment.
@@ -159,6 +159,7 @@ impl KnownExports {
                 Vec::new()
             });
             self.known = Arc::new(all.into_iter().map(|written| (written.path.clone(), written)).collect());
+            self.names = Arc::default();
         }
         self
     }
@@ -167,19 +168,34 @@ impl KnownExports {
         self.known.get(&key(path))
     }
 
-    /// Whether `files` (the image, which is there or not, and its sidecars) have a name that an export of another photo
-    /// than `photo` took: the image's, or that of a sidecar where there is no image.
-    pub(super) fn of_another(&self, files: &[String], image_exists: bool, photo: PhotoId) -> bool {
+    /// Whether `files` (the image and its sidecars) have a name that an export of another photo than `photo` took: the
+    /// image's, or that of a sidecar where there is no image.
+    pub(super) fn of_another(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> bool {
         let Some((image, sidecars)) = files.split_first() else { return false };
         match self.get(image) {
             Some(written) => !written.is_of(photo),
-            None if image_exists => false,
-            None => sidecars.iter().map(|sidecar| key(sidecar)).any(|sidecar| {
-                let sidecar = Path::new(&sidecar);
-                let with = |w: &Written| Path::new(&w.path).parent() == sidecar.parent() && w.names(sidecar);
-                self.known.values().any(|written| !written.is_of(photo) && with(written))
-            }),
+            None if (disk.exists)(image) => self.took(image, disk, photo),
+            None => sidecars.iter().any(|sidecar| self.took(sidecar, disk, photo)),
         }
+    }
+
+    /// Whether an export of another photo than `photo` wrote the file at `path`, also under a name in another letter case
+    /// or Unicode form that the disk takes for the same.
+    fn took(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> bool {
+        let path = key(path);
+        let names = self.names.get_or_init(|| {
+            let mut names = Names::new();
+            for written in self.known.values() {
+                let folder = Path::new(&written.path).parent().unwrap_or(Path::new(""));
+                for (name, _) in &written.files {
+                    let file = folder.join(name).to_string_lossy().into_owned();
+                    names.entry(fold_key(&file)).or_default().push((file, written.photo));
+                }
+            }
+            names
+        });
+        let is = |file: &str| file == path || (disk.same_file)(file, &path);
+        names.get(&fold_key(&path)).is_some_and(|files| files.iter().any(|(file, of)| *of != photo && is(file)))
     }
 
     /// Record `exports` in their library, on the export's own thread too. That is the library the batch was prepared in,
@@ -277,7 +293,7 @@ impl crate::Session {
 
     /// What the library's exports wrote so far.
     pub(super) fn known_exports(&mut self) -> KnownExports {
-        KnownExports { file: self.export_record_file(), known: self.export_record().clone() }
+        KnownExports { file: self.export_record_file(), known: self.export_record().clone(), names: Arc::default() }
     }
 
     /// Exports that waited for another one look for their files among those it wrote, too.
@@ -306,6 +322,24 @@ mod tests {
 
     fn written(path: &str, made_from: u128) -> Written {
         Written::new(PhotoId(1), MadeFrom { library: 0, hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
+    }
+
+    /// On a disk that takes `SHOT.xmp` for `shot.xmp`, the names of another photo's export are taken in either spelling.
+    #[test]
+    fn a_name_in_another_letter_case_is_taken_when_the_disk_says_so() {
+        let made_from = MadeFrom { library: 0, hash: Hash128(1), proxy: false };
+        let ours = Written::new(PhotoId(1), made_from, &[("shot.jpg", b"x"), ("shot.xmp", b"y")]).unwrap();
+        let known = KnownExports { known: Arc::new([(ours.path.clone(), ours)].into()), ..Default::default() };
+        let (one, other): (&dyn Fn(&str, &str) -> bool, &dyn Fn(&str, &str) -> bool) = (&|_, _| true, &|_, _| false);
+        let taken = |image: &str, exists: bool, same_file, photo| {
+            let files = [image.to_owned(), "SHOT.xmp".to_owned()];
+            known.of_another(&files, Disk { publish_new: None, exists: &|_| exists, same_file }, PhotoId(photo))
+        };
+        assert!(taken("SHOT.png", false, one, 2), "the sidecar's name");
+        assert!(taken("SHOT.jpg", true, one, 2), "the image's name");
+        assert!(!taken("SHOT.png", false, other, 2), "two files on this disk");
+        assert!(!taken("SHOT.png", false, one, 1), "the same photo's");
+        assert!(!taken("SHOT.png", true, one, 2), "an image nobody is known to have written");
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub struct Exported {
     /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
     /// the result can be slightly below the true highest. None without a limit.
     pub limit_quality: Option<u8>,
-    /// A Smart Preview supplied the pixels.
+    /// A Smart Preview supplied the pixels, or those of the HDR rendition.
     pub from_proxy: bool,
     /// A Smart Preview supplied the pixels for an export that could keep the original's transparency.
     pub transparency_warning: Option<&'static str>,
@@ -131,7 +131,8 @@ impl RenderWork {
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
         // A job with its source already loaded does not return it again in the result.
-        let loaded_proxy = matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
+        let holds_proxy = |job: &crate::media::RenderJob| matches!(&job.source, crate::media::SourceRef::Loaded(s) if s.from_proxy);
+        let loaded_proxy = holds_proxy(&job);
         let result = job.run_staged(&mut |transparent| match &alpha_refusal {
             Some(why) if transparent => Err(why.clone()),
             _ => before_develop(),
@@ -147,9 +148,14 @@ impl RenderWork {
             (r.image.width, r.image.height)
         };
         Ok(move || {
+            let mut from_proxy = used_proxy;
             let (bytes, limit_quality) = match hdr_job {
                 Some(hj) => {
-                    let hr = hj.run().rendered?;
+                    // (it reads the original by itself, which may have become unreadable since)
+                    from_proxy |= holds_proxy(&hj);
+                    let result = hj.run();
+                    from_proxy |= result.loaded.as_ref().is_some_and(|s| s.from_proxy);
+                    let hr = result.rendered?;
                     let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
                     encode_gain_map_with_quality(&r.image, &hdr, &opts, meta.as_ref())?
                 }
@@ -164,7 +170,7 @@ impl RenderWork {
                 gpu_fallback,
                 location_removed: locations_unknown.map(str::to_string),
                 limit_quality,
-                from_proxy: used_proxy,
+                from_proxy,
                 transparency_warning,
             })
         })
@@ -626,7 +632,12 @@ impl PreparedExport {
                 // (an offline original is rendered from its Smart Preview, also when it is back since this was prepared)
                 match w.job.source.in_memory() {
                     Some(s) => s.from_proxy,
-                    None => matches!(w.job.source, crate::media::SourceRef::Smart { .. }),
+                    None => match &w.job.source {
+                        crate::media::SourceRef::Smart { .. } => true,
+                        // (not known to be offline when this was prepared)
+                        crate::media::SourceRef::File { fallback, .. } => fallback.is_some() && original.is_none(),
+                        _ => false,
+                    },
                 }
             }
             Work::File { path, .. } => {

@@ -288,6 +288,13 @@ fn an_export_from_a_smart_preview_is_out_of_date_once_the_original_is_back() {
     assert!(files[0]["path"].is_string(), "{files:?}");
     assert_ne!(std::fs::read(&path).unwrap(), before);
     assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+
+    // away for good, it is exported from the Smart Preview once
+    s.media.clear_sources();
+    std::fs::remove_file(&source).unwrap();
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [None]);
+    let (files, rendered) = export(&mut s, &ids, &out, json!({}));
+    assert_eq!((reasons(&files), rendered), (vec![Some("upToDate")], 0));
 }
 
 /// The logo is read at its path without the spaces around it, so that is the file whose changes count.
