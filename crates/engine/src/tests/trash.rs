@@ -1545,7 +1545,7 @@ fn an_original_the_trash_loses_keeps_its_photos_and_is_not_said_to_be_unchanged(
 #[test]
 fn putting_back_says_which_file_is_lost() {
     let dir = Scratch::new("lost-put-back");
-    let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.jpg", "B"));
+    let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.png", "B"));
     let mut s = losing(&dir, "jpg", 1);
     let ids = [PhotoId(add(&mut s, &a)), PhotoId(add(&mut s, &b))];
     let never = AtomicBool::new(false);
@@ -1554,7 +1554,7 @@ fn putting_back_says_which_file_is_lost() {
     let work = plan.resolve(&s, survey).unwrap().work_real(&never, None);
     let note = work.put_back(&mut s).unwrap_or_default();
     assert!(note.contains("look in the Recycle Bin"), "{note}");
-    assert_eq!([exists(&a), exists(&b)].iter().filter(|there| **there).count(), 1, "the other one is back");
+    assert!(!exists(&a) && exists(&b), "the other one is back");
 }
 
 /// A sidecar that the move loses is neither in the Trash nor left in its folder: the answer names it, and so does undo.
