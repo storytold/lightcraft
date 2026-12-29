@@ -32,7 +32,7 @@ fn press(h: &mut Headless, arrow: &str) {
 }
 
 fn key(h: &mut Headless, arrow: &str) {
-    let r = h.request("ui.key", json!({"key": arrow, "alt": true}), T);
+    let r = h.request("ui.key", json!({"key": arrow, "alt": arrow != "escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     (0..3).for_each(|_| h.step());
 }
@@ -77,6 +77,12 @@ fn back_and_forward_return_to_the_album_view_and_photo_left() {
     assert_eq!((h.app.session.source, h.app.ui.view), (home, grid));
     key(&mut h, "left");
     assert_eq!((h.app.session.source, active(&h)), (trip, second));
+    // in a text field they move the caret
+    let r = h.request("ui.clickWidget", json!({"id": "field:search"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    key(&mut h, "right");
+    assert_eq!((h.app.session.source, h.app.ui.view), (trip, grid));
+    key(&mut h, "escape");
 
     // going somewhere else from here drops what was ahead
     assert!(h.app.visited.can_go(true));

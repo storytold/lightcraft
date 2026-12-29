@@ -142,6 +142,8 @@ pub(crate) fn note(app: &mut LightcraftApp) {
 
 /// Go one place back or forward. A place that is gone (a deleted album, a folder without photos) is passed over.
 pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String> {
+    // (a slider still held must not go on with another photo)
+    app.try_end_drag()?;
     note(app);
     while let Some(visit) = app.visited.side(forward).pop() {
         // (what lay between is gone)
