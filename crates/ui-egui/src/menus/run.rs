@@ -2075,6 +2075,11 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.tool = "wbPicker".into();
                 }
                 "mixerPicker" | "vignetteCenter" => {
+                    // (a targeted-adjustment drag in progress is finished first: the pick would be one more preview in it)
+                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                        app.gesture = None;
+                        app.end_drag();
+                    }
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = tool.into();

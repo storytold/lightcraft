@@ -321,6 +321,7 @@ impl DevelopSettings {
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
             Section::LensBlur => self.lens_blur.bokeh = Bokeh::default(),
+            Section::Vignette => self.vignette.center = None,
             _ => {}
         }
     }

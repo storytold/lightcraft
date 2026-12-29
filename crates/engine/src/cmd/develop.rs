@@ -712,6 +712,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_partial_names_a_field(&partial);
+            s.names_center = crate::Supplied::of_partial(&partial).vignette_center;
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
             // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
             // Auto, worked out by the commit

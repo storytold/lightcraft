@@ -24,6 +24,14 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     let (x, y) = Orientation::Normal.rotated(true).map(0.2, 0.9, 1.0, 1.0);
     assert!((turned.x - x).abs() < 1e-9 && (turned.y - y).abs() < 1e-9, "{turned:?}");
     s.execute("photo.rotateLeft", &json!({})).unwrap();
+
+    // settings that turn the photo and name a point mean that point, also the one it has already
+    let at = center(&s, a).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90", "vignette": {"center": at}}})).unwrap();
+    assert_eq!(center(&s, a), Some(at));
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
+    assert_ne!(center(&s, a), Some(at), "it turns when they don't name it");
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
     s.execute("develop.paste", &json!({})).unwrap();
@@ -36,4 +44,9 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
     s.execute("develop.paste", &json!({})).unwrap();
     assert_eq!(center(&s, a), None, "the copy says: the crop's centre");
+
+    // the point goes with the section's reset
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
+    s.execute("develop.resetSection", &json!({"section": "vignette"})).unwrap();
+    assert_eq!(center(&s, a), None);
 }

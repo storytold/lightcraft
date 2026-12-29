@@ -928,6 +928,9 @@ pub struct Session {
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
+    /// Whether the next [`Session::set_develop`] names the vignette's center, so that a turn it also makes leaves the point
+    /// where it says ([`Supplied::vignette_center`]).
+    names_center: bool,
     /// Set by `mask.component` right before `set_develop` (and cleared after it): the mask and the place of the component
     /// that the edit inserted or removed, which an interaction cannot tell from its neighbours when they are the same.
     pub(crate) component_edit: Option<(u32, usize)>,
@@ -1351,6 +1354,7 @@ impl Session {
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
             names_wb: false,
+            names_center: false,
             component_edit: None,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -3106,6 +3110,7 @@ impl Session {
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
+        let vignette_center = std::mem::take(&mut self.names_center);
         let component_edit = self.component_edit.take();
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
@@ -3201,7 +3206,7 @@ impl Session {
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
-        let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
+        let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied { vignette_center, ..Supplied::default() } };
         let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         // Carrying a change to other photos makes it a boundary for the source as well as the recipients.

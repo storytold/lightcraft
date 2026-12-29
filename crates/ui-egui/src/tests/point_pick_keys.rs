@@ -590,11 +590,20 @@ fn the_vignettes_center_is_chosen_on_the_photo_and_put_back() {
     key(&mut h, "enter", false);
     assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
     let by_keys = develop(&h).vignette.center.expect("a chosen center");
+    let r = h.request("engine.execute", json!({"command": "develop.vignetteCenter", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(develop(&h).vignette.center, None);
 
+    // (a targeted-adjustment drag in progress ends first, or the pick would be a part of it)
+    h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();
+    h.app.gesture = Some(crate::panels::detail::Gesture::Targeted { at: lightcraft_geom::Point::new(0.5, 0.5), acc: 0.0 });
     arm(&mut h, "vignetteCenter");
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.5 + BIG, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
+    assert_eq!(h.app.ui.tool, "", "the pick ends the tool");
     let by_click = develop(&h).vignette.center.expect("a chosen center");
     assert!((by_click.x - by_keys.x).abs() < 0.01 && (by_click.y - by_keys.y).abs() < 0.01, "{by_click:?}, {by_keys:?}");
 
