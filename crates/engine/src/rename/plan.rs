@@ -1,11 +1,13 @@
 use super::fs::{MoveFs, RealFs, folded_path};
 use super::moves::{
-    BatchMoveError, SidecarDestinations, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem,
-    rest_after_move_back, set_file_ops_to, share_key,
+    BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
+    other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
 };
 use super::sidecar::{PacketVersion, retry_sidecars, retry_sidecars_for_paths};
 use super::tokens::{expand, split_ext};
-use super::{CatalogError, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source};
+use super::{
+    CatalogError, CompletedMove, EngineError, HashMap, HashSet, Op, Path, PathBuf, Photo, PhotoId, RenamePlan, Result, Session, SidecarNaming, Source,
+};
 
 pub(crate) struct MovingSidecarRead<'a> {
     photo: std::sync::Arc<Photo>,
@@ -238,24 +240,24 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let (shares, displaces) = self.stem_shares(fs, &moves);
+        let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
         let reads = self.sidecar_reads_for_moves(fs, &moves);
         let steps = self.commits();
-        let sidecars = match move_all_guarded(fs, &moves, &shares, &displaces) {
-            Ok(sidecars) => sidecars,
+        let completed = match move_all_guarded(fs, &moves, &shares, &displaces, &arrives_owning, OccupiedPackets::Refuse(self.xmp.naming)) {
+            Ok(completed) => completed,
             Err(e) => {
                 let message = self.follow_stuck(&Op::Batch { ops }, e, true, reads).0;
                 self.keep_stem_shares(steps, shares);
                 return Err(EngineError::Other(message));
             }
         };
-        ops.extend(Self::moved_sidecar_records(reads, &sidecars, None));
+        ops.extend(Self::moved_sidecar_records(reads, &completed_destinations(&completed), None));
         let op = Op::Batch { ops };
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
             let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
-            let (moved_back, corrections) = self.move_back_after_rejection(fs, &moves, &shares, targets, !partial);
+            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
             // decisions; a step that was not committed is not there to take them)
             if partial && let Some(rest) = self.undo.last().map(|step| step.op.clone()) {
@@ -353,15 +355,13 @@ impl Session {
     pub(crate) fn move_back_after_rejection(
         &mut self,
         fs: &dyn MoveFs,
-        moves: &[(String, String)],
-        shares: &StemShares,
+        completed: Vec<CompletedMove<'_>>,
         targets: Vec<(PhotoId, impl AsRef<str>, impl AsRef<str>)>,
         undoable: bool,
     ) -> (std::result::Result<(), BatchMoveError>, Vec<Op>) {
-        let back: Vec<_> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-        let mut result = move_all_shared(fs, &back, shares);
+        let origins: HashMap<_, _> = completed.iter().map(|m| (m.to, m.from)).collect();
+        let mut result = reverse_completed(fs, completed);
         let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
-        let origins: HashMap<_, _> = moves.iter().map(|(from, to)| (to.as_str(), from.as_str())).collect();
         let mut fixes = Vec::new();
         for (id, to, planned_name) in targets {
             let to = to.as_ref();
@@ -404,13 +404,14 @@ impl Session {
                 match &mut result {
                     Err(failure) => failure.message.push_str(&format!("; {reason}")),
                     Ok(()) => {
+                        let stuck = origins.into_iter().map(|(to, from)| (to.to_owned(), from.to_owned())).collect();
                         result = Err(BatchMoveError {
                             message: reason,
-                            stuck: back,
+                            stuck,
                             pending_sidecars: Vec::new(),
                             files_back: true,
                             sidecar_destinations: Vec::new(),
-                        })
+                        });
                     }
                 }
                 Vec::new()
@@ -487,9 +488,17 @@ impl Session {
 
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
     /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, HashMap<String, String>) {
+    ///
+    /// Also the moves (by [`share_key`]) whose photo will own the stem sidecar at its new name, whatever its share at the
+    /// old one: where it is a sibling of its stem there and not at the new name, a stray stem packet at the new name hides
+    /// its own packet.
+    pub(crate) fn stem_shares(
+        &self,
+        fs: &dyn MoveFs,
+        moves: &[(String, String)],
+    ) -> (StemShares, HashMap<String, String>, HashSet<(String, String)>) {
         if moves.is_empty() {
-            return (StemShares::new(), HashMap::new());
+            return (StemShares::new(), HashMap::new(), HashSet::new());
         }
         let from: HashSet<&str> = moves.iter().map(|(a, _)| a.as_str()).collect();
         let moving: Vec<&std::sync::Arc<Photo>> = self
@@ -526,8 +535,12 @@ impl Session {
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
             .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
         let mut shares = StemShares::new();
+        let mut arrives_owning = HashSet::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
+            if at_destination.as_ref().is_some_and(|stems| stems.owns(b)) {
+                arrives_owning.insert(share_key(a, b));
+            }
             if matches!(share, StemShare::Owner | StemShare::Alone)
                 && !crate::sidecar::same_stem(a, b)
                 && at_destination.as_ref().is_some_and(|stems| !stems.owns(b))
@@ -551,7 +564,7 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        (shares, at_destination.map(|s| s.displaces).unwrap_or_default())
+        (shares, at_destination.map(|s| s.displaces).unwrap_or_default(), arrives_owning)
     }
 
     /// Physical moves to the final `SetFile` destination of each photo. A merged history

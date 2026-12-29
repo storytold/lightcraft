@@ -19,11 +19,25 @@ const T: Duration = Duration::from_secs(20);
 pub(super) struct Unplugged {
     files: MemStore,
     fail: Arc<AtomicBool>,
+    /// As with a log written by a thread of its own: what it took already is held, and it says why.
+    held: Arc<AtomicBool>,
 }
 
 impl Unplugged {
     pub(super) fn unplug(&self) {
         self.fail.store(true, Ordering::SeqCst);
+    }
+
+    /// The drive goes away after the log took its records and before it wrote them.
+    pub(super) fn unplug_with_records_held(&self) {
+        self.held.store(true, Ordering::SeqCst);
+        self.unplug();
+    }
+
+    /// The drive is back: writes work again.
+    pub(super) fn plug(&self) {
+        self.held.store(false, Ordering::SeqCst);
+        self.fail.store(false, Ordering::SeqCst);
     }
 
     fn check(&self) -> std::io::Result<()> {
@@ -45,6 +59,9 @@ impl Store for Unplugged {
     }
     fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
         self.files.truncate(name, len)
+    }
+    fn unwritten(&self) -> Option<(usize, String)> {
+        self.held.load(Ordering::SeqCst).then(|| (1, "drive unplugged".into()))
     }
     fn describe(&self) -> String {
         "unplugged".into()
