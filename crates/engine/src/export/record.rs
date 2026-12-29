@@ -6,7 +6,7 @@
 //! nothing but that Update leaves the files it named alone. Without a library on disk it lasts as long as the session.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -157,6 +157,8 @@ impl Default for Store {
 pub struct KnownExports {
     store: Store,
     known: Arc<HashMap<String, Written>>,
+    /// How much of [`FILE`] that is.
+    read_to: u64,
     /// Every file of [`Self::known`] and the photo it is of, by [`fold_key`]. Built when it is first asked for.
     names: Arc<OnceLock<Names>>,
 }
@@ -168,10 +170,11 @@ impl KnownExports {
     pub(super) fn read(mut self) -> Self {
         self.known = Arc::new(match &self.store {
             Store::File(file) => {
-                let all = read_and_shorten(file).unwrap_or_else(|e| {
+                let (all, read_to) = read_and_shorten(file).unwrap_or_else(|e| {
                     log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
-                    Vec::new()
+                    Default::default()
                 });
+                self.read_to = read_to;
                 all.into_iter().map(|written| (written.path.clone(), written)).collect()
             }
             Store::Memory(exports) => exports.lock().unwrap_or_else(PoisonError::into_inner).clone(),
@@ -182,6 +185,23 @@ impl KnownExports {
 
     pub(super) fn get(&self, path: &str) -> Option<&Written> {
         self.known.get(&key(path))
+    }
+
+    /// The last export of `path`, also one recorded since [`Self::read`]. Only what was added is read, so this is quick.
+    pub(super) fn latest(&self, path: &str) -> Option<Written> {
+        let path = key(path);
+        let newer = match &self.store {
+            Store::File(file) => {
+                let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+                let added = read(file, self.read_to).map(|(added, _)| added).unwrap_or_else(|e| {
+                    log::warn!("{}: {e}; an export made just now may not be seen", file.display());
+                    Vec::new()
+                });
+                added.into_iter().rfind(|written| written.path == path)
+            }
+            Store::Memory(exports) => exports.lock().unwrap_or_else(PoisonError::into_inner).get(&path).cloned(),
+        };
+        newer.or_else(|| self.known.get(&path).cloned())
     }
 
     /// Whether `files` (the image and its sidecars) have a name that an export of another photo than `photo` took: the
@@ -239,14 +259,18 @@ pub(crate) struct ExportRecord {
     exports: Arc<Mutex<HashMap<String, Written>>>,
 }
 
-/// The exports in the record at `file`, in the order they were made, and how many lines it has. A line that can't be
-/// read (cut off by a crash) is passed over.
-fn read(file: &Path) -> std::io::Result<(Vec<Written>, usize)> {
-    let opened = match std::fs::File::open(file) {
+/// The exports in the record at `file` after its first `from` bytes, in the order they were made, and how many lines those
+/// are. All of them when it is shorter: it was written again since. A line that can't be read (cut off by a crash) is passed
+/// over.
+fn read(file: &Path, from: u64) -> std::io::Result<(Vec<Written>, usize)> {
+    let mut opened = match std::fs::File::open(file) {
         Ok(opened) => opened,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e),
     };
+    if from > 0 && from <= opened.metadata()?.len() {
+        opened.seek(SeekFrom::Start(from))?;
+    }
     let mut reader = std::io::BufReader::new(opened.take(MAX_READ));
     let (mut order, mut lines, mut line) = (HashMap::new(), 0usize, Vec::new());
     loop {
@@ -277,14 +301,19 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
 /// Held while the record is changed: an export's thread may shorten it as another export is added.
 static CHANGING: Mutex<()> = Mutex::new(());
 
-/// [`read`], and write the record again without what no longer counts when that is most of it.
-fn read_and_shorten(file: &Path) -> std::io::Result<Vec<Written>> {
+/// [`read`] all of it, and write the record again without what no longer counts when that is most of it. Also returns how
+/// long it is.
+fn read_and_shorten(file: &Path) -> std::io::Result<(Vec<Written>, u64)> {
     let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    let (all, lines) = read(file)?;
+    // (before it is read: what another process adds meanwhile is then read twice, not missed)
+    let mut length = std::fs::metadata(file).map_or(0, |m| m.len());
+    let (all, lines) = read(file, 0)?;
     if lines > 2 * all.len() + 1000 {
-        lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&all)?)?;
+        let short = to_lines(&all)?;
+        lightcraft_catalog::safe_file::write_atomic(file, &short)?;
+        length = short.len() as u64;
     }
-    Ok(all)
+    Ok((all, length))
 }
 
 fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
@@ -349,15 +378,19 @@ mod tests {
         append(&file, &[written("a.jpg", 1), written("b.jpg", 1)]).unwrap();
         std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"path\":\"c").unwrap();
         append(&file, &[written("a.jpg", 2)]).unwrap();
-        let (all, lines) = read(&file).unwrap();
+        let (all, lines) = read(&file, 0).unwrap();
         assert_eq!(all, [written("b.jpg", 1), written("a.jpg", 2)]);
 
         // most of a long record no longer counting, it is written again without that
         append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
-        let shortened = read_and_shorten(&file).unwrap();
+        let (shortened, length) = read_and_shorten(&file).unwrap();
         assert_eq!(shortened, [written("b.jpg", 1), written("a.jpg", 3)]);
-        assert!(read(&file).unwrap().1 < lines);
-        assert_eq!(read(&file).unwrap().0, shortened);
+        assert!(read(&file, 0).unwrap().1 < lines);
+        assert_eq!(read(&file, 0).unwrap().0, shortened);
+
+        // what is added after a read is found from there on
+        append(&file, &[written("b.jpg", 4)]).unwrap();
+        assert_eq!(read(&file, length).unwrap().0, [written("b.jpg", 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

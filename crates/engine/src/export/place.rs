@@ -85,33 +85,34 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
 }
 
-/// Serialize native Overwrite with group publication and rollback. A lock on the
-/// sidecar itself would move with the old file when Overwrite replaces it. Only creating the
+/// Serialize native exports: Overwrite with group publication and rollback, and each file with its record
+/// ([`Written`]). A lock on the sidecar itself would move with the old file when Overwrite replaces it. Only creating the
 /// folder can fail: where the lock can't be taken the export goes on without it.
-fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
+fn prepare_folder(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
-    if !exclusive {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    let lock = std::fs::File::open(dir);
-    // Windows cannot lock a directory handle. Share a persistent lock across the
-    // user's desktop and CLI processes without leaving artifacts in export folders.
-    #[cfg(not(unix))]
-    let lock = lightcraft_catalog::safe_file::open_or_create_regular(
-        &std::env::temp_dir().join("lightcraft-export.lock"),
-        std::fs::OpenOptions::new().read(true).write(true),
-    )
-    .map(|(file, _)| file);
     // Like the library lock, go on unlocked where locking is unsupported or not permitted.
-    match lock.and_then(|l| l.lock().map(|()| l)) {
+    match lock_file(dir).and_then(|l| l.lock().map(|()| l)) {
         Ok(l) => Ok(Some(l)),
         Err(e) => {
             log::warn!("export to {}: can't lock ({e}); writing without protection against a concurrent export", dir.display());
             Ok(None)
         }
     }
+}
+
+/// What an export to `dir` locks.
+#[cfg(unix)]
+pub(crate) fn lock_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(dir)
+}
+
+/// What an export locks. Windows cannot lock a directory handle: a persistent lock is shared across the user's desktop and
+/// CLI processes without leaving artifacts in export folders.
+#[cfg(not(unix))]
+pub(crate) fn lock_file(_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock = std::env::temp_dir().join("lightcraft-export.lock");
+    lightcraft_catalog::safe_file::open_or_create_regular(&lock, std::fs::OpenOptions::new().read(true).write(true)).map(|(file, _)| file)
 }
 
 /// Publish the image last so it only appears once its sidecars are in place.
@@ -623,8 +624,7 @@ impl<'a> Placer<'a> {
                 let replace = conflict == Conflict::Overwrite || known.is_some();
                 if !busy || replace {
                     let _lock = if self.disk.publish_new.is_some() {
-                        let exclusive = replace || !e.sidecars.is_empty();
-                        prepare_folder(Path::new(&file), exclusive).map_err(|err| format!("{file}: {err}"))?
+                        prepare_folder(Path::new(&file)).map_err(|err| format!("{file}: {err}"))?
                     } else {
                         None
                     };
@@ -632,6 +632,12 @@ impl<'a> Placer<'a> {
                     for f in &files {
                         guard.check(Path::new(f))?;
                     }
+                    // (an export of another photo may have taken the file since the record was read)
+                    let latest = known.and_then(|_| self.known.latest(&file));
+                    if latest.as_ref().is_some_and(|written| !written.is_of(photo)) {
+                        continue;
+                    }
+                    let known = latest.as_ref();
                     if let Some(written) = known {
                         if !written.untouched(&files) {
                             return Ok(Err(Left::Changed));
@@ -666,9 +672,8 @@ impl<'a> Placer<'a> {
                             // What was written is recorded, so that a later Update can finish it.
                             Put::Stopped(done, err) => {
                                 files.iter().for_each(|f| self.taken.add(f));
-                                let known = self.known.clone().read();
-                                let before = known.get(&file).filter(|before| before.is_of(photo));
-                                if let Some(written) = Written::unfinished(photo, &new[..done], before) {
+                                let before = self.known.latest(&file).filter(|before| before.is_of(photo));
+                                if let Some(written) = Written::unfinished(photo, &new[..done], before.as_ref()) {
                                     self.known.save(written);
                                 }
                                 return Err(err);

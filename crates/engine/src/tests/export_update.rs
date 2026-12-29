@@ -479,3 +479,67 @@ fn the_record_is_of_the_export_that_wrote_a_file_last() {
         assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [None, Some("upToDate")]);
     }
 }
+
+/// A file is in place and in the record before another export may write it, also a new one without a sidecar.
+#[test]
+fn no_other_export_comes_between_a_new_file_and_its_record() {
+    fn publish(files: &[(&Path, &[u8])]) -> std::io::Result<()> {
+        lightcraft_catalog::safe_file::write_new_group(files)?;
+        let lock = crate::export::lock_file(files[0].0.parent().unwrap())?;
+        if lock.try_lock().is_ok() { Err(std::io::Error::other("another export could write it now")) } else { Ok(()) }
+    }
+    let dir = TestDir::new("export-update-lock");
+    let (mut s, ids) = demo(1);
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48}));
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    let items = prepare_batch(&mut s, &ids, &options).unwrap();
+    let disk = Disk { publish_new: Some(publish), ..Disk::native() };
+    let files = run_batch_with_history(items, &options, &to, &mut write_file, disk, false, &mut |_, _| true).files.unwrap();
+    assert!(files[0]["path"].is_string(), "{files:?}");
+}
+
+/// Another photo's export takes the file while Update makes this photo, with the very content this one's had: it is the
+/// other's file now.
+#[test]
+fn update_keeps_a_file_that_another_photo_took_with_the_same_content() {
+    let dir = TestDir::new("export-update-taken");
+    for on_disk in [true, false] {
+        let folder = dir.join(if on_disk { "on-disk" } else { "in-memory" });
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut s, mut ids, source) = one_photo(&folder);
+        if on_disk {
+            s.open_library(folder.join("library"), false).unwrap();
+            s.execute("library.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
+            ids = s.catalog.photos().map(|p| p.id).collect();
+        }
+        s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+        let copy = s.catalog.photos().map(|p| p.id).find(|id| *id != ids[0]).unwrap();
+        let out = folder.join("out");
+        let plain = json!({"metadata": "none"});
+        let (first, _) = export(&mut s, &ids, &out, plain.clone());
+        let path = first[0]["path"].as_str().unwrap().to_owned();
+        let before = std::fs::read(&path).unwrap();
+
+        expose(&mut s, ids[0], 1.5);
+        let mut all = json!({"format": "jpeg", "longEdge": 48, "conflict": "update"});
+        all.as_object_mut().unwrap().extend(plain.as_object().unwrap().clone());
+        let options = ExportOptions::from_json(&all);
+        let items = prepare_batch(&mut s, &ids, &options).unwrap();
+        all["conflict"] = json!("overwrite");
+        let over = ExportOptions::from_json(&all);
+        let mut theirs = Some(prepare_batch(&mut s, &[copy], &over).unwrap());
+        // (asked after the look at the folder, right before this photo is made)
+        let mut take = |_, _: &str| {
+            let to = Destination { dir: out.to_string_lossy().into_owned(), exact: Some(path.clone()) };
+            let items = theirs.take().unwrap();
+            let files = run_batch_with_history(items, &over, &to, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+            assert_eq!(files[0]["path"], json!(path), "{files:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "the same content");
+            true
+        };
+        let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+        let files = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut take).files.unwrap();
+        assert!(files[0]["path"].is_string() && files[0]["path"] != json!(path), "{files:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
