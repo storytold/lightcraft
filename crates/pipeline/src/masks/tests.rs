@@ -1123,3 +1123,20 @@ fn alpha_cache_is_tied_to_the_mattes() {
     assert_eq!(c.take(Some(&a)).len(), 1);
     assert!(c.is_empty());
 }
+
+#[test]
+fn an_inverted_depth_range_never_widens_a_mask() {
+    let (w, h) = (32, 16);
+    let part = |op, invert, shape| MaskComponent { name: None, op, invert, shape };
+    let linear = || part(MaskOp::Add, false, MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) });
+    let depth = |op| part(op, true, MaskShape::DepthRange { lo: 0.2, hi: 0.8, feather: 0.1 });
+    let alpha = |components| {
+        let m = Mask { components, ..Default::default() };
+        evaluate_one(&m, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None).data
+    };
+    let nothing = |a: Vec<f32>| a.iter().all(|v| *v == 0.0);
+    assert!(nothing(alpha(vec![depth(MaskOp::Add)])), "alone");
+    assert_eq!(alpha(vec![linear(), depth(MaskOp::Intersect)]), alpha(vec![linear()]), "intersected");
+    assert_eq!(alpha(vec![linear(), depth(MaskOp::Add)]), alpha(vec![linear()]), "added");
+    assert!(nothing(alpha(vec![linear(), depth(MaskOp::Subtract)])), "subtracted");
+}

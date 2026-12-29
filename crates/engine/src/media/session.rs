@@ -31,6 +31,18 @@ fn camera_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
     }
 }
 
+/// Preserve pre-fix renders unless a visible depth-range component used to invert empty alpha.
+fn salt_depth_range(k: &mut Hasher128, settings: &DevelopSettings) {
+    if settings
+        .masks
+        .iter()
+        .filter(|m| m.visible)
+        .any(|m| m.components.iter().enumerate().any(|(i, c)| c.invert && !lightcraft_pipeline::masks::component_inverts(c, i == 0)))
+    {
+        k.str("depth-range-inversion");
+    }
+}
+
 /// What the measured camera profiles add to the key of a picture on screen: a raw developed with others is another
 /// picture, so a view that stays open renders it again.
 fn profiles_on_screen(p: &Photo) -> u64 {
@@ -250,6 +262,7 @@ impl crate::Session {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
+            salt_depth_range(&mut k, &settings);
             // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
             if salt != 0 {
                 k.u64(salt);
@@ -382,6 +395,7 @@ impl crate::Session {
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION);
         with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
+        salt_depth_range(&mut k, settings);
         salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
         if lens != 0 {
@@ -588,6 +602,7 @@ impl crate::Session {
         let mut k = Hasher128::new();
         k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
+        salt_depth_range(&mut k, &p.develop);
         if salt != 0 {
             k.u64(salt);
         }

@@ -517,6 +517,17 @@ pub fn evaluate_one_without_guide(m: &Mask, frame: &Frame, w: usize, h: usize, e
     evaluate_one_with(m, frame, w, h, None, ev, mattes)
 }
 
+/// Whether `comp`'s alpha is inverted before it is combined; `first`: it is its mask's first component.
+///
+/// There is no depth data, so a [`MaskShape::DepthRange`] is empty: nothing is known to be in range, and its
+/// inverse must not select everything. An inverted one that adds to the selection (the first, or an added
+/// one) is therefore left empty. One that is subtracted or intersected can only shrink the mask, so it keeps
+/// its inversion.
+pub fn component_inverts(comp: &MaskComponent, first: bool) -> bool {
+    let adds = first || comp.op == MaskOp::Add;
+    comp.invert && !(adds && matches!(comp.shape, MaskShape::DepthRange { .. }))
+}
+
 /// Evaluate the mask with an optional image guide. Returns `None` if the mask needs the guide.
 pub(crate) fn evaluate_one_with(
     m: &Mask,
@@ -533,7 +544,7 @@ pub(crate) fn evaluate_one_with(
     let mut first = true;
     for comp in &m.components {
         let mut c = shape_alpha_with(&comp.shape, frame, w, h, guide, ev, mattes)?;
-        if comp.invert {
+        if component_inverts(comp, first) {
             map_rows(&mut c, |v| *v = 1.0 - *v);
         }
         if first {

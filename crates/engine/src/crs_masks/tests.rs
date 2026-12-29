@@ -125,6 +125,27 @@ fn range_to_white_stays_open_and_unmapped_local_sliders_are_reported() {
 }
 
 #[test]
+fn an_inverted_depth_range_is_kept_and_reported() {
+    // written for this test
+    let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+ <crs:MaskGroupBasedCorrections><rdf:Seq>
+  <rdf:li><rdf:Description crs:What="Correction" crs:LocalExposure2012="0.25">
+   <crs:CorrectionMasks><rdf:Seq>
+    <rdf:li crs:What="Mask/RangeMask" crs:MaskInverted="true"><crs:CorrectionRangeMask crs:Type="3" crs:DepthRange="0.1 0.2 0.6 0.7"/></rdf:li>
+   </rdf:Seq></crs:CorrectionMasks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:MaskGroupBasedCorrections>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let d = lightcraft_meta::parse_xmp(x).unwrap();
+    let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), crate::crs::Target::Any, 1.5);
+    let s = DevelopSettings::default().merged(&partial).expect("valid settings");
+    let c = &s.masks[0].components[0];
+    assert!(c.invert && matches!(c.shape, MaskShape::DepthRange { .. }), "{c:?}");
+    assert_eq!(unmapped, ["Mask: depth range"]);
+}
+
+#[test]
 fn a_negative_local_grain_reads_as_zero() {
     let m = local_values(|k| (k == "LocalGrain").then_some(-0.3));
     assert_eq!(m["grain"], json!(0.0));
