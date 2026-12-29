@@ -643,13 +643,21 @@ fn is_length(len: usize, pitch: f32, format: Format) -> bool {
 /// A slide: the film beside its holes is as dark as the holder, so there is no rebate to read. The
 /// frame is 24 mm high midway between the rows of holes, and runs along as far as the picture shows.
 /// `None` when the scan is not read as a slide; `Some(None)` when what is as dark as that is a dense
-/// colour negative.
-fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<Option<Holes>>)) -> Option<Option<Slide>> {
+/// negative.
+fn slide(
+    img: &Img,
+    light: f32,
+    given_base: Option<[f32; 3]>,
+    hint: Option<Format>,
+    (win, rows): (Window, Vec<Option<Holes>>),
+) -> Option<Option<Slide>> {
     let across =
         [(TOP, BOTTOM), (LEFT, RIGHT)].into_iter().find_map(|(a, b)| Some((a, rows.get(a).copied().flatten()?, b, rows.get(b).copied().flatten()?)));
     let (near, first, far, second) = across?;
+    // depths of the film just inside a row of holes, clear of their blur
+    let inside = |h: Holes| h.inner + 3..h.inner + 9;
     let beside = |s: usize, h: Holes| {
-        let v: Vec<f32> = (h.inner + 3..h.inner + 9)
+        let v: Vec<f32> = inside(h)
             .flat_map(|t| win.lines(s, 0.2).map(move |i| (i, t)))
             .filter_map(|(i, t)| img.luma.get(win.at(s, i, t, img.w)).copied())
             .filter(|l| l.is_finite())
@@ -662,7 +670,9 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
     if dark >= 0.09 * light {
         return None;
     }
-    if masked(near, first) && masked(far, second) {
+    // so does a picked film base far brighter than that film: it is not the unexposed film of a slide
+    let exposed = given_base.is_some_and(|[r, g, b]| (r + g + b) / 3.0 > 2.0 * dark);
+    if exposed || (masked(near, first) && masked(far, second)) {
         return Some(None);
     }
     let [x0, y0, x1, y1] = win.0;
@@ -676,11 +686,15 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
     let column = |u: usize| -> Vec<f32> {
         (lo..hi).filter_map(|c| img.luma.get(if flat { c * img.w + u } else { u * img.w + c }).copied()).filter(|l| l.is_finite()).collect()
     };
-    // (a line that is bare light right across is past the film, not picture)
-    let lit = |u: usize| {
-        let v = column(u);
-        quantile(&v, 0.75) > level && quantile(&v, 0.1) < 0.85 * light
+    // bare light beside either edge of the picture's band: the line is past the film's end, or part of
+    // it is (a white part of the picture has dark film beside it)
+    let past = |u: usize| {
+        [(near, first), (far, second)].iter().any(|&(s, h)| {
+            let v: Vec<f32> = inside(h).filter_map(|t| img.luma.get(win.at(s, u, t, img.w)).copied()).filter(|l| l.is_finite()).collect();
+            quantile(&v, 0.5) > 0.85 * light
+        })
     };
+    let lit = |u: usize| quantile(&column(u), 0.75) > level && !past(u);
     let (a, b) = if flat { (x0, x1) } else { (y0, y1) };
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for u in (a..b).filter(|&u| lit(u)) {
@@ -870,8 +884,8 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
     let turned = turn.map(|t| (t, Img::turned(&cells, t)));
     let found = turned
         .as_ref()
-        .and_then(|(t, img)| Some((*t, slide(img, light, hint, slide_rows(img, light))?)))
-        .or_else(|| Some((0.0, slide(&flat, light, hint, (whole, rows))?)));
+        .and_then(|(t, img)| Some((*t, slide(img, light, given_base, hint, slide_rows(img, light))?)))
+        .or_else(|| Some((0.0, slide(&flat, light, given_base, hint, (whole, rows))?)));
     // (the holder is darker still than the dense picture of such a negative)
     let floor = if matches!(found, Some((_, None))) { FILM / 8.0 } else { FILM };
     if let Some((angle, Some(Slide { rect, rows }))) = found {
@@ -1172,6 +1186,33 @@ mod tests {
     }
 
     #[test]
+    fn a_white_part_of_a_slides_picture_is_not_bare_light() {
+        let half = [0.37, 0.24, 0.63, 0.76];
+        let scan = render(|x, u, v| {
+            if inside([0.37, 0.24, 0.45, 0.76], u, v) {
+                [1.0; 3]
+            } else if inside(half, u, v) {
+                [0.25; 3]
+            } else {
+                slide_sample(x, u, v, &[])
+            }
+        });
+        assert_finds(&scan, half);
+    }
+
+    /// The film ends unevenly, with bare light behind it: lines that are part film, part light.
+    #[test]
+    fn an_uneven_film_end_is_not_taken_for_picture() {
+        let scan =
+            render(
+                |x, u, v| {
+                    if (0.07..0.93).contains(&v) && (u >= 0.795 || (u >= 0.765 && v < 0.55)) { [1.0; 3] } else { slide_sample(x, u, v, &[SLIDE]) }
+                },
+            );
+        assert_finds(&scan, SLIDE);
+    }
+
+    #[test]
     fn a_stated_format_a_slide_does_not_have_is_declined() {
         let scan = render(|x, u, v| slide_sample(x, u, v, &[SLIDE]));
         assert!(locate(&scan, W, H, None, Some(Format::Mm35)).is_some());
@@ -1296,6 +1337,27 @@ mod tests {
         });
         let found = locate(&scan, W, H, None, None).expect("a frame");
         assert!(found.rect[3] - found.rect[1] > 0.75 && found.rect[2] - found.rect[0] > 0.9, "{found:?}");
+    }
+
+    /// Without the mask's colour a dense negative over its holes looks like a slide, unless the picked
+    /// film base says that the film beside the holes is exposed.
+    #[test]
+    fn a_picked_film_base_keeps_a_dense_black_and_white_negative_from_being_a_slide() {
+        let base = [0.48333335; 3];
+        let scan = render(|x, u, v| {
+            if ((0.12..0.20).contains(&v) || (0.80..0.88).contains(&v)) && x % 41 < 16 {
+                [1.0; 3]
+            } else if (0.12..0.88).contains(&v) {
+                let [r, g, b] = picture(u, v);
+                [(r + g + b) / 3.0 * 0.1; 3]
+            } else if (0.1..0.9).contains(&v) {
+                base.map(|b| b * 0.2)
+            } else {
+                [0.0004; 3]
+            }
+        });
+        let found = locate(&scan, W, H, Some(base.map(|b| b * 0.2)), None);
+        assert!(found.is_none_or(|f| f.rect[3] - f.rect[1] > 0.75), "{found:?}");
     }
 
     /// A flat sky along one side is darker than the rebate on another: the coloured band is the film.
