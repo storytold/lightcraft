@@ -1356,7 +1356,8 @@ impl ImportJob {
                     Some(BrowsedFile::Unchanged) | None => {
                         // (from here on the library's file: a later spelling of it is a path duplicate)
                         self.known.note(&f);
-                        out.items.push(self.promote_browsed(f, id, hash));
+                        let item = self.promote_browsed(f, id, hash, &mut out.anyway);
+                        out.items.push(item);
                         self.done.fetch_add(1, Relaxed);
                     }
                 },
@@ -1431,24 +1432,47 @@ impl ImportJob {
     }
 
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
-    /// the same content, or promoted (and from then on the library's).
-    fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>) -> PreparedItem {
+    /// the same content, or promoted (and from then on the library's). One to import anyway is told from the known
+    /// files by identity, as a file that wasn't browsed is: a distinct file is promoted all the same (noted in
+    /// `anyway`, the commit gives it its own key), the library's own file under another name is a path duplicate, and
+    /// one that can't be told apart stays a content duplicate.
+    fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>, anyway: &mut std::collections::HashSet<String>) -> PreparedItem {
         // a library photo with the same content comes first, and a file promoted earlier
         // (here or in a previous batch) counts as the library's from then on
         // (a browsed Duplicate's own `:dup<id>` hash: a photo of its own, never a copy of another)
         if let Some(h) = hash.as_deref().filter(|h| crate::sync::base_hash(h).len() == h.len()) {
-            if let Some(existing) = self.by_hash.get(h) {
-                let format = self.local_files.get(&f).map(|(_, format)| format.clone());
-                return PreparedItem::Duplicate {
-                    path: f,
-                    existing: *existing,
-                    reason: "content",
-                    hash,
-                    restore: RestoreTarget::Decide { format },
-                    file: None,
-                };
+            match self.by_hash.get(h).copied() {
+                Some(existing) => {
+                    let ticked = self.anyway.contains(&normalize_import_path(&f));
+                    match self.tell_anyway(&f, ticked, self.opts.on_deleted == OnDeleted::Fresh) {
+                        Some(None) => {
+                            anyway.insert(normalize_import_path(&f));
+                        }
+                        Some(Some(known)) => {
+                            return PreparedItem::Duplicate {
+                                path: f,
+                                existing: known.record,
+                                reason: "path",
+                                hash,
+                                restore: RestoreTarget::Decide { format: None },
+                                file: None,
+                            };
+                        }
+                        None => {
+                            let format = self.local_files.get(&f).map(|(_, format)| format.clone());
+                            return PreparedItem::Duplicate {
+                                path: f,
+                                existing,
+                                reason: "content",
+                                hash,
+                                restore: RestoreTarget::Decide { format },
+                                file: None,
+                            };
+                        }
+                    }
+                }
+                None => index_hash(&mut self.by_hash, h, Some(id)),
             }
-            index_hash(&mut self.by_hash, h, Some(id));
         }
         // a file that was only browsed (Local) joins the library when it is imported for real
         self.by_path.insert(f, (id, false, hash));

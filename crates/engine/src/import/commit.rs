@@ -1167,6 +1167,22 @@ pub fn commit_batch(
                 if let Some(h) = content {
                     new_hash.entry(crate::sync::base_hash(h).to_string()).or_insert(id);
                 }
+                // a browsed file imported anyway: its own key, as a file imported anyway is added with
+                if let Some(photo) = s.catalog.photo(id)
+                    && let Source::File { path } = &photo.source
+                    && let (Some(hash), true) = import_content_hash(id, path, content.map(str::to_owned), &anyway, &new_hash, &by_base, &trash.purged)
+                {
+                    report.imported_anyway += 1;
+                    ops.push(Op::SetContent {
+                        id,
+                        width: photo.width,
+                        height: photo.height,
+                        file_size: photo.file_size,
+                        content_hash: Some(hash),
+                        preview_only: photo.preview_only.clone(),
+                        preview_checked: photo.content_stamp().to_owned(),
+                    });
+                }
                 report.imported.push(id.0);
                 report.promoted.insert(id.0);
             }
