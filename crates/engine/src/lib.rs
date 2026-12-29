@@ -3172,10 +3172,11 @@ impl Session {
             if let Some(i) = &mut self.interaction {
                 i.follow_mask_edit(&shown_now.masks, &requested.masks, component_edit);
             }
-            let as_shot = self.as_shot_wb_of(id, &requested);
             // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
+            // (nor does it need the as-shot one, which copies all the settings)
+            let as_shot = (names_wb || requested.wb != shown_now.wb).then(|| self.as_shot_wb_of(id, &requested));
             if let Some(i) = &mut self.interaction
-                && (names_wb || requested.wb != shown_now.wb)
+                && let Some(as_shot) = as_shot
             {
                 let numbers = auto_wb == AutoWb::Numbers && requested.wb.mode == lightcraft_develop::WbMode::Auto;
                 i.requested_wb = requested.wb;
