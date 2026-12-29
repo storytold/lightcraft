@@ -536,6 +536,15 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Pin points to watch their pixel values
+- Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
+  and choose **Pin Pixel Values Here**, or choose **Pin a Point** from the menu on the strip. Each point has a numbered
+  ring on the photo and a row with its values, which change as you edit.
+- Drag a ring to move it, and use the × on its row to remove it. With the keyboard, Tab to a ring, move it with the arrow
+  keys (Shift for bigger steps) and remove it with Delete.
+- A point stays on its place in the photo when you crop, rotate or straighten. Points aren't part of the edit, and they
+  are gone when you close LightCraft.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

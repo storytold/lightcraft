@@ -175,14 +175,15 @@ pub const EDGE: usize = 512;
 const PRIORITY: u32 = 80;
 
 /// Ask for the scopes' frame of `id` while anything reads it: a scope is on, or the pixel
-/// readout is on and the pointer is over the photo (only then: the readout alone costs no render
-/// while the pointer is elsewhere). Only the pass that draws for real asks.
+/// readout is on and the pointer is over the photo or a point is pinned on it (only then: the readout alone costs
+/// no render while the pointer is elsewhere). Only the pass that draws for real asks.
 pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId) {
     // the Lab histogram, drawn just above, has asked for this same frame already
     if app.ui.histogram && app.ui.histogram_mode == crate::state::HistogramMode::Lab {
         return;
     }
-    let needed = !strip(app).is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
+    let read = || hovered_point(app, ui.ctx()).is_some() || !crate::pixel_pins::of(app, id).is_empty();
+    let needed = !strip(app).is_empty() || (app.ui.pixel_values && read());
     if needed && crate::panels::detail::host::live(ui) {
         request(app, id);
     }
@@ -557,9 +558,13 @@ fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId, state: &State<'
 /// The colour of the photo under the pointer, encoded in the colour space of the scopes' frame of `id`
 /// (returned with it), once that frame is rendered.
 pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<([u8; 3], lightcraft_engine::pipeline::OutputSpace)> {
+    color_at(app, id, hovered_point(app, ctx)?)
+}
+
+/// The colour of `id` at `point`, a fraction of the cropped photo's width and height, as [`hovered_color`] gives it.
+pub(crate) fn color_at(app: &LightcraftApp, id: PhotoId, point: [f32; 2]) -> Option<([u8; 3], lightcraft_engine::pipeline::OutputSpace)> {
     let frame = frame(app, id)?;
-    let rgb = lightcraft_raster::scope::color_at(&frame.image, hovered_point(app, ctx)?)?;
-    Some((rgb, frame.space))
+    Some((lightcraft_raster::scope::color_at(&frame.image, point)?, frame.space))
 }
 
 /// A space's short name for a scope's header (English; translated where shown): `label` without the
@@ -665,13 +670,18 @@ fn announce_space(ui: &mut egui::Ui, space: lightcraft_engine::pipeline::OutputS
 /// The point of the photo under the pointer, as a fraction of the cropped photo's width and
 /// height, while the pointer is over the edited photo in the loupe.
 pub(crate) fn hovered_point(app: &LightcraftApp, ctx: &egui::Context) -> Option<[f32; 2]> {
+    shown_point(app, ctx, ctx.pointer_hover_pos()?)
+}
+
+/// [`hovered_point`] for any place on screen.
+pub(crate) fn shown_point(app: &LightcraftApp, ctx: &egui::Context, at: Pos2) -> Option<[f32; 2]> {
     if app.ui.view != crate::state::ViewMode::Detail {
         return None;
     }
     let before_held = ctx.input(|i| i.key_down(egui::Key::Backslash));
     let canvas = app.canvas_rect?;
     let pane = app.after_pane.unwrap_or(canvas);
-    frame_point(ctx.pointer_hover_pos()?, app.image_rect?, canvas, pane, app.ui.before_after, before_held)
+    frame_point(at, app.image_rect?, canvas, pane, app.ui.before_after, before_held)
 }
 
 /// Where `pos` falls on the photo drawn at `img` in the loupe's `canvas`, as a fraction of the

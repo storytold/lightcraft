@@ -1,0 +1,234 @@
+//! Pinned points (`view.pixelPins`): the rows under the pixel readout and the rings on the photo.
+
+use std::time::Duration;
+
+use egui::{Rect, vec2};
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::{LightcraftApp, Services};
+
+const T: Duration = Duration::from_secs(20);
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// The demo library in Detail with the Edit panel on a selected photo.
+fn edit_panel() -> Headless {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let id = h.app.session.visible_cloned()[0].0;
+    done(&mut h, "library.select", json!({"ids": [id]}));
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h
+}
+
+fn done(h: &mut Headless, command: &str, params: Value) -> Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    r["result"].clone()
+}
+
+fn refused(h: &mut Headless, params: Value) {
+    let before = h.app.ui.pixel_pins.clone();
+    let r = h.request("engine.execute", json!({"command": "view.pixelPins", "params": params}), T);
+    assert_eq!(r["ok"], false, "{params}: {r}");
+    assert_eq!(h.app.ui.pixel_pins, before, "{params} changes nothing");
+}
+
+/// The pinned points once nothing is on its way any more.
+fn points(h: &mut Headless) -> Vec<Value> {
+    h.settle(SETTLE);
+    let r = done(h, "view.pixelPins", json!({}));
+    assert_eq!(r["updating"], false, "{r}");
+    r["points"].as_array().expect("a list").clone()
+}
+
+fn at(point: &Value) -> [f64; 2] {
+    serde_json::from_value(point["at"].clone()).unwrap_or_else(|_| panic!("a point that shows: {point}"))
+}
+
+fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01
+}
+
+fn widget(h: &Headless, id: &str) -> Option<Rect> {
+    h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn key(h: &mut Headless, name: &str) {
+    let r = h.request("ui.key", json!({"key": name}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+}
+
+/// What a screen reader reads, one line a node.
+fn spoken(h: &mut Headless) -> String {
+    h.settle(SETTLE);
+    format!("{:?}", h.view.accesskit)
+}
+
+/// Points keep their values in view as the edit changes, with the pointer nowhere near them.
+#[test]
+fn pinned_values_follow_the_edit() {
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.3, 0.4]}));
+    done(&mut h, "view.pixelPins", json!({"add": [0.7, 0.6]}));
+    let before = points(&mut h);
+    assert_eq!(before.len(), 2);
+    assert!(near(at(&before[0]), [0.3, 0.4]) && near(at(&before[1]), [0.7, 0.6]), "{before:?}");
+    assert_ne!(before[0]["point"], before[1]["point"]);
+    done(&mut h, "develop.set", json!({"control": "light.exposure", "value": -2.0}));
+    let after = points(&mut h);
+    let sum = |p: &Value| p["rgb"].as_array().unwrap().iter().filter_map(Value::as_u64).sum::<u64>();
+    for (b, a) in before.iter().zip(&after) {
+        assert!(sum(a) < sum(b), "darker at each point: {b} then {a}");
+    }
+    let row = widget(&h, "pixelPin:1").expect("a row for the first point");
+    assert!(widget(&h, "canvas:pixelPin:1").is_some_and(|ring| h.app.image_rect.unwrap().contains(ring.center())));
+    assert!(row.top() >= widget(&h, "pixelValues").unwrap().top(), "under the readout");
+    let values = after[0]["values"].as_str().unwrap();
+    assert!(spoken(&mut h).contains(values), "a screen reader can read {values}");
+}
+
+/// A point stays on what it was pinned on when the photo is cropped, turned or flipped, and one that is cropped away is
+/// listed without a place.
+#[test]
+fn a_point_stays_on_its_place_in_the_photo() {
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.25, 0.5]}));
+    done(&mut h, "view.pixelPins", json!({"add": [0.9, 0.5]}));
+    let rgb = |p: &Value| p["rgb"].as_array().map(|c| c.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+    let before = points(&mut h);
+    done(&mut h, "crop.set", json!({"rect": [0.0, 0.0, 0.5, 1.0]}));
+    let cropped = points(&mut h);
+    assert!(near(at(&cropped[0]), [0.5, 0.5]), "in the middle of the half that is left: {cropped:?}");
+    assert!(cropped[1]["at"].is_null() && cropped[1]["rgb"].is_null(), "cropped away: {cropped:?}");
+    assert!(widget(&h, "pixelPin:2").is_some() && widget(&h, "canvas:pixelPin:2").is_none(), "its row stays, its ring goes");
+    done(&mut h, "crop.reset", json!({}));
+    done(&mut h, "photo.rotateRight", json!({}));
+    let turned = points(&mut h);
+    assert!(near(at(&turned[0]), [0.5, 0.25]), "a quarter turn clockwise: {turned:?}");
+    for (b, a) in before.iter().zip(&turned) {
+        let (b, a) = (rgb(b).unwrap(), rgb(a).unwrap());
+        assert!(b.iter().zip(&a).all(|(b, a)| (b - a).abs() < 24.0), "the same part of the photo: {b:?} then {a:?}");
+    }
+}
+
+/// Each photo has its own points for as long as the app is open, also over a `ui.set`.
+#[test]
+fn points_belong_to_their_photo() {
+    let mut h = edit_panel();
+    let photos = h.app.session.visible_cloned();
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    done(&mut h, "library.select", json!({"ids": [photos[1].0]}));
+    assert!(points(&mut h).is_empty() && widget(&h, "pixelPin:1").is_none());
+    let r = h.request("ui.set", json!({"filmstrip": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    done(&mut h, "library.select", json!({"ids": [photos[0].0]}));
+    assert_eq!(points(&mut h).len(), 1);
+}
+
+/// What the command is given wrong changes nothing, and a removed point's number is given to the next one.
+#[test]
+fn the_command_refuses_what_it_cannot_do() {
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    let bad = [
+        json!({"add": [1.2, 0.5]}),
+        json!({"add": 3}),
+        json!({"remove": 5}),
+        json!({"move": {"point": 5, "at": [0.1, 0.1]}}),
+        json!({"move": {"point": 1}}),
+        json!({"add": [0.1, 0.1], "remove": 1}),
+        json!({"clear": "yes"}),
+    ];
+    for params in bad {
+        refused(&mut h, params);
+    }
+    while crate::pixel_pins::of(&h.app, h.app.session.active().unwrap()).len() < crate::pixel_pins::MAX {
+        done(&mut h, "view.pixelPins", json!({"add": [0.2, 0.2]}));
+    }
+    refused(&mut h, json!({"add": [0.8, 0.8]}));
+    done(&mut h, "view.pixelPins", json!({"remove": 2}));
+    let r = done(&mut h, "view.pixelPins", json!({"add": [0.8, 0.8]}));
+    assert_eq!(r["added"], 2);
+    done(&mut h, "view.pixelPins", json!({"clear": true}));
+    assert!(points(&mut h).is_empty());
+}
+
+/// The mouse: a point is dragged, which neither pans nor zooms the photo, and its row's button removes it. An armed
+/// picker keeps its click on a point.
+#[test]
+fn the_mouse_moves_and_removes_a_point() {
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    let start = at(&points(&mut h)[0]);
+    let ring = widget(&h, "canvas:pixelPin:1").expect("a ring on the photo").center();
+    let (zoom, to) = (h.app.ui.zoom, ring + vec2(120.0, -60.0));
+    let r = h.request("ui.drag", json!({"x": ring.x, "y": ring.y, "toX": to.x, "toY": to.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let moved = at(&points(&mut h)[0]);
+    assert!(moved[0] > start[0] && moved[1] < start[1], "{start:?} then {moved:?}");
+    let ring = widget(&h, "canvas:pixelPin:1").unwrap().center();
+    assert!((ring - to).length() < 3.0, "under the pointer: {ring:?}, {to:?}");
+    h.request("ui.click", json!({"x": ring.x, "y": ring.y}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.zoom, zoom, "a click on a point is not the photo's");
+
+    let r = h.request("ui.set", json!({"tool": "wbPicker"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h.request("ui.click", json!({"x": ring.x, "y": ring.y}), T);
+    h.settle(SETTLE);
+    let settings = h.app.session.develop_of(h.app.session.active().unwrap()).unwrap();
+    assert_eq!(settings.wb.mode, lightcraft_develop::WbMode::Custom, "the picker picked");
+
+    // the photo's menu pins where it was opened, not where its row is
+    let r = h.request("ui.set", json!({"tool": ""}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let img = h.app.image_rect.unwrap();
+    let spot = img.min + img.size() * vec2(0.2, 0.3);
+    h.request("ui.click", json!({"x": spot.x, "y": spot.y, "button": "right"}), T);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "loupeMenu:pinPixelValues"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let all = points(&mut h);
+    assert!(all.len() == 2 && near(at(&all[1]), [0.2, 0.3]), "{all:?}");
+    done(&mut h, "view.pixelPins", json!({"remove": 2}));
+
+    let r = h.request("ui.clickWidget", json!({"id": "pixelPin:1:remove"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(points(&mut h).is_empty());
+    assert!(spoken(&mut h).contains("Point 1 removed"), "said, as it happens away from the focus");
+}
+
+/// The keyboard: chosen from the strip's menu a point gets the focus, the arrows move it, Delete removes it, and a
+/// Delete that is still held then does not reach the photo.
+#[test]
+fn the_keyboard_adds_moves_and_removes_a_point() {
+    let mut h = edit_panel();
+    let photos = h.app.session.visible_cloned().len();
+    let active = h.app.session.active();
+    let face = crate::control::widget_hit(&h.app, "dropdown:pixelFormat").expect("the strip's menu").id;
+    craft::ui::runtime::focus::request(&h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(face));
+    h.settle(SETTLE);
+    key(&mut h, "enter");
+    // the last row that can be chosen: with no point there is none to remove
+    key(&mut h, "End");
+    key(&mut h, "enter");
+    let start = at(&points(&mut h)[0]);
+    let id = crate::canvas_keys::id("pixelPin:1");
+    assert!(h.view.ctx.memory(|m| m.has_focus(id)), "the new point has the focus");
+    key(&mut h, "right");
+    key(&mut h, "down");
+    let moved = at(&points(&mut h)[0]);
+    assert!(moved[0] > start[0] && moved[1] > start[1], "{start:?} then {moved:?}");
+    assert_eq!(h.app.session.active(), active, "the arrows were the point's");
+    for _ in 0..3 {
+        key(&mut h, "delete");
+    }
+    assert!(points(&mut h).is_empty());
+    assert_eq!(h.app.session.visible_cloned().len(), photos, "no photo was deleted");
+}

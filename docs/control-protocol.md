@@ -815,6 +815,16 @@ A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "w
 `"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also
 expands a collapsed column (`ui.dock` `open` and `activate` of a scope do too; for any other panel they leave a collapsed column as it is). A scope visible in an open icon flyout updates as you edit the photo.
 
+`view.pixelPins` pins up to eight points on the active photo and reads the colour at each. It takes one change at a
+time: `{"add": [x, y]}`, `{"move": {"point": 1, "at": [x, y]}}`, `{"remove": 1}` or `{"clear": true}`; with no parameters
+it only lists. A place is from 0 to 1 across and down the photo as it is shown (cropped and rotated). The answer is
+`{photo, format, updating, points: [{point, at, rgb, space, values}], added?}`: `rgb` is encoded in `space`, `values` is
+the text Pixel Values shows, and `added` is the new point's number. A point stays on its place in the photo when the
+crop, rotation or perspective changes; one that is cropped away has a null `at` and no colour. The colours come from a
+render: call again while `updating` is true (`ui.settle` waits for it). `add` also turns Pixel Values on. The points
+aren't part of the edit and are forgotten when the app closes. To read a colour without the window, use
+`photo.vectorscope {"at": [x, y]}`.
+
 `ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: center|tab|left|right|top|bottom|above|below`; `Center`, `Left`, `Right`, `Top` and `Bottom` also parse, while `tab`, `above` and `below` are lowercase only). Center and tab group with the target; side zones split beside it; above and below put the panel in a new group above or below the target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. Both commands return `{"docking": workspace}`.
 
 Invoke these UI commands through `engine.execute`, for example `{"command":"ui.dock","params":{"operation":"float","panel":"tools","rect":[100,100,320,440]}}`.

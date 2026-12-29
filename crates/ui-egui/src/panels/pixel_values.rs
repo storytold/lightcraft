@@ -5,12 +5,16 @@
 //! space they measure in (sRGB unless chosen), cropped, the 3 × 3 pixels round the point averaged. RGB is
 //! written as that space encodes it; HSL, HSB and Lab are of the colour as sRGB shows it. In a space other
 //! than sRGB the readout's name says which.
+//!
+//! Under the strip stands a row for each point pinned on the photo ([`crate::pixel_pins`]), read the same way; the
+//! strip's menu pins one.
 
 use craft::theme::TypeRole;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::primitives::IconSpec;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_color::perceptual::{rgb_to_hsl, rgb_to_hsv, srgb_to_cielab};
@@ -24,6 +28,8 @@ use crate::theme::Tokens;
 const HEIGHT: f32 = 30.0;
 /// The line under the values that names their colour space when it isn't sRGB: what the strip grows by.
 const SPACE_LINE: f32 = 16.0;
+/// A pinned point's row.
+const ROW: f32 = 22.0;
 
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
@@ -52,6 +58,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         crate::widgets::register_response("dropdown:pixelFormat", face_rect, &face.response);
     }
     let mut picked = None;
+    let mut pins = None;
+    let pinned = crate::pixel_pins::of(app, id).len();
     Menu::new(crate::i18n::tr("Pixel value format").to_owned()).id_salt("pixel-format-menu").values().opened_by(&face.response, Trigger::Click).show(
         ui,
         |ui, _| {
@@ -64,10 +72,26 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     picked = Some(f);
                 }
             }
+            craft::ui::display::Divider::horizontal().show(ui);
+            let pin = MenuItem::new(crate::i18n::tr("Pin a Point").to_owned()).enabled(pinned < crate::pixel_pins::MAX).show(ui);
+            let clear = MenuItem::new(crate::i18n::tr("Remove All Points").to_owned()).enabled(pinned > 0).show(ui);
+            if crate::panels::detail::host::live(ui) {
+                crate::widgets::register_response("pixelValues:pinPoint", pin.response.rect, &pin.response);
+                crate::widgets::register_response("pixelValues:removePoints", clear.response.rect, &clear.response);
+            }
+            if pin.ran {
+                pins = Some(PinAction::Add { by_key: !crate::widgets::pointer_clicked(&pin.response) });
+            }
+            if clear.ran {
+                pins = Some(PinAction::Clear);
+            }
         },
     );
     if live && let Some(f) = picked {
         let _ = app.run("view.pixelValues", json!({"format": f}));
+    }
+    if live && let Some(action) = pins {
+        action.run(app, ui.ctx(), id);
     }
     // the swatch and the values, or what to do to get some
     let x = face_rect.right() + 12.0;
@@ -107,6 +131,119 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             crate::panels::detail::host::target(ui, ("pixelValues", id), values_rect, crate::panels::detail::host::Target::new(text).hover_only());
         crate::widgets::register(ui, "pixelValues", values_rect);
     }
+    pinned_rows(app, ui, id, face.response.id);
+}
+
+/// What the strip's menu does with the pinned points.
+enum PinAction {
+    /// Pin one in the middle of the view. Chosen by key, the keyboard goes to it, to move it from there.
+    Add {
+        by_key: bool,
+    },
+    Clear,
+}
+
+impl PinAction {
+    fn run(self, app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+        let (params, by_key) = match self {
+            Self::Add { by_key } => (json!({"add": crate::pixel_pins::free_place(app, id)}), by_key),
+            Self::Clear => (json!({"clear": true}), false),
+        };
+        match app.run("view.pixelPins", params) {
+            Ok(done) => {
+                let added = done["added"].as_u64().and_then(|n| u8::try_from(n).ok());
+                app.ui.pixel_pins.focus = added.filter(|_| by_key).map(|n| (n, FOCUS_TRIES));
+                ctx.request_repaint();
+            }
+            Err(e) => app.toast_error(ctx, e),
+        }
+    }
+}
+
+/// The passes a new point asks for the keyboard focus: the menu that made it returns the focus as it closes.
+const FOCUS_TRIES: u8 = 4;
+
+/// A row for each point pinned on the photo: its number, the colour there, its values and a button that removes it.
+/// `face` is the strip's menu, where the keyboard goes when the last row it was on is gone.
+fn pinned_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, face: egui::Id) {
+    let live = crate::panels::detail::host::live(ui);
+    if live && let Some(said) = app.ui.pixel_pins.said(id).map(str::to_owned) {
+        let says = ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
+        says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said.clone()));
+        crate::widgets::announce_live(&says);
+    }
+    let pins = crate::pixel_pins::of(app, id).to_vec();
+    if pins.is_empty() {
+        return;
+    }
+    let map = crate::pixel_pins::PinMap::new(app, id);
+    let mut removed = None;
+    for (i, pin) in pins.iter().enumerate() {
+        let at = map.as_ref().map(|map| map.shown(pin));
+        if pinned_row(app, ui, id, pin.number, at.flatten()) {
+            removed = Some(i);
+        }
+    }
+    let Some(i) = removed.filter(|_| live) else { return };
+    let next = pins.get(i + 1).or_else(|| i.checked_sub(1).and_then(|before| pins.get(before)));
+    let next = next.map_or(face, |pin| remove_id(pin.number));
+    let had_focus = ui.memory(|m| m.has_focus(remove_id(pins[i].number)));
+    let _ = app.run("view.pixelPins", json!({"remove": pins[i].number}));
+    if had_focus {
+        craft::ui::runtime::focus::request(ui.ctx(), craft::ui::runtime::focus::FocusTarget::Id(next));
+    }
+}
+
+/// The id of the button that removes the point `number`.
+fn remove_id(number: u8) -> egui::Id {
+    egui::Id::unique(("lc-pixel-pin-remove", number))
+}
+
+/// The row of the point `number`, at `at` on the shown photo (`None`: cropped away). Whether its button was pressed.
+fn pinned_row(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, number: u8, at: Option<[f32; 2]>) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let live = crate::panels::detail::host::live(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(r, 0.0, t.field);
+    let line = r.center().y;
+    let font = Tokens::role(ui, TypeRole::Body);
+    p.text(pos2(r.left() + 8.0, line), Align2::LEFT_CENTER, number.to_string(), font.clone(), t.text_label);
+    let x = r.left() + 20.0;
+    let color = at.and_then(|at| crate::panels::scopes::color_at(app, id, at));
+    let spoken = match color {
+        Some((rgb, of)) => {
+            let space = of.scope_space();
+            let [sr, sg, sb] = space.to_srgb8(rgb);
+            let swatch = Rect::from_center_size(pos2(x + 6.0, line), vec2(12.0, 12.0));
+            p.rect_filled(swatch, 2.0, Color32::from_rgb(sr, sg, sb));
+            p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
+            let text = values_in(app.ui.pixel_format, rgb, &space);
+            p.text(pos2(swatch.right() + 6.0, line), Align2::LEFT_CENTER, &text, font, t.text);
+            if space.is_srgb() { text } else { crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label())) }
+        }
+        None => {
+            let why = crate::i18n::tr(if at.is_some() { "Measuring…" } else { "Outside the crop" }).to_string();
+            p.text(pos2(x, line), Align2::LEFT_CENTER, &why, font, t.text_dim);
+            why
+        }
+    };
+    let cross = Rect::from_center_size(pos2(r.right() - 11.0, line), vec2(18.0, 18.0));
+    let label = crate::i18n::tr_format!("Remove point {number}", number = number);
+    let remove = IconButton::new(IconSpec::svg(craft::behavior::IconId::new("close")))
+        .label(label.clone())
+        .tooltip(label)
+        .id(remove_id(number))
+        .show_at(ui, cross);
+    if !live {
+        return false;
+    }
+    crate::widgets::register_response(format!("pixelPin:{number}:remove"), cross, &remove.response);
+    let values = Rect::from_min_max(r.min, pos2(cross.left() - 2.0, r.bottom()));
+    let name = crate::i18n::tr_format!("Point {number}: {values}", number = number, values = spoken);
+    let _ = crate::panels::detail::host::target(ui, ("pixelPin", id, number), values, crate::panels::detail::host::Target::new(name).hover_only());
+    crate::widgets::register(ui, format!("pixelPin:{number}"), values);
+    remove.clicked()
 }
 
 /// The format menu's face, showing `format`.
