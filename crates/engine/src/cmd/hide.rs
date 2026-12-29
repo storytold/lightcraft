@@ -32,12 +32,16 @@ pub fn specs() -> Vec<CommandSpec> {
                     if ids.is_empty() || ids.iter().any(|id| s.catalog.photo(*id).is_none()) {
                         return Err(bad("photo.hide", "no such photo"));
                     }
-                    // (an open slider drag is its own step, on the photo it is on)
+                    // (the view first, then an open slider drag ends, as its own step on the photo it is on)
+                    let (before, active) = (s.visible_shared().1, s.active());
                     s.end_interaction()?;
-                    let before = s.visible_cloned();
                     s.hidden.extend(ids);
                     s.visible_key = None;
                     select_after_deletion(s, &before);
+                    if active.is_some() && s.active().is_none() {
+                        // the drag's preview had taken the photo out of the view already: it has no place to go on from
+                        s.keep_active_in_view();
+                    }
                     Ok(json!({"hidden": s.hidden.len(), "count": s.visible().len()}))
                 }
             )
@@ -199,6 +203,22 @@ mod tests {
             s.execute(leave, &json!({})).unwrap();
             assert_eq!((s.active(), s.active_mask, s.active_spot), (Some(PhotoId(3)), None, None), "{leave}");
         }
+    }
+
+    /// A drag that is under way ends first, as its own step. When its edit already took the photo out of the view, a
+    /// photo the view shows is active all the same.
+    #[test]
+    fn hiding_in_a_drag_that_left_the_view_leaves_a_photo_active() {
+        let mut s = session();
+        s.execute("library.filter", &json!({"edited": false})).unwrap();
+        s.execute("library.select", &json!({"ids": [3]})).unwrap();
+        assert_eq!(shown(&mut s), [1, 2, 3, 4, 5]);
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+        s.execute("photo.hide", &json!({})).unwrap();
+        assert_eq!((shown(&mut s), s.active()), (vec![1, 2, 4, 5], Some(PhotoId(1))));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!s.catalog.photo(PhotoId(3)).unwrap().is_edited(), "the drag is a step of its own");
     }
 
     /// Hiding is refused for a photo that isn't there, and hides none of the others then.
