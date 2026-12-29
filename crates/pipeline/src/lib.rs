@@ -731,9 +731,9 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
-    // (a crop keeps the light of its photo, which is measured on a frame of its own)
+    // (a crop keeps the light of its photo, which is measured on a frame of its own; the crop tool shows that very frame)
     let photo = (measure && hs_range::shadows_relative(s, lr_tone))
-        .then(|| geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) })
+        .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(src, info, s) })
         .filter(|photo| *photo != frame);
     let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame, photo.is_none(), haze.as_ref()) } else { None };
     if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
