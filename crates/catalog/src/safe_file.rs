@@ -36,10 +36,11 @@
 //!   or cut it), never through a link planted at its name, nor a FIFO or a device (issue #2552).
 //!   The replacing writes above are safe already: a rename replaces a link, it doesn't follow it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open the regular file at `path` when it is no larger than `max` bytes, returning it and its length.
@@ -97,6 +98,8 @@ fn open_to_read(path: &Path) -> io::Result<(File, fs::Metadata)> {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
+    /// The [`on_rename_wait`] hooks whose guards live, the newest last.
+    static RENAME_WAIT_HOOKS: RefCell<Vec<RenameWaitHook>> = const { RefCell::new(Vec::new()) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
@@ -184,6 +187,45 @@ impl Drop for FaultGuard {
     fn drop(&mut self) {
         FAIL_AFTER.with(|c| c.set(None));
     }
+}
+
+/// Test hook (in any crate): while the returned guard lives, `hook` is called **on the calling
+/// thread** each time a Windows rename that another program's open file refused is about to be
+/// waited out and tried again (see [`rename_over`]). A test can thereby end that hold exactly when
+/// a retry was seen, not after a guessed time. Nothing calls it where renames are not retried.
+/// Of several hooks only the newest whose guard lives is called. A hook that is running is not called again by a
+/// retried rename it starts itself (that wait only sleeps). A save whose hook panics removes its temp file.
+#[doc(hidden)]
+pub fn on_rename_wait(hook: impl FnMut() + 'static) -> RenameWaitGuard {
+    let hook: RenameWaitHook = Rc::new(RefCell::new(hook));
+    RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().push(Rc::clone(&hook)));
+    RenameWaitGuard(hook)
+}
+
+type RenameWaitHook = Rc<RefCell<dyn FnMut()>>;
+
+/// Ends its own [`on_rename_wait`] when dropped, and no other, in whatever order guards are
+/// dropped. It stays on the thread whose hook it set (not `Send`).
+#[doc(hidden)]
+pub struct RenameWaitGuard(RenameWaitHook);
+
+impl Drop for RenameWaitGuard {
+    fn drop(&mut self) {
+        RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().retain(|hook| !Rc::ptr_eq(hook, &self.0)));
+    }
+}
+
+/// What a retried rename waits with: the [`on_rename_wait`] hook of this thread, if any, then the sleep.
+fn wait_before_retry(duration: std::time::Duration) {
+    // (the list is not borrowed while the hook runs: it may set or end a hook, or panic; a running hook is
+    // borrowed, so a retried rename that it starts finds it busy and only sleeps)
+    let newest = RENAME_WAIT_HOOKS.with(|c| c.borrow().last().cloned());
+    if let Some(newest) = newest
+        && let Ok(mut hook) = newest.try_borrow_mut()
+    {
+        hook();
+    }
+    std::thread::sleep(duration);
 }
 
 /// Fault injection for tests (in any crate): while the returned guard lives, [`publish_new`]
@@ -545,6 +587,15 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_with(path, &mut |w| w.write_all(data)).map(|_| ())
 }
 
+/// [`write_atomic`] for `data` made from what `path` held when the caller read it. On Windows a rename that another
+/// program's open file refused is tried again (see [`rename_over`]); here only while `unchanged()` is true, which is
+/// asked after each wait, right before the next try. When it is false, the save stops with the refusal, the old file
+/// untouched, and the caller reads the file again before it decides anew. (A check and the rename after it can't be
+/// one step: a save in those few instants is not seen.) Elsewhere nothing is retried and `unchanged` is not asked.
+pub fn write_atomic_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged).map(|_| ())
+}
+
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
 /// file). Returns the length written.
 pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -573,7 +624,7 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    replace_waiting(path, sync, private, fill, &mut std::thread::sleep)
+    replace_waiting(path, sync, private, fill, &mut wait_before_retry)
 }
 
 /// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
@@ -585,14 +636,31 @@ fn replace_waiting(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
 ) -> io::Result<u64> {
+    replace_waiting_while(path, sync, private, fill, wait, &mut || true)
+}
+
+/// [`replace_waiting`], where a refused Windows rename is also tried again only while `unchanged` says that what the
+/// caller made `data` from is still what `path` holds. It is asked after each wait, right before the next try.
+fn replace_waiting_while(
+    path: &Path,
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    wait: &mut dyn FnMut(std::time::Duration),
+    unchanged: &mut dyn FnMut() -> bool,
+) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
+    // (a panic from `wait`, a test hook, must not leave the staged copy behind either)
+    let mut cleanup = DiscardOnUnwind { tmp: &tmp, file: &file, armed: true };
     #[cfg(windows)]
-    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait);
+    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait, unchanged);
     #[cfg(not(windows))]
     let renamed = {
-        let _ = wait;
+        let _ = (wait, unchanged);
         fs::rename(&tmp, path)
     };
+    cleanup.armed = false;
+    drop(cleanup);
     if let Err(e) = renamed {
         discard_temp(&tmp, &file);
         return Err(e);
@@ -602,6 +670,21 @@ fn replace_waiting(
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// Removes the temp file ([`discard_temp`]) when dropped while still `armed`: a save that unwound before it was renamed.
+struct DiscardOnUnwind<'a> {
+    tmp: &'a Path,
+    file: &'a File,
+    armed: bool,
+}
+
+impl Drop for DiscardOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            discard_temp(self.tmp, self.file);
+        }
+    }
 }
 
 /// Remove the temp file of a save that failed, never a file that came to the temp name since. On Windows by its handle
@@ -626,7 +709,7 @@ fn discard_temp(tmp: &Path, file: &File) {
 /// `tmp` can't be shown to be that file still (the folder or the name may belong to something else by then).
 pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
     #[cfg(windows)]
-    return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
+    return rename_when_free(tmp, path, staged, &mut wait_before_retry);
     #[cfg(not(windows))]
     {
         let _ = staged;
@@ -637,14 +720,21 @@ pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io:
 /// [`rename_over`], with `wait` called before each new try.
 #[cfg(windows)]
 fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
-    rename_retrying(tmp, path, staged, true, wait)
+    rename_retrying(tmp, path, staged, true, wait, &mut || true)
 }
 
 /// The retrying rename. With `staged`, it stops when `tmp` is shown to be another file than that handle. When `strict`,
 /// a name that can't be shown to be the handle's file (the volume gives no file ID) counts as another file; otherwise
 /// the retry goes on there, so that files on such volumes are still saved.
 #[cfg(windows)]
-fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+fn rename_retrying(
+    tmp: &Path,
+    path: &Path,
+    staged: Option<&File>,
+    strict: bool,
+    wait: &mut dyn FnMut(std::time::Duration),
+    unchanged: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let version = || fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
@@ -669,7 +759,8 @@ fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool,
         let replaced = staged.is_some_and(|file| {
             (strict || open_file_id(file).is_some()) && crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err()
         });
-        if replaced || version() != before {
+        // (the caller's own check last, right before the next try: it may read the file)
+        if replaced || version() != before || !unchanged() {
             return Err(e);
         }
     }
@@ -1494,7 +1585,82 @@ mod tests {
         let mut held = open();
         replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // a save made from what the file held stops waiting once that is no longer so, and goes on while it is
+        fs::write(&path, b"old").unwrap();
+        let mut held = open();
+        let mut asked = 0;
+        let mut changed = || {
+            asked += 1;
+            false
+        };
+        assert!(write_atomic_if_unchanged(&path, b"new", &mut changed).is_err());
+        assert_eq!(asked, 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let mut unchanged = || {
+            held = None;
+            true
+        };
+        write_atomic_if_unchanged(&path, b"new", &mut unchanged).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save made from a read replaces a file nobody has open, without asking whether it changed.
+    #[test]
+    fn a_save_made_from_a_read_replaces_a_free_file() {
+        let dir = temp("write-if-unchanged");
+        let path = dir.join("ui.json");
+        fs::write(&path, b"old").unwrap();
+        write_atomic_if_unchanged(&path, b"new", &mut || panic!("asked without a refused rename")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A rename-wait hook is called exactly while its guard lives: after it panicked too, and no
+    /// longer once the guard was dropped, by the hook itself or before a newer hook's guard.
+    #[test]
+    fn a_rename_wait_hook_lives_as_long_as_its_guard() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let note = |name| {
+            let calls = calls.clone();
+            move || calls.borrow_mut().push(name)
+        };
+        let wait = || wait_before_retry(std::time::Duration::ZERO);
+        let ran = || calls.take();
+
+        let older = on_rename_wait(note("older"));
+        let newer = on_rename_wait(note("newer"));
+        drop(older);
+        wait();
+        assert_eq!(ran(), ["newer"]);
+        drop(newer);
+        wait();
+        assert!(ran().is_empty());
+
+        let own = Rc::new(RefCell::new(None));
+        let ending = note("ending");
+        let guard = on_rename_wait({
+            let own = own.clone();
+            move || {
+                ending();
+                drop(own.borrow_mut().take());
+            }
+        });
+        *own.borrow_mut() = Some(guard);
+        wait();
+        wait();
+        assert_eq!(ran(), ["ending"]);
+
+        let panicking = note("panicking");
+        let _guard = on_rename_wait(move || {
+            panicking();
+            panic!("the hook failed");
+        });
+        for _ in 0..2 {
+            assert!(std::panic::catch_unwind(wait).is_err());
+        }
+        assert_eq!(ran(), ["panicking", "panicking"]);
     }
 
     #[cfg(any(unix, windows))]

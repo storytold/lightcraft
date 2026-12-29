@@ -1168,23 +1168,32 @@ impl LightcraftApp {
             (Some((n, e)), false) => {
                 self.ui.unsaved_seen = true;
                 let t = self.tick_now();
-                self.ui.toast = Some((
-                    crate::i18n::tr_format!(
-                        "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
-                        if n == 1 { "" } else { "s" },
-                        n = n,
-                        e = e
-                    ),
-                    t + 6.0,
-                    None,
-                ));
+                let notice = crate::i18n::tr_format!(
+                    "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
+                    if n == 1 { "" } else { "s" },
+                    n = n,
+                    e = e
+                );
+                // a toast still up whose message must not be lost (a synchronize's, with what it left out) takes it in
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.as_mut()) {
+                    (Some((text, until, _)), Some((shown, rest))) if text == shown && *until > t => {
+                        *text = format!("{rest}\n\n{notice}");
+                        *until = until.max(t + 12.0);
+                        shown.clone_from(text);
+                    }
+                    _ => self.ui.toast = Some((notice, t + 6.0, None)),
+                }
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => {
+                        text.clone_from(&rest);
+                        // (and keeps it should the next save fail)
+                        self.ui.toast_once_saved = Some((rest.clone(), rest));
+                    }
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }

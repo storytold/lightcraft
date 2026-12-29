@@ -113,7 +113,7 @@ type SidecarOp = Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>;
 
 /// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
 pub(crate) const CHANGED_WHILE_READ: &str =
-    "the photo changed while the folder was being read (an edit, or an update made in the background): read it again";
+    "the photo changed while the folder was being read (an edit, an update made in the background, or another sidecar became its own): read it again";
 
 /// Whether the catalog says the same of the photo's file in `a` and `b` (a reload in between changes this).
 pub(crate) fn same_file_facts(a: &Photo, b: &Photo) -> bool {
@@ -172,6 +172,8 @@ enum Naming {
 struct Read {
     id: PhotoId,
     photo: Arc<Photo>,
+    /// Where its sidecar was looked for.
+    lookup: SidecarLookup,
     op: Op,
     from: String,
     /// What reading its sidecar had to say; reported only when the read is committed.
@@ -377,7 +379,15 @@ impl FolderMetadataJob {
                     }
                     match (read, photo) {
                         (Ok(Some((op, from, warnings))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings, kept_own_profile: kept.contains(&id) });
+                            self.reads.push(Read {
+                                id,
+                                photo,
+                                lookup,
+                                op,
+                                from: from.display().to_string(),
+                                warnings,
+                                kept_own_profile: kept.contains(&id),
+                            });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -470,7 +480,8 @@ impl FolderMetadataJob {
     }
 
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
-    /// edited, deleted or moved since its file was read (it goes to `failed`). The result is
+    /// edited, deleted or moved since its file was read, or whose own sidecar is another one now (the naming preference
+    /// changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
     /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
@@ -481,8 +492,10 @@ impl FolderMetadataJob {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
                 let mut kept = Vec::new();
-                for r in std::mem::take(&mut self.reads) {
-                    if s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
+                let reads = std::mem::take(&mut self.reads);
+                let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+                for (r, lookup) in reads.into_iter().zip(lookups) {
+                    if r.lookup == lookup && s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
                         ops.push(r.op);
                         if r.kept_own_profile {
                             kept.push(r.id);
