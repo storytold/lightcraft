@@ -137,24 +137,46 @@ fn a_failed_render_leaves_no_old_values() {
     assert!(points(&mut h)[0]["rgb"].is_array());
 }
 
-/// Points put down from the menu stay in view, each beside the others, also when only a small part of the photo shows.
+/// Points put down from the menu each get a ring of their own on the edited photo: when only a small part of it shows, on
+/// a thin panorama, and beside the Before of a wipe.
 #[test]
 fn points_from_the_menu_land_in_view() {
     let mut h = edit_panel();
-    done(&mut h, "view.navigate", json!({"zoom": {"percent": 800.0}}));
-    h.settle(SETTLE);
-    let (img, canvas) = (h.app.image_rect.unwrap(), h.app.canvas_rect.unwrap());
-    assert!(img.width() > canvas.width() * 3.0, "zoomed in: {img:?} in {canvas:?}");
     let id = h.app.session.active().unwrap();
-    for _ in 0..crate::pixel_pins::MAX {
-        let place = crate::pixel_pins::free_place(&h.app, id);
-        done(&mut h, "view.pixelPins", json!({"add": place}));
+    let (fit, close) = (json!({"zoom": "fit"}), json!({"zoom": {"percent": 800.0}}));
+    let (whole, thin) = (json!({"rect": [0.0, 0.0, 1.0, 1.0]}), json!({"rect": [0.0, 0.4, 1.0, 0.45]}));
+    for (zoom, crop, compared) in [(&close, &whole, "off"), (&fit, &thin, "off"), (&fit, &whole, "split"), (&fit, &whole, "splitTopBottom")] {
+        done(&mut h, "crop.set", crop.clone());
+        done(&mut h, "view.navigate", zoom.clone());
+        let r = h.request("ui.set", json!({"beforeAfter": compared}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        for _ in 0..crate::pixel_pins::MAX {
+            let place = crate::pixel_pins::free_place(&h.app, id);
+            done(&mut h, "view.pixelPins", json!({"add": place}));
+        }
+        h.settle(SETTLE);
+        let ring = |n| widget(&h, &format!("canvas:pixelPin:{n}")).unwrap_or_else(|| panic!("a ring for point {n}: {crop} {compared}"));
+        let rings: Vec<_> = (1..=crate::pixel_pins::MAX).map(ring).collect();
+        for (i, a) in rings.iter().enumerate() {
+            assert!(h.app.canvas_rect.unwrap().contains(a.center()), "in view: {rings:?}");
+            assert!(rings[..i].iter().all(|b| !a.intersects(*b)), "clear of the rings before it: {crop} {compared} {rings:?}");
+        }
+        done(&mut h, "view.pixelPins", json!({"clear": true}));
     }
-    let on_screen: Vec<_> = points(&mut h).iter().map(|p| img.min + img.size() * vec2(at(p)[0] as f32, at(p)[1] as f32)).collect();
-    for (i, a) in on_screen.iter().enumerate() {
-        assert!(canvas.contains(*a), "point {i} at {a:?} is in {canvas:?}");
-        assert!(on_screen[..i].iter().all(|b| a.distance(*b) > 18.0), "clear of the rings before it: {on_screen:?}");
-    }
+}
+
+/// The strip names the space the points' values are in, also when the pointer is nowhere near the photo.
+#[test]
+fn the_space_of_the_values_is_named() {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": false, "space": "displayP3"}));
+    h.settle(SETTLE);
+    let named = |h: &mut Headless| h.painted_text().iter().filter(|t| *t == "Display P3").count();
+    let before = named(&mut h);
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    assert!(points(&mut h)[0]["rgb"].is_array());
+    assert_eq!(named(&mut h), before + 1);
 }
 
 /// Each photo has its own points for as long as the app is open, also over a `ui.set`.

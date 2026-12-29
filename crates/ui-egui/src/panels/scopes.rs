@@ -689,20 +689,26 @@ pub(crate) fn shown_point(app: &LightcraftApp, ctx: &egui::Context, at: Pos2) ->
 /// the After pane of a two-view Before/After, otherwise the canvas), and over the Before view
 /// (another rendering of the photo than the one the scopes measure).
 fn frame_point(pos: Pos2, img: Rect, canvas: Rect, pane: Rect, mode: BeforeAfter, before_held: bool) -> Option<[f32; 2]> {
-    if !img.intersect(canvas).intersect(pane).contains(pos) || img.width() <= 0.0 || img.height() <= 0.0 {
+    if !edited_area(img, canvas, pane, mode).contains(pos) || img.width() <= 0.0 || img.height() <= 0.0 {
         return None;
     }
     if mode == BeforeAfter::Original || before_held {
         return None;
     }
-    // a wipe shows the Before left of (or above) its line
+    Some([(pos.x - img.left()) / img.width(), (pos.y - img.top()) / img.height()])
+}
+
+/// The part of the screen that shows the edited photo, drawn at `img` in the loupe's `canvas`: `pane` is as in
+/// [`frame_point`], and a wipe shows the Before left of (or above) its line.
+pub(crate) fn edited_area(img: Rect, canvas: Rect, pane: Rect, mode: BeforeAfter) -> Rect {
+    let mut area = img.intersect(canvas).intersect(pane);
     let line = crate::region::wipe_line(img, canvas);
     match mode {
-        BeforeAfter::Split if pos.x < line.x => return None,
-        BeforeAfter::SplitTopBottom if pos.y < line.y => return None,
+        BeforeAfter::Split => area.min.x = area.min.x.max(line.x),
+        BeforeAfter::SplitTopBottom => area.min.y = area.min.y.max(line.y),
         _ => {}
     }
-    Some([(pos.x - img.left()) / img.width(), (pos.y - img.top()) / img.height()])
+    area
 }
 
 #[cfg(test)]

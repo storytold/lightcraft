@@ -40,7 +40,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // (a space other than sRGB is named whole on a line of its own under the values, so the panel's edge never cuts
     // it off; the strip keeps that height while such a space is chosen, so it doesn't jump as the pointer moves)
     let srgb = lightcraft_engine::pipeline::OutputSpace::Srgb;
-    let named = app.ui.scope_space != srgb || color.is_some_and(|(_, of)| of != srgb);
+    // (the pinned points under the strip are read in the same space, also when the pointer is elsewhere)
+    let read_in = color.map(|(_, of)| of).or_else(|| crate::pixel_pins::space(app, id)).filter(|of| *of != srgb);
+    let named = app.ui.scope_space != srgb || read_in.is_some();
     let (r, _) = ui.allocate_exact_size(vec2(w, HEIGHT + if named { SPACE_LINE } else { 0.0 }), Sense::hover());
     // the middle of the first line
     let line = r.top() + HEIGHT / 2.0;
@@ -105,19 +107,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             p.rect_stroke(swatch, 2.0, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Outside);
             let text = values_in(format, rgb, &space);
             p.text(pos2(swatch.right() + 8.0, line), Align2::LEFT_CENTER, &text, Tokens::role(ui, TypeRole::Body), t.text);
-            if space.is_srgb() {
-                text
-            } else {
-                // (which space, under the values: they mean nothing without it)
-                p.text(
-                    pos2(x, line + SPACE_LINE),
-                    Align2::LEFT_CENTER,
-                    crate::i18n::tr(super::scopes::space_short(of)),
-                    Tokens::role(ui, TypeRole::Body),
-                    t.text_dim,
-                );
-                crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label()))
-            }
+            if space.is_srgb() { text } else { crate::i18n::tr_format!("{values} in {space}", values = text, space = crate::i18n::tr(of.label())) }
         }
         None => {
             let hint = crate::i18n::tr("Point at the photo").to_string();
@@ -125,6 +115,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             hint
         }
     };
+    if let Some(of) = read_in {
+        // (which space, under the values: they mean nothing without it)
+        let name = crate::i18n::tr(super::scopes::space_short(of));
+        p.text(pos2(x, line + SPACE_LINE), Align2::LEFT_CENTER, name, Tokens::role(ui, TypeRole::Body), t.text_dim);
+    }
     if live {
         // a screen reader reads the values as the label they are
         let values_rect = Rect::from_min_max(pos2(x, r.top()), r.max);

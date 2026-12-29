@@ -127,24 +127,52 @@ pub(crate) fn reading(app: &LightcraftApp, photo: PhotoId, at: [f32; 2]) -> Read
     crate::panels::scopes::color_at(app, photo, at).map_or(Reading::Measuring, |(rgb, space)| Reading::Color(rgb, space))
 }
 
-/// The places tried for a point put down without a pointer, in eighths of what shows of the photo from its middle. One
-/// more than there can be points already, and a point there takes one place at most.
-const PLACES: [[f32; 2]; 9] = [[0.0, 0.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+/// The colour space the points of `photo` are read in, when there are any with a colour.
+pub(crate) fn space(app: &LightcraftApp, photo: PhotoId) -> Option<OutputSpace> {
+    let map = PinMap::new(app, photo).filter(|_| !of(app, photo).is_empty())?;
+    of(app, photo).iter().filter_map(|pin| map.shown(pin)).find_map(|at| match reading(app, photo, at) {
+        Reading::Color(_, space) => Some(space),
+        Reading::Measuring | Reading::Unavailable => None,
+    })
+}
 
-/// Where a point put down without a pointer goes: the middle of what shows of the photo, or beside it when a point is
-/// there already.
+/// The places tried for a point put down without a pointer: this many each way from the middle, a sixteenth of what
+/// shows of the photo apart.
+const PLACES: i32 = 7;
+/// How far apart on screen two rings with their numbers are clear of each other.
+const CLEAR: f32 = 30.0;
+
+/// Where a point put down without a pointer goes: the middle of what shows of the edited photo, or the nearest place to
+/// it that is clear of the points there already.
 pub(crate) fn free_place(app: &LightcraftApp, photo: PhotoId) -> [f32; 2] {
-    let pane = app.canvas_rect.map(|canvas| canvas.intersect(app.after_pane.unwrap_or(canvas)));
-    let visible = app.image_rect.zip(pane).map(|(img, pane)| (img, img.intersect(pane))).filter(|(_, shown)| shown.is_positive());
-    // (both as fractions of the shown photo)
-    let (middle, size): ([f32; 2], [f32; 2]) =
-        visible.map_or(([0.5; 2], [1.0; 2]), |(img, shown)| (((shown.center() - img.min) / img.size()).into(), (shown.size() / img.size()).into()));
-    let step = size.map(|v| v / 8.0);
+    let shown = app.image_rect.zip(app.canvas_rect).map(|(img, canvas)| {
+        let pane = app.after_pane.unwrap_or(canvas);
+        (img, crate::panels::scopes::edited_area(img, canvas, pane, app.ui.before_after))
+    });
+    let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(PinMap::SIDE));
+    let (img, area) = shown.filter(|(_, area)| area.is_positive()).unwrap_or((whole, whole));
+    let place = |at: egui::Pos2| -> [f32; 2] { ((at - img.min) / img.size()).into() };
+    let middle = place(area.center());
     let Some(map) = PinMap::new(app, photo) else { return middle };
-    let taken: Vec<[f32; 2]> = of(app, photo).iter().filter_map(|pin| map.shown(pin)).collect();
-    let free = |at: &[f32; 2]| !taken.iter().any(|t| (0..2).all(|i| (t[i] - at[i]).abs() < step[i] / 2.0));
-    let mut places = PLACES.iter().map(|[x, y]| [middle[0] + x * step[0], middle[1] + y * step[1]]);
-    places.find(|at| free(at) && map.kept(*at).is_some()).unwrap_or(middle)
+    let taken: Vec<_> = of(app, photo).iter().filter_map(|pin| map.shown(pin)).map(|at| img.min + img.size() * egui::Vec2::from(at)).collect();
+    let steps = || -PLACES..=PLACES;
+    let mut offsets: Vec<_> = steps().flat_map(|x| steps().map(move |y| area.size() * egui::vec2(x as f32, y as f32) / 16.0)).collect();
+    offsets.sort_by(|a, b| a.length_sq().total_cmp(&b.length_sq()));
+    let apart = CLEAR.max(area.size().min_elem() / 8.0);
+    let mut best: Option<(f32, [f32; 2])> = None;
+    for at in offsets.into_iter().map(|by| area.center() + by) {
+        let room = taken.iter().map(|t| t.distance(at)).fold(f32::INFINITY, f32::min);
+        // (an empty corner of a perspective correction is no place)
+        if best.is_some_and(|(most, _)| room <= most) || map.kept(place(at)).is_none() {
+            continue;
+        }
+        if room >= apart {
+            return place(at);
+        }
+        // (the clearest, when too little of the photo shows for all of them)
+        best = Some((room, place(at)));
+    }
+    best.map_or(middle, |(_, at)| at)
 }
 
 const COMMAND: &str = "view.pixelPins";
