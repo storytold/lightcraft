@@ -26,7 +26,7 @@ pub fn file_number(file: &File, meta: &Metadata) -> Option<(u64, u64)> {
     number.filter(|(_, file)| *file != 0)
 }
 
-/// Whether the file system `path` is on is known to give a file the same number for as long as it exists. Many don't:
+/// Whether the file system the file `path` is on is known to give a file the same number for as long as it exists. Many don't:
 /// Linux makes numbers up for FAT and exFAT, the disks of memory cards, as often as it forgets a file, and so do some
 /// network shares. Two numbers from such a disk say nothing.
 pub fn numbers_last(path: &Path) -> bool {

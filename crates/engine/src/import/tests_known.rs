@@ -286,7 +286,7 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
     for (tag, replacement, age) in [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", alike, 30), ("file", alike, 60)] {
         let mut card = Card::new(&format!("replaced-{tag}"), &[("a.cr2", reviewed), ("b.cr2", "2026-01-01T10:00:01\nsecond")]);
         let dest = card.dir.join("copied");
-        if tag == "file" && !lightcraft_catalog::file_number::numbers_last(&card.dir) {
+        if tag == "file" && !lightcraft_catalog::file_number::numbers_last(&card.dir.join("a.cr2")) {
             lightcraft_testkit::skip!(System, "the file system of {} is not known to keep a file's number", card.dir.display());
             continue;
         }
