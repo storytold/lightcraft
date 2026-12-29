@@ -388,10 +388,10 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 }
 
 /// The edge a merge held to a size `agreed` to decodes its photos at, `planned` ([`plan_memory`]) in
-/// today's `memory`: the forecast's own while it still makes that size, else the largest that does
-/// ([`smaller_edge`]), else the forecast's if it makes as much as `planned` would. The plan takes photos
-/// at full size as soon as they fit by the sizes the catalog has, which leaves the stitch less room than
-/// smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
+/// today's `memory`: the forecast's own while it still makes that size, else `planned` when it does, else
+/// the largest that does ([`smaller_edge`]), else whichever of the first two makes more. The plan takes
+/// photos at full size as soon as they fit by the sizes the catalog has, which leaves the stitch less room
+/// than smaller ones did, and a photo whose header needs more is refused ([`holds`]); and it takes smaller
 /// ones as soon as memory shrinks a little. Any of these could miss a size this memory allows, where the
 /// forecast went through the headers at its own edge.
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
@@ -399,8 +399,8 @@ pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
     let forecast = agreed.photo_edge;
     let least = agreed.megapixels * (1.0 - AGREED_SLACK);
     let makes = |edge, mp: f64| holds(kind, sizes, memory, edge, None).is_ok() && fits(edge) >= mp;
-    if makes(forecast, least) {
-        return forecast;
+    if let Some(edge) = [forecast, planned].into_iter().find(|&edge| makes(edge, least)) {
+        return edge;
     }
     let smaller = smaller_edge(kind, sizes, agreed, least, |edge| makes(Some(edge), least));
     smaller.or(if makes(forecast, least.min(fits(planned))) { forecast } else { planned })
@@ -408,6 +408,8 @@ pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 
 /// The largest edge under the forecast's whose frames leave memory for the panorama `agreed` to (`makes`),
 /// if there is one and the canvas its frames make, taken from the preview's, still has `least` megapixels.
+/// With photos of several sizes it can miss one: an edge past a photo's own needs less memory for it, as it
+/// isn't resampled then.
 fn smaller_edge(kind: &MergeKind, sizes: &[PhotoSize], agreed: Agreed, least: f64, makes: impl Fn(usize) -> bool) -> Option<usize> {
     let long = sizes.iter().map(|s| s.long()).max().unwrap_or(0);
     let (mut lo, mut hi) = (MIN_PLANNED_EDGE, agreed.photo_edge.map_or(long, |edge| edge.min(long)));

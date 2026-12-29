@@ -219,6 +219,7 @@ fn confirmed(h: &mut Headless) -> (bool, Option<f64>) {
     });
     let r = r.expect("Merge answers");
     assert_eq!(r["result"]["started"], true, "{r}");
+    assert!(h.app.ui.dialog.is_none(), "the merge runs in the background");
     started(h)
 }
 
@@ -252,7 +253,6 @@ fn a_panorama_made_smaller_for_memory_is_agreed_to_before_it_merges() {
     assert!(h.app.merge.final_task.is_none() && h.app.ui.dialog.is_some(), "nothing merged, the dialog still open");
     agree(&mut h);
     assert_eq!(confirmed(&mut h), (true, smaller()["megapixels"].as_f64()), "made smaller to fit, no smaller than agreed");
-    assert!(h.app.ui.dialog.is_none(), "the merge ran in the background");
 
     crate::merge::start_last(&mut h.app, "merge.panorama").unwrap();
     assert_eq!(started(&mut h), (false, None), "Merge with Last Settings: never under 40 MP, and no size agreed to");

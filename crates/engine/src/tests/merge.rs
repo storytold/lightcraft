@@ -1598,6 +1598,26 @@ fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
     assert!(unagreed_refused, "the headers never mattered");
 }
 
+/// Raws whose sensor is larger than their picture, and a little less memory than the preview had: the plan's
+/// own edge still makes the size agreed to and leaves room for what their headers add, and it is kept. A
+/// larger one that fits only by the catalog's sizes would be refused by the headers.
+#[test]
+fn a_panorama_agreed_to_keeps_a_plan_that_makes_its_size() {
+    use crate::merge::{Agreed, Laid, PhotoSize, Photos, forecast, holds};
+    let photos = photos_24mp(5);
+    let headers: Vec<PhotoSize> =
+        photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
+    let laid = Laid { native: 60.0, largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
+    let f = forecast(&panorama(), &Photos { planned: &photos, headers: &headers, group: 1 }, &laid, known(2.1e9)).unwrap().unwrap();
+    let room = known(2.0e9);
+    let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room.bytes);
+    job.fit_memory = true;
+    let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
+    assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "the plan's own edge");
+    job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge, native: Some(f.native) });
+    assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{f:?}");
+}
+
 /// Photos that overlap more at full size than in the preview make a smaller panorama whatever the
 /// memory: not refused, at full size or decoded smaller as the forecast had them. Memory that has
 /// them decoded smaller than that is another matter: refused, naming the size the preview showed.
