@@ -14,8 +14,10 @@
 //! a parent that is one of the held processes and that its pidfd says hasn't exited (asked after
 //! the child's parent pid is read, so that pid can't have passed to another process meanwhile; when
 //! it can't be asked, the child isn't trusted). Where there are no pidfds (Unix other than Linux, a
-//! Linux kernel before 5.3), only the direct child is killed; under the full `ci` that is cargo,
-//! so the test binary it started may keep running, and the report says so.
+//! Linux kernel before 5.3), only the direct child is killed (on such a Linux not even that one
+//! when xtask ignores `SIGCHLD`), and the report says that what it started may still run. Where
+//! xtask starts the test binary itself, that is what the binary started; where cargo does (the full
+//! `ci`'s tests, the HEIF steps, doctests, the GPU probe) it is the hung test binary too.
 //!
 //! **Nothing waits without a bound, and a frozen process is continued if it can't be killed.**
 //! Every signal's result is kept. A process whose SIGKILL fails is sent it once more, and if that
