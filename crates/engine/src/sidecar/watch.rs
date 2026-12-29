@@ -4,6 +4,9 @@
 //! [`Session::scan_sidecars`], which follows each file's (size, mtime), waits until it has held still for
 //! [`SETTLE_SECS`] (sync tools write in several steps), and re-reads the photos it belongs to with
 //! `photo.readMetadataFromFile {onlyChanged}`: one undo step, never written back to the sidecar.
+//! That read takes each original in full, so the app doesn't do it between two frames: it plans a scan
+//! ([`Session::plan_sidecar_scan`]), reads the files on a worker ([`SidecarScan::read_files`]) and commits what
+//! came of it ([`Session::finish_sidecar_scan`]).
 //!
 //! LightCraft's own sidecar writes record their fingerprint ([`Session::note_own_sidecar`]) so they aren't
 //! read back. A photo whose own automatic write is still waiting ([`Session::unsaved_sidecars`]) is left
@@ -15,6 +18,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::file_path;
+use crate::cmd::xmp::{ReadFiles, ReadItem, read_apply, read_plan};
+use crate::media::FileProbe;
 use crate::{Result, Session};
 
 /// How long a sidecar's (size, mtime) must stay the same before it is read.
@@ -56,6 +61,32 @@ pub(crate) struct SidecarWatch {
     files: HashMap<String, Watched>,
     /// The first scan only records what is there: sidecars that predate it were not changed "while running".
     primed: bool,
+}
+
+/// A scan whose photos have still to be read ([`Session::plan_sidecar_scan`]). Dropped instead of finished, it has
+/// dealt with nothing: the next scan finds its sidecars again.
+#[derive(Debug)]
+pub struct SidecarScan {
+    /// The scan's answer so far.
+    result: Value,
+    /// When it was planned (the caller's clock).
+    at: f64,
+    /// Each photo to read, with its due sidecars and the version of them it is read for.
+    photos: Vec<(u64, Vec<(String, Fingerprint)>)>,
+    items: Vec<ReadItem>,
+}
+
+impl SidecarScan {
+    /// Whether no photo has to be read: [`Session::finish_sidecar_scan`] then needs no files.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Read the planned photos' files. Needs no session: the app does it on a worker thread, with the session's
+    /// [`crate::cmd::xmp::read_probe`].
+    pub fn read_files(&self, probe: Option<&FileProbe>) -> Vec<ReadFiles> {
+        crate::cmd::xmp::read_files(probe, &self.items, &std::sync::atomic::AtomicBool::new(false), &|_| {})
+    }
 }
 
 /// The `.xmp` files in `folders` with their size and modification time (µs since the Unix epoch): the
@@ -177,10 +208,23 @@ impl Session {
     /// clock. Reads the photos of the sidecars that changed and then held still for [`SETTLE_SECS`].
     /// → `{updated: [id], unchanged, failed: [{id, error}], skipped: [id] (newly left alone), waiting}`
     pub fn scan_sidecars(&mut self, listing: &[(String, u64, u64)], at: f64) -> Result<Value> {
-        let mut result = json!({"updated": [], "unchanged": 0, "failed": [], "skipped": [], "waiting": 0});
+        let scan = self.plan_sidecar_scan(listing, at)?;
+        let files = scan.read_files(self.media.file_probe.as_ref());
+        self.finish_sidecar_scan(scan, files)
+    }
+
+    /// The first half of [`Session::scan_sidecars`]: follow what the listing says and pick the photos to read. No
+    /// file-system calls, and nothing in the library changes.
+    pub fn plan_sidecar_scan(&mut self, listing: &[(String, u64, u64)], at: f64) -> Result<SidecarScan> {
+        let mut scan = SidecarScan {
+            result: json!({"updated": [], "unchanged": 0, "failed": [], "skipped": [], "waiting": 0}),
+            at,
+            photos: Vec::new(),
+            items: Vec::new(),
+        };
         if !self.xmp.reread_changed {
             self.sidecar_watch = SidecarWatch::default();
-            return Ok(result);
+            return Ok(scan);
         }
         let primed = self.sidecar_watch.primed;
         let w = &mut self.sidecar_watch;
@@ -231,10 +275,10 @@ impl Session {
                 waiting += 1;
             }
         }
-        result["waiting"] = json!(waiting);
+        scan.result["waiting"] = json!(waiting);
         due.sort_unstable();
         if due.is_empty() {
-            return Ok(result);
+            return Ok(scan);
         }
 
         // the photos behind the due sidecars, by the names each reads (a raw owns `a.xmp`, its JPEG reads
@@ -271,41 +315,59 @@ impl Session {
         }
         // the limit counts what can be read: paths that are held must not use it up
         let chosen: HashSet<&str> = due.iter().copied().filter(|p| !held.contains(p)).take(MAX_PER_SCAN).collect();
-        let read_photos: Vec<&(lightcraft_catalog::PhotoId, Vec<&str>)> =
-            photos.iter().filter(|(id, paths)| !self.unsaved_sidecars.contains(id) && paths.iter().any(|p| chosen.contains(p))).collect();
-        let read_ids: Vec<u64> = read_photos.iter().map(|(id, _)| id.0).collect();
-        let mut before: HashMap<&str, Option<Fingerprint>> = HashMap::new();
+        let mut to_read: HashSet<&str> = HashSet::new();
+        for (id, paths) in photos.iter().filter(|(id, _)| !self.unsaved_sidecars.contains(id)) {
+            let versions: Vec<(String, Fingerprint)> =
+                paths.iter().filter(|p| chosen.contains(*p)).filter_map(|p| Some((p.to_string(), self.sidecar_watch.files.get(*p)?.seen))).collect();
+            if !versions.is_empty() {
+                to_read.extend(paths.iter().copied());
+                scan.photos.push((id.0, versions));
+            }
+        }
         for path in &due {
             if let Some(w) = self.sidecar_watch.files.get_mut(*path) {
                 if held.contains(path) {
                     w.reported = true;
-                } else if chosen.contains(path) {
-                    // read below, or no photo of the library: either way this version is dealt with (unless the read fails)
-                    before.insert(path, w.handled);
+                } else if chosen.contains(path) && !to_read.contains(path) {
+                    // no photo of the library reads it: this version is dealt with
                     w.handled = Some(w.seen);
                 }
             }
         }
-        result["skipped"] = json!(skipped);
-        if read_ids.is_empty() {
+        scan.result["skipped"] = json!(skipped);
+        if !scan.photos.is_empty() {
+            let ids: Vec<u64> = scan.photos.iter().map(|(id, _)| *id).collect();
+            scan.items = read_plan(self, &json!({"ids": ids}))?;
+        }
+        Ok(scan)
+    }
+
+    /// The second half of [`Session::scan_sidecars`]: commit what [`SidecarScan::read_files`] read, as one undo step
+    /// that is not written back, and remember which versions of the sidecars are dealt with. A photo edited while its
+    /// files were read is in `failed`, and its sidecar is read again later. Must run inside a command
+    /// (`Session::execute_fn`): that is what keeps auto-write off the sidecars just read.
+    pub fn finish_sidecar_scan(&mut self, scan: SidecarScan, files: Vec<ReadFiles>) -> Result<Value> {
+        let SidecarScan { mut result, at, photos, .. } = scan;
+        if photos.is_empty() {
             return Ok(result);
         }
-        let r = crate::cmd::xmp::read(self, &json!({"ids": read_ids, "onlyChanged": true}));
+        let r = read_apply(self, &json!({"onlyChanged": true}), files);
         // a read that failed (the file unreachable for a moment, a partial copy) is tried again, later each time
-        let failed_ids: HashSet<u64> = match &r {
+        let failed: HashSet<u64> = match &r {
             Ok(r) => r["failed"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_u64()).collect(),
-            Err(_) => read_ids.iter().copied().collect(),
+            Err(_) => photos.iter().map(|(id, _)| *id).collect(),
         };
-        for (id, paths) in read_photos {
-            if !failed_ids.contains(&id.0) {
-                continue;
-            }
-            for path in paths.iter().filter(|p| chosen.contains(*p)) {
-                if let (Some(w), Some(prev)) = (self.sidecar_watch.files.get_mut(*path), before.get(path)) {
-                    w.handled = *prev;
-                    w.failures += 1;
-                    w.retry_at = at + (SETTLE_SECS * f64::from(1u32 << w.failures.min(7))).min(300.0);
-                }
+        let retry: HashSet<&str> =
+            photos.iter().filter(|(id, _)| failed.contains(id)).flat_map(|(_, versions)| versions.iter().map(|(path, _)| path.as_str())).collect();
+        let versions: HashMap<&str, Fingerprint> = photos.iter().flat_map(|(_, v)| v.iter().map(|(path, f)| (path.as_str(), *f))).collect();
+        for (path, version) in versions {
+            // (LightCraft wrote the sidecar itself while the files were read: that version is the one it knows)
+            let Some(w) = self.sidecar_watch.files.get_mut(path).filter(|w| w.seen == version) else { continue };
+            if retry.contains(path) {
+                w.failures += 1;
+                w.retry_at = at + (SETTLE_SECS * f64::from(1u32 << w.failures.min(7))).min(300.0);
+            } else {
+                w.handled = Some(version);
             }
         }
         let r = r?;

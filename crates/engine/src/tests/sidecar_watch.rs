@@ -643,3 +643,44 @@ fn a_changed_sidecar_that_returns_after_an_outage_settles_again() {
     assert_eq!(rating(&s, id), 5);
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// A scan planned and read, not committed yet: what the app has while its worker reads the photos' files.
+fn read_ahead(s: &mut Session, at: f64) -> (crate::sidecar::watch::SidecarScan, Vec<crate::cmd::xmp::ReadFiles>) {
+    let listing = crate::sidecar::watch::list_sidecars(&s.sidecar_watch_folders());
+    let scan = s.plan_sidecar_scan(&listing, at).unwrap();
+    let files = scan.read_files(crate::cmd::xmp::read_probe(s).as_ref());
+    (scan, files)
+}
+
+/// The app reads the photos' files on a worker. A photo edited meanwhile keeps the edit, and its sidecar is not dealt
+/// with: it is read again later.
+#[test]
+fn an_edit_made_while_the_files_are_read_is_kept() {
+    let (mut s, src, id) = watched("sw-edited-meanwhile", true);
+    std::fs::write(src.join("a.xmp"), rating_sidecar(4)).unwrap();
+    scan(&mut s, 10.0);
+    let (planned, files) = read_ahead(&mut s, 14.0);
+    assert!(!planned.is_empty());
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+    let r = s.execute_fn("library.sidecarScan", |s| s.finish_sidecar_scan(planned, files)).unwrap();
+    assert_eq!((r["updated"].clone(), r["failed"].as_array().map(Vec::len)), (json!([]), Some(1)), "{r}");
+    assert_eq!(rating(&s, id), 2, "the edit stays");
+    assert_eq!(scan(&mut s, 60.0)["updated"], json!([id.0]), "the sidecar still counts as changed");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A scan the app drops (an import started while the files were read) has dealt with nothing: the next one finds the
+/// sidecar again.
+#[test]
+fn a_dropped_scan_is_found_again() {
+    let (mut s, src, id) = watched("sw-dropped", true);
+    std::fs::write(src.join("a.xmp"), rating_sidecar(4)).unwrap();
+    scan(&mut s, 10.0);
+    let (planned, files) = read_ahead(&mut s, 14.0);
+    assert!(!planned.is_empty());
+    drop((planned, files));
+    assert_eq!(rating(&s, id), 0);
+    assert_eq!(scan(&mut s, 17.0)["updated"], json!([id.0]));
+    assert_eq!(rating(&s, id), 4);
+    let _ = std::fs::remove_dir_all(&src);
+}

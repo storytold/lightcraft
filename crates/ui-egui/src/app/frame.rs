@@ -284,35 +284,33 @@ impl LightcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.xmp.reread_changed {
             const LABEL: &str = "Sidecar Scan";
-            if now - self.ui.sidecar_scan_at >= 3.0
-                && !import::running(self)
-                && self.sync.is_none()
-                && self.sync_run.is_none()
-                && self.lightroom.is_none()
-                && !self.tasks.is_running(LABEL)
-            {
+            const READ: &str = "Sidecar Read";
+            use lightcraft_engine::cmd::xmp::{ReadFiles, read_probe};
+            use lightcraft_engine::sidecar::watch::SidecarScan;
+            // as Auto Import: not while something else is changing the library
+            let busy = |app: &LightcraftApp| {
+                import::running(app)
+                    || app.sync.is_some()
+                    || app.sync_run.is_some()
+                    || sync::scanning_for_request(app)
+                    || app.lightroom.is_some()
+                    || app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none())
+            };
+            if now - self.ui.sidecar_scan_at >= 3.0 && !busy(self) && !self.tasks.is_running(LABEL) && !self.tasks.is_running(READ) {
                 self.ui.sidecar_scan_at = now;
                 let folders = self.session.sidecar_watch_folders();
                 let generation = self.session.library_generation();
                 let watch = self.session.sidecar_watch_generation();
                 let work = move || lightcraft_engine::sidecar::watch::list_sidecars(&folders);
-                let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listing: Vec<(String, u64, u64)>| {
-                    // another library was opened while this one was listed: those are not its sidecars
-                    if app.session.library_generation() != generation {
-                        return;
-                    }
-                    // the watch started over (the setting toggled) while it was listed: LightCraft's writes since are
-                    // not in it, and priming with it would read them back as another app's change
-                    if app.session.sidecar_watch_generation() != watch {
-                        return;
-                    }
-                    // the scan commits its re-reads as an undo step: not while an import or a folder sync is changing the library
-                    if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
-                        return;
-                    }
-                    let Ok(r) = app.session.execute("library.sidecarScan", &serde_json::json!({"listing": listing, "at": app.tick_now()})) else {
-                        return;
-                    };
+                // another library was opened meanwhile (those are not its sidecars), or the watch started over (the
+                // setting toggled: LightCraft's writes since are not in the listing, and priming with it would read them
+                // back as another app's change). Nor does a scan commit its undo step while an import or a folder sync is
+                // changing the library. A scan dropped here is found again by the next one.
+                let stale = move |app: &LightcraftApp| {
+                    app.session.library_generation() != generation || app.session.sidecar_watch_generation() != watch || busy(app)
+                };
+                let commit = |app: &mut LightcraftApp, ctx: &egui::Context, scan: SidecarScan, files: Vec<ReadFiles>| {
+                    let Ok(r) = app.session.execute_fn("library.sidecarScan", |s| s.finish_sidecar_scan(scan, files)) else { return };
                     let count = |k: &str| r[k].as_array().map_or(0, Vec::len);
                     let (updated, skipped) = (count("updated"), count("skipped"));
                     let mut notes = Vec::new();
@@ -328,6 +326,30 @@ impl LightcraftApp {
                     }
                     if !notes.is_empty() {
                         app.toast(ctx, notes.join(". "));
+                    }
+                };
+                let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listing: Vec<(String, u64, u64)>| {
+                    if stale(app) {
+                        return;
+                    }
+                    let at = app.tick_now();
+                    let Ok(scan) = app.session.plan_sidecar_scan(&listing, at) else { return };
+                    if scan.is_empty() {
+                        return commit(app, ctx, scan, Vec::new());
+                    }
+                    // the photos' files are read on a worker too: an original is read in full
+                    let probe = read_probe(&app.session);
+                    let work = move || {
+                        let files = scan.read_files(probe.as_ref());
+                        (scan, files)
+                    };
+                    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, (scan, files): (SidecarScan, Vec<ReadFiles>)| {
+                        if !stale(app) {
+                            commit(app, ctx, scan, files);
+                        }
+                    };
+                    if let Err(e) = tasks::spawn(app, READ, None, work, done) {
+                        log::warn!("{e}");
                     }
                 };
                 if let Err(e) = tasks::spawn(self, LABEL, None, work, done) {

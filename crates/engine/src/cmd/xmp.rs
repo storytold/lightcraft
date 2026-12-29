@@ -61,7 +61,7 @@ fn changes_photo(s: &Session, op: &Op) -> bool {
     }
 }
 
-pub(crate) fn read(s: &mut Session, p: &Value) -> Result<Value> {
+fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let items = read_plan(s, p)?;
     let files = read_files(read_probe(s).as_ref(), &items, &AtomicBool::new(false), &|_| {});
     read_apply(s, p, files)
@@ -69,7 +69,7 @@ pub(crate) fn read(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A photo whose metadata `photo.readMetadataFromFile` reads: the photo as it was when the read was planned, and where to
 /// look for its sidecar.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ReadItem {
     id: PhotoId,
     photo: Option<Arc<Photo>>,
