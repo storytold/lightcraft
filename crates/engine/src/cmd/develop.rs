@@ -1755,7 +1755,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     && matches!(resolved.geometry.upright, Upright::Auto | Upright::Level | Upright::Vertical | Upright::Full)
                 {
                     let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &resolved);
-                    resolved.geometry.upright_transform = Some(lightcraft_pipeline::upright::solve(resolved.geometry.upright, &a));
+                    let solved = lightcraft_pipeline::upright::solve(resolved.geometry.upright, &a);
+                    std::sync::Arc::make_mut(&mut resolved).geometry.upright_transform = Some(solved);
                 }
                 let persp = lightcraft_pipeline::geometry::perspective(&resolved, w, h);
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
