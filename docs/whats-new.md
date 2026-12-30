@@ -571,9 +571,10 @@
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
-  chip above the grid and the label on the photo in Detail say how many the current view would show; click it, or choose
-  **View ▸ Show Hidden Photos**, to have all hidden photos back (with filters on, a click on the label in Detail clears
-  those too). Nothing is saved: they also return when LightCraft restarts or opens another library (issue #7338).
+  chip above the grid and the label on the photo in Detail say how many the current view would show. Click the chip's × or
+  the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back (with filters on, a click on the
+  label in Detail clears those too). Nothing is saved: they also return when LightCraft restarts or opens another
+  library (issue #7338).
 - Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`.
 - Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
   where Delete could take away a mask of its own.
