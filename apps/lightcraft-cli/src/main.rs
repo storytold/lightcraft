@@ -761,7 +761,7 @@ fn run(args: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         let line = match run_step(backend.as_mut(), s) {
             Ok(r) => {
-                // the result is told, and the run still fails: the library is not saved, or an export left photos out
+                // the result is told, and the run still fails: see `result_failed` for what counts
                 if lightcraft_mcp::result_failed(&r) {
                     failed += 1;
                 }
