@@ -421,6 +421,28 @@ pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
     })
 }
 
+fn append_export_notes(m: &mut String, files: &[Value], photos: Option<&Value>, cancelled: bool, limit_from: Option<u8>) {
+    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
+        *m += " · ";
+        *m += &note;
+    }
+    if let Some(note) = transparency_note(files) {
+        *m += " · ";
+        *m += note;
+    }
+    if let Some(note) = preview_only_note(files) {
+        *m += " · ";
+        *m += note;
+    }
+    if cancelled {
+        *m += " · cancelled";
+    }
+    if let Some(photos) = photos {
+        *m += " · ";
+        *m += &apple_photos_note(photos);
+    }
+}
+
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
 pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
@@ -441,25 +463,7 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
-    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
-        m += " · ";
-        m += &note;
-    }
-    if let Some(note) = transparency_note(files) {
-        m += " · ";
-        m += note;
-    }
-    if let Some(note) = preview_only_note(files) {
-        m += " · ";
-        m += note;
-    }
-    if cancelled {
-        m += " · cancelled";
-    }
-    if let Some(photos) = photos {
-        m += " · ";
-        m += &apple_photos_note(photos);
-    }
+    append_export_notes(&mut m, files, photos, cancelled, limit_from);
     m
 }
 

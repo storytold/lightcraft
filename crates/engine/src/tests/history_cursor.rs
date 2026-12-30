@@ -301,7 +301,7 @@ fn a_batch_that_names_a_photo_twice_records_the_look_that_was_written() {
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 2})).unwrap();
     items.extend(prepare_batch(&mut s, &[id], &options).unwrap());
     // the second photo is never written: the batch is cancelled after the first
-    let PublishedBatch { files, history } =
+    let PublishedBatch { files, history, .. } =
         run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |done, _| done < 1);
     assert_eq!(files.unwrap().len(), 1);
     s.record_history_exports(history).unwrap();
