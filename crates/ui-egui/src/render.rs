@@ -2697,12 +2697,16 @@ impl Renderer {
     /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
     /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is over is forgotten first (one whose job
     /// came back or was replaced while it waited), so a job still running keeps its answer however many keys come
-    /// after it. The answer of what the slot shows (its texture, or the stored HDR histogram) is never forgotten
-    /// while it is shown. A stored HDR histogram of the other answer is dropped, and so is the measurement being made
+    /// after it. The answer of what the slot shows (its texture, the stored HDR histogram or the scopes' frame) is
+    /// never forgotten while it is shown. A stored HDR histogram of the other answer is dropped, and so is the measurement being made
     /// when the scopes' frame is of the other answer.
     pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
         // (what is shown keeps its answer: the checks of the shown colours read it)
-        let live = if slot == Slot::HdrHistogram { self.live_hdr_histogram.as_ref().map(|l| l.1) } else { None };
+        let live = match slot {
+            Slot::HdrHistogram => self.live_hdr_histogram.as_ref().map(|l| l.1),
+            Slot::Scopes => self.scope_frame.as_ref().map(|f| f.key),
+            _ => None,
+        };
         let shown = self.textures.get(&slot).map(|t| t.key).or(live);
         let asks = self.preview_asks.entry(slot).or_default();
         asks.saturated = saturated;
@@ -3738,6 +3742,23 @@ fn a_plot_of_the_other_blending_preview_answer_does_not_replace_the_last_one() {
     r.want_preview_states(true);
     r.advance_scope_measurement(&ctx);
     assert!(r.measuring_scopes());
+
+    // the same while so many jobs still run that asking for one more forgets the answer of one that is over
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut r = Renderer { measure_scopes: vec![Waveform], ..Default::default() };
+    r.keep_scope_outcome(normal, measure(normal));
+    for running in 1..PREVIEW_ASKS_KEPT as u64 {
+        r.want_preview_state(Slot::Scopes, Some(saturated + running), false);
+    }
+    r.want_preview_state(Slot::Scopes, Some(saturated), true);
+    r.preview_ask_done(Slot::Scopes, saturated);
+    r.scope_frame = Some(ScopeFrame { photo, key: saturated, space: Srgb, image: image.clone(), develop: Default::default(), upright: None });
+    r.scope_measuring = Some((Some(saturated), rx));
+    r.want_preview_state(Slot::Scopes, Some(0), true);
+    r.want_preview_states(false);
+    assert!(tx.send(measure(saturated)).is_ok());
+    assert!(!r.advance_scope_measurement(&ctx));
+    assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(normal), "the last plot stays with a full history");
 }
 
 #[test]
