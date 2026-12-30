@@ -399,6 +399,17 @@
   shadows, the right one those for highlights. **J** and a click on the histogram itself still switch both together
   (issue #6890).
 
+### LightCraft knows how much memory a Windows computer has
+- On Windows, LightCraft now reads the computer's memory, as it does on macOS and Linux, and the memory limit of the
+  job object it runs in (a container, a CI runner, a launcher or sandbox) when that is less (issue #3652).
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is now a quarter of that memory, at most 1.5 GB. It
+  used to be 1.5 GB on every Windows computer; one with less than 6 GB now gets a smaller cache. Choose a size there to
+  set one yourself.
+- **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
+  smaller on one with less. A merge that can't fit is refused with a message.
+- An export enlarged past the photo's own size is refused when it needs more memory than that. The 32-bit version doesn't
+  refuse one when that memory, after any job object's limit, is 4 GB or more.
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
@@ -472,6 +483,8 @@
 - When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
   right before it is removed, and a file that is no longer the copy stays (issue #7208).
+- The copies are now read in the background. With many large raws the window stopped responding until all of them were
+  read and removed (issue #7209).
 
 ### Resetting Lens Blur puts the bokeh shape back
 - `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
@@ -559,6 +572,12 @@
 - After Quit Anyway at the question about running tasks, LightCraft may still ask about changes it couldn't save. Cancel
   there now also brings back an import that had its files but had not started yet, with the choices made for it. Its
   photos were left out without a word (issue #7455).
+
+### LUT profiles look the same in every colour space
+- With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
+  sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
+  export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
+  unchanged (issue #7331).
 
 ## 0.24.0 (2026-12-24)
 

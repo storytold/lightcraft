@@ -1248,6 +1248,10 @@ pub struct Session {
     /// where cleanup can check the live catalog before removing a prepared copy.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
+    /// What dropped imports wrote, until it is removed. A worker reads the files; the removals happen on the session's
+    /// thread, against the live catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_leftovers: import::leftovers::ImportLeftovers,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1488,6 +1492,8 @@ impl Session {
             immich_import: None,
             #[cfg(not(target_arch = "wasm32"))]
             retired_immich: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            import_leftovers: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),
