@@ -1657,6 +1657,41 @@ fn a_virtual_copy_edited_while_its_folder_is_read_keeps_its_edit() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A folder's read keeps the text of a packet to its end only for a file that has changed, which has it parsed again: the
+/// padded packets of a large folder would fill the memory.
+#[test]
+fn a_folder_read_keeps_only_the_packets_it_parses_again() {
+    let src = temp_dir("upright-folder-read-padding");
+    let mut s = Session::new().with_fs();
+    let ids = ["a", "b", "cropped", "changed"].map(|name| import_jpeg(&mut s, &src, name, 6, None));
+    // a copy of a photo doesn't make its packet needed
+    s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+    let rated = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    for name in ["a", "b"] {
+        std::fs::write(src.join(format!("{name}.xmp")), format!("{rated}{}", " ".repeat(64 * 1024))).unwrap();
+    }
+    let crop = crop_packet(r#"crs:CropLeft="0.2" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    for name in ["cropped", "changed"] {
+        std::fs::write(src.join(format!("{name}.xmp")), &crop).unwrap();
+    }
+    write_jpeg_seeded(&src.join("changed.jpg"), 90, 60, 6, 7);
+    // (as in a library just opened: a crop has its file read in full, changed or not)
+    s.decoded_orientations.lock().unwrap().clear();
+    let folder = src.to_string_lossy().to_string();
+    let mut job = crate::cmd::folder_metadata::FolderMetadataJob::plan(&s, crate::cmd::folder_metadata::Direction::Read, &folder).unwrap();
+    for _ in ids {
+        job.step(&mut s);
+    }
+    assert_eq!(job.texts_kept(), [ids[3]]);
+    let r = s.execute_fn("test.finish", |s| job.finish(s)).unwrap();
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(4), "{r}");
+    assert!(ids[..2].iter().all(|id| s.catalog.photo(*id).unwrap().rating == 4), "{r}");
+    assert!(ids[2..].iter().all(|id| !dev(&s, *id).crop.geometry.is_identity()), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A raw container shown by its embedded 48 × 32 JPEG, with `xmp` embedded in it (TIFF tag 700): no sidecar beside it,
 /// so a read of its packet reads the whole file.
 fn write_embedded_raw(path: &Path, xmp: &str) {
