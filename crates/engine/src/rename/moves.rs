@@ -728,6 +728,9 @@ pub(crate) struct DestinationOwners {
     /// Destination stem key (`crate::sidecar::stem_key`) -> highest-ranked staying library file
     /// of that stem (including when the library file outranks the arriving one).
     pub(crate) stem_owners: HashMap<String, String>,
+    /// Stem keys of `<owner>.xmp` rename targets that another staying library photo would read
+    /// as its stem sidecar (e.g. `b.cr3.jpg` reads `b.cr3.xmp`).
+    pub(crate) shared_targets: HashSet<String>,
 }
 
 /// The message for a move that would take another photo's XMP sidecar at its destination. Rename and Move to Folder can
@@ -749,23 +752,19 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
     format!("{message} It belongs to {name}. Rename {packet} to {name}.xmp without replacing any file, then try again.")
 }
 
-/// If `there` is the stem sidecar of a staying library photo in `stem_owners`, return that photo
-/// when it is safe to advise renaming `there` to `<owner>.xmp` (matching [`sidecar_conflict`]).
-fn staying_stem_owner<'a>(
-    fs: &dyn MoveFs,
-    moves: &[(String, String)],
-    to: &str,
-    there: &Path,
-    stem_owners: &'a HashMap<String, String>,
-) -> Option<&'a str> {
-    let owner = stem_owners.get(&crate::sidecar::stem_key(to))?.as_str();
-    let there_key = folded_path(&there.to_string_lossy());
-    if !sidecars(owner).into_iter().any(|(sc, kind, _)| kind == SidecarNaming::Stem && folded_path(&sc.to_string_lossy()) == there_key) {
+/// If `there` is the stem sidecar of a staying library photo in `owners.stem_owners`, return that
+/// photo when it is safe to advise renaming `there` to `<owner>.xmp` (matching [`sidecar_conflict`]).
+fn staying_stem_owner<'a>(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, there: &Path, owners: &'a DestinationOwners) -> Option<&'a str> {
+    let owner = owners.stem_owners.get(&crate::sidecar::stem_key(to))?.as_str();
+    if !sidecars(owner).into_iter().any(|(sc, kind, _)| kind == SidecarNaming::Stem && (sc == there || fs.same_file(&sc, there))) {
         return None;
     }
     let own = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: false, region_frame: Default::default() };
-    if moves.iter().any(|(from, _)| crate::sidecar::same_stem(from, to))
+    let target = crate::sidecar::sidecar_path(owner, SidecarNaming::Full).to_string_lossy().into_owned();
+    let target_key = crate::sidecar::stem_key(&target);
+    if moves.iter().any(|(from, dst)| crate::sidecar::same_stem(from, to) || crate::sidecar::same_stem(dst, &target))
         || Path::new(owner).extension().is_none()
+        || owners.shared_targets.contains(&target_key)
         || own.candidates(owner).any(|p| fs.exists(&p))
     {
         return None;
@@ -915,7 +914,7 @@ pub(crate) fn move_all_guarded<'a>(
                 Conflict::Takes(packet, owner) => sidecar_conflict(disk, moves, &m.1, &packet, owner),
                 Conflict::Leaves(packet, there) => {
                     let installed = delivered.contains_key(&folded_path(&there.to_string_lossy()));
-                    let owner = (!installed).then(|| staying_stem_owner(disk, moves, &m.1, &there, &owners.stem_owners)).flatten();
+                    let owner = (!installed).then(|| staying_stem_owner(disk, moves, &m.1, &there, owners)).flatten();
                     left_behind_message(&m.1, &packet, &there, installed, guard.fixed_destination, owner)
                 }
             };

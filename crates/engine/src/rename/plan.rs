@@ -495,7 +495,17 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        let owners = DestinationOwners { displaces: at_destination.map(|s| s.displaces).unwrap_or_default(), stem_owners };
+        let target_paths: Vec<String> = stem_owners
+            .values()
+            .filter(|owner| Path::new(owner.as_str()).extension().is_some())
+            .map(|owner| crate::sidecar::sidecar_path(owner, SidecarNaming::Full).to_string_lossy().into_owned())
+            .collect();
+        let shared_targets = if target_paths.is_empty() {
+            HashSet::new()
+        } else {
+            crate::sidecar::ImportStems::owners_of_stems(&self.catalog, target_paths.iter().map(String::as_str), &from).into_keys().collect()
+        };
+        let owners = DestinationOwners { displaces: at_destination.map(|s| s.displaces).unwrap_or_default(), stem_owners, shared_targets };
         (shares, owners, arrives_owning)
     }
 

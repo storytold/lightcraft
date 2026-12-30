@@ -1872,7 +1872,11 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
     let moves = [("/a.jpg".into(), "/b.jpg".into())];
     let mut shares = StemShares::new();
     shares.insert(share_key("/a.jpg", "/b.jpg"), StemShare::Owner);
-    let owners = DestinationOwners { displaces: HashMap::new(), stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/b.cr3".into())]) };
+    let owners = DestinationOwners {
+        displaces: HashMap::new(),
+        stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/b.cr3".into())]),
+        shared_targets: HashSet::new(),
+    };
     let error = move_all_guarded(&fs, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
         .unwrap_err()
         .message;
@@ -1887,6 +1891,33 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
             .message;
     assert!(error_full.contains("safe place") && error_full.contains("/b.xmp"), "{error_full}");
     assert!(!error_full.contains("rename /b.xmp to b.cr3.xmp"), "{error_full}");
+
+    // On a case-sensitive volume, `b.xmp` is not `B.cr3`'s `B.xmp` packet.
+    let fs_cs = FakeFs::new(false, &[("/a.jpg", "J"), ("/B.cr3", "R"), ("/a.xmp", "J edits"), ("/B.xmp", "R edits"), ("/b.xmp", "other")]);
+    let upper_owners = DestinationOwners {
+        displaces: HashMap::new(),
+        stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/B.cr3".into())]),
+        shared_targets: HashSet::new(),
+    };
+    let error_cs =
+        move_all_guarded(&fs_cs, &moves, &shares, &upper_owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_cs.contains("safe place") && error_cs.contains("/b.xmp"), "{error_cs}");
+    assert!(!error_cs.contains("B.cr3.xmp"), "{error_cs}");
+
+    // When another staying photo (`b.cr3.jpg`) would read `b.cr3.xmp` as its stem sidecar, keep generic advice.
+    let shared_owners = DestinationOwners {
+        displaces: HashMap::new(),
+        stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/b.cr3".into())]),
+        shared_targets: HashSet::from([crate::sidecar::stem_key("/b.cr3.xmp")]),
+    };
+    let error_shared =
+        move_all_guarded(&fs, &moves, &shares, &shared_owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_shared.contains("safe place") && error_shared.contains("/b.xmp"), "{error_shared}");
+    assert!(!error_shared.contains("b.cr3.xmp"), "{error_shared}");
 }
 
 #[test]
