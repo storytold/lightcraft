@@ -218,7 +218,7 @@ impl DecodedShape {
     }
 }
 
-/// What a photo's original decoded to since its sources were last forgotten ([`super::MediaCache::forget`]).
+/// What a photo's original decoded to since its file last changed ([`super::MediaCache::forget`]).
 #[derive(Default)]
 pub(super) struct Known {
     /// Each shape once, with the tick it was last learnt at and in that order. All of them count: a decode of the file

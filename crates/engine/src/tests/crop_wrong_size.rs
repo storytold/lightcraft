@@ -806,6 +806,62 @@ fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
     }
 }
 
+/// Choosing a lens for a raw, or taking that back, drops its pixels, and so does Discard Preview Cache; its file is still
+/// the same one. A crop made before the file is decoded again warns all the same, until the photo is reloaded.
+#[test]
+fn the_warning_outlives_a_lens_choice_its_undo_and_the_pixels() {
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    const LENS: &str = "Testcam 50mm f/1.8";
+    let db = lightcraft_lensdb::LensDb::parse(
+        r#"<lensdatabase>
+  <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8</model><mount>T</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let dir = TestDir::new("crop-lens-choice");
+    let file = dir.join("DSC_0030.dng");
+    std::fs::write(&file, [1; 16]).unwrap();
+    let mut s = Session::new().with_fs();
+    let meta = lightcraft_catalog::Meta { make: "Testcam".into(), camera: "Testcam TC-1".into(), focal_mm: Some(50.0), ..Default::default() };
+    let (kind, format) = (lightcraft_catalog::MediaKind::Raw, String::from("DNG"));
+    let probed = crate::media::ProbeInfo { kind, format, width: 600, height: 400, meta, ..Default::default() };
+    s.media.file_probe = Some(Arc::new(move |_| Ok(probed.clone())));
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        Ok((lightcraft_raster::Rgb32f::filled(600, 338, [0.2; 3]), info))
+    }));
+    s.media.reduced_loader = None;
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    s.render_now(id, 800, 800).unwrap();
+    let decoded = decodes.load(Ordering::Relaxed);
+    assert!(decoded > 0 && s.stored_shape_is_wrong(id));
+    let choose = |s: &mut Session| {
+        let r = crate::cmd::lens_choice::choose_from(s, &db, LENS, &[id]).unwrap();
+        assert_eq!(r["chosen"], json!([id.0]), "{r}");
+    };
+    let crop = |s: &mut Session| s.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap()["warning"].is_string();
+
+    choose(&mut s);
+    assert!(s.stored_shape_is_wrong(id), "a lens was chosen");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().embedded_lens.is_none());
+    assert!(crop(&mut s), "the choice was undone");
+    choose(&mut s);
+    assert!(crop(&mut s), "a lens was chosen again");
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert!(crop(&mut s), "the pixels were dropped");
+    assert_eq!(decodes.load(Ordering::Relaxed), decoded, "none of it decoded the file");
+
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(!crop(&mut s), "reloaded");
+}
+
 /// A picture that is no raw, in the place of one, is not the raw's embedded preview: its shape counts, and no view of it
 /// is kept as the raw's.
 #[test]

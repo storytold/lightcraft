@@ -170,15 +170,21 @@ impl MediaCache {
         }
     }
 
-    /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).
+    /// Forget every decoded source and what it told of its file (photo ids changed meaning, e.g. another library was
+    /// opened).
     pub fn clear_sources(&mut self) {
+        self.clear_pixels();
+        self.shapes.clear();
+        // (a build still running keeps the old one: its photo ids may be another library's)
+        self.built_shapes = Default::default();
+    }
+
+    /// Forget every decoded source, for the same photos: what the decodes told of their files still holds.
+    pub(crate) fn clear_pixels(&mut self) {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
         self.unmeasurable_scans.clear();
-        self.shapes.clear();
-        // (a build still running keeps the old one: its photo ids may be another library's)
-        self.built_shapes = Default::default();
         self.full.clear();
         self.full_demand.clear();
         self.next_full_demand.clear();
@@ -413,7 +419,7 @@ impl MediaCache {
         Some((s.info_or(header), s.from_proxy))
     }
 
-    /// Whether photo `p`'s original decoded to another shape than its stored size, until its sources are forgotten. (Of
+    /// Whether photo `p`'s original decoded to another shape than its stored size, until its file changes. (Of
     /// a preview-only raw only the last decode counts: its embedded previews may be trimmed in different ways.)
     pub(crate) fn decoded_shape_differs(&self, p: &Photo) -> bool {
         let Some(known) = self.shapes.get(&p.id) else { return false };
@@ -558,12 +564,19 @@ impl MediaCache {
         true
     }
 
-    /// Forget a photo's decoded sources (e.g. after its file changed).
+    /// Forget a photo's decoded sources and what they told of its file, after that changed.
     pub fn forget(&mut self, id: PhotoId) {
+        self.shapes.remove(&id);
+        self.forget_pixels(id);
+    }
+
+    /// Forget a photo's decoded sources because the same file is decoded differently from now on, with another lens
+    /// profile say. Its shape stays known: a crop made before the next decode warns too
+    /// ([`crate::Session::stored_shape_is_wrong`]).
+    pub(crate) fn forget_pixels(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
-        self.shapes.remove(&id);
         self.full.retain(|e| e.photo != id);
         if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
             self.wb_held = None;

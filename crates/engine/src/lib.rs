@@ -1986,6 +1986,8 @@ impl Session {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        // those among them whose file may be another now: what its decodes told of it goes too
+        let mut refiled = Vec::new();
         let mut ownership = Vec::new();
         if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
             self.cleanup_changes.clear();
@@ -2022,6 +2024,7 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
+                    refiled.push(*id);
                     // A change to file facts alone leaves the faces from the same bytes usable.
                     if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
@@ -2045,6 +2048,7 @@ impl Session {
                 }
                 Op::Relink { id, source, kind, .. } => {
                     invalidated.push((*id, true));
+                    refiled.push(*id);
                     relinked.extend(relinks(*id, source));
                     if let Some(kind) = kind
                         && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
@@ -2054,6 +2058,7 @@ impl Session {
                 }
                 Op::SetFile { id, source, .. } => {
                     invalidated.push((*id, true));
+                    refiled.push(*id);
                     relinked.extend(relinks(*id, source));
                 }
                 Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
@@ -2145,8 +2150,9 @@ impl Session {
             if source_changed && invalidate_reads {
                 self.reload_tickets.invalidate(id);
             }
-            self.media.forget(id);
+            self.media.forget_pixels(id);
         }
+        refiled.into_iter().for_each(|id| self.media.forget(id));
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
             if preserve_faces.and_then(|verified| verified.get(&id)?.before).is_none() {
