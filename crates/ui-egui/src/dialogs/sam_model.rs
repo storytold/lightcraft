@@ -31,7 +31,11 @@ fn sam_button(ui: &mut egui::Ui, id: &str, label: &str) -> bool {
 /// Render a download snapshot without starting work. Cancellation stays with the caller.
 fn sam_download(ui: &mut egui::Ui, d: &lightcraft_engine::segment::DownloadStatus) -> bool {
     let gb = |b: u64| b as f64 / 1e9;
-    let text = format!("{:.2} / {:.2} GB · {}", gb(d.done), gb(d.total), d.file);
+    let size = lightcraft_engine::segment::size_text;
+    // the tokenizer files alone would read "0.00 / 0.00 GB"
+    let amount =
+        if d.total < 100_000_000 { format!("{} / {}", size(d.done), size(d.total)) } else { format!("{:.2} / {:.2} GB", gb(d.done), gb(d.total)) };
+    let text = format!("{amount} · {}", d.file);
     // Keep the shared app progress renderer and its established automation/accessibility contract.
     let mut progress = crate::progress::Progress::new(crate::progress::fraction_of(d.done, d.total)).label(text);
     if !measuring(ui) {
