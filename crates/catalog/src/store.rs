@@ -95,10 +95,12 @@ pub(crate) fn try_write(folder: &OpenedFolder, log: &Path, asked: &std::sync::We
     written?;
     // (on Windows it goes as the handle closes)
     drop(file);
-    if std::fs::symlink_metadata(&tmp).is_ok() {
-        return Err(io::Error::other(format!("{} can't be removed again", tmp.display())));
+    match std::fs::symlink_metadata(&tmp) {
+        Ok(_) => Err(io::Error::other(format!("{} can't be removed again", tmp.display()))),
+        // (there a file that is removed but that a virus scanner still has open can't be looked at)
+        Err(e) if e.kind() == io::ErrorKind::NotFound || cfg!(windows) => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 /// A new file in `dir` under a name of its own: one that exists, whoever made it, is never opened or removed.
