@@ -314,6 +314,108 @@ fn pasting_and_syncing_rotated_guided_re_solves_for_recipient_aspect_ratio() {
 }
 
 #[test]
+fn develop_merge_whole_json_invalidates_rotated_guided_solve_when_guide_slope_changes() {
+    use lightcraft_develop::Upright;
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(id, g, "Guided").unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let before = active_dev(&s);
+    assert!(before.geometry.upright_transform.is_some());
+
+    let mut whole = s.execute("develop.get", &json!({})).unwrap();
+    whole["geometry"]["guides"][0][1]["x"] = json!(0.6);
+    s.execute("develop.merge", &json!({"settings": whole})).unwrap();
+    let after = active_dev(&s);
+    assert_eq!(after.geometry.upright, Upright::Guided);
+    assert_eq!(after.geometry.upright_transform, None, "changed guide slope must invalidate stored rotated solve");
+}
+
+#[test]
+fn rotated_geometry_survives_preset_apply_xmp_reload_and_multiple_turns() {
+    use lightcraft_develop::{Preset, SettingsGroup};
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.orientation = lightcraft_geom::Orientation::Normal;
+    d.geometry.vertical = 100.0;
+    d.geometry.horizontal = 100.0;
+    d.geometry.rotate = 10.0;
+    s.set_develop(id, d, "Keystone").unwrap();
+
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = active_dev(&s);
+    assert!(turned.geometry.vertical > 100.0, "expected rotated vertical > 100, got {}", turned.geometry.vertical);
+    assert!(turned.geometry.rotate > 10.0, "expected rotated rotate > 10, got {}", turned.geometry.rotate);
+
+    // 100% Geometry preset preserves the rotated values.
+    let preset = Preset::from_settings("test-rotated-geo", "Rotated Geometry", "Test", &turned, &[SettingsGroup::Geometry]);
+    let (applied, fallbacks) = preset.apply_on_reporting(&DevelopSettings::default(), &DevelopSettings::default(), 1.0);
+    assert!(!fallbacks.merge_failed);
+    assert_eq!(
+        (applied.geometry.vertical, applied.geometry.horizontal, applied.geometry.rotate),
+        (turned.geometry.vertical, turned.geometry.horizontal, turned.geometry.rotate)
+    );
+
+    // Native lc:settings XMP reload preserves all three generated values.
+    let reloaded = DevelopSettings::from_untrusted_json(&turned.to_json()).unwrap();
+    assert_eq!(
+        (reloaded.geometry.vertical, reloaded.geometry.horizontal, reloaded.geometry.rotate),
+        (turned.geometry.vertical, turned.geometry.horizontal, turned.geometry.rotate)
+    );
+
+    // Intervening unrelated edit + successive turns preserve generated values.
+    s.execute("develop.merge", &json!({"settings": {"light": {"exposure": 0.5}}})).unwrap();
+    assert_eq!(active_dev(&s).geometry.vertical, turned.geometry.vertical);
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"light": {"contrast": 10.0}}})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned3 = active_dev(&s);
+    assert!(turned3.geometry.vertical.abs() > 100.0, "expected third turn to keep >100 vertical, got {}", turned3.geometry.vertical);
+    assert!(turned3.geometry.rotate > 10.0, "expected third turn to keep >10 rotate, got {}", turned3.geometry.rotate);
+}
+
+#[test]
+fn pasting_rotated_guided_onto_same_file_copy_keeps_and_turns_solve() {
+    use lightcraft_develop::Upright;
+
+    let mut s = Session::with_demo();
+    let donor = s.active().unwrap();
+    let mut g = active_dev(&s);
+    g.orientation = lightcraft_geom::Orientation::Normal;
+    g.geometry = lightcraft_develop::Geometry {
+        upright: Upright::Guided,
+        guides: vec![(Point::new(0.2, 0.1), Point::new(0.3, 0.9)), (Point::new(0.1, 0.2), Point::new(0.9, 0.2))],
+        ..Default::default()
+    };
+    s.set_develop(donor, g, "Guided donor").unwrap();
+    let vc = s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let copy_id = lightcraft_catalog::PhotoId(vc["ids"][0].as_u64().unwrap());
+
+    s.execute("library.select", &json!({"ids": [donor.0], "active": donor.0})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let donor_dev = active_dev(&s);
+    let donor_h = donor_dev.geometry.upright_transform.expect("rotate snapshots guided transform");
+
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [copy_id.0], "active": copy_id.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let pasted = active_dev(&s);
+    let expected = lightcraft_pipeline::upright::turned(&donor_h, donor_dev.orientation.inverse().then(pasted.orientation));
+    assert_eq!(pasted.geometry.upright, Upright::Guided);
+    assert_eq!(pasted.geometry.upright_transform, Some(expected));
+}
+
+#[test]
 fn turning_twice_inside_an_interaction_brings_spots_back() {
     let mut s = Session::with_demo();
     let id = s.active().unwrap();

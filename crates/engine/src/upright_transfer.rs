@@ -131,12 +131,44 @@ pub fn settle_json(before: &DevelopSettings, after: &mut DevelopSettings, patch:
         if !stated.is_some_and(|h| names_own(h, before.geometry.upright_transform, frames)) {
             return;
         }
+        let keep_guides = matches!(
+            (stated, before.geometry.upright_transform),
+            (Some(Some(s)), Some(o))
+                if frames.iter().copied().any(|f| {
+                    same_correction(&s, &lightcraft_pipeline::upright::turned(&o, f))
+                        && guides_match_frame(&after.geometry.guides, &before.geometry.guides, f)
+                })
+        );
         after.geometry.upright_transform = before.geometry.upright_transform;
-        // Recognized own correction: keep mode-change and orientation handling, but don't drop it
-        // just because restored guide coordinates sit in an earlier frame.
-        return settle_edit_inner(before, after, false);
+        // Recognized own correction: keep mode-change and orientation handling, and keep the solve
+        // only while the guides still describe the same lines in that frame.
+        return settle_edit_inner(before, after, !keep_guides);
     }
     settle_edit(before, after);
+}
+
+const SAME_GUIDE: f64 = 1e-5;
+
+fn turn_point(p: lightcraft_geom::Point, q: Orientation) -> lightcraft_geom::Point {
+    let (x, y) = q.map(p.x, p.y, 1.0, 1.0);
+    lightcraft_geom::Point::new(x, y)
+}
+
+fn same_guide_point(a: lightcraft_geom::Point, b: lightcraft_geom::Point) -> bool {
+    (a.x - b.x).abs() <= SAME_GUIDE && (a.y - b.y).abs() <= SAME_GUIDE
+}
+
+fn same_guide_segment(a: (lightcraft_geom::Point, lightcraft_geom::Point), b: (lightcraft_geom::Point, lightcraft_geom::Point)) -> bool {
+    (same_guide_point(a.0, b.0) && same_guide_point(a.1, b.1)) || (same_guide_point(a.0, b.1) && same_guide_point(a.1, b.0))
+}
+
+fn guides_match_frame(
+    after_guides: &[(lightcraft_geom::Point, lightcraft_geom::Point)],
+    before_guides: &[(lightcraft_geom::Point, lightcraft_geom::Point)],
+    frame: Orientation,
+) -> bool {
+    after_guides.len() == before_guides.len()
+        && after_guides.iter().zip(before_guides.iter()).all(|(ag, bg)| same_guide_segment(*ag, (turn_point(bg.0, frame), turn_point(bg.1, frame))))
 }
 
 /// The eight frames a photo's correction can be read in (any Rotate Left / Right and flip).

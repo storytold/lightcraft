@@ -152,10 +152,13 @@ impl DevelopSettings {
     /// rotating legal keystone slider values.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s = DevelopSettings::from_json(v)?;
-        let (vertical, rotate) = (s.geometry.vertical, s.geometry.rotate);
+        let (vertical, horizontal, rotate) = (s.geometry.vertical, s.geometry.horizontal, s.geometry.rotate);
         s.keep_in_range(&DevelopSettings::default());
         if vertical.is_finite() {
             s.geometry.vertical = vertical.clamp(-ROTATED_KEYSTONE_LIMIT, ROTATED_KEYSTONE_LIMIT);
+        }
+        if horizontal.is_finite() {
+            s.geometry.horizontal = horizontal.clamp(-ROTATED_KEYSTONE_LIMIT, ROTATED_KEYSTONE_LIMIT);
         }
         if rotate.is_finite() {
             s.geometry.rotate = rotate.clamp(-ROTATED_ROTATE_LIMIT, ROTATED_ROTATE_LIMIT);
