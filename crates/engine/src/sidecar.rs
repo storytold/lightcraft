@@ -1876,19 +1876,23 @@ impl Session {
         }
         let naming = owners.naming(p, self.xmp.naming);
         let preferred = sidecar_path(orig, naming);
-        let other_full: Vec<[PathBuf; 3]> =
-            owners.other_full_variants(p, orig).into_iter().map(|variant| xmp_cases(sidecar_path(&variant, SidecarNaming::Full))).collect();
+        let catalog_other = owners.other_full_variants(p, orig);
+        let other_full: Vec<[PathBuf; 3]> = recased_full_variants(orig)
+            .into_iter()
+            .filter(|variant| {
+                catalog_other.iter().any(|v| v == variant)
+                    || (Path::new(variant).symlink_metadata().is_ok()
+                        && !lightcraft_catalog::safe_file::same_file(Path::new(variant), Path::new(orig)))
+            })
+            .map(|variant| xmp_cases(sidecar_path(&variant, SidecarNaming::Full)))
+            .collect();
         let candidates: Vec<PathBuf> = SidecarLookup { naming, owns_stem: owners.owns(p), region_frame: self.xmp.region_frame }
             .candidates(orig)
             .filter(|cand| !other_full.iter().any(|cases| cases.contains(cand)))
             .collect();
-        // A separated packet is still the photo's metadata. Repair it before a fresh write
-        // occupies its destination; a failure preserves the queue and both existing packets.
-        self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
-            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
         // Keep an existing packet's spelling/style so foreign properties survive this save and
         // subsequent Undo/Redo writes. Shared stems and recased full names owned by another photo
-        // were excluded above.
+        // (catalogued or on disk) were excluded above.
         // On a case-insensitive volume `a.xmp` also answers for `a.XMP`/`a.Xmp` (and recased
         // full-name extensions): the spelling the folder lists comes first, so the atomic write
         // doesn't rename the packet.
@@ -1896,6 +1900,10 @@ impl Session {
         let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
         let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
         let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
+        // Select the target before repairing so a queued repair on an alternate spelling cannot
+        // collide with this save.
+        self.repair_sidecars_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)
+            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", path.display())))?;
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));

@@ -223,6 +223,24 @@ pub(crate) fn move_file_shared(fs: &dyn MoveFs, from: &str, to: &str, share: Ste
     move_recorded(fs, from, to, share, &HashMap::new()).map(|_| ())
 }
 
+/// On a case-sensitive volume, a distinct `.Xmp` sidecar is not moved by [`sidecars`] (which tracks
+/// `.xmp` and `.XMP`). Refuse the rename so a Stem save to `.Xmp` is never left behind while a stale
+/// alternate packet moves instead.
+fn mixed_case_sidecar(fs: &dyn MoveFs, from: &str, leaves_stem: bool) -> Option<PathBuf> {
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        if leaves_stem && naming == SidecarNaming::Stem {
+            continue;
+        }
+        let lower = crate::sidecar::sidecar_path(from, naming);
+        let upper = lower.with_extension("XMP");
+        let mixed = lower.with_extension("Xmp");
+        if fs.is_file(&mixed) && fs.listed(&mixed) && !fs.same_file(&mixed, &lower) && !fs.same_file(&mixed, &upper) {
+            return Some(mixed);
+        }
+    }
+    None
+}
+
 fn move_recorded(
     fs: &dyn MoveFs,
     from: &str,
@@ -254,6 +272,12 @@ fn move_recorded(
         });
     }
     let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
+    if let Some(mixed) = mixed_case_sidecar(fs, from, leaves_stem) {
+        return Err(fail(format!(
+            "rename {from}: XMP sidecar {} uses mixed-case extension .Xmp; rename it to .xmp first so edits are not left behind",
+            mixed.display()
+        )));
+    }
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
     let mut own: Vec<(PathBuf, SidecarNaming, bool)> =
         all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect();
