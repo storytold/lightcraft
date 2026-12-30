@@ -460,7 +460,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let busy = navigating || selecting_area || !app.ui.tool.is_empty() || app.space_hand.is_some();
     pins::show(app, ui, id, img_rect, busy);
     if !navigating && !selecting_area {
-        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
+        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
@@ -1287,6 +1287,8 @@ struct ToolView<'a> {
     split: bool,
     native: [usize; 2],
     aspect: f32,
+    /// where the photo is seen
+    painted_at: &'a [Outline],
 }
 
 /// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
@@ -1340,7 +1342,14 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
             let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area), v.main_area);
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
+            general_interaction(
+                app,
+                ui,
+                resp,
+                &map,
+                &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect, painted_at: tv.painted_at },
+                &keys_view,
+            )
         }
     }
 }
@@ -1953,11 +1962,11 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// Targeted adjustment tool: dragging up/down on the photo raises/lowers the tone-curve region or
 /// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
 /// in one interaction = one undo step).
-fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
+fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, painted_at: &[Outline], target: &str) {
     // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
         && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
-        && map.shows(q)
+        && on_photo(painted_at, q)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -2158,7 +2167,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
 }
 
 /// Where the photo is on the canvas.
-struct PhotoPlacement {
+struct PhotoPlacement<'a> {
     /// the photo's rectangle
     img: Rect,
     /// the canvas it is shown on
@@ -2166,6 +2175,8 @@ struct PhotoPlacement {
     /// the photo's size in pixels
     native: [usize; 2],
     aspect: f32,
+    /// where it is seen: what is drawn can be a little off `img`, or an earlier render of another shape inside it
+    painted_at: &'a [Outline],
 }
 
 fn general_interaction(
@@ -2176,7 +2187,7 @@ fn general_interaction(
     placement: &PhotoPlacement,
     keys_view: &(CanvasMap, Rect, Rect),
 ) {
-    let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    let PhotoPlacement { img, canvas, native, aspect, painted_at } = *placement;
     if app.ui.tool != "wbPicker" {
         app.wb_loupe = Default::default();
     }
@@ -2202,7 +2213,7 @@ fn general_interaction(
         point_pick::cursor(app, ui, keys_map, *keys_visible);
         // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos().filter(|q| map.shows(*q))
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| on_photo(painted_at, *q))
         {
             point_pick::pick_at(app, ui, map, q);
         }
@@ -2212,7 +2223,7 @@ fn general_interaction(
         return;
     }
     if let Some(target) = app.ui.tool.strip_prefix("tat:").map(str::to_string) {
-        targeted_drag(app, resp, map, &target);
+        targeted_drag(app, resp, map, painted_at, &target);
         return;
     }
     if app.ui.tool == "colorRange" {
