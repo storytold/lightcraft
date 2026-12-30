@@ -548,12 +548,14 @@ fn install_fonts_with_craft_and_os_fallback(
 }
 
 /// Install the UI font stack with served craft-fonts faces (`fonts/ui/`) fetched on demand via
-/// `fetcher` (used on WASM; also exercised directly by tests).
+/// `fetcher` (used on WASM; also exercised directly by tests). The fonts the web host lists (`host`) come before the
+/// app's own faces for the same script, as the host asked for them.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn install_fonts_with_served(
     ctx: &egui::Context,
     chinese: Option<&Arc<FontData>>,
     craft: &'static [lightcraft_engine::CraftFont],
+    host: &[lightcraft_engine::ServedFace],
     served: &'static [lightcraft_engine::ServedFace],
     fetcher: Option<Arc<dyn craft::ui::fonts::FontFetcher>>,
 ) {
@@ -586,6 +588,7 @@ pub(crate) fn install_fonts_with_served(
         .ui_language(language.code())
         .family(Family::monospace())
         .family(Family::named(FONT_SEMIBOLD).weight(600))
+        .served_faces(host)
         .craft_faces(&embedded)
         .served_faces(served)
         .system_fonts(SystemFonts::Off);
@@ -600,7 +603,7 @@ pub(crate) fn install_fonts_with_served(
             .iter()
             .filter(|face| face.has_script("Jpan"))
             .map(|face| face.name())
-            .chain(served.iter().filter(|face| face.has_script("Jpan")).map(|face| face.name()))
+            .chain(host.iter().chain(served).filter(|face| face.has_script("Jpan")).map(|face| face.name()))
             .collect();
         for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
             let chain = stack.chain(&family);
@@ -1449,7 +1452,7 @@ mod tests {
         for (locale, chinese_first) in [(Locale::Ja, false), (Locale::ZhHans, true)] {
             set_language(locale);
             let ctx = egui::Context::default();
-            install_fonts_with_served(&ctx, Some(&chinese), JAPANESE, &[], None);
+            install_fonts_with_served(&ctx, Some(&chinese), JAPANESE, &[], &[], None);
             let definitions = ctx.data(|d| d.get_temp::<Arc<FontDefinitions>>(installed_fonts_id())).expect("installed fonts");
             for (family, primary) in [
                 (FontFamily::Proportional, "Inter-Regular"),
@@ -1774,7 +1777,7 @@ mod tests {
             let fetcher = Arc::new(FakeFetcher { url: SERVED[0].url, bytes: &[], fetched: fetched.clone(), pending: Default::default() });
             let ctx = egui::Context::default();
             let chinese = loaded.then(web_chinese_test_face);
-            install_fonts_with_served(&ctx, chinese.as_ref(), &[], SERVED, Some(fetcher));
+            install_fonts_with_served(&ctx, chinese.as_ref(), &[], &[], SERVED, Some(fetcher));
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
             assert_eq!(fetched.lock().unwrap().is_empty(), loaded);
         }
@@ -1812,7 +1815,7 @@ mod tests {
         set_language(Locale::En);
         let ctx = egui::Context::default();
         let chinese = web_chinese_test_face();
-        install_fonts_with_served(&ctx, Some(&chinese), &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
+        install_fonts_with_served(&ctx, Some(&chinese), &[], &[], served, Some(Arc::clone(&fetcher) as Arc<dyn craft::ui::fonts::FontFetcher>));
         let text = "नमस्ते दुनिया";
         let families = [FontFamily::Proportional, FontFamily::Name(FONT_SEMIBOLD.into()), FontFamily::Monospace];
         // Before drawing Hindi, the served face has not been fetched yet.
@@ -1840,5 +1843,89 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// The app's own served Arabic faces, as a web build lists them.
+    #[cfg(not(target_arch = "wasm32"))]
+    static OWN_ARABIC: &[lightcraft_engine::ServedFace] =
+        &[own_arabic("Regular", "fonts/ui/arabic.ttf"), own_arabic("Bold", "fonts/ui/arabic-bold.ttf")];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const fn own_arabic(style: &'static str, url: &'static str) -> lightcraft_engine::ServedFace {
+        lightcraft_engine::ServedFace {
+            family: "Noto Sans Arabic",
+            style,
+            scripts: &["Arab"],
+            index: 0,
+            url,
+            size: 1,
+            integrity: "",
+            // every character, as `craft_fonts_build::coverage` writes it
+            coverage: &[0, 0xFF, 0xFF, 0x43],
+        }
+    }
+
+    /// A page whose host lists a font for Arabic.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct HostPage {
+        ctx: egui::Context,
+        fonts: Arc<crate::host_fonts::HostFonts>,
+        fetcher: Arc<FakeFetcher>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl HostPage {
+        const URL: &'static str = "fonts/v.ttf";
+
+        /// `file` is what the host sends for its font.
+        fn new(file: &'static [u8]) -> Self {
+            let line = format!("Vazirmatn | Regular | {} | Arab,Latn | OFL-1.1 | fonts/OFL.txt | - | https://example.com", Self::URL);
+            let host = lightcraft_engine::host_fonts::read_manifest(&line).faces;
+            let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
+            let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
+            set_language(Locale::En);
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher };
+            page.install();
+            page
+        }
+
+        fn install(&self) {
+            install_fonts_with_served(&self.ctx, None, &[], &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
+        }
+
+        /// Draw `text`, regular and strong: every file asked for so far.
+        fn draw(&self, text: &str) -> Vec<&'static str> {
+            let mut frame = self.ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label(text);
+                ui.label(egui::RichText::new(text).font(FontId::new(13.0, FontFamily::Name(FONT_SEMIBOLD.into()))));
+            });
+            frame.textures_delta.clear();
+            self.fetcher.fetched.lock().unwrap().clone()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_is_asked_for_its_script_in_place_of_the_apps_own() {
+        let page = HostPage::new(&[]);
+        assert!(page.draw("Hello").is_empty(), "Inter draws Latin");
+        assert_eq!(page.draw("سلام"), [HostPage::URL], "one file, for regular and strong text");
+    }
+
+    /// A host's file that lacks the characters, or isn't a font at all, leaves them to the app's own faces.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_without_the_characters_leaves_them_to_the_apps_own() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice();
+        for file in [inter, b"<!DOCTYPE html>".as_slice()] {
+            let page = HostPage::new(file);
+            page.draw("سلام");
+            page.fetcher.flush();
+            assert!(page.fonts.take_changed(), "the file told which characters it has");
+            page.install();
+            let asked = page.draw("سلام");
+            assert!(OWN_ARABIC.iter().all(|face| asked.contains(&face.url)), "{asked:?}");
+            assert_eq!(asked.iter().filter(|url| **url == HostPage::URL).count(), 1, "{asked:?}");
+        }
     }
 }

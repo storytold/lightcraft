@@ -55,6 +55,7 @@ pub mod files;
 mod focus_scan;
 pub mod fonts;
 pub mod guard;
+pub mod host_fonts;
 pub mod import;
 mod import_move;
 pub mod lens_profiles;
