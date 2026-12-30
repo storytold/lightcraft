@@ -852,6 +852,113 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A copy that another program removes, replaces or writes to while it is compared with its original may leave the original
+/// as the last one: the original stays and is reported, for a Move by link, a Move by copy and a sidecar (#6848).
+#[test]
+fn a_move_keeps_an_original_whose_copy_went_away_while_they_were_compared() {
+    use crate::import_move::{COMPARED, finish, finish_sidecars, place};
+    let remove = |copy: &Path| std::fs::remove_file(copy).unwrap();
+    let replace = |copy: &Path| {
+        let tmp = copy.with_extension("tmp");
+        std::fs::write(&tmp, b"another photo").unwrap();
+        std::fs::rename(&tmp, copy).unwrap();
+    };
+    let write = |copy: &Path| std::fs::write(copy, b"another photo").unwrap();
+    let changes: [(&str, Option<fn(&Path)>); 4] =
+        [("untouched", None), ("removed", Some(remove)), ("replaced", Some(replace)), ("written", Some(write))];
+    for (fault, sidecar) in [(Fault::None, false), (Fault::None, true), (Fault::NoLink, false), (Fault::NoLink, true)] {
+        for (what, change) in changes {
+            // (a write to a hard link changes the original with it: there is nothing left to keep)
+            if fault == Fault::None && what == "written" {
+                continue;
+            }
+            let case = format!("{fault:?}, sidecar: {sidecar}, {what}");
+            let base = temp_dir(&format!("finish-race-{sidecar}-{what}"));
+            let card = base.join("card");
+            std::fs::create_dir_all(&card).unwrap();
+            std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+            std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+            inject(fault);
+            let placed = place(&card.join("x.jpg"), &base.join("dest"), "x.jpg", true).unwrap();
+            inject(Fault::None);
+            // (the photo goes first, undisturbed: a sidecar stays beside a photo that is still there anyway)
+            if sidecar {
+                finish(&placed).unwrap();
+            }
+            let original = card.join(if sidecar { "x.xmp" } else { "x.jpg" });
+            let before = std::fs::read(&original).unwrap();
+
+            COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+            let kept: Vec<String> = if sidecar {
+                finish_sidecars(&placed, None).into_iter().map(|(_, why)| why).collect()
+            } else {
+                finish(&placed).err().into_iter().collect()
+            };
+            COMPARED.set(None);
+            if change.is_some() {
+                assert!(kept.len() == 1 && kept[0].contains("missing or changed"), "{case}: {kept:?}");
+                assert!(std::fs::read(&original).is_ok_and(|b| b == before), "{case}: the original stays");
+            } else {
+                assert!(kept.is_empty() && !original.exists(), "{case}: {kept:?}");
+            }
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
+/// On a disk that gives no file IDs, a program can put other bytes with the same size and times in the original's place
+/// unseen. The copy a refused Move takes back may then be the last good one, so it stays. A Move itself still removes its
+/// original there, unless the copy looks changed.
+#[test]
+fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
+    use crate::import_move::{COMPARED, NO_FILE_IDS, finish, place};
+    let swap = |original: &Path| {
+        if original.extension().is_some_and(|x| x == "jpg") {
+            std::fs::write(original, b"other bytes").unwrap();
+        }
+    };
+    let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("swapped", Some(swap))];
+    for (what, change) in changes {
+        let base = temp_dir(&format!("no-ids-rollback-{what}"));
+        let (card, dest) = (base.join("card"), base.join("dest"));
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+        std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+        // (another sidecar is in the way, so the photo's copy is taken back)
+        std::fs::write(dest.join("x.xmp"), xmp(5)).unwrap();
+        COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+        NO_FILE_IDS.set(true);
+        inject(Fault::NoLink);
+        let refused = place(&card.join("x.jpg"), &dest, "x.jpg", true);
+        inject(Fault::None);
+        NO_FILE_IDS.set(false);
+        COMPARED.set(None);
+        assert!(refused.is_err_and(|e| e.contains("different sidecar")), "{what}");
+        assert_eq!(std::fs::read(dest.join("x.jpg")).unwrap(), b"photo bytes", "{what}: the copy that was checked stays");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    let write = |copy: &Path| std::fs::write(copy, b"another photo").unwrap();
+    let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("written", Some(write))];
+    for (what, change) in changes {
+        let base = temp_dir(&format!("no-ids-finish-{what}"));
+        let original = base.join("card").join("x.jpg");
+        std::fs::create_dir_all(base.join("card")).unwrap();
+        std::fs::write(&original, b"photo bytes").unwrap();
+        inject(Fault::NoLink);
+        let placed = place(&original, &base.join("dest"), "x.jpg", true).unwrap();
+        inject(Fault::None);
+        COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+        NO_FILE_IDS.set(true);
+        let finished = finish(&placed);
+        NO_FILE_IDS.set(false);
+        COMPARED.set(None);
+        assert_eq!((finished.is_ok(), original.exists()), (change.is_none(), change.is_some()), "{what}: {finished:?}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A backup copy (the `backup` param) mirrors the destination: the same folders and names the
 /// import gave the main copies — the folder template, the rename template and its numbers, and the
 /// `-1` a taken name got — not a folder of its own, and a Move's sidecars come along.

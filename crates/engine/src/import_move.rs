@@ -10,9 +10,9 @@
 //!    Anything that fails is undone ([`rollback`]): the partial destination is removed and the
 //!    source stays as it was.
 //! 2. Only after the catalog records pointing at the destinations were committed and saved
-//!    does [`finish`] remove each source — after checking once more that its destination is
-//!    still there with the same size. A source that can't be removed (a read-only card, a
-//!    locked file) stays and is reported; the photo is then imported from the copy.
+//!    does [`finish`] remove each source — after comparing it with its destination once more, and
+//!    making sure that the destination is still the file compared. A source that can't be removed
+//!    (a read-only card, a locked file) stays and is reported; the photo is then imported from the copy.
 //!
 //! A `IMG_1.xmp` sidecar is shared by `IMG_1.CR3` and `IMG_1.JPG`: it goes along with the one
 //! that owns it (the raw, [`crate::sidecar::ImportStems`]), never under the JPEG's new name, and is
@@ -529,10 +529,11 @@ pub(crate) fn rollback_claimed(p: &Placed, claim: &mut dyn FnMut(&mut dyn FnMut(
     left
 }
 
-/// The file another one was made from, held open while the two are compared. A program can remove or replace it meanwhile:
-/// the open file still gives the old bytes, so [`HeldOriginal::still_there`] looks at its path again.
+/// The file that stays when another one with its bytes is removed, held open while the two are compared: the original of a
+/// file an import takes back, or the copy of an original a Move removes. A program can remove or replace it meanwhile: the
+/// open file still gives the old bytes, so [`HeldFile::still_there`] looks at its path again.
 #[derive(Debug)]
-struct HeldOriginal {
+struct HeldFile {
     path: PathBuf,
     /// Where `path` leads (it may be a link).
     real: PathBuf,
@@ -540,31 +541,68 @@ struct HeldOriginal {
     stamp: crate::import::RestoreStamp,
 }
 
-impl HeldOriginal {
-    /// `None`: it can't be read, or it is by now a link to `copy` and so no second copy of its bytes.
-    fn open(path: &Path, copy: &Path) -> Option<Self> {
+impl HeldFile {
+    /// `None`: it can't be read, or it is by now a link to `other` (the file to remove) and so no second copy of its bytes.
+    fn open(path: &Path, other: &Path) -> Option<Self> {
         let real = fs::canonicalize(path).ok()?;
-        if fs::canonicalize(copy).ok()? == real {
+        if fs::canonicalize(other).ok()? == real {
             return None;
         }
         let (file, _) = open_input(&real).ok()?;
         let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
-        Some(HeldOriginal { path: path.to_path_buf(), real, file, stamp })
+        Some(HeldFile { path: path.to_path_buf(), real, file, stamp })
     }
 
-    /// Whether the path still leads to the file that was opened, and nothing wrote to it since.
+    /// Whether the path still leads to the file that was opened, and nothing wrote to it since. `false` too when the disk
+    /// doesn't say which file is at the path: the other file may then be the last with these bytes, and stays.
     fn still_there(&self) -> bool {
-        fs::canonicalize(&self.path).is_ok_and(|p| p == self.real)
-            && lightcraft_catalog::safe_file::names_handle(&self.real, &self.file)
-            && self.file.metadata().ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
+        self.led_to() == Some(true) && self.unchanged(self.file.metadata())
     }
+
+    /// [`HeldFile::still_there`], but where the disk doesn't say which file is at the path, its size and times there have
+    /// to do. Only for a Move's own copy: a Move onto such a share would never remove an original otherwise.
+    fn still_there_or_alike(&self) -> bool {
+        let there = match self.led_to() {
+            Some(there) => there,
+            None => fs::canonicalize(&self.path).is_ok_and(|p| p == self.real) && self.unchanged(fs::metadata(&self.real)),
+        };
+        there && self.unchanged(self.file.metadata())
+    }
+
+    /// Whether the path leads to the open file. `None`: the file has no ID (some Windows shares), so there is no telling.
+    fn led_to(&self) -> Option<bool> {
+        #[cfg(test)]
+        if NO_FILE_IDS.get() {
+            return None;
+        }
+        #[cfg(windows)]
+        lightcraft_catalog::safe_file::open_file_id(&self.file)?;
+        Some(fs::canonicalize(&self.path).is_ok_and(|p| p == self.real) && lightcraft_catalog::safe_file::names_handle(&self.real, &self.file))
+    }
+
+    fn unchanged(&self, now: io::Result<fs::Metadata>) -> bool {
+        now.ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
+    }
+}
+
+/// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there_or_alike`])
+/// right before `original` is removed.
+fn held_copy(original: &Path, copy: &Path) -> Option<HeldFile> {
+    let mut held = HeldFile::open(copy, original)?;
+    let (mut file, len) = open_input(original).ok()?;
+    let same = len == held.stamp.len && same_open_bytes(&mut file, &mut held.file, None).unwrap_or(false);
+    #[cfg(test)]
+    COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(copy)));
+    same.then_some(held)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Called with the original's path once a file and its original were compared, before the file is removed; with the
-    /// file's own path when its original is gone (tests only).
+    /// Called once two files were compared, before one is removed, with the path of the one that stays; with the file's own
+    /// path when its original is gone (tests only).
     pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// The file that stays has no ID, as on some Windows shares (tests only).
+    pub(crate) static NO_FILE_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many paths this thread asked the disk to resolve (tests only).
     pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -576,14 +614,14 @@ pub(crate) struct Spare {
     path: PathBuf,
     made: FileId,
     /// `None`: a temporary original that is gone, so no one misses the copy.
-    original: Option<HeldOriginal>,
+    original: Option<HeldFile>,
 }
 
 impl Spare {
     /// `false`: the file stays (and the log says so).
     pub(crate) fn remove(&self) -> bool {
         let removed = FileId::of(&self.path).as_ref() == Some(&self.made)
-            && self.original.as_ref().is_none_or(HeldOriginal::still_there)
+            && self.original.as_ref().is_none_or(HeldFile::still_there)
             && fs::remove_file(&self.path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", self.path.display())).is_ok();
         if !removed {
             log_left(&self.path);
@@ -607,7 +645,7 @@ fn find_ours(path: &Path, made: Option<&FileId>, original: &Path, same_content: 
         return None;
     }
     let made = made.filter(|made| FileId::of(path).as_ref() == Some(made));
-    let held = made.and_then(|_| HeldOriginal::open(original, path));
+    let held = made.and_then(|_| HeldFile::open(original, path));
     let held = held.and_then(|mut held| same_content(&mut held.file).then_some(held));
     #[cfg(test)]
     COMPARED.with_borrow_mut(|f| f.iter_mut().for_each(|f| f(original)));
@@ -710,37 +748,36 @@ fn find_orphan(w: &Written) -> Option<Spare> {
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
+/// destination is still there with the same bytes, also right before the removal. `Err` = the
+/// source was kept (why). Its sidecars go afterwards ([`finish_sidecars`]).
 pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     // compare the bytes now: either file may have changed since the copy was verified
-    let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
-    };
-    if !same {
-        return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
-    }
+    let copy = held_copy(&p.src, &p.dst);
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
+    }
+    // (looked at again after the comparison: a large file leaves time to remove or replace the copy)
+    if !copy.is_some_and(|copy| copy.still_there_or_alike()) {
+        return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
     Ok(())
 }
 
 /// Remove the source sidecars of a photo whose own source [`finish`] removed: each only when its
-/// copy is still there with the same bytes, and so is its backup when the photo has one (`backup`);
-/// a shared one only when no photo is left beside it.
+/// copy is still there with the same bytes (also right before the removal), and so is its backup
+/// when the photo has one (`backup`); a shared one only when no photo is left beside it.
 /// Called once every photo of the import is finished, so a pair that both moved doesn't keep its
 /// sidecar for each other. Lists the sidecars kept (path, why).
 pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
-            kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
+        let changed = || format!("{} is missing or changed: the sidecar is kept", sc.dst.display());
+        let Some(copy) = held_copy(&sc.src, &sc.dst) else {
+            kept.push((path, changed()));
             continue;
-        }
+        };
         // (looked at again: the rest of the import was finished since the photo's check)
         if let Some(Err(why)) = backup.map(|b| sidecar_backup_intact(sc, b)) {
             kept.push((path, format!("it has no backup copy ({why}): the sidecar is kept")));
@@ -750,6 +787,10 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
             && let Some(other) = sibling_photo(&sc.src)
         {
             kept.push((path, format!("also the sidecar of {other}: kept beside it")));
+            continue;
+        }
+        if !copy.still_there_or_alike() {
+            kept.push((path, changed()));
             continue;
         }
         if let Err(e) = fs::remove_file(&sc.src) {
