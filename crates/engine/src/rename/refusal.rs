@@ -77,18 +77,23 @@ fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String
     }
 }
 
-/// The photos of `moves` whose XMP sidecar needs a name that a different one takes with an earlier photo, each with why.
+/// The photos of `moves` that can't go with the ones before them, each with why: an XMP sidecar of one of the two takes a
+/// name that the other needs for a different one, to put it there or to find it.
 /// Such photos come from different folders: the paths compare as spelled, as one folder has no two files of one name.
 fn sidecar_clashes(moves: &[(String, String)], files: &dyn MoveFs, wanted: impl Fn(&(String, String)) -> Vec<WantedName>) -> Vec<(String, String)> {
     let same = |a: &Path, b: &Path| a == b || matches!((files.packet_version(a), files.packet_version(b)), (Ok(a), Ok(b)) if a == b);
-    let mut taken = HashMap::<PathBuf, PathBuf>::new();
+    let mut going = HashMap::<PathBuf, Vec<WantedName>>::new();
     let mut clashes = Vec::new();
     for m in moves {
         let names = wanted(m);
-        if let Some(w) = names.iter().find(|w| taken.get(&w.name).is_some_and(|other| !same(other, &w.packet))) {
+        if let Some(w) =
+            names.iter().find(|w| going.get(&w.name).is_some_and(|all| all.iter().any(|o| (o.taken || w.taken) && !same(&o.packet, &w.packet))))
+        {
             clashes.push((m.0.clone(), left_behind_message(&m.1, &w.packet, &w.name, true, false)));
         } else {
-            taken.extend(names.into_iter().filter(|w| w.taken).map(|w| (w.name, w.packet)));
+            for w in names {
+                going.entry(w.name.clone()).or_default().push(w);
+            }
         }
     }
     clashes

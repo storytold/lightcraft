@@ -197,26 +197,31 @@ fn only_the_sidecar_that_leaves_is_out_of_the_way() {
 }
 
 /// `Rejects` and `rejects` lead to one folder. There `a.jpg.xmp` is where the sidecar of `a.jpg` goes, and that of
-/// `a.jpg.dng`: the second photo stays when they differ, and the first one can go.
+/// `a.jpg.dng`, or where the DNG looks before it finds its `a.jpg.dng.xmp`: whichever photo is second stays when the two
+/// sidecars differ, and the first one can go.
 #[test]
 fn photos_whose_sidecars_need_one_name_do_not_go_together() {
     let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
     let plan =
         |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
-    let plans = [plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"), plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng")];
-    for (second, expected) in [("jx", vec![]), ("dx", vec![host("/s/rejects/a.jpg.dng")])] {
-        let mut s = Session::new();
-        for (id, plan) in (1..).zip(&plans) {
-            s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &plan.from)) }).unwrap();
+    let jpeg = plan(1, "/s/Rejects/a.jpg", "/s/a.jpg");
+    let dng = plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng");
+    for sidecar in ["/s/rejects/a.jpg.xmp", "/s/rejects/a.jpg.dng.xmp"] {
+        for plans in [[jpeg.clone(), dng.clone()], [dng.clone(), jpeg.clone()]] {
+            for (edits, together) in [("jx", true), ("dx", false)] {
+                let mut s = Session::new();
+                for plan in &plans {
+                    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(plan.id, &plan.from)) }).unwrap();
+                }
+                let files = [("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.jpg.xmp", "jx"), ("/s/rejects/a.jpg.dng", "d"), (sidecar, edits)];
+                let fs = FakeFs::new(false, &files);
+                let refused: Vec<_> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| Some(from)).collect();
+                let going = if together { &plans[..] } else { &plans[..1] };
+                let expected: Vec<_> = plans[going.len()..].iter().map(|p| p.from_path.clone()).collect();
+                assert_eq!(refused, expected, "{sidecar} has {edits}, {} first", plans[0].from);
+                assert_eq!(s.apply_file_plans(&fs, going, &|_| "Move".into()).unwrap(), going.len());
+            }
         }
-        let fs = FakeFs::new(
-            false,
-            &[("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.jpg.xmp", "jx"), ("/s/rejects/a.jpg.dng", "d"), ("/s/rejects/a.jpg.xmp", second)],
-        );
-        let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
-        assert_eq!(refused, expected, "the second sidecar: {second}");
-        let going: Vec<_> = plans.iter().filter(|p| p.from_path.as_ref().is_some_and(|from| !refused.contains(from))).cloned().collect();
-        assert_eq!(s.apply_file_plans(&fs, &going, &|_| "Move".into()).unwrap(), going.len());
     }
 }
 
