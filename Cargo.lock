@@ -5819,6 +5819,7 @@ name = "lightcraft-cli"
 version = "0.24.0"
 dependencies = [
  "dhat",
+ "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-denoise",
  "lightcraft-engine",
@@ -6236,6 +6237,8 @@ dependencies = [
  "lightcraft-fetch",
  "lightcraft-testkit",
  "log",
+ "objc2 0.6.5",
+ "objc2-metal 0.3.2",
  "rayon",
  "serde",
  "serde_json",
@@ -6254,6 +6257,9 @@ dependencies = [
 [[package]]
 name = "lightcraft-sysmem"
 version = "0.24.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "lightcraft-testkit"

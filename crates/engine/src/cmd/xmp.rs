@@ -13,9 +13,10 @@ use crate::sidecar::{OriginalProbe, PacketRead, SidecarLookup, SidecarNaming, ac
 use crate::sync::FileStamp;
 use crate::{Result, Session};
 
-/// Why a photo is left unread when it was edited, or its file changed, while its files were read.
-const CHANGED_WHILE_READ_FILES: &str =
-    "the photo changed while its metadata was being read (an edit, or an update made in the background): read it again";
+/// Why a photo is left unread when it was edited, its file changed, or another sidecar became its own, while its files
+/// were read.
+const CHANGED_WHILE_READ_FILES: &str = "the photo, or which sidecar is its own, changed while its metadata was being read \
+     (an edit, or an update made in the background): read it again";
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written = Vec::new();
@@ -115,22 +116,24 @@ pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &Atomic
 
 /// Commit what [`read_files`] read, as `photo.readMetadataFromFile` does: one undo step. A photo that was deleted, edited
 /// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
-/// is and listed in `failed`: the read would put the sidecar over the edit.
+/// is and listed in `failed`: the read would put the sidecar over the edit. So is one whose sidecar is looked for in
+/// another place now: the naming preference changed, or a file that owns the shared sidecar was imported or removed.
 pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
     let mut ops = Vec::new();
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
-    for ReadFiles { id, photo, lookup, stamp, read: packet, probe } in files {
+    let lookups = s.sidecar_lookups(&files.iter().map(|f| f.id).collect::<Vec<_>>());
+    for (ReadFiles { id, photo, lookup, stamp, read: packet, probe }, lookup_now) in files.into_iter().zip(lookups) {
         let result = match packet {
             Err(e) => Err(e),
+            Ok(_) if lookup != lookup_now => Err(CHANGED_WHILE_READ_FILES.to_string()),
             Ok(None) => Ok(None),
             Ok(Some(packet)) => {
                 let changed = match (s.catalog.photo(id), &photo) {
                     (Some(now), Some(then)) => {
                         !unchanged_for_read(now, then)
                             || !same_file_facts(now, then)
-                            || lookup.region_frame != s.xmp.region_frame
                             || matches!(&now.source, Source::File { path } if FileStamp::read(path) != stamp)
                     }
                     _ => true,
