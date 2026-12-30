@@ -17,12 +17,20 @@ fn is_rejects(dir: &Path) -> bool {
     dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(FOLDER))
 }
 
-/// Whether a photo of the library has its file at `path`, there or missing, without regard to case.
-fn in_catalog(catalog: &Catalog, path: &str) -> bool {
-    let folder = photo_folder_index_key(path);
-    file_name_index_key(path).is_some_and(|name| {
+/// Whether a photo of the library has its file at `path`, there or missing, without regard to case or to the links that
+/// lead there. Only a folder named like the one of `path` is looked up on disk: the library can have files of this name in
+/// many folders, some on a drive that takes long to answer.
+fn in_catalog(catalog: &Catalog, folders: &mut Folders, path: &Path) -> bool {
+    let key = |path: &Path| photo_folder_index_key(&path.to_string_lossy());
+    let folder_name = |path: &Path| Some(path.parent()?.file_name()?.to_string_lossy().to_lowercase());
+    let (folder, place) = (key(path), key(&folders.place(path)));
+    file_name_index_key(&path.to_string_lossy()).is_some_and(|name| {
         let named = catalog.photos_named_any_case(&name);
-        named.into_iter().filter_map(|id| file(&catalog.photo(id)?.source)).any(|other| photo_folder_index_key(other) == folder)
+        named
+            .into_iter()
+            .filter_map(|id| file(&catalog.photo(id)?.source))
+            .map(Path::new)
+            .any(|other| key(other) == folder || (folder_name(other) == folder_name(path) && key(&folders.place(other)) == place))
     })
 }
 
@@ -84,7 +92,7 @@ impl Moves {
             return Err(format!("{} already has a file of that name", into.display()));
         }
         // (two photos of one file would be one when it moves next)
-        if in_catalog(catalog, &to.to_string_lossy()) {
+        if in_catalog(catalog, &mut self.folders, &to) {
             return Err(format!("another photo in the library is {}, which is missing or offline", to.display()));
         }
         self.plans.push(RenamePlan {

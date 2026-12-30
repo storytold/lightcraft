@@ -1615,6 +1615,30 @@ fn a_rejects_folder_that_is_a_link_takes_nothing() {
     assert!(std::fs::read_dir(dir.0.join("all")).unwrap().next().is_none(), "nothing went through the link");
 }
 
+/// Else the missing photo would be found again, as the file of the one that moved.
+#[cfg(unix)]
+#[test]
+fn a_reject_does_not_take_the_place_a_missing_photo_has_through_a_link() {
+    let dir = Scratch::new("rejects-missing-through-a-link");
+    for folder in ["one/Rejects", "two", "three"] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.0.join("one").join("Rejects"), dir.0.join("two").join("Rejects")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("three"), dir.0.join("alias")).unwrap();
+    let mut s = Session::new();
+    let ids = ["one/a.jpg", "three/b.jpg", "one/c.jpg"].map(|path| add_file(&mut s, &dir.path(path), "JPEG"));
+    for path in ["two/Rejects/a.jpg", "alias/Rejects/b.jpg"] {
+        let missing = s.catalog.alloc_photo_id();
+        let photo = Photo::new(missing, Source::File { path: dir.path(path) }, &path[path.len() - 5..], "JPG", 1, 1, "2026-01-01T00:00:00");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(ids.map(|id| file_of(&s, id)), ["one/a.jpg", "three/b.jpg", "one/Rejects/c.jpg"].map(|path| dir.path(path)), "{r}");
+}
+
 /// A link to `originals/x.jpg` would lead to `Rejects/originals/x.jpg` from there.
 #[cfg(unix)]
 #[test]
