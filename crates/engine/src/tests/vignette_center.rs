@@ -48,6 +48,14 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
         center(&s, a).unwrap()
     });
     assert!(ends[0] != at && (ends[0].x - ends[1].x).abs() < 1e-9 && (ends[0].y - ends[1].y).abs() < 1e-9, "{ends:?}");
+    // also one set by the point's own command
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
+    s.begin_interaction("Point").unwrap();
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.7})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90"}})).unwrap();
+    s.end_interaction().unwrap();
+    let (x, y) = Orientation::Normal.rotated(true).map(0.2, 0.7, 1.0, 1.0);
+    assert!(center(&s, a).unwrap().dist(Point::new(x, y)) < 1e-9, "{:?}", center(&s, a));
     s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
     s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();

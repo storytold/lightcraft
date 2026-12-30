@@ -639,7 +639,7 @@ pub struct Interaction {
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
     pub crop_edited: bool,
-    /// An edit of it named the vignette's center ([`Session::names_center`]).
+    /// An edit of it named the vignette's center ([`Session::names_center`]) or changed it.
     names_center: bool,
     /// What an edit committed to this photo during the interaction left (its settings and its
     /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
@@ -3210,7 +3210,8 @@ impl Session {
                     *previous = None;
                 }
                 i.crop_edited |= crop_edited;
-                i.names_center |= vignette_center;
+                // (a step that changes the center names it too, whichever command it is)
+                i.names_center |= vignette_center || settings.vignette.center != shown_now.vignette.center;
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
