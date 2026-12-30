@@ -201,7 +201,7 @@ fn a_gain_map_leaves_whites_as_it_is_in_a_crop() {
 /// where Highlights holds back or pushes the bright tones too.
 #[test]
 fn a_grey_does_not_darken_as_exposure_rises() {
-    for (dark, bright) in [(0.012, 0.09), (0.03, 0.18), (0.004, 0.05), (0.012, 0.9), (0.0014, 0.72)] {
+    for (dark, bright) in [(0.012f32, 0.09f32), (0.03, 0.18), (0.004, 0.05), (0.012, 0.9), (0.0014, 0.72)] {
         for ramp in [false, true] {
             let src = Rgb32f::from_fn(200, 100, |x, _| {
                 let at = if x < 20 {
@@ -211,7 +211,7 @@ fn a_grey_does_not_darken_as_exposure_rises() {
                 } else {
                     1.0
                 };
-                [dark * (bright / dark as f32).powf(at); 3]
+                [dark * (bright / dark).powf(at); 3]
             });
             for (name, info) in raws() {
                 // (process, Whites, Highlights and by how many levels a grey may be darker than at any lower Exposure)
