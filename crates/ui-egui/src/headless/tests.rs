@@ -833,8 +833,9 @@ fn a_hidden_photo_is_not_rated_right_after_the_view_is_set() {
     let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
     for view in ["compare", "survey"] {
         let _ = h.app.run("view.detail", json!({}));
+        // (there are none the first time)
+        let _ = h.app.run("library.showHidden", json!({}));
         for (command, params) in [
-            ("library.showHidden", json!({})),
             ("photo.rate", json!({"ids": ids, "rating": 1})),
             ("photo.hide", json!({"ids": [ids[1]]})),
             ("library.select", json!({"ids": ids, "active": ids[1]})),
