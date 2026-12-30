@@ -378,6 +378,11 @@
   desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
   is finished).
 
+### Camera profiles from Panasonic, Olympus, Pentax, Samsung and other raws
+- `lightcraft-cli calibrate` found nothing in a folder of Panasonic RW2 files. It now reads every raw format whose colour
+  LightCraft fits to the camera's own JPEG: RW2, RWL and Panasonic's RAW, ORF, PEF, SRW, ERF, MRW and SR2 besides the
+  Sony, Nikon, Fujifilm and Canon ones (issue #4061).
+
 ### A new camera profile shows on photos you have open
 - When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
