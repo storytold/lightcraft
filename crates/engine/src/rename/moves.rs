@@ -380,7 +380,11 @@ impl PacketGuard {
 
 /// The sidecars `own` that are on `fs`, in the order [`PacketGuard::check`] looks at them: those named as the library names
 /// them first, an upper-case spelling after the lower-case one.
-fn present_packets<'a>(fs: &dyn MoveFs, own: &'a [(PathBuf, SidecarNaming, bool)], naming: SidecarNaming) -> Vec<&'a (PathBuf, SidecarNaming, bool)> {
+pub(super) fn present_packets<'a>(
+    fs: &dyn MoveFs,
+    own: &'a [(PathBuf, SidecarNaming, bool)],
+    naming: SidecarNaming,
+) -> Vec<&'a (PathBuf, SidecarNaming, bool)> {
     let mut present: Vec<_> = own.iter().filter(|sc| is_present(fs, sc)).collect();
     present.sort_by_key(|(_, kind, upper)| (*kind != naming, *upper));
     present

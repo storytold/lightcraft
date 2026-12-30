@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{Flag, Photo, PhotoId, Source};
+use lightcraft_catalog::{Catalog, Flag, Photo, PhotoId, Source, file_name_index_key, photo_folder_index_key};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, photo_ids};
+use super::{CommandSpec, always, bad, cmd};
 use crate::rename::{RealFs, RenamePlan};
+use crate::sidecar::SidecarNaming;
 use crate::{Result, Session};
 
 /// The folder's name on disk, in every language: moving back finds it by this name.
@@ -15,6 +16,20 @@ const FOLDER: &str = "Rejects";
 
 fn is_rejects(dir: &Path) -> bool {
     dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(FOLDER))
+}
+
+/// Whether `path` is a link that leads to its file only from the folder it is in.
+fn relative_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && std::fs::read_link(path).is_ok_and(|target| target.is_relative())
+}
+
+/// Whether a photo of the library has its file at `path`, there or missing, without regard to case.
+fn in_catalog(catalog: &Catalog, path: &str) -> bool {
+    let folder = photo_folder_index_key(path);
+    file_name_index_key(path).is_some_and(|name| {
+        let named = catalog.photos_named_any_case(&name);
+        named.into_iter().filter_map(|id| file(&catalog.photo(id)?.source)).any(|other| photo_folder_index_key(other) == folder)
+    })
 }
 
 /// The files that move and the photos that stay, with why.
@@ -33,7 +48,7 @@ struct Moves {
 impl Moves {
     /// Plan `photo`'s file into the folder that `into` gives for the one it is in. `None` from `into`: the file is
     /// where it belongs already, which is no reason to mention the photo.
-    fn add(&mut self, photo: &Photo, into: impl Fn(&Path) -> std::result::Result<Option<PathBuf>, String>) {
+    fn add(&mut self, catalog: &Catalog, photo: &Photo, into: impl Fn(&Path) -> std::result::Result<Option<PathBuf>, String>) {
         if !self.asked.insert(photo.id) {
             return;
         }
@@ -47,13 +62,14 @@ impl Moves {
         if let Ok(path) = path
             && !self.files.contains_key(path)
         {
-            let why = self.plan(photo, path, into).err();
+            let why = self.plan(catalog, photo, path, into).err();
             self.files.insert(path.clone(), why);
         }
     }
 
     fn plan(
         &mut self,
+        catalog: &Catalog,
         photo: &Photo,
         path: &str,
         into: impl Fn(&Path) -> std::result::Result<Option<PathBuf>, String>,
@@ -64,10 +80,17 @@ impl Moves {
         if !from.is_file() {
             return Err("missing or offline".into());
         }
+        if relative_link(from) || crate::sidecar::sidecar_candidates(path, SidecarNaming::Stem).any(|sidecar| relative_link(&sidecar)) {
+            return Err("it or its XMP sidecar is a link that would lead nowhere from another folder".into());
+        }
         let to = into.join(name);
         // (a link that leads nowhere is a name taken too)
         if to.symlink_metadata().is_ok() || !self.taken.insert(to.to_string_lossy().to_lowercase()) {
             return Err(format!("{} already has a file of that name", into.display()));
+        }
+        // (two photos of one file would be one when it moves next)
+        if in_catalog(catalog, &to.to_string_lossy()) {
+            return Err(format!("another photo in the library is {}, which is missing or offline", to.display()));
         }
         self.plans.push(RenamePlan {
             id: photo.id.0,
@@ -113,14 +136,12 @@ impl Moves {
     }
 }
 
-/// `photo.moveRejects`: the rejected photos among `ids` (default: those shown) into the `Rejects` folder beside each.
+/// `photo.moveRejects`: the rejected photos among `ids` or `id` (default: those shown) into the `Rejects` folder beside each.
 fn move_rejects(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveRejects";
     s.refuse_while_trashing(C)?;
-    let ids: Vec<PhotoId> = match photo_ids(p, C)? {
-        Some(ids) => ids,
-        None => s.visible().to_vec(),
-    };
+    let named = ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|target| !target.is_null()));
+    let ids: Vec<PhotoId> = if named { s.targets(p)? } else { s.visible().to_vec() };
     // a file stays while a virtual copy of it, or the photo it is a copy of, is not rejected
     let wanted: HashSet<&str> =
         s.catalog.photos().filter(|photo| photo.in_library() && photo.flag != Flag::Reject).filter_map(|photo| file(&photo.source)).collect();
@@ -130,7 +151,7 @@ fn move_rejects(s: &mut Session, p: &Value) -> Result<Value> {
         if photo.flag != Flag::Reject {
             continue;
         }
-        moves.add(photo, |dir| {
+        moves.add(&s.catalog, photo, |dir| {
             if is_rejects(dir) {
                 Ok(None)
             } else if file(&photo.source).is_some_and(|path| wanted.contains(path)) {
@@ -169,7 +190,7 @@ fn return_rejects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut moves = Moves::default();
     for id in s.targets(p)? {
         let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
-        moves.add(photo, |dir| Ok(is_rejects(dir).then(|| dir.parent().map(Path::to_path_buf)).flatten()));
+        moves.add(&s.catalog, photo, |dir| Ok(is_rejects(dir).then(|| dir.parent().map(Path::to_path_buf)).flatten()));
     }
     moves.leave_refused(s);
     moves.run(s, &|n| format!("Move {n} Photo{} Back from “{FOLDER}”", if n == 1 { "" } else { "s" }))
@@ -189,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rejects to a Folder",
             ["Photo", "Set Flag"],
             None,
-            "{ids?} — move the files of the rejected photos (default: of the photos shown; others of `ids` are ignored) with their XMP sidecars into a `Rejects` folder inside the folder each is in, made when needed, and relink them. Never overwrites. A photo stays, with the reason, when it is missing or offline, when `Rejects` has a file of its name or another photo's sidecar in the way of its own, when a virtual copy of it isn't rejected, or when it isn't in the library. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            "{ids?, id?} — move the files of the rejected photos (default: of the photos shown; named ones that aren't rejected are ignored) with their XMP sidecars into a `Rejects` folder inside the folder each is in, made when needed, and relink them. Never overwrites. A photo stays, with the reason, when it is missing or offline, when `Rejects` has a file of its name, when an XMP sidecar there is in the way of its own or would be taken for it, when its own can't move along, when another photo of the library belongs at the new place, when it is a link with a relative target, when a virtual copy of it isn't rejected, or when it isn't in the library. One undo step → {moved: files, stayed: [{id, name, reason}]}",
             always,
             move_rejects
         ),
@@ -198,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Back from Rejects Folder",
             ["Photo", "Set Flag"],
             None,
-            "{ids?} — move the files of the photos (default: the selection) that are in a `Rejects` folder, whatever their flag is now, with their XMP sidecars back into the folder that holds it, and relink them. Never overwrites; photos elsewhere are ignored; what can't move stays, with the reason. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            "{ids?, id?} — move the files of the photos (default: the selection) that are in a `Rejects` folder, whatever their flag is now, with their XMP sidecars back into the folder that holds it, and relink them. Never overwrites; photos elsewhere are ignored; what can't move stays, with the reason. One undo step → {moved: files, stayed: [{id, name, reason}]}",
             always,
             return_rejects
         ),

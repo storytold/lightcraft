@@ -109,10 +109,12 @@ impl MoveFs for FakeFs {
         self.files.borrow().get(i).map(|(_, bytes)| PacketVersion::of(bytes)).ok_or_else(|| std::io::Error::other("packet disappeared"))
     }
     fn exists(&self, p: &Path) -> bool {
-        self.idx(p).is_some()
+        // (a folder is there when it holds something)
+        let folder = format!("{}/", folded_path(&Self::norm(p)));
+        self.idx(p).is_some() || self.files.borrow().iter().any(|(f, _)| folded_path(&f.replace('\\', "/")).starts_with(&folder))
     }
     fn is_file(&self, p: &Path) -> bool {
-        self.exists(p)
+        self.idx(p).is_some()
     }
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         self.idx(a).is_some() && self.idx(a) == self.idx(b)
@@ -193,6 +195,41 @@ fn only_the_sidecar_that_leaves_is_out_of_the_way() {
         let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
         let expected = if another { vec![host("/s/Rejects/Rejects/A.dng"), host("/s/Rejects/Rejects/Rejects/A.nef")] } else { Vec::new() };
         assert_eq!(refused, expected, "folds case: {ci}, another: {another}");
+    }
+}
+
+/// A sidecar the photo reads under a spelling the move doesn't take along, or one at the new place that it would read as its
+/// own, keeps the photo. Where case doesn't count every spelling is the one that moves.
+#[test]
+fn a_photo_does_not_leave_its_sidecar_or_take_on_another() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(host("/s/a.jpg")), to_path: Some(host("/s/Rejects/a.jpg")) };
+    // (the sidecars there are, whether the photo stays where case counts, and where it doesn't)
+    let cases: [(&[&str], bool, bool); 7] = [
+        (&["/s/a.xmp"], false, false),
+        (&["/s/a.Xmp"], true, false),
+        (&["/s/a.JPG.xmp"], true, false),
+        (&["/s/Rejects/a.jpg.xmp"], true, true),
+        (&["/s/a.xmp", "/s/Rejects/a.jpg.xmp"], true, true),
+        (&["/s/Rejects/a.Xmp"], true, true),
+        (&["/s/Rejects/b.xmp"], false, false),
+    ];
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        let mut s = Session::new();
+        s.xmp.naming = naming;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/s/a.jpg")) }).unwrap();
+        for (sidecars, cased, folded) in cases {
+            for (ci, stays) in [(false, cased), (true, folded)] {
+                let files: Vec<_> = std::iter::once(("/s/a.jpg", "j")).chain(sidecars.iter().map(|p| (*p, *p))).collect();
+                let refused = s.refused_file_plans(&FakeFs::new(ci, &files), std::slice::from_ref(&plan));
+                assert_eq!(!refused.is_empty(), stays, "{naming:?}, folds case: {ci}, {sidecars:?}: {refused:?}");
+            }
+        }
+        // the raw's stem sidecar at the new place is not the JPEG's
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/s/Rejects/a.dng")) }).unwrap();
+        let fs = FakeFs::new(false, &[("/s/a.jpg", "j"), ("/s/Rejects/a.dng", "d"), ("/s/Rejects/a.xmp", "dx")]);
+        assert!(s.refused_file_plans(&fs, std::slice::from_ref(&plan)).is_empty(), "{naming:?}");
     }
 }
 

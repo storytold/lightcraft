@@ -5,10 +5,10 @@ use std::ffi::OsString;
 
 use super::fs::{ListedSources, folded_path, is_respelling};
 use super::moves::{
-    OccupiedPackets, StemShare, StemShares, WantedName, left_behind_message, move_all_guarded, own_sidecars, share_key, share_of,
+    OccupiedPackets, StemShare, StemShares, WantedName, left_behind_message, move_all_guarded, own_sidecars, present_packets, share_key, share_of,
     sidecar_destination, wanted_destinations,
 };
-use super::{HashMap, HashSet, MoveFs, Path, PathBuf, RenamePlan, Session, SidecarNaming};
+use super::{HashMap, HashSet, MoveFs, Path, PathBuf, PhotoId, RenamePlan, Session, SidecarNaming};
 
 /// Sidecars that leave, by [`folded_path`], each with its photo. (Two that differ in case can be two files.)
 type Departing<'m> = HashMap<String, Vec<(PathBuf, &'m str)>>;
@@ -99,6 +99,61 @@ fn sidecar_clashes(moves: &[(String, String)], files: &dyn MoveFs, wanted: impl 
     clashes
 }
 
+/// The `.xmp` names, lower-cased, in the folders that photos go to. `None` for a folder whose names don't tell: each file
+/// there is asked for.
+#[derive(Default)]
+struct XmpNames(HashMap<PathBuf, Option<HashSet<String>>>);
+
+impl XmpNames {
+    /// Whether `p` may be there: false only when it surely isn't.
+    fn may_hold(&mut self, files: &dyn MoveFs, p: &Path) -> bool {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|name| name.to_str())) else { return true };
+        if !self.0.contains_key(dir) {
+            let names = if files.exists(dir) {
+                files.list_dir(dir, crate::walk::MAX_ENTRIES).and_then(|names| {
+                    // (another name than ASCII can be spelled in more ways than its case)
+                    let names = names.iter().map(|n| n.to_str().filter(|n| n.is_ascii()).map(str::to_ascii_lowercase));
+                    names.collect::<Option<HashSet<String>>>()
+                })
+            } else {
+                Some(HashSet::new())
+            };
+            self.0.insert(dir.to_owned(), names.map(|names| names.into_iter().filter(|n| n.ends_with(".xmp")).collect()));
+        }
+        self.0.get(dir).and_then(Option::as_ref).is_none_or(|names| names.contains(&name.to_ascii_lowercase()))
+    }
+}
+
+/// Why the photo of the move `(from, to)` would not keep its metadata, though nothing is in the way of its files: it reads a
+/// sidecar under a name the move doesn't take along, or would read one that is at the new place already, which undo would
+/// then take back with it. `owns_stem_there`: it owns the stem sidecar of its stem at the new place.
+fn sidecar_mixup(
+    files: &Unchanged<'_>,
+    there: &mut XmpNames,
+    (from, to): &(String, String),
+    share: StemShare,
+    naming: SidecarNaming,
+    owns_stem_there: bool,
+) -> Option<String> {
+    let own = own_sidecars(files, from, share, &HashMap::new());
+    let going = present_packets(files, &own, naming);
+    let lookup = |owns_stem| crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default() };
+    let owns_stem = !matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
+    // (one file answers to several spellings where case doesn't count)
+    let stays = |p: &PathBuf| files.is_file(p) && !going.iter().any(|(sidecar, ..)| sidecar == p || files.same_file(sidecar, p));
+    if let Some(left) = lookup(owns_stem).candidates(from).find(stays) {
+        let name = crate::sidecar::sidecar_path(from, naming);
+        let name = name.file_name().unwrap_or_default().to_string_lossy();
+        return Some(format!("its XMP sidecar {} would stay behind: only one named {name} moves with it", left.display()));
+    }
+    let placed: Vec<PathBuf> = going.iter().map(|(_, kind, upper)| sidecar_destination(to, share, *kind, *upper).1).collect();
+    let owns_stem_there = owns_stem_there && !matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
+    let taken_for_its_own = lookup(owns_stem_there)
+        .candidates(to)
+        .find(|p| there.may_hold(files, p) && files.is_file(p) && !placed.iter().any(|sidecar| sidecar == p || files.same_file(sidecar, p)))?;
+    Some(format!("{} is there already and would be taken for its XMP sidecar", taken_for_its_own.display()))
+}
+
 impl MoveFs for Unchanged<'_> {
     fn exists(&self, p: &Path) -> bool {
         !self.departs(p) && self.files.exists(p)
@@ -137,16 +192,26 @@ impl MoveFs for Unchanged<'_> {
 
 impl Session {
     /// The files of `plans` whose move [`Session::apply_file_plans`] would refuse for a file or an XMP sidecar in its way,
-    /// each with why: it moves all of them or none, so a command that lets such a photo stay leaves it out first.
+    /// each with why: it moves all of them or none, so a command that lets such a photo stay leaves it out first. Also the
+    /// ones that would lose their sidecar or take on another ([`sidecar_mixup`]), which it doesn't refuse.
     pub(crate) fn refused_file_plans(&self, fs: &dyn MoveFs, plans: &[RenamePlan]) -> Vec<(String, String)> {
         let mut moves: Vec<(String, String)> = plans.iter().filter_map(|plan| Some((plan.from_path.clone()?, plan.to_path.clone()?))).collect();
         let mut refused = Vec::new();
         // (each folder is read once, not for every photo in it)
         let listed = ListedSources::new(fs, &moves);
+        let mut there = XmpNames::default();
+        let kinds: HashMap<&str, lightcraft_catalog::MediaKind> =
+            plans.iter().filter_map(|plan| Some((plan.from_path.as_deref()?, self.catalog.photo(PhotoId(plan.id))?.kind))).collect();
         loop {
             // (which photo owns a sidecar that several share depends on which of them move)
             let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
             let departing = departing_sidecars(&listed, &moves, &shares);
+            // (`arrives_owning` says it only for a library that names sidecars after the stem)
+            let owners = (self.xmp.naming == SidecarNaming::Full).then(|| {
+                let leaving: HashSet<&str> = moves.iter().map(|(from, _)| from.as_str()).collect();
+                let arriving = moves.iter().filter_map(|(from, to)| Some((to.as_str(), *kinds.get(from.as_str())?)));
+                crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving, &leaving)
+            });
             let before = refused.len();
             for m in &moves {
                 let files = Unchanged { files: &listed, photo: &m.0, departing: &departing, tried: Cell::new(false) };
@@ -155,6 +220,12 @@ impl Session {
                     && !files.tried.get()
                 {
                     refused.push((m.0.clone(), e.message));
+                    continue;
+                }
+                let share = share_of(&shares, &m.0, &m.1).unwrap_or_default();
+                let owns_stem = owners.as_ref().map_or_else(|| arrives_owning.contains(&share_key(&m.0, &m.1)), |stems| stems.owns(&m.1));
+                if let Some(why) = sidecar_mixup(&files, &mut there, m, share, self.xmp.naming, owns_stem) {
+                    refused.push((m.0.clone(), why));
                 }
             }
             // (only among the photos that can go: one that stays takes no name)
