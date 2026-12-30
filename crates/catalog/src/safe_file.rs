@@ -593,7 +593,14 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 /// untouched, and the caller reads the file again before it decides anew. (A check and the rename after it can't be
 /// one step: a save in those few instants is not seen.) Elsewhere nothing is retried and `unchanged` is not asked.
 pub fn write_atomic_if_unchanged(path: &Path, data: &[u8], unchanged: &mut dyn FnMut() -> bool) -> io::Result<()> {
-    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged).map(|_| ())
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, unchanged, &mut || Ok(())).map(|_| ())
+}
+
+/// [`write_atomic`] over a file that may be another one by the time the new one is on the disk, as the sync can take a
+/// moment: `check` is asked after it, right before each try of the rename. Its error ends the save, and what is there
+/// stays. (A check and the rename after it can't be one step: a save in those few instants is not seen.)
+pub fn write_atomic_checked(path: &Path, data: &[u8], check: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    replace_waiting_while(path, true, false, &mut |w| w.write_all(data), &mut wait_before_retry, &mut || true, check).map(|_| ())
 }
 
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
@@ -627,7 +634,7 @@ pub fn write_atomic_nosync_if_unchanged(path: &Path, data: &[u8], unchanged: &mu
         w.flush()?;
         if ask() { Ok(()) } else { Err(io::Error::other("changed by another program")) }
     };
-    replace_waiting_while(path, false, false, &mut fill, &mut wait_before_retry, &mut || ask()).map(|_| ())
+    replace_waiting_while(path, false, false, &mut fill, &mut wait_before_retry, &mut || ask(), &mut || Ok(())).map(|_| ())
 }
 
 /// [`write_atomic_nosync`] with streamed content: `fill` writes it (an error aborts and leaves the
@@ -650,11 +657,12 @@ fn replace_waiting(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
 ) -> io::Result<u64> {
-    replace_waiting_while(path, sync, private, fill, wait, &mut || true)
+    replace_waiting_while(path, sync, private, fill, wait, &mut || true, &mut || Ok(()))
 }
 
 /// [`replace_waiting`], where a refused Windows rename is also tried again only while `unchanged` says that what the
 /// caller made `data` from is still what `path` holds. It is asked after each wait, right before the next try.
+/// `before_publish` is asked before the first try too, once the temp file is complete (and synced).
 fn replace_waiting_while(
     path: &Path,
     sync: bool,
@@ -662,16 +670,18 @@ fn replace_waiting_while(
     fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     wait: &mut dyn FnMut(std::time::Duration),
     unchanged: &mut dyn FnMut() -> bool,
+    before_publish: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
     // (a panic from `wait`, a test hook, must not leave the staged copy behind either)
     let mut cleanup = DiscardOnUnwind { tmp: &tmp, file: &file, armed: true };
     #[cfg(windows)]
-    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait, unchanged);
+    let renamed =
+        before_publish().and_then(|()| rename_retrying(&tmp, path, Some(&file), false, wait, &mut || unchanged() && before_publish().is_ok()));
     #[cfg(not(windows))]
     let renamed = {
         let _ = (wait, unchanged);
-        fs::rename(&tmp, path)
+        before_publish().and_then(|()| fs::rename(&tmp, path))
     };
     cleanup.armed = false;
     drop(cleanup);
@@ -1656,6 +1666,41 @@ mod tests {
             assert_eq!(asked, 2);
             drop(held);
             assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The file is looked at after the sync, and again before each new try: another one that came there meanwhile stays.
+    #[test]
+    fn a_checked_file_is_looked_at_once_the_new_one_is_synced() {
+        let dir = temp("atomic-checked");
+        let path = dir.join("record");
+        fs::write(&path, b"old").unwrap();
+        let before = syncs_on_this_thread();
+        let mut synced = false;
+        let mut replaced = || {
+            synced = syncs_on_this_thread() > before;
+            fs::write(&path, b"theirs")?;
+            Err(io::Error::other("another file"))
+        };
+        assert!(write_atomic_checked(&path, b"new", &mut replaced).is_err());
+        assert!(synced);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(&dir), ["record"], "nothing is left behind");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+            let mut asked = 0;
+            let mut once = || {
+                asked += 1;
+                if asked == 1 { Ok(()) } else { Err(io::Error::other("another file")) }
+            };
+            assert!(write_atomic_checked(&path, b"new", &mut once).is_err());
+            assert_eq!(asked, 2);
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
         }
         fs::remove_dir_all(dir).unwrap();
     }

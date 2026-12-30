@@ -1460,6 +1460,7 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        self.read_export_record_id();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

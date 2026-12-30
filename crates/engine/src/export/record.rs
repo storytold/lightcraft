@@ -6,12 +6,16 @@
 //! nothing but that Update leaves the files it named alone. Without a library on disk it lasts as long as the session.
 //! Its first line ([`Header`]) says that it is LightCraft's, and which record it is. A file of that name without one is
 //! another program's: it stays as it is, and the library's exports are known only as long as the library is open.
+//!
+//! Which record is the library's own is in a second file, [`ID_FILE`]. The photos of another library have the same numbers,
+//! so its record, restored here by mistake, must not count. (The id isn't in `prefs.json`: an older version drops from that
+//! what it doesn't know, and only the window's thread writes it, which shouldn't wait for the disk before an export.)
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lightcraft_catalog::{OpenedFolder, PhotoId, safe_file};
 use lightcraft_preview::{Hash128, hash_bytes};
@@ -21,6 +25,8 @@ use super::place::{Disk, fold_key};
 
 /// The record's file in the library.
 pub const FILE: &str = "exports.jsonl";
+/// The file in the library with the [`Header::id`] that its record must have: a [`Header`] too, and nothing else.
+const ID_FILE: &str = "exports-id.json";
 /// The most exports remembered; the oldest go first. (A few more in memory, so that not every new one looks for the oldest.)
 const KEPT: usize = 50_000;
 /// A record longer than this, some 200,000 exports, is shortened to what still counts before more is added.
@@ -268,29 +274,20 @@ struct Journal {
 }
 
 impl Journal {
-    /// The record in the `folder` of the open library, made if there is none. It must be the one with `id`, once that is known.
-    fn open_or_new(folder: OpenedFolder, id: Option<&str>) -> std::io::Result<Self> {
-        folder.check()?;
-        let path = folder.path().join(FILE);
-        let open = || safe_file::open_regular(&path, OpenOptions::new().read(true));
-        let mut file = match open()? {
-            Some(file) => file,
-            None => {
-                let header = Header::line(&id.map_or_else(unique, str::to_owned))?;
-                // (with its header from the start, and never over a file that came there meanwhile)
-                match safe_file::write_new_group_durable(&[(path.as_path(), header.as_slice())]) {
-                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
-                    _ => open()?.ok_or_else(gone)?,
-                }
-            }
-        };
-        match Header::id_in(&mut file)? {
-            Some(found) if id.is_none_or(|id| id == found) => Ok(Self { folder, id: found }),
-            Some(_) => Err(replaced(&path)),
-            None => {
-                let why = "is no record of exports that this version of LightCraft knows, so it stays as it is; move it away to have one kept";
-                Err(std::io::Error::other(format!("{} {why}", path.display())))
-            }
+    /// Make the record if there is none. The library's id has to be there still: another library may be at that path now.
+    fn make(&self) -> std::io::Result<()> {
+        self.folder.check()?;
+        let path = self.path();
+        if path.try_exists()? {
+            return Ok(());
+        }
+        if id_in_library(self.folder.path())?.as_ref() != Some(&self.id) {
+            return Err(replaced(&self.folder.path().join(ID_FILE)));
+        }
+        // (with its header from the start, and never over a file that came there meanwhile: whoever opens it sees whose it is)
+        match safe_file::write_new_group_durable(&[(path.as_path(), Header::line(&self.id)?.as_slice())]) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -304,10 +301,83 @@ impl Journal {
         self.folder.check()?;
         let path = self.path();
         let Some(mut file) = safe_file::open_regular(&path, options)? else { return Ok(None) };
-        if Header::id_in(&mut file)?.as_ref() != Some(&self.id) {
-            return Err(replaced(&path));
+        match Header::id_in(&mut file)? {
+            Some(found) if found == self.id => Ok(Some(file)),
+            Some(_) => Err(replaced(&path)),
+            None => {
+                let why = "is no record of exports that this version of LightCraft knows, so it stays as it is; move it away to have one kept";
+                Err(std::io::Error::other(format!("{} {why}", path.display())))
+            }
         }
-        Ok(Some(file))
+    }
+
+    /// Put `lines` in the place of the record, if that is still there once they are on the disk. `on_disk` runs right before
+    /// that look (a test hook).
+    fn replace(&self, lines: &[u8], on_disk: &dyn Fn()) -> std::io::Result<()> {
+        safe_file::write_atomic_checked(&self.path(), lines, &mut || {
+            on_disk();
+            self.open(OpenOptions::new().read(true))?.map(drop).ok_or_else(gone)
+        })
+    }
+}
+
+/// The id in the [`ID_FILE`] of the library in `folder`; `None` when it has none.
+fn id_in_library(folder: &Path) -> std::io::Result<Option<String>> {
+    let path = folder.join(ID_FILE);
+    let Some(mut file) = safe_file::open_regular(&path, OpenOptions::new().read(true))? else { return Ok(None) };
+    Header::id_in(&mut file)?.map(Some).ok_or_else(|| std::io::Error::other(format!("{} can't be read", path.display())))
+}
+
+/// A new id for the library in `folder`, which had none when it was opened, written to its [`ID_FILE`]. A record that is
+/// there without one, or an id that is there now, may be another library's.
+fn new_id(folder: &OpenedFolder) -> std::io::Result<String> {
+    folder.check()?;
+    let foreign = |path: &Path| {
+        let why = "isn't known to be this library's, so it stays as it is; move it away to have a record of exports kept";
+        std::io::Error::other(format!("{} {why}", path.display()))
+    };
+    let record = folder.path().join(FILE);
+    if record.try_exists()? {
+        return Err(foreign(&record));
+    }
+    let (path, id) = (folder.path().join(ID_FILE), unique());
+    match safe_file::write_new_group_durable(&[(path.as_path(), Header::line(&id)?.as_slice())]) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(foreign(&path)),
+        written => written.map(|()| id),
+    }
+}
+
+/// Where the exports of a batch are recorded: the library that was open when it was prepared.
+#[derive(Debug)]
+struct RecordedIn {
+    /// Its folder, or why it can't be used.
+    folder: Result<OpenedFolder, String>,
+    /// [`ExportRecord::id`].
+    id: Arc<Mutex<Option<String>>>,
+    /// Its record, or why there is none: looked for once, by the export that first needs it.
+    opened: OnceLock<Result<Journal, String>>,
+}
+
+impl RecordedIn {
+    /// The library's record, found or made now if it wasn't yet. That waits for the disk, so it is for the export's thread.
+    fn journal(&self) -> std::io::Result<&Journal> {
+        let opened = self.opened.get_or_init(|| {
+            let folder = self.folder.clone()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            lightcraft_catalog::fault::check(folder.path(), lightcraft_catalog::fault::Step::ExportRecord).map_err(|e| e.to_string())?;
+            let mut known = lock(&self.id);
+            let id = match known.clone() {
+                Some(id) => id,
+                None => known.insert(new_id(&folder).map_err(|e| e.to_string())?).clone(),
+            };
+            let journal = Journal { folder, id };
+            // (whoever uses it looks whether it is there)
+            if let Err(e) = journal.make() {
+                log::warn!("{FILE}: {e}");
+            }
+            Ok(journal)
+        });
+        opened.as_ref().map_err(|why| std::io::Error::other(why.clone()))
     }
 }
 
@@ -316,23 +386,18 @@ fn gone() -> std::io::Error {
 }
 
 fn replaced(path: &Path) -> std::io::Error {
-    std::io::Error::other(format!("{} is not the record that the library had when it was open", path.display()))
+    std::io::Error::other(format!("{} is not the one that the library had when it was open", path.display()))
 }
 
 /// The library's exports, as [`Self::refresh`] found them, and where to record new ones.
 #[derive(Clone, Debug, Default)]
 pub struct KnownExports {
-    /// [`FILE`], or why there is none. A library that isn't on disk has only [`Self::known`], for as long as it is open.
-    journal: Option<Result<Journal, String>>,
+    /// Where [`FILE`] is. A library that isn't on disk has only [`Self::known`], for as long as it is open.
+    journal: Option<Arc<RecordedIn>>,
     known: Arc<Mutex<Known>>,
     /// What couldn't be added to [`FILE`]. It counts as long as the library is open, and is added with the next export: else
     /// the photo that had a file before would still count as its owner.
     unsaved: Arc<Mutex<Exports>>,
-}
-
-/// The record, or why there is none as an error.
-fn usable(journal: &Result<Journal, String>) -> std::io::Result<&Journal> {
-    journal.as_ref().map_err(|why| std::io::Error::other(why.clone()))
 }
 
 impl KnownExports {
@@ -343,7 +408,7 @@ impl KnownExports {
         let Some(journal) = &self.journal else { return };
         let mut known = lock(&self.known);
         let Known { exports, read_to } = &mut *known;
-        match usable(journal).and_then(|journal| read_and_shorten(journal, read_to)) {
+        match journal.journal().and_then(|journal| read_and_shorten(journal, read_to)) {
             Ok(added) => {
                 if added.anew {
                     *exports = Exports::default();
@@ -407,7 +472,7 @@ impl KnownExports {
         if let Some(journal) = &self.journal {
             let mut unsaved = lock(&self.unsaved);
             unsaved.add(export.clone());
-            match usable(journal).and_then(|journal| append(journal, unsaved.in_order())) {
+            match journal.journal().and_then(|journal| append(journal, unsaved.in_order())) {
                 Ok(()) => *unsaved = Exports::default(),
                 Err(e) => log::warn!("{FILE}: {e}; the files just exported are known only until LightCraft closes"),
             }
@@ -421,8 +486,11 @@ impl KnownExports {
 pub(crate) struct ExportRecord {
     /// The library ([`crate::Session::library_generation`]).
     library: u64,
+    /// The id that the library's record must have, as [`ID_FILE`] said when the library was opened. `None`: it had none, and
+    /// its first export makes one.
+    id: Arc<Mutex<Option<String>>>,
     /// [`KnownExports::journal`], once files to be published were prepared ([`crate::Session::open_export_record`]).
-    journal: Option<Result<Journal, String>>,
+    journal: Option<Arc<RecordedIn>>,
     /// The exports of a library that isn't on disk, so has no [`FILE`].
     known: Arc<Mutex<Known>>,
     /// [`KnownExports::unsaved`].
@@ -531,15 +599,7 @@ static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
 fn read_and_shorten(journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
-    let write = |path: &Path, lines: &[u8]| {
-        let mut fill = |new: &mut dyn Write| {
-            new.write_all(lines)?;
-            new.flush()?;
-            // (looked at again when the shorter one is ready to take its place)
-            journal.open(OpenOptions::new().read(true))?.map(drop).ok_or_else(gone)
-        };
-        safe_file::write_atomic_with(path, &mut fill).map(drop)
-    };
+    let write = |_: &Path, lines: &[u8]| journal.replace(lines, &|| {});
     read_and_shorten_with(MAX_READ, journal, to, &write)
 }
 
@@ -588,8 +648,7 @@ fn read_and_shorten_with(
     read(journal, to)
 }
 
-/// Add `exports` to the record. One that isn't there is made only when the next files are prepared
-/// ([`crate::Session::open_export_record`]): the folder may be another library's by now.
+/// Add `exports` to the record. One that isn't there any more is made again only for the next batch ([`RecordedIn`]).
 fn append<'a>(journal: &Journal, exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<()> {
     if std::fs::metadata(journal.path()).is_ok_and(|m| m.len() > SHORTEN_AT) {
         read_and_shorten(journal, &mut ReadTo::default())?;
@@ -603,18 +662,24 @@ fn append<'a>(journal: &Journal, exports: impl IntoIterator<Item = &'a Written>)
 }
 
 impl crate::Session {
-    /// Find the open library's record, or make it, before files to be published are prepared: the library is open, so what
-    /// is in its folder is its own. That may no longer be so when they are written.
+    /// Note which record the library that was just opened must have: what is in its folder is its own now. That may no longer
+    /// be so when an export runs.
+    pub(crate) fn read_export_record_id(&mut self) {
+        let Some(library) = self.library.as_ref().filter(|l| l.on_disk) else { return };
+        let id = id_in_library(&library.dir).unwrap_or_else(|e| {
+            log::warn!("{e}");
+            None
+        });
+        self.export_record().id = Arc::new(Mutex::new(id));
+    }
+
+    /// Have the files prepared next recorded in the open library. Its record is opened only when they are exported: this is
+    /// the window's thread, and the library's disk may not answer for a while.
     pub(super) fn open_export_record(&mut self) {
         let Some(library) = self.library.as_ref().filter(|l| l.on_disk) else { return };
-        let folder = library.folder.clone().map_or_else(|| OpenedFolder::at(&library.dir), Ok);
-        let record = &mut self.export_record().journal;
-        let id = record.as_ref().and_then(|journal| journal.as_ref().ok()).map(|journal| journal.id.clone());
-        let opened = folder.and_then(|folder| Journal::open_or_new(folder, id.as_deref()));
-        // (one that was found stays the library's: whoever uses it looks whether it is there)
-        if opened.is_ok() || id.is_none() {
-            *record = Some(opened.map_err(|e| e.to_string()));
-        }
+        let folder = library.folder.clone().map_or_else(|| OpenedFolder::at(&library.dir), Ok).map_err(|e| e.to_string());
+        let record = self.export_record();
+        record.journal = Some(Arc::new(RecordedIn { folder, id: record.id.clone(), opened: OnceLock::new() }));
     }
 
     fn export_record(&mut self) -> &mut ExportRecord {
@@ -641,12 +706,15 @@ mod tests {
         Written::new(PhotoId(1), MadeFrom { hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
     }
 
-    fn journal(library: &Path) -> std::io::Result<Journal> {
-        OpenedFolder::at(library).and_then(|folder| Journal::open_or_new(folder, None))
+    /// As a session has them that has just opened `library`.
+    fn known_in(library: &Path) -> KnownExports {
+        let folder = OpenedFolder::at(library).map_err(|e| e.to_string());
+        let id = Arc::new(Mutex::new(id_in_library(library).unwrap()));
+        KnownExports { journal: Some(Arc::new(RecordedIn { folder, id, opened: OnceLock::new() })), ..Default::default() }
     }
 
-    fn known_in(library: &Path) -> KnownExports {
-        KnownExports { journal: Some(journal(library).map_err(|e| e.to_string())), ..Default::default() }
+    fn journal(library: &Path) -> std::io::Result<Journal> {
+        known_in(library).journal.unwrap().journal().cloned()
     }
 
     /// Another program's file under the record's name keeps every byte, also when it comes there later: nothing is added to
@@ -672,6 +740,7 @@ mod tests {
         }
 
         // there before the first export
+        std::fs::remove_file(dir.join(ID_FILE)).unwrap();
         std::fs::write(&file, &long).unwrap();
         let known = known_in(&dir);
         known.refresh();
@@ -679,6 +748,24 @@ mod tests {
         known.refresh();
         assert_eq!(known.get("a.jpg"), Some(written("a.jpg", 1)));
         assert!(std::fs::read(&file).unwrap() == long);
+    }
+
+    /// Another library's record comes to the place of a long one while the shorter one is being written: that record stays.
+    #[test]
+    fn a_record_that_is_replaced_while_it_is_shortened_stays() {
+        let dir = crate::tests::TestDir::new("export-record-replaced");
+        let journal = journal(&dir).unwrap();
+        append(&journal, &vec![written("a.jpg", 1); 1100]).unwrap();
+        let theirs = Header::line("another").unwrap();
+        let before = safe_file::syncs_on_this_thread();
+        let swap = || {
+            assert!(safe_file::syncs_on_this_thread() > before, "the shorter one is on the disk by then");
+            std::fs::write(dir.join(FILE), &theirs).unwrap();
+        };
+        let write = |_: &Path, lines: &[u8]| journal.replace(lines, &swap);
+        let read = read_and_shorten_with(MAX_READ, &journal, &mut ReadTo::default(), &write).unwrap();
+        assert_eq!(read.exports, [written("a.jpg", 1)]);
+        assert!(std::fs::read(dir.join(FILE)).unwrap() == theirs);
     }
 
     /// On a disk that takes `SHOT.xmp` for `shot.xmp`, the names of another photo's export are taken in either spelling.
@@ -798,7 +885,7 @@ mod tests {
         cut(&vec![b'x'; length as usize + 1]);
         assert!(!read_and_shorten_with(length, &journal, &mut ReadTo::default(), &|_, _| panic!("written")).unwrap().whole);
         std::fs::remove_file(&file).unwrap();
-        Journal::open_or_new(journal.folder.clone(), Some(&journal.id)).unwrap();
+        journal.make().unwrap();
         append(&journal, &[written("b.jpg", 1), written("c.jpg", 1)]).unwrap();
         append(&journal, &vec![written("a.jpg", 3); 1100]).unwrap();
         let shortened = read_and_shorten(&journal, &mut ReadTo::default()).unwrap();

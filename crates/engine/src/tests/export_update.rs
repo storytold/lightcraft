@@ -47,6 +47,15 @@ fn one_photo(dir: &Path) -> (Session, Vec<PhotoId>, std::path::PathBuf) {
     (s, ids, source)
 }
 
+/// A session with the library in `folder`, new, and the photo `shot` in it.
+fn new_library(folder: &Path, shot: &Path) -> (Session, Vec<PhotoId>) {
+    let mut s = Session::new().with_fs();
+    s.open_library(folder, false).unwrap();
+    s.execute("library.import", &json!({"paths": [shot.to_string_lossy()]})).unwrap();
+    let ids = s.catalog.photos().map(|p| p.id).collect();
+    (s, ids)
+}
+
 fn demo(n: usize) -> (Session, Vec<PhotoId>) {
     let mut s = Session::with_demo();
     let ids = s.visible().iter().copied().take(n).collect();
@@ -458,13 +467,7 @@ fn an_export_goes_by_no_other_library_s_record() {
         std::fs::create_dir_all(&folder).unwrap();
         let (library, other, out) = (folder.join("library"), folder.join("other"), folder.join("out"));
         std::fs::write(folder.join("shot.jpg"), picture(90, "jpeg")).unwrap();
-        let open = |library: &Path| {
-            let mut s = Session::new().with_fs();
-            s.open_library(library, false).unwrap();
-            s.execute("library.import", &json!({"paths": [folder.join("shot.jpg").to_string_lossy()]})).unwrap();
-            let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
-            (s, ids)
-        };
+        let open = |library: &Path| new_library(library, &folder.join("shot.jpg"));
         let (mut s, ids) = open(&library);
         export(&mut s, &ids, &out, json!({}));
         expose(&mut s, ids[0], 1.5);
@@ -501,6 +504,41 @@ fn an_export_goes_by_no_other_library_s_record() {
         let files = run(later);
         assert!(files[0]["path"].is_string(), "{swapped}: {files:?}");
         assert!(record(&library) == theirs, "{swapped}");
+    }
+}
+
+/// Another library's record is restored into this one while both are closed. It names this library's photo number and place,
+/// and other options, which is no reason to replace that library's export once this one is opened again.
+#[test]
+fn a_library_opened_again_does_not_take_another_one_s_record_for_its_own() {
+    let dir = TestDir::new("export-update-restored");
+    let shot = dir.join("shot.jpg");
+    std::fs::write(&shot, picture(90, "jpeg")).unwrap();
+    for had_a_record in [true, false] {
+        let folder = dir.join(if had_a_record { "exported" } else { "never-exported" });
+        std::fs::create_dir_all(&folder).unwrap();
+        let (library, other, out) = (folder.join("library"), folder.join("other"), folder.join("out"));
+        let (mut s, ids) = new_library(&library, &shot);
+        if had_a_record {
+            export(&mut s, &ids, &folder.join("elsewhere"), json!({}));
+        }
+        s.close_library().unwrap();
+        drop(s);
+        let (mut s, their_ids) = new_library(&other, &shot);
+        assert_eq!(their_ids, ids);
+        let (files, _) = export(&mut s, &ids, &out, json!({"quality": 40}));
+        assert!(files[0]["path"].is_string(), "{files:?}");
+        s.close_library().unwrap();
+        drop(s);
+
+        std::fs::copy(other.join("exports.jsonl"), library.join("exports.jsonl")).unwrap();
+        let now = || [out.join("shot.jpg"), library.join("exports.jsonl")].map(|file| std::fs::read(file).unwrap());
+        let theirs = now();
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let (files, _) = export(&mut s, &ids, &out, json!({}));
+        assert_eq!(reasons(&files), [Some("unknown")], "{had_a_record}: {files:?}");
+        assert!(now() == theirs, "{had_a_record}");
     }
 }
 

@@ -712,6 +712,64 @@ mod tests {
         assert!(toast.contains(&warning), "{toast}");
     }
 
+    /// The library's disk doesn't answer when its record of exports is opened for the first time: the export has its row and
+    /// its ✕ by then, and the window goes on.
+    #[test]
+    fn an_export_is_a_task_before_the_library_s_record_is_opened() {
+        use lightcraft_catalog::fault;
+        use std::time::{Duration, Instant};
+        // (a hang guard, not a speed check)
+        const LIMIT: Duration = Duration::from_secs(300);
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        // one small procedural photo: a full-size demo makes the wait depend on unrelated renders
+        let demo = lightcraft_engine::Session::with_demo();
+        let id = demo.active().unwrap();
+        let mut photo = (**demo.catalog.photo(id).unwrap()).clone();
+        (photo.width, photo.height) = (96, 64);
+        let mut session = lightcraft_engine::Session::new();
+        session.open_library(&library, false).unwrap();
+        session.commit("Import", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        let services = crate::Services { write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+        let mut app = LightcraftApp::new(session, services);
+        let ctx = egui::Context::default();
+
+        let window = std::thread::current().id();
+        let (opens, opened) = channel();
+        let (answer, answered) = channel::<()>();
+        let answered = Mutex::new(answered);
+        let pause = move |step: fault::Step| -> std::io::Result<()> {
+            if step == fault::Step::ExportRecord {
+                let here = std::thread::current().id() == window;
+                let _ = opens.send(here);
+                if !here {
+                    let _ = answered.lock().unwrap().recv_timeout(LIMIT);
+                }
+            }
+            Ok(())
+        };
+        fault::install(&library, Arc::new(pause));
+        let out = dir.path().join("out");
+        app.run("app.export", json!({"dir": out.to_string_lossy(), "longEdge": 32, "format": "png", "background": true})).unwrap();
+        assert!(!opened.recv_timeout(LIMIT).expect("the record is opened"), "on the window's thread");
+        poll(&mut app, &ctx);
+        assert!(app.export.is_some(), "the export waits for the disk");
+        let rows = app.session.activity.list();
+        assert!(rows.iter().any(|row| row.kind == "export" && row.cancellable), "{rows:?}");
+        assert!(!library.join("exports.jsonl").exists());
+
+        answer.send(()).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while app.export.is_some() {
+            poll(&mut app, &ctx);
+            assert!(Instant::now() < deadline, "export did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fault::remove(&library);
+        assert!(library.join("exports.jsonl").exists());
+    }
+
     /// Without a background writer (the web) Export with Preset runs here, and what it says afterwards keeps the
     /// `{album}` warning. Nothing is written: the writer only records the paths.
     #[test]
