@@ -406,6 +406,43 @@ fn a_link_to_a_folder_is_not_moved_across_devices_through_it() {
     assert!(share_left.is_empty(), "nothing left on the other device: {share_left:?}");
 }
 
+/// The move in steps, as the app does it: the photos point at the originals until `apply`, and an original edited
+/// after the copy refuses the move, which leaves the edit where it is and no copy.
+#[test]
+fn a_folder_copied_apart_is_applied_only_while_it_is_unchanged() {
+    use std::sync::atomic::AtomicBool;
+    let dir = Scratch::new("folder-steps");
+    let Some(other) = other_device(&dir.0) else { return };
+    let share = other.join(format!("lc-share-steps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&share);
+    std::fs::create_dir_all(&share).unwrap();
+    let mut s = Session::new();
+    std::fs::create_dir_all(dir.0.join("local/trip")).unwrap();
+    let a = add_file(&mut s, &dir.path("local/trip/a.jpg"), "A");
+    let p = json!({"path": dir.path("local/trip"), "into": share.to_string_lossy()});
+    let never = AtomicBool::new(false);
+    let copy = |s: &mut Session| crate::cmd::FolderCopy::plan(s, &p).unwrap().expect("another drive").run(&never, &|_, _, _| {});
+    let mut stale = copy(&mut s).unwrap();
+    let before = file_of(&s, a);
+    std::fs::write(dir.0.join("local/trip/a.xmp"), b"edit").unwrap();
+    let refused = stale.apply(&mut s).map(|_| ());
+    drop(stale);
+    let (still, no_copy, edit) = (file_of(&s, a), !share.join("trip").exists(), dir.0.join("local/trip/a.xmp").exists());
+    let mut fresh = copy(&mut s).unwrap();
+    let applied = fresh.apply(&mut s).map(|(_, originals)| (dir.0.join("local/trip/a.jpg").exists(), originals.remove()));
+    let (linked, gone) = (file_of(&s, a), !dir.0.join("local/trip").exists());
+    drop(fresh);
+    let there = tree(&share.join("trip")).len();
+    let _ = std::fs::remove_dir_all(&share);
+    assert!(refused.is_err());
+    assert_eq!((before.as_str(), still.as_str()), (dir.path("local/trip/a.jpg").as_str(), dir.path("local/trip/a.jpg").as_str()));
+    assert!(no_copy && edit, "the stale copy is gone, the edit is kept");
+    assert_eq!(applied.unwrap(), (true, None), "the originals stay until they are removed apart");
+    assert_eq!(linked, share.join("trip/a.jpg").to_string_lossy());
+    assert!(gone);
+    assert_eq!(there, 2, "the photo and its sidecar are on the other drive");
+}
+
 /// Two photos in `local/trip` in one stack, and a catalog batch that the catalog can only take in part: the photo
 /// goes, then its stack, then an op fails, and putting the stack back needs the photo, which comes later.
 fn torn_folder_session(dir: &Scratch) -> (Session, Op) {

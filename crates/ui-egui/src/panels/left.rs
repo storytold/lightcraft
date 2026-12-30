@@ -30,10 +30,9 @@ pub use albums::{album_drag_feedback, auto_scroll_speed};
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
 pub(crate) use folders::folder_moved_message;
-#[cfg(test)]
-pub(crate) use folders::move_folder_to;
 pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, move_photos, moved_text};
 use folders::{folder_rows, reveal_chosen};
+pub(crate) use folders::{move_folder_to, toast_folder_moved};
 use keywords::keyword_rows;
 pub(crate) use local::{
     fs_cached, fs_cached_running, fs_lane_counters, fs_running_counter, local_listing_pending, observe_browse, reset_local_listing_pending,

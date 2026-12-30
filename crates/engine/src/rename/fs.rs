@@ -178,6 +178,21 @@ impl MoveFs for RealFs {
     }
 
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.copy_new(a, b, None)
+    }
+
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(p)
+    }
+
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        crate::import_move::sibling_photo(sidecar)
+    }
+}
+
+impl RealFs {
+    /// [`MoveFs::copy_no_replace`], telling `watch` how many bytes each read gave; it stops the copy with an error.
+    fn copy_new(&self, a: &Path, b: &Path, watch: Option<&dyn Fn(u64) -> std::io::Result<()>>) -> std::io::Result<()> {
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -186,11 +201,10 @@ impl MoveFs for RealFs {
         // beside `b` that only takes `b`'s name once complete: a share that drops mid-copy, so
         // the partial file can't be removed either, leaves no truncated file under the photo's
         // name for a retry to take for the photo.
-        let name = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // a free name: one left by a copy the share cut off (it couldn't be removed then) doesn't
         // block the next
         let partial = (0..1000u32)
-            .map(|k| b.with_file_name(format!(".{name}.lc-partial-{}-{k}", std::process::id())))
+            .map(|k| temporary_beside(b, "partial", k))
             .find(|p| !self.exists(p))
             .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", b.display())))?;
         // a sidecar found beside the photo by its name is copied only when it is a plain file: a
@@ -202,7 +216,11 @@ impl MoveFs for RealFs {
         // Only clean up a partial we actually created. Another writer may have won the name.
         let mut from = open_regular(a, &checked)?;
         let mut f = partial_options().open(&partial)?;
-        let copied = crate::import_move::copy_in_chunks(&mut from, &mut f)
+        let copied = match watch {
+            None => crate::import_move::copy_in_chunks(&mut from, &mut f),
+            Some(watch) => crate::import_move::copy_in_chunks(&mut Watched { from, watch }, &mut f),
+        };
+        let copied = copied
             // after the bytes, so a read-only original can't stop the writes
             .and_then(|_| keep_permissions(&f, &checked))
             .and_then(|()| f.sync_all());
@@ -213,14 +231,28 @@ impl MoveFs for RealFs {
         }
         placed
     }
+}
 
-    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
-        std::fs::remove_file(p)
-    }
+/// A file being copied, with each read reported.
+struct Watched<'a> {
+    from: std::fs::File,
+    watch: &'a dyn Fn(u64) -> std::io::Result<()>,
+}
 
-    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
-        crate::import_move::sibling_photo(sidecar)
+impl std::io::Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(buf)?;
+        (self.watch)(n as u64)?;
+        Ok(n)
     }
+}
+
+/// The `k`th hidden temporary name beside `p`. It keeps only the first 64 bytes of `p`'s, so a name near the length
+/// limit still has room for the rest.
+fn temporary_beside(p: &Path, what: &str, k: u32) -> PathBuf {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let kept = name.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= 64).last().unwrap_or(0);
+    p.with_file_name(format!(".{}.lc-{what}-{}-{k}", name.get(..kept).unwrap_or_default(), std::process::id()))
 }
 
 /// How a copy's temporary file is made: new, and on Unix private until it is whole, so a private
@@ -647,13 +679,15 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
 /// [`Copied::remove_originals`] once the move is final (the photos point at `b`), or takes the
 /// copy back with [`Copied::remove_copies`]. A link or other special file inside `a` is refused: a
 /// link's target isn't the folder's to move, and copying it would turn it into a plain file.
-pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path) -> std::io::Result<Copied> {
-    let name = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+/// `watch` hears about each file and its bytes, and can stop the copy.
+pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path, watch: &CopyWatch<'_>) -> std::io::Result<Copied> {
+    // before anything is written: a link deep inside refuses the move at once, not after gigabytes
+    let total = folder_bytes(a, watch)?;
     // a free name: one left by a move the share cut off (it couldn't be removed then) doesn't
     // block the next
     let mut partial = None;
     for k in 0..1000u32 {
-        let candidate = b.with_file_name(format!(".{name}.lc-partial-{}-{k}", std::process::id()));
+        let candidate = temporary_beside(b, "partial", k);
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
                 partial = Some(candidate);
@@ -665,7 +699,9 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path) -> std::io::Result<
     }
     let partial = partial.ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", b.display())))?;
     let mut copied = Copied::default();
-    let placed = copy_tree(&RealFs, a, &partial, &mut copied).and_then(|()| {
+    let placed = copy_tree(a, &partial, &mut copied, &Copying { watch, total, done: std::cell::Cell::new(0) }).and_then(|()| {
+        keep_folder_attributes(a, &partial);
+        watch.check()?;
         if b.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
         }
@@ -685,11 +721,159 @@ pub(crate) fn move_folder_across_volumes(a: &Path, b: &Path) -> std::io::Result<
     Ok(copied)
 }
 
+/// Follows a copy to another drive: `progress` gets the bytes copied, the bytes in all and the name of the file being
+/// copied; `cancel` stops it.
+pub(crate) struct CopyWatch<'a> {
+    pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
+    pub(crate) progress: &'a dyn Fn(u64, u64, &str),
+}
+
+/// What a copy stopped through [`CopyWatch::cancel`] fails with.
+pub(crate) const COPY_STOPPED: &str = "cancelled";
+
+impl CopyWatch<'_> {
+    fn check(&self) -> std::io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) { Err(std::io::Error::other(COPY_STOPPED)) } else { Ok(()) }
+    }
+}
+
+struct Copying<'a> {
+    watch: &'a CopyWatch<'a>,
+    total: u64,
+    done: std::cell::Cell<u64>,
+}
+
+fn refuse_special(p: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{} is a link or special file, which can't be moved to another drive: move or remove it first", p.display()))
+}
+
+/// The bytes of the files in `a` and the folders inside it; a link or other special file is refused.
+fn folder_bytes(a: &Path, watch: &CopyWatch<'_>) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(a)? {
+        watch.check()?;
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let bytes = if kind.is_dir() {
+            folder_bytes(&entry.path(), watch)?
+        } else if kind.is_file() {
+            entry.metadata()?.len()
+        } else {
+            return Err(refuse_special(&entry.path()));
+        };
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
+/// Gives the copy `b` of the file `a` its dates and extended attributes (Finder tags). What the drive can't keep is
+/// logged and left out: the contents are what the move depends on.
+fn keep_file_attributes(a: &Path, b: &Path) {
+    let kept = std::fs::metadata(a).and_then(|of| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // (a read-only file takes no attributes: writable while they are set)
+            if of.permissions().mode() & 0o200 == 0 {
+                std::fs::set_permissions(b, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let f = std::fs::OpenOptions::new().write(true).open(b);
+        let kept = f.and_then(|f| copy_xattrs(a, &f).and(f.set_times(times_of(&of))).and(keep_permissions(&f, &of)));
+        #[cfg(unix)]
+        if kept.is_err() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(b, std::fs::Permissions::from_mode(of.permissions().mode() & 0o777))?;
+        }
+        kept
+    });
+    if let Err(e) = kept {
+        log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
+    }
+}
+
+/// [`keep_file_attributes`] for a folder, once everything is in it (adding a file changes its date).
+#[cfg(unix)]
+fn keep_folder_attributes(a: &Path, b: &Path) {
+    let kept = std::fs::metadata(a).and_then(|of| {
+        let f = std::fs::File::open(b)?;
+        copy_xattrs(a, &f).and(f.set_times(times_of(&of))).and(keep_permissions(&f, &of))
+    });
+    if let Err(e) = kept {
+        log::warn!("{}: not all dates and attributes of the original could be kept: {e}", b.display());
+    }
+}
+
+/// Windows opens no folder as a file, and the web has none.
+#[cfg(not(unix))]
+fn keep_folder_attributes(_a: &Path, _b: &Path) {}
+
+fn times_of(of: &std::fs::Metadata) -> std::fs::FileTimes {
+    let mut times = std::fs::FileTimes::new();
+    if let Ok(t) = of.modified() {
+        times = times.set_modified(t);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    if let Ok(t) = of.created() {
+        #[cfg(target_os = "macos")]
+        use std::os::macos::fs::FileTimesExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTimesExt;
+        times = times.set_created(t);
+    }
+    times
+}
+
+/// Copies the extended attributes of `a` to the open file or folder `b`: all are tried, the first error is returned.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_xattrs(a: &Path, b: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
+    use rustix::io::Errno;
+    let from = std::fs::File::open(a)?;
+    // (asked with a buffer that grows: macOS refuses the empty one that asks for the size)
+    let whole = |read: &dyn Fn(&mut [u8]) -> Result<usize, Errno>| {
+        let mut buf = vec![0u8; 4 << 10];
+        loop {
+            match read(&mut buf) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    return Ok(buf);
+                }
+                Err(Errno::RANGE) if buf.len() < 256 << 20 => buf.resize(buf.len() * 4, 0),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let names = whole(&|buf| flistxattr(&from, buf))?;
+    let mut first = Ok(());
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        // (the system's own mark of which app wrote a file: it sets it itself and refuses it from others)
+        if name == b"com.apple.provenance" || (cfg!(target_os = "linux") && !name.starts_with(b"user.")) {
+            continue;
+        }
+        let copied = whole(&|buf| fgetxattr(&from, name, buf)).and_then(|value| fsetxattr(b, name, &value, XattrFlags::empty()));
+        if let Err(e) = copied {
+            first = first.and(Err(std::io::Error::from(e)));
+        }
+    }
+    first
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn copy_xattrs(_a: &Path, _b: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// What a file was when it was checked, to tell later whether it is still that file with those
 /// contents: its identity where the system has one, its size and its modification time.
+#[cfg(not(windows))]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = (u64, [u8; 16]);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp {
-    id: Option<(u64, u64)>,
+    id: Option<FileId>,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
@@ -702,7 +886,9 @@ impl Stamp {
             use std::os::unix::fs::MetadataExt;
             Some((m.dev(), m.ino()))
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let id = std::fs::File::open(p).ok().and_then(|f| lightcraft_catalog::safe_file::open_full_file_id(&f));
+        #[cfg(not(any(unix, windows)))]
         let id = None;
         Ok(Stamp { id, len: m.len(), modified: m.modified().ok() })
     }
@@ -721,9 +907,32 @@ pub(crate) struct Checked {
 pub(crate) struct Copied {
     files: Vec<(Checked, Checked)>,
     dirs: Vec<(Checked, Checked)>,
+    /// Original `._name` files whose attributes the copy of `name` already carries.
+    companions: Vec<PathBuf>,
 }
 
 impl Copied {
+    /// Whether the folder still holds exactly the files that were copied, none changed, added or gone since: the copy
+    /// can take its place. Names the first difference.
+    pub(crate) fn originals_unchanged(&self) -> std::io::Result<()> {
+        let changed = |p: &Path| Err(std::io::Error::other(format!("{} changed while the folder was being copied", p.display())));
+        for (original, _) in &self.files {
+            if Stamp::of(&original.path).ok() != original.stamp {
+                return changed(&original.path);
+            }
+        }
+        let known: HashSet<&Path> = self.files.iter().chain(&self.dirs).map(|(o, _)| o.path.as_path()).collect();
+        for (dir, _) in &self.dirs {
+            for entry in std::fs::read_dir(&dir.path)? {
+                let p = entry?.path();
+                if !known.contains(p.as_path()) && !self.companions.contains(&p) {
+                    return changed(&p);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The move is final: remove the originals, each only while it is still the file that was
     /// checked (one changed or replaced since stays), then their folders, each only when empty (a
     /// file that arrived after its folder was copied keeps its folder). The first error, after
@@ -774,30 +983,49 @@ impl KeptCopies {
 
 /// Copy what the folder `a` holds into the existing, empty folder `b`, each file checked byte for
 /// byte and recorded in `copied`; a link or other special file is refused.
-fn copy_tree(fs: &RealFs, a: &Path, b: &Path, copied: &mut Copied) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(a)? {
-        let entry = entry?;
+fn copy_tree(a: &Path, b: &Path, copied: &mut Copied, at: &Copying<'_>) -> std::io::Result<()> {
+    let hidden_half = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().starts_with("._");
+    let mut entries = std::fs::read_dir(a)?.collect::<std::io::Result<Vec<_>>>()?;
+    // (after the files they belong to, see below)
+    entries.sort_by_key(hidden_half);
+    for entry in entries {
+        at.watch.check()?;
         let (from, to) = (entry.path(), b.join(entry.file_name()));
         // the entry itself, not what a link points at
         let kind = entry.file_type()?;
         if kind.is_dir() {
             std::fs::create_dir(&to)?;
-            copy_tree(fs, &from, &to, copied)?;
+            copy_tree(&from, &to, copied, at)?;
+            keep_folder_attributes(&from, &to);
             copied.dirs.push((Checked { path: from, stamp: None }, Checked { path: to, stamp: None }));
         } else if kind.is_file() {
+            // macOS keeps a file's attributes in a `._name` file beside it on a drive that has none: copying them with
+            // `name` made that file already
+            if cfg!(target_os = "macos") && hidden_half(&entry) && RealFs.exists(&to) {
+                copied.companions.push(from);
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
             // taken before the copy: a change while it is copied or compared shows as another stamp
             let original = Stamp::of(&from)?;
-            fs.copy_no_replace(&from, &to)?;
+            RealFs.copy_new(
+                &from,
+                &to,
+                Some(&|n| {
+                    at.watch.check()?;
+                    at.done.set(at.done.get().saturating_add(n));
+                    (at.watch.progress)(at.done.get(), at.total, &name);
+                    Ok(())
+                }),
+            )?;
             if !same_contents(&from, &to)? {
                 return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", to.display())));
             }
+            keep_file_attributes(&from, &to);
             let copy = Stamp::of(&to)?;
             copied.files.push((Checked { path: from, stamp: Some(original) }, Checked { path: to, stamp: Some(copy) }));
         } else {
-            return Err(std::io::Error::other(format!(
-                "{} is a link or special file, which can't be moved to another drive: move or remove it first",
-                from.display()
-            )));
+            return Err(refuse_special(&from));
         }
     }
     Ok(())
@@ -822,13 +1050,19 @@ fn remove_checked<'a>(files: impl Iterator<Item = &'a Checked>, dirs: impl Itera
 }
 
 fn remove_if_unchanged(f: &Checked) -> std::io::Result<()> {
-    let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let is_checked = Stamp::of(&f.path).map(|now| Some(now) == f.stamp);
+    if matches!(&is_checked, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
     let aside = (0..1000u32)
-        .map(|k| f.path.with_file_name(format!(".{name}.lc-remove-{}-{k}", std::process::id())))
+        .map(|k| temporary_beside(&f.path, "remove", k))
         .find(|p| !RealFs.exists(p))
         .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", f.path.display())))?;
     RealFs.rename_no_replace(&f.path, &aside)?;
-    if f.stamp.is_some() && Stamp::of(&aside).ok() == f.stamp {
+    // (some shares make a file's identity up from its name, so the renamed file is compared without it: it was the
+    // checked one, identity included, just before)
+    let same = |now: Stamp| f.stamp.is_some_and(|s| (s.len, s.modified) == (now.len, now.modified));
+    if is_checked.unwrap_or(false) && Stamp::of(&aside).is_ok_and(same) {
         // (a share that drops now leaves the file under the hidden name: it gets its own name back)
         return std::fs::remove_file(&aside).map_err(|e| match RealFs.rename_no_replace(&aside, &f.path) {
             Ok(()) => std::io::Error::new(e.kind(), format!("{}: {e}", f.path.display())),
@@ -1010,7 +1244,16 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 
 #[cfg(test)]
 mod folder_move_tests {
-    use super::{Copied, RealFs, copy_tree, move_folder_across_volumes};
+    use super::{COPY_STOPPED, Copied, CopyWatch, Copying, copy_tree, move_folder_across_volumes, temporary_beside};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn unwatched<R>(f: impl FnOnce(&CopyWatch<'_>) -> R) -> R {
+        f(&CopyWatch { cancel: &AtomicBool::new(false), progress: &|_, _, _| {} })
+    }
+
+    fn copy_into(a: &std::path::Path, b: &std::path::Path, copied: &mut Copied) -> std::io::Result<()> {
+        unwatched(|watch| copy_tree(a, b, copied, &Copying { watch, total: 0, done: Default::default() }))
+    }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("lightcraft-folder-move-{tag}-{}", std::process::id()));
@@ -1035,9 +1278,9 @@ mod folder_move_tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         std::fs::write(a.join("a.jpg"), b"A").unwrap();
-        let leftover = b.with_file_name(format!(".trip.lc-partial-{}-0", std::process::id()));
+        let leftover = temporary_beside(&b, "partial", 0);
         std::fs::create_dir(&leftover).unwrap();
-        let r = move_folder_across_volumes(&a, &b).and_then(|c| c.remove_originals());
+        let r = unwatched(|w| move_folder_across_volumes(&a, &b, w)).and_then(|c| c.remove_originals());
         let (arrived, gone) = (std::fs::read(b.join("a.jpg")).ok(), !a.exists());
         std::fs::remove_dir_all(&dir).unwrap();
         r.unwrap();
@@ -1055,7 +1298,7 @@ mod folder_move_tests {
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         std::fs::write(a.join("a.jpg"), b"A").unwrap();
         std::fs::write(a.join("day 2/b.jpg"), b"B").unwrap();
-        let copied = move_folder_across_volumes(&a, &b);
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w));
         let kept_meanwhile = std::fs::read(a.join("day 2/b.jpg")).ok();
         let back = copied.as_ref().map(Copied::remove_copies);
         let (a_after, b_gone, dest_left) =
@@ -1078,7 +1321,7 @@ mod folder_move_tests {
         std::fs::write(a.join("a.jpg"), b"A").unwrap();
         std::fs::write(a.join("day 2/b.jpg"), b"B").unwrap();
         let mut copied = Copied::default();
-        copy_tree(&RealFs, &a, &b, &mut copied).unwrap();
+        copy_into(&a, &b, &mut copied).unwrap();
         std::fs::write(a.join("day 2/new.jpg"), b"new").unwrap();
         let r = copied.remove_originals();
         let (new, a_left, b_left) = (std::fs::read(a.join("day 2/new.jpg")).ok(), a.join("a.jpg").exists(), a.join("day 2/b.jpg").exists());
@@ -1093,7 +1336,7 @@ mod folder_move_tests {
         let b = a.with_file_name("copy");
         std::fs::create_dir_all(&b).unwrap();
         let mut copied = Copied::default();
-        copy_tree(&RealFs, a, &b, &mut copied).unwrap();
+        copy_into(a, &b, &mut copied).unwrap();
         copied
     }
 
@@ -1139,6 +1382,124 @@ mod folder_move_tests {
         assert!(r.is_err(), "says some of the original was kept");
         assert_eq!(xmp.as_deref(), Some(&b"new"[..]), "the replacement is kept");
         assert_eq!(left, ["b.xmp"], "nothing hidden is left");
+    }
+
+    /// Copies some photos still point at survive a step away from the originals, and go with the one back to them.
+    #[test]
+    fn kept_copies_go_only_with_the_step_back_to_the_originals() {
+        let dir = scratch("kept");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("a.jpg"), b"A").unwrap();
+        let kept = super::KeptCopies::new(unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap());
+        let back = kept.turned().step_taken();
+        let after_away = b.join("a.jpg").exists();
+        let left = back.map(super::KeptCopies::step_taken);
+        let (after_back, original) = (b.exists(), a.join("a.jpg").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(after_away, "still tracked, still there");
+        assert!(matches!(left, Some(None)) && !after_back && original);
+    }
+
+    /// Stopped part-way, the copy leaves nothing at the destination and every original in place.
+    #[test]
+    fn a_stopped_copy_leaves_only_the_originals() {
+        let dir = scratch("stopped");
+        let (a, b) = (dir.join("trip"), dir.join("dest/trip"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        for n in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(a.join(n), vec![7u8; 3 << 20]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let r = move_folder_across_volumes(
+            &a,
+            &b,
+            &CopyWatch { cancel: &cancel, progress: &|done, total, _| cancel.store(done > total / 2, Ordering::Relaxed) },
+        );
+        let (kept, left) = (names(&a), names(&dir.join("dest")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r.map(|_| ()).unwrap_err().to_string(), COPY_STOPPED);
+        assert_eq!(kept, ["a.jpg", "b.jpg", "c.jpg"]);
+        assert!(left.is_empty(), "nothing left at the destination: {left:?}");
+    }
+
+    /// A file edited, added or removed after the copy shows, so the stale copy isn't taken for the folder.
+    #[test]
+    fn a_change_after_the_copy_is_noticed() {
+        let dir = scratch("noticed");
+        type Change = fn(&std::path::Path);
+        let changes: [Change; 3] = [
+            |a| std::fs::write(a.join("a.xmp"), b"edited").unwrap(),
+            |a| std::fs::write(a.join("sub/new.xmp"), b"new").unwrap(),
+            |a| std::fs::remove_file(a.join("a.xmp")).unwrap(),
+        ];
+        let seen = changes.map(|change| {
+            let (a, b) = (dir.join("trip"), dir.join("copy"));
+            std::fs::create_dir_all(a.join("sub")).unwrap();
+            std::fs::write(a.join("a.xmp"), b"old").unwrap();
+            let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w)).unwrap();
+            let before = copied.originals_unchanged().is_ok();
+            change(&a);
+            let after = copied.originals_unchanged().is_ok();
+            std::fs::remove_dir_all(&a).unwrap();
+            std::fs::remove_dir_all(&b).unwrap();
+            (before, after)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen, [(true, false); 3]);
+    }
+
+    /// A folder and a file with names at the length limit copy and are removed: the temporary names fit too.
+    #[test]
+    fn the_longest_names_move() {
+        let dir = scratch("long");
+        let (a, b) = (dir.join("t".repeat(255)), dir.join("dest").join("t".repeat(255)));
+        let photo = format!("{}.jpg", "p".repeat(251));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(a.join(&photo), b"A").unwrap();
+        let r = unwatched(|w| move_folder_across_volumes(&a, &b, w)).and_then(|c| c.remove_originals());
+        let (arrived, gone) = (b.join(&photo).exists(), !a.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        r.unwrap();
+        assert!(arrived && gone);
+    }
+
+    /// Dates, permissions and extended attributes (where Finder keeps its tags) go along, for a read-only file and
+    /// for folders too.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn dates_permissions_and_attributes_go_along() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::PermissionsExt;
+        const TAG: &str = "user.lightcraft-test";
+        let dir = scratch("attributes");
+        let (a, b) = (dir.join("trip"), dir.join("copy"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::write(a.join("sub/a.jpg"), b"A").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        // (tmpfs of an old kernel has no user attributes: the rest is checked all the same)
+        let tagged = setxattr(a.join("sub/a.jpg"), TAG, b"red", XattrFlags::empty()).is_ok()
+            && setxattr(a.join("sub"), TAG, b"blue", XattrFlags::empty()).is_ok();
+        for (p, mode) in [("sub/a.jpg", 0o444), ("sub", 0o700), ("", 0o750)] {
+            std::fs::File::open(a.join(p)).unwrap().set_modified(old).unwrap();
+            std::fs::set_permissions(a.join(p), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let copied = unwatched(|w| move_folder_across_volumes(&a, &b, w));
+        let of = |root: &std::path::Path, p: &str| {
+            let m = std::fs::metadata(root.join(p)).unwrap();
+            let mut tag = [0u8; 16];
+            let n = getxattr(root.join(p), TAG, &mut tag).unwrap_or(0);
+            (m.modified().unwrap(), m.permissions().mode() & 0o777, tag[..n].to_vec())
+        };
+        let both = ["sub/a.jpg", "sub", ""].map(|p| (of(&a, p), of(&b, p)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        copied.unwrap();
+        for (original, copy) in &both {
+            assert_eq!(original, copy);
+        }
+        assert!(!tagged || !both[0].1.2.is_empty(), "the tag arrived");
     }
 }
 

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Move Folder To… works to another drive or a network share
+- Moving a folder to another drive (a NAS share, an external disk) failed with "Cross-device link (os error 18)" or, on
+  Windows, os error 17. The folder is now copied and every file compared with its original; the photos then point
+  at the copy, and only after that are the originals removed. The copy runs in the background, with its progress and a ✕
+  in the activity stack; stopping it leaves the folder where it was. Dates, and Finder tags where the drive can keep them,
+  go along. If something in the folder changes while it is copied, nothing is moved and a message says what changed. Undo
+  moves the folder back the same way, but holds the window until it is done.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

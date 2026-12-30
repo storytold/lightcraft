@@ -209,3 +209,55 @@ fn move_folder_to_waits_for_open_library_to_finish() {
     assert_eq!(asked.lock().unwrap().len(), 2, "the destination is asked for");
     assert!(h.app.pending_picks.iter().any(|p| p.command == "folder.move"));
 }
+
+/// A folder on another file system than `dir`, where there is one (macOS: a disk image mounted for the test).
+#[cfg(unix)]
+fn other_drive(dir: &Scratch, tag: &str) -> Option<Scratch> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let named = std::env::var_os("LIGHTCRAFT_TEST_OTHER_VOLUME").map(std::path::PathBuf::from);
+    let root = named.into_iter().chain(["/dev/shm".into()]).find(|p| dev(p).is_some_and(|d| Some(d) != dev(&dir.0)))?;
+    let there = root.join(format!("lc-ui-move-folder-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&there).ok()?;
+    Some(Scratch(there))
+}
+
+/// To another drive the folder is copied in the background: the call returns with a row that can stop and the photo
+/// where it was; when the row ends the photo and its file are on the other drive and the original is gone.
+#[cfg(unix)]
+#[test]
+fn a_folder_moves_to_another_drive_in_the_background() {
+    let dir = Scratch::new("other-drive");
+    let Some(there) = other_drive(&dir, "done") else { return };
+    let (mut h, _, _) = app_with_trip(&dir);
+    let ctx = egui::Context::default();
+    crate::panels::left::move_folder_to(&mut h.app, &ctx, &dir.path("trip"), &there.path(""));
+    let rows = h.app.session.activity.list();
+    let row = rows.iter().find(|t| t.kind == "folderMove").expect("a row in the activity stack");
+    assert!(row.cancellable);
+    let still =
+        h.app.session.catalog.photos().all(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path.contains(&dir.path("trip"))));
+    assert!(still, "the photo stays with the original meanwhile");
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert!(there.0.join("trip/a.png").exists() && !dir.0.join("trip").exists(), "the file is on the other drive only");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("Photos: 1"), "{toast:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(dir.0.join("trip/a.png").exists() && !there.0.join("trip").exists(), "Undo brings it back");
+}
+
+/// Stopped from its row, the move leaves the folder where it was and nothing on the other drive.
+#[cfg(unix)]
+#[test]
+fn a_move_to_another_drive_can_be_stopped() {
+    let dir = Scratch::new("other-drive-stop");
+    let Some(there) = other_drive(&dir, "stop") else { return };
+    let (mut h, _, _) = app_with_trip(&dir);
+    std::fs::write(dir.0.join("trip/large.bin"), vec![1u8; 64 << 20]).unwrap();
+    let ctx = egui::Context::default();
+    crate::panels::left::move_folder_to(&mut h.app, &ctx, &dir.path("trip"), &there.path(""));
+    assert_eq!(h.app.session.activity.cancel_all(), 1);
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert!(dir.0.join("trip/a.png").exists() && dir.0.join("trip/large.bin").exists());
+    assert_eq!(std::fs::read_dir(&there.0).unwrap().count(), 0, "nothing is left on the other drive");
+}

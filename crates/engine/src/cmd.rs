@@ -8,6 +8,7 @@ mod activity;
 mod aidefringe;
 mod before;
 pub(crate) mod browse;
+pub use browse::{CopiedFolder, FolderCopy, Originals};
 mod color;
 pub(crate) mod convert;
 pub mod crop_aspects;

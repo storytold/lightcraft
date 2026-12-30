@@ -283,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .ok_or_else(|| bad("folder.rename", "give a folder name (no slashes)"))?;
                 let to = Path::new(&from).with_file_name(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.rename", e))?;
-                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
+                Ok(n.answer(&to))
             }
         ),
         cmd!(
@@ -291,19 +291,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder",
             [],
             None,
-            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
+            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again), originalKept? (why some of the original folder is still there after a move to another drive)}",
             always,
             |s, p| {
                 s.refuse_while_trashing("folder.move")?;
-                let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
-                refuse_protected_place("folder.move", &from)?;
-                let from = rewrite_case_only_library_path(s, &from);
-                let into = str_param(p, "into").ok_or_else(|| bad("folder.move", "missing into"))?;
-                let into = spelling_in_open_library(s, into, false).map_err(|e| bad("folder.move", e))?;
-                let name = Path::new(&from).file_name().ok_or_else(|| bad("folder.move", "bad path"))?;
-                let to = Path::new(&into).join(name).to_string_lossy().to_string();
-                let n = move_folder(s, &from, &to).map_err(|e| bad("folder.move", e))?;
-                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
+                let (from, to) = move_ends(s, p)?;
+                let n = move_folder(s, &from, &to).map_err(|e| bad(MOVE, e))?;
+                Ok(n.answer(&to))
             }
         ),
         cmd!(
@@ -352,11 +346,15 @@ pub fn specs() -> Vec<CommandSpec> {
 /// copied and checked ([`crate::rename::move_folder_across_volumes`]), and its originals stay
 /// until [`FolderChange::finish`]: the change says what to remove once the photos follow it.
 pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result<FolderChange, String> {
-    let copied = rename_or_copy_folder(from, to)?;
-    Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied })
+    if rename_folder(from, to)? {
+        return Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied: None });
+    }
+    let never = std::sync::atomic::AtomicBool::new(false);
+    copy_folder(from, to, &crate::rename::CopyWatch { cancel: &never, progress: &|_, _, _| {} })
 }
 
-fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<crate::rename::Copied>, String> {
+/// What a folder's move needs of its two ends, whichever way it goes.
+fn check_ends(from: &str, to: &str) -> std::result::Result<(), String> {
     let (src, dst) = (Path::new(from), Path::new(to));
     if !src.is_dir() {
         return Err(format!("{from} is not a folder (moved or deleted?)"));
@@ -371,13 +369,21 @@ fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<cra
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
+    Ok(())
+}
+
+/// The part of [`rename_folder_on_disk`] on one drive; `false`: `to` is on another one and nothing was done.
+fn rename_folder(from: &str, to: &str) -> std::result::Result<bool, String> {
+    check_ends(from, to)?;
+    let (src, dst) = (Path::new(from), Path::new(to));
+    let case_only = from != to && from.to_lowercase() == to.to_lowercase();
     if case_only {
         let tmp = src.with_file_name(format!(".lc-rename-{}", std::process::id()));
         if tmp.exists() {
             return Err(format!("{} already exists", tmp.display()));
         }
         std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
-        return std::fs::rename(&tmp, dst).map(|()| None).map_err(|e| {
+        return std::fs::rename(&tmp, dst).map(|()| true).map_err(|e| {
             if let Err(undo) = std::fs::rename(&tmp, src) {
                 log::warn!("could not move {} back to {}: {undo}", tmp.display(), src.display());
                 return format!("{from} → {to}: {e} (the folder is left at {}: {undo})", tmp.display());
@@ -385,18 +391,115 @@ fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<cra
             format!("{from} → {to}: {e}")
         });
     }
-    // another drive (a NAS, a card) can't take a rename: the folder is copied and checked, and the originals stay
-    // until the change is final
     match std::fs::rename(src, dst) {
-        Ok(()) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            // the link moves, not the folder it points at: copying through it would remove the target's files
-            if is_link(src) {
-                return Err(format!("{from} is a link, which can't be moved to another drive: move or remove it first"));
-            }
-            crate::rename::move_folder_across_volumes(src, dst).map(Some).map_err(|e| format!("{from} → {to}: {e}"))
-        }
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
         Err(e) => Err(format!("{from} → {to}: {e}")),
+    }
+}
+
+/// Another drive (a NAS, a card) can't take a rename: the folder is copied and checked, and the originals stay until
+/// the change is final.
+fn copy_folder(from: &str, to: &str, watch: &crate::rename::CopyWatch<'_>) -> std::result::Result<FolderChange, String> {
+    check_ends(from, to)?;
+    let src = Path::new(from);
+    // the link moves, not the folder it points at: copying through it would remove the target's files
+    if is_link(src) {
+        return Err(format!("{from} is a link, which can't be moved to another drive: move or remove it first"));
+    }
+    let copied = crate::rename::move_folder_across_volumes(src, Path::new(to), watch).map_err(|e| {
+        if watch.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::rename::COPY_STOPPED.to_string()
+        } else {
+            format!("{from} → {to}: {e}")
+        }
+    })?;
+    Ok(FolderChange { from: from.to_string(), to: to.to_string(), copied: Some(copied) })
+}
+
+/// `folder.move` to another drive in steps, for an app that copies off its UI thread: [`Self::plan`], [`Self::run`] on
+/// a worker, [`CopiedFolder::apply`] in the session, then [`Originals::remove`] on a worker again. The command itself
+/// does the same in place.
+pub struct FolderCopy {
+    from: String,
+    to: String,
+    library: u64,
+}
+
+impl FolderCopy {
+    /// The copy `folder.move` with `p` needs, or `None` when the folder stays on its drive (or that can't be told): the
+    /// command then does it at once.
+    pub fn plan(s: &mut Session, p: &Value) -> Result<Option<FolderCopy>> {
+        let (from, to) = move_ends(s, p)?;
+        if !on_other_drive(Path::new(&from), Path::new(&to)) {
+            return Ok(None);
+        }
+        let (from, to) = check_folder_move(s, &from, &to).map_err(|e| bad(MOVE, e))?;
+        Ok(Some(FolderCopy { from, to, library: s.library_generation() }))
+    }
+
+    /// Copy and check every file. `progress` gets the bytes done, the bytes in all and the file's name. Stopped through
+    /// `cancel` it fails with `"cancelled"`, and leaves nothing behind.
+    pub fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> std::result::Result<CopiedFolder, String> {
+        let change = copy_folder(&self.from, &self.to, &crate::rename::CopyWatch { cancel, progress })?;
+        Ok(CopiedFolder { plan: self, change: Some(change) })
+    }
+}
+
+/// A folder copied to another drive, with nothing pointing at the copy yet: dropped, it removes the copy again.
+pub struct CopiedFolder {
+    plan: FolderCopy,
+    change: Option<FolderChange>,
+}
+
+impl CopiedFolder {
+    /// Point the photos at the copy, as one undo step → the command's answer, and the originals left to remove. Refused
+    /// when another library is open or the folder changed since it was copied (an edit saved to a sidecar, say).
+    pub fn apply(&mut self, s: &mut Session) -> Result<(Value, Originals)> {
+        s.refuse_while_trashing(MOVE)?;
+        if s.library_generation() != self.plan.library {
+            return Err(bad(MOVE, "another library was opened while the folder was being copied"));
+        }
+        let (from, to) = check_folder_move(s, &self.plan.from, &self.plan.to).map_err(|e| bad(MOVE, e))?;
+        if let Some(copied) = self.change.as_ref().and_then(|c| c.copied.as_ref()) {
+            copied.originals_unchanged().map_err(|e| bad(MOVE, format!("{e}: nothing was moved, try again")))?;
+        }
+        let change = self.change.take().ok_or_else(|| bad(MOVE, "the folder was moved already"))?;
+        let (moved, change) = commit_folder_move(s, &from, &to, change).map_err(|e| bad(MOVE, e))?;
+        Ok((moved.answer(&to), Originals(change)))
+    }
+}
+
+impl Drop for CopiedFolder {
+    fn drop(&mut self) {
+        if let Some(Err(e)) = self.change.take().map(FolderChange::revert) {
+            log::warn!("some of a folder's copy on another drive was kept: {e}");
+        }
+    }
+}
+
+/// The originals of a folder now on another drive.
+pub struct Originals(FolderChange);
+
+impl Originals {
+    /// Remove them; what had to be kept, if anything, and why.
+    pub fn remove(self) -> Option<String> {
+        self.0.finish()
+    }
+}
+
+/// Whether `to` (not there yet) would be on another drive than `from`.
+fn on_other_drive(from: &Path, to: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let drive = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        matches!((drive(from), to.parent().and_then(drive)), (Some(a), Some(b)) if a != b)
+    }
+    #[cfg(not(unix))]
+    {
+        let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+        drive(from) != drive(to)
     }
 }
 
@@ -413,13 +516,11 @@ pub(crate) struct FolderChange {
 
 impl FolderChange {
     /// The change is final: a move to another drive removes the originals it copied (one changed
-    /// since the copy, or added to the folder after it, stays where it is).
-    pub(crate) fn finish(self) {
-        if let Some(c) = &self.copied
-            && let Err(e) = c.remove_originals()
-        {
-            log::warn!("moved {} to {}, but some of the original was kept: {e}", self.from, self.to);
-        }
+    /// since the copy, or added to the folder after it, stays where it is). Returns what was kept.
+    pub(crate) fn finish(self) -> Option<String> {
+        let e = self.copied.as_ref()?.remove_originals().err()?;
+        log::warn!("moved {} to {}, but some of the original was kept: {e}", self.from, self.to);
+        Some(e.to_string())
     }
 
     /// A copy to another drive, whose originals are all still in place.
@@ -437,7 +538,7 @@ impl FolderChange {
     /// is removed (its originals are all still there).
     pub(crate) fn revert(self) -> std::result::Result<(), String> {
         match &self.copied {
-            None => folder_on_disk(&self.to, &self.from).map(FolderChange::finish),
+            None => folder_on_disk(&self.to, &self.from).map(|c| drop(c.finish())),
             Some(c) => c.remove_copies().map_err(|e| format!("{}: {e}", self.to)),
         }
     }
@@ -711,6 +812,18 @@ pub(crate) struct Moved {
     pub relinked: usize,
     /// Of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy not counted again when it shares its original's file.
     pub in_library: usize,
+    /// Why some of the original folder stayed after a move to another drive.
+    pub(crate) kept: Option<String>,
+}
+
+impl Moved {
+    fn answer(&self, to: &str) -> Value {
+        let mut answer = json!({"path": to, "relinked": self.relinked, "inLibrary": self.in_library});
+        if let Some(kept) = &self.kept {
+            answer["originalKept"] = json!(kept);
+        }
+        answer
+    }
 }
 
 /// The library's own spelling of `path` when it differs only in letter case. A path that only reaches the library
@@ -865,6 +978,29 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
+    let (from, to) = check_folder_move(s, from, to)?;
+    let change = rename_folder_on_disk(&from, &to)?;
+    let (moved, change) = commit_folder_move(s, &from, &to, change)?;
+    Ok(Moved { kept: change.finish(), ..moved })
+}
+
+const MOVE: &str = "folder.move";
+
+/// The folder `folder.move` with `p` moves, and the path it gets.
+fn move_ends(s: &Session, p: &Value) -> Result<(String, String)> {
+    let from = str_param(p, "path").ok_or_else(|| bad(MOVE, "missing path"))?.trim_end_matches(['/', '\\']).to_string();
+    refuse_protected_place(MOVE, &from)?;
+    let from = rewrite_case_only_library_path(s, &from);
+    let into = str_param(p, "into").ok_or_else(|| bad(MOVE, "missing into"))?;
+    let into = spelling_in_open_library(s, into, false).map_err(|e| bad(MOVE, e))?;
+    let name = Path::new(&from).file_name().ok_or_else(|| bad(MOVE, "bad path"))?;
+    let to = Path::new(&into).join(name).to_string_lossy().to_string();
+    Ok((from, to))
+}
+
+/// Refuses a move the library can't follow, and settles the sidecars that wait for their old paths → both paths as the
+/// catalog spells them.
+fn check_folder_move(s: &mut Session, from: &str, to: &str) -> std::result::Result<(String, String), String> {
     let src = Path::new(from);
     if !src.is_dir() {
         return Err(format!("{from} is not a folder"));
@@ -889,11 +1025,16 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // the library's own folder: rewrite it so relink matches, and do the same for the destination.
     let from = spelling_in_open_library(s, from, true)?;
     let to = spelling_in_open_library(s, to, false)?;
-    let (src, dst) = (Path::new(&from), Path::new(&to));
     // Repairs retain their exact old paths, including those on surviving history entries.
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
-    let change = rename_folder_on_disk(&from, &to)?;
+    Ok((from, to))
+}
+
+/// Point the photos in `from` at `to`, where `change` put the folder, as one undo step. Returns the change, still to be
+/// finished; when the catalog refuses, it is taken back.
+fn commit_folder_move(s: &mut Session, from: &str, to: &str, change: FolderChange) -> std::result::Result<(Moved, FolderChange), String> {
+    let (src, dst) = (Path::new(from), Path::new(to));
     let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
     // `in_library` counts the files of the library's photos that went along, out of the same ones the relink walks:
     // not browsed-only ones in Local, not the ones in Recently Deleted. A virtual copy that shares its original's
@@ -923,8 +1064,8 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     let n = ops.len();
     let in_library = library_files.len();
     // what the library knows about the folder (and those inside it) goes along, in the same step
-    ops.extend(s.catalog.folder_records_follow(&from, &to));
-    let name = Path::new(&to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    ops.extend(s.catalog.folder_records_follow(from, to));
+    let name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let renamed = src.parent() == dst.parent();
     let label = if renamed { format!("Rename Folder to “{name}”") } else { format!("Move Folder “{name}”") };
     let folder = crate::FolderMove { from: to.to_string(), to: from.to_string(), on_disk: true };
@@ -938,9 +1079,8 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         let back = change.revert().err().map(|b| format!("; moving it back failed too: {b}")).unwrap_or_default();
         return Err(format!("{e}{back}"));
     }
-    change.finish();
-    follow_folder(s, &from, &to);
-    Ok(Moved { relinked: n, in_library })
+    follow_folder(s, from, to);
+    Ok((Moved { relinked: n, in_library, kept: None }, change))
 }
 
 /// A folder change whose step the catalog took only in part. A rename stays, for the step's undo to rename it back.
