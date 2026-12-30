@@ -495,10 +495,11 @@ impl Session {
             }
             shares.insert(share_key(a, b), share);
         }
-        let target_paths: Vec<String> = stem_owners
-            .values()
-            .filter(|owner| Path::new(owner.as_str()).extension().is_some())
-            .map(|owner| crate::sidecar::sidecar_path(owner, SidecarNaming::Full).to_string_lossy().into_owned())
+        let target_paths: Vec<String> = moves
+            .iter()
+            .flat_map(|(from, to)| [from.as_str(), to.as_str()])
+            .filter(|path| Path::new(path).extension().is_some())
+            .map(|path| crate::sidecar::sidecar_path(path, SidecarNaming::Full).to_string_lossy().into_owned())
             .collect();
         let shared_targets = if target_paths.is_empty() {
             HashSet::new()

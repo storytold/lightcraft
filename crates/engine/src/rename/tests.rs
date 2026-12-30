@@ -1858,16 +1858,23 @@ fn full_naming_never_advises_removing_another_photos_packet() {
         let error = s.execute("photo.rename", &serde_json::json!({"ids":ids,"template":if batch {"c"} else {"b"}})).unwrap_err().to_string();
         assert!(error.contains(if batch { "Two selected photos" } else { "b.xmp" }), "{error}");
         if !batch {
-            assert!(error.contains("b.cr3") && error.contains("b.cr3.xmp"), "{error}");
+            assert!(error.contains("b.cr3") && error.contains("a.jpg.xmp") && !error.contains("b.cr3.xmp"), "{error}");
         }
         assert!(!error.contains("safe place"), "{error}");
         assert_eq!(files_under(&root), before);
+        if !batch {
+            // Following the advice leaves b.cr3's b.xmp untouched and lets b.jpg keep its edits.
+            std::fs::rename(root.join("a.xmp"), root.join("a.jpg.xmp")).unwrap();
+            s.execute("photo.rename", &serde_json::json!({"ids":[1],"template":"b"})).unwrap();
+            assert_eq!(s.sidecar_lookup(PhotoId(1)).find(&root.join("b.jpg").to_string_lossy()), Some(root.join("b.jpg.xmp")));
+            assert_eq!(s.sidecar_lookup(PhotoId(2)).find(&root.join("b.cr3").to_string_lossy()), Some(root.join("b.xmp")));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
 
 #[test]
-fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
+fn full_naming_undo_advises_renaming_incoming_stem_packet() {
     let fs = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits")]);
     let moves = [("/a.jpg".into(), "/b.jpg".into())];
     let mut shares = StemShares::new();
@@ -1880,17 +1887,25 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
     let error = move_all_guarded(&fs, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
         .unwrap_err()
         .message;
-    assert!(error.contains("b.cr3") && error.contains("b.cr3.xmp") && error.contains("/b.xmp") && error.contains("/a.xmp"), "{error}");
-    assert!(!error.contains("safe place"), "{error}");
+    assert!(error.contains("b.cr3") && error.contains("a.jpg.xmp") && error.contains("/b.xmp") && error.contains("/a.xmp"), "{error}");
+    assert!(!error.contains("b.cr3.xmp") && !error.contains("safe place"), "{error}");
 
-    // When the owner already has its `<file>.xmp`, don't advise renaming the stem sidecar over it.
+    // When the owner already has `<owner>.xmp`, renaming the incoming packet still avoids touching it.
     let fs_with_full = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.cr3.xmp", "full")]);
     let error_full =
         move_all_guarded(&fs_with_full, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
             .unwrap_err()
             .message;
-    assert!(error_full.contains("safe place") && error_full.contains("/b.xmp"), "{error_full}");
-    assert!(!error_full.contains("rename /b.xmp to b.cr3.xmp"), "{error_full}");
+    assert!(error_full.contains("a.jpg.xmp") && !error_full.contains("b.cr3.xmp"), "{error_full}");
+
+    // When the destination full name is occupied, don't advise renaming the incoming packet onto a collision.
+    let fs_to_taken = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.jpg.xmp", "taken")]);
+    let error_to_taken =
+        move_all_guarded(&fs_to_taken, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_to_taken.contains("safe place") && error_to_taken.contains("/b.xmp"), "{error_to_taken}");
+    assert!(!error_to_taken.contains("a.jpg.xmp") && !error_to_taken.contains("b.cr3.xmp"), "{error_to_taken}");
 
     // On a case-sensitive volume, `b.xmp` is not `B.cr3`'s `B.xmp` packet.
     let fs_cs = FakeFs::new(false, &[("/a.jpg", "J"), ("/B.cr3", "R"), ("/a.xmp", "J edits"), ("/B.xmp", "R edits"), ("/b.xmp", "other")]);
@@ -1904,22 +1919,22 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
             .unwrap_err()
             .message;
     assert!(error_cs.contains("safe place") && error_cs.contains("/b.xmp"), "{error_cs}");
-    assert!(!error_cs.contains("B.cr3.xmp"), "{error_cs}");
+    assert!(!error_cs.contains("B.cr3.xmp") && !error_cs.contains("a.jpg.xmp"), "{error_cs}");
 
-    // When another staying photo (`b.cr3.jpg`) would read `b.cr3.xmp` as its stem sidecar, keep generic advice.
+    // When another staying photo (`a.jpg.tif`) would read `a.jpg.xmp` as its stem sidecar, keep generic advice.
     let shared_owners = DestinationOwners {
         displaces: HashMap::new(),
         stem_owners: HashMap::from([(crate::sidecar::stem_key("/b.jpg"), "/b.cr3".into())]),
-        shared_targets: HashSet::from([crate::sidecar::stem_key("/b.cr3.xmp")]),
+        shared_targets: HashSet::from([crate::sidecar::stem_key("/a.jpg.xmp")]),
     };
     let error_shared =
         move_all_guarded(&fs, &moves, &shares, &shared_owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
             .unwrap_err()
             .message;
     assert!(error_shared.contains("safe place") && error_shared.contains("/b.xmp"), "{error_shared}");
-    assert!(!error_shared.contains("b.cr3.xmp"), "{error_shared}");
+    assert!(!error_shared.contains("a.jpg.xmp") && !error_shared.contains("b.cr3.xmp"), "{error_shared}");
 
-    // When `b.cr3` has both `b.xmp` (active) and `b.XMP`, don't promote `b.XMP` over `b.xmp`.
+    // When `b.cr3` has both `b.xmp` (active) and `b.XMP`, don't treat `b.XMP` as the owner's active packet.
     let fs_lower_active = FakeFs::new(
         false,
         &[("/a.jpg", "J"), ("/a.jpg.xmp", "full"), ("/a.XMP", "J edits"), ("/b.cr3", "R"), ("/b.xmp", "active"), ("/b.XMP", "lo")],
@@ -1929,18 +1944,32 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
             .unwrap_err()
             .message;
     assert!(error_lower.contains("safe place") && error_lower.contains("/b.XMP"), "{error_lower}");
-    assert!(!error_lower.contains("b.cr3.xmp"), "{error_lower}");
+    assert!(!error_lower.contains("a.jpg.xmp") && !error_lower.contains("b.cr3.xmp"), "{error_lower}");
 
-    // When a departing photo (`b.cr3.jpg` -> `c.jpg`) shares the proposed target stem (`b.cr3.xmp`)
-    // and `b.cr3.xmp` is absent, keep generic advice so the retry doesn't move `b.cr3`'s sidecar.
-    let fs_departing = FakeFs::new(false, &[("/a.jpg", "J"), ("/a.xmp", "J edits"), ("/b.cr3", "R"), ("/b.xmp", "R edits"), ("/b.cr3.jpg", "J2")]);
-    let batch_moves = [("/a.jpg".into(), "/b.jpg".into()), ("/b.cr3.jpg".into(), "/c.jpg".into())];
+    // When a departing photo (`a.jpg.tif` -> `c.tif`) shares `a.jpg.xmp`'s stem, keep generic advice.
+    let fs_departing = FakeFs::new(false, &[("/a.jpg", "J"), ("/a.xmp", "J edits"), ("/b.cr3", "R"), ("/b.xmp", "R edits"), ("/a.jpg.tif", "T")]);
+    let batch_moves = [("/a.jpg".into(), "/b.jpg".into()), ("/a.jpg.tif".into(), "/c.tif".into())];
     let error_departing =
         move_all_guarded(&fs_departing, &batch_moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
             .unwrap_err()
             .message;
     assert!(error_departing.contains("safe place") && error_departing.contains("/b.xmp"), "{error_departing}");
-    assert!(!error_departing.contains("b.cr3.xmp"), "{error_departing}");
+    assert!(!error_departing.contains("a.jpg.xmp") && !error_departing.contains("b.cr3.xmp"), "{error_departing}");
+
+    // A directory at `/b.xmp` is not an active regular-file sidecar packet for `b.cr3`.
+    let (root, mut s) = generated_library(
+        "full-conflict-dir",
+        &[
+            ("a.jpg", "J", Some(lightcraft_catalog::MediaKind::Image)),
+            ("b.cr3", "R", Some(lightcraft_catalog::MediaKind::Raw)),
+            ("a.xmp", "J edits", None),
+        ],
+    );
+    s.xmp.naming = SidecarNaming::Full;
+    std::fs::create_dir(root.join("b.xmp")).unwrap();
+    let error_dir = s.execute("photo.rename", &serde_json::json!({"ids":[1],"template":"b"})).unwrap_err().to_string();
+    assert!(!error_dir.contains("b.cr3's XMP sidecar") && !error_dir.contains("a.jpg.xmp"), "{error_dir}");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
