@@ -303,12 +303,7 @@ impl RenderJob {
             return self;
         }
         let mut s = (*self.settings).clone();
-        let g = &mut s.grading;
-        for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
-            if off {
-                *wheel = lightcraft_develop::Wheel::default();
-            }
-        }
+        hide_grading_wheels(&mut s.grading, hidden);
         let bits = hidden.iter().enumerate().fold(0u64, |b, (i, h)| b | ((*h as u64) << i));
         self.view_settings(s, bits)
     }
@@ -985,5 +980,13 @@ fn develop_on_screen(
     #[cfg(target_arch = "wasm32")]
     {
         display.is_none().then(|| OnScreen::Pixels(develop(src, info, s, req, stages, false), None))
+    }
+}
+
+fn hide_grading_wheels(g: &mut lightcraft_develop::ColorGrading, hidden: [bool; 4]) {
+    for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
+        if off {
+            *wheel = lightcraft_develop::Wheel::default();
+        }
     }
 }

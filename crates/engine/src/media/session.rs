@@ -1166,10 +1166,29 @@ impl crate::Session {
     /// changed under is made again; when that is caught too, or the cache refuses the source for the same reason, it is
     /// an error that says to try again.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
+        self.source_now_with(id, level, |source| source.image.clone())
+    }
+
+    /// The sampling source with the same denoise mix and ready AI Defringe correction as the displayed photo.
+    pub(crate) fn corrected_source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
+        let photo = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        let image = self.source_now_with(id, level, |source| source.image_for(photo.develop.denoise_amount()))?;
+        match self.aidefringe_for_render(&photo, &photo.develop, false)? {
+            Some(correction) => correction.apply(&image),
+            None => Ok(image),
+        }
+    }
+
+    fn source_now_with(
+        &mut self,
+        id: PhotoId,
+        level: SourceLevel,
+        image_for: impl FnOnce(&super::source::DecodedSource) -> Arc<Rgb32f>,
+    ) -> Result<Arc<Rgb32f>, String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
         let r = self.media.source_ref(&p, level).load_source()?;
         let r = read_fitting(r, || self.media.source_ref(&p, level).load_source())?;
-        let image = r.image.clone();
+        let image = image_for(&r);
         let facts = r.file_facts().cloned();
         // (refused when the profiles changed since the check: the caller asks for the photo's facts next, and would
         // pair these pixels with the header's)
