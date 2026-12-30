@@ -97,9 +97,26 @@ pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> O
     measure(src, info, s, Measurement::Tone, craft_develop::auto::scene_log_mean)
 }
 
+/// Exposure (EV) Auto adds for a rendered source (a JPEG, a TIFF: anything that isn't raw) on top of
+/// the rule for raws. That rule and its recipe (Highlights -66, Contrast +68) were fitted on raw
+/// files, whose untouched render they also correct; a rendered photo is already toned, and the same
+/// values left it darker than it came in. Measured on 13 camera JPEGs of mixed scenes (render with
+/// the recipe at Exposure 0 and +1, find the Exposure that gives back the unedited mean L*): the
+/// raw rule ended 1.3 to 14.5 L* darker on every one. With this offset a photo of middling
+/// lightness (mean L* about 50) keeps it, darker ones are lifted and brighter ones pulled down,
+/// along the same slope as raws.
+const RENDERED_EXPOSURE: f64 = 0.97;
+/// The Exposure range of the shared rule, kept after [`RENDERED_EXPOSURE`] is added.
+const EXPOSURE_RANGE: (f64, f64) = (-2.0, 3.0);
+
 /// Auto tone settings for `src`.
 pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
     let mut a = measure(src, info, s, Measurement::Tone, craft_develop::auto::auto_tone);
+    // (a source with nothing to measure keeps Exposure 0)
+    if !info.raw && scene_log_mean(src, info, s).is_some() {
+        let e = (a.exposure + RENDERED_EXPOSURE).clamp(EXPOSURE_RANGE.0, EXPOSURE_RANGE.1);
+        a.exposure = (e * 100.0).round() / 100.0;
+    }
     let [exp, con, hi, sh, wh, bl, vib, sat] = crate::profiles::slider_deltas(
         s,
         info,
