@@ -37,7 +37,8 @@ saved in a preset and undone, and previews and exports convert with the same num
    - **Border** (0 … 45 %, next to Measure): how much of each edge the measurement leaves out. Releasing
      the slider measures the scan again with it, as one undo step, and the photo keeps it for its later
      measurements (the same as `border` of `develop.negative`).
-   - **Tone** (Lab, Linear and Cinematic profiles) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
+   - **Tone** (Film, Lab, Linear and Cinematic profiles; Film is the film's own contrast raised by 15 % around middle
+     gray, and is Standard's own profile from process V53, where it was Lab Standard) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
@@ -235,7 +236,7 @@ nothing changes):
 | `on` | bool | `true` | Switches the conversion on (`false`: off, still applying the other choices) |
 | `advanced` | bool | unchanged | The Advanced panel |
 | `preset` | string | unchanged | A film preset, any spelling (`portra400`, `Portra 400`, `PORTRA_400`) |
-| `tone` | string | unchanged | `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
+| `tone` | string | unchanged | `film`, `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
 | `look` | string | unchanged | `neutral`, `lab_warm`, `lab_cool`, `print`, `clean`; `""` = the preset's |
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
 | `balance` | string | unchanged (`scene`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |

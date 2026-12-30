@@ -204,7 +204,7 @@ pub struct Converter {
     scale: f32,
     colour: look::Colour,
     monochrome: bool,
-    /// White point as a gain on the linear positive.
+    /// White point as a gain on the linear positive, with the tone profile's own.
     white_gain: f32,
     /// Black point: lifted (positive) or crushed (negative), as a fraction of the range.
     black_point: f32,
@@ -286,7 +286,7 @@ impl Converter {
             scale,
             colour: look::Colour::new(p, neutral.map(levelled).map(unit_peak)),
             monochrome: p.monochrome,
-            white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0),
+            white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0) * p.tone.gain(),
             black_point: finite(p.blacks, 0.0).clamp(-50.0, 50.0) / 100.0 * 0.2,
             gamma,
             knee,
@@ -971,6 +971,26 @@ mod tests {
         }
         let srgb = Converter::new(&film, &Params::default(), Encoding::Srgb, None);
         assert_eq!(srgb.with_headroom(), srgb);
+    }
+
+    /// The Film profile is one power of the light from black to the cap: nothing marks where the clipped conversion's
+    /// range ends, and middle grey stays where it is.
+    #[test]
+    fn the_film_profile_is_one_power_through_white() {
+        let film = Analysis::from_scan_values([0.5; 3], [0.5; 3], [0.05; 3], Encoding::Linear).unwrap();
+        let of = |tone| {
+            let c = Converter::new(&film, &Params { tone, range: 5.0, ..Params::default() }, Encoding::Linear, None).with_headroom();
+            let mut t = std::boxed::Box::new(Tables::blank());
+            c.tables(&mut t);
+            (0..300).map(move |i| c.convert_with(&t, [0.4 * libm::powf(0.03 / 0.4, i as f32 / 299.0); 3])[1]).collect::<std::vec::Vec<_>>()
+        };
+        let (levels, out) = (of(Tone::Linear), of(Tone::Film));
+        // (Linear passes the levels on, but only up to white: past it the headroom has the slope 1 there)
+        assert!(levels.iter().any(|v| *v < 0.05) && levels.iter().any(|v| *v > 1.5));
+        for (v, o) in levels.iter().zip(&out) {
+            let want = 0.18 * libm::powf(v / 0.18, 1.15);
+            assert!((o / want - 1.0).abs() < 5e-3, "{v}: {o}, not {want}");
+        }
     }
 
     #[test]

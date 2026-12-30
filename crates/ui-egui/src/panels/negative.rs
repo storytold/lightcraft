@@ -87,7 +87,8 @@ fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored
 
 /// Menu labels of the tone profiles, colour looks and white-balance presets, by the film model's
 /// names.
-const TONES: [(&str, &str); 13] = [
+const TONES: [(&str, &str); 14] = [
+    ("film", "Film"),
     ("lab_standard", "Lab Standard"),
     ("lab_soft", "Lab Soft"),
     ("lab_hard", "Lab Hard"),
@@ -438,7 +439,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     if n.advanced {
         divider(ui);
-        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, preset.tone.name())));
+        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, lightcraft_pipeline::negative::preset_tone(&d).name())));
         choice(app, ui, "look", "Color", &n.look, &LOOKS, Some(label_of(&LOOKS, preset.look.name())));
         let wb = if n.wb.is_empty() { "as_is" } else { n.wb.as_str() };
         choice(app, ui, "wb", "White Balance", wb, &WBS, None);

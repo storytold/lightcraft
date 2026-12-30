@@ -40,7 +40,8 @@ pub fn enabled(s: &DevelopSettings) -> bool {
 }
 
 /// The first process that converts for the edits that follow: the positive keeps its tones above white as linear
-/// values above 1, and the Dynamic Range is automatic until one is set.
+/// values above 1, the Dynamic Range is automatic until one is set, and
+/// the Standard preset's tone profile is [`Tone::Film`].
 const CARRIED_FROM: Process = Process::V53;
 
 /// Whether the conversion of `s` keeps the tones above white for the later stages ([`CARRIED_FROM`]).
@@ -81,7 +82,7 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
     let mut p = preset.params(&sliders);
     let picked = if n.advanced { n.base.map(f32x3) } else { None };
     if n.advanced {
-        if let Some(t) = Tone::parse(&n.tone) {
+        if let Some(t) = tone_stated(n) {
             p.tone = t;
         }
         if let Some(l) = Look::parse(&n.look) {
@@ -125,6 +126,17 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         None => Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma),
     };
     (p, analysis)
+}
+
+/// The tone profile chosen in Advanced; `None`: the preset's.
+fn tone_stated(n: &Negative) -> Option<Tone> {
+    if n.advanced { Tone::parse(&n.tone) } else { None }
+}
+
+/// The tone profile the preset of `s` brings to the conversion of `s`'s process.
+pub fn preset_tone(s: &DevelopSettings) -> Tone {
+    let preset = preset_of(&s.negative);
+    if carries(s) { preset.open_tone() } else { preset.tone }
 }
 
 /// Film-model pre-saturation units one step of the Color Separation slider (-50..50) adds to the
@@ -198,6 +210,9 @@ fn rendering_converter(s: &DevelopSettings) -> Converter {
     let (mut p, a) = params(n);
     if !carries(s) {
         return converter_with(n, (p, a));
+    }
+    if tone_stated(n).is_none() {
+        p.tone = preset_tone(s);
     }
     if n.stated_range().is_none() {
         p.range = automatic_range(n, &a) as f32;
@@ -647,6 +662,25 @@ mod tests {
         assert_eq!(render(&s), old, "3 set and 3 by default are one number there");
     }
 
+    /// Standard has another tone profile since [`CARRIED_FROM`]; a profile chosen in Advanced, and a film stock's own,
+    /// are the same in every process.
+    #[test]
+    fn only_standards_own_tone_profile_depends_on_the_process() {
+        let tone = |process: Process, preset: &str, tone: &str| {
+            let negative = Negative { preset: preset.into(), tone: tone.into(), range: 5.0, ..advanced() };
+            let mut img = scan(100, 40);
+            apply(&mut img, &DevelopSettings { process: process.version(), negative, ..Default::default() });
+            // (a mid-tone: nothing above white is kept there)
+            img.data[100 * 20 + 60]
+        };
+        let (old, new) = (Process::V48, CARRIED_FROM);
+        assert_ne!(tone(old, "Standard", ""), tone(new, "Standard", ""));
+        assert_eq!(tone(old, "Standard", "lab_standard"), tone(old, "Standard", ""));
+        assert_eq!(tone(new, "Standard", "film"), tone(new, "Standard", ""));
+        assert_eq!(tone(old, "Standard", "lab_standard"), tone(new, "Standard", "lab_standard"));
+        assert_eq!(tone(old, "Portra 400", ""), tone(new, "Portra 400", ""));
+    }
+
     /// Update to Current Process changes the positive, so nothing cached of the old one is reused.
     #[test]
     fn a_process_that_converts_another_way_has_another_cache_key() {
@@ -702,7 +736,7 @@ mod tests {
         let mut simple = scan(w, h);
         s.negative.advanced = false;
         apply(&mut simple, &s);
-        let gap = simple.data[0].iter().zip(img.data[0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let gap = simple.data.iter().flatten().zip(img.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(gap > 1e-4, "{:?} {:?}", simple.data[0], img.data[0]);
         let mid = scan(w, h).data[h / 2 * w + w / 2];
         let mut inner = scan(w, h);
