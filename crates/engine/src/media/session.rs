@@ -977,6 +977,7 @@ impl crate::Session {
             lens: super::cache::chosen_lens(p),
             camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
             profiles: profiles_on_screen(p),
+            look: self.media.for_look(p),
             denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),
         })
     }
