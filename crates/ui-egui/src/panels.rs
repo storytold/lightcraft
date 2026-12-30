@@ -190,7 +190,11 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     if !under && let Some(press) = toast_dismissed(ctx, rect, app.ui.toast.as_ref().is_some_and(|t| t.3.is_some())) {
         match press {
             // Close is a direct dismissal whether or not the toast carries warnings (#4429 review).
-            ToastPress::Close => app.ui.toast = None,
+            ToastPress::Close => {
+                // the host's composed notices clear with the toast they were part of
+                app.ui.toast_dismissed = true;
+                app.ui.toast = None;
+            }
             // The surface is the report's own action: the dialog takes the details out of the toast -
             // a move, not a copy, a large import's warnings are big - and the toast keeps its text;
             // the report's close clears it (#3050). A press on a plain toast clears it.
@@ -207,6 +211,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
                         toast: Some(own),
                     });
                 } else if app.ui.toast.as_ref().is_some_and(|t| t.3.is_none()) {
+                    app.ui.toast_dismissed = true;
                     app.ui.toast = None;
                 }
             }
@@ -271,10 +276,11 @@ enum ToastPress {
 }
 
 /// The toast's input, on its own layer: what dismissed it, if anything. The surface senses presses
-/// but adds no Tab stop of its own (`Sense::CLICK`) and no unnamed accessibility node, yet takes the
+/// but adds no Tab stop of its own (`Sense::CLICK`) and no accessibility node, yet takes the
 /// press from everything on lower layers - except while it carries the warnings of a report it can
-/// open: then it is focusable (`Sense::click()`), so the report has a keyboard action that is not
-/// the Close button (#4429 review). The ✕ is a named focus stop either way.
+/// open: then it is a named button (`Sense::click()`, a translated name and the Click action), so
+/// the report has a keyboard action that is not the Close button and an assistive technology can
+/// open it too (#4429 review). The ✕ is a named focus stop either way.
 fn toast_dismissed(ctx: &egui::Context, rect: Rect, report_action: bool) -> Option<ToastPress> {
     if craft::ui::runtime::measure::active(ctx) {
         return None;
@@ -283,6 +289,14 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect, report_action: bool) -> Opti
     let sense = if report_action { egui::Sense::click() } else { egui::Sense::CLICK };
     let surface = ui.interact(rect, toast_surface_id(), sense);
     crate::widgets::register_response("toast", rect, &surface);
+    // The report's own action reads as a button with a name, so a screen-reader user can tell what
+    // it does and activate it; a plain toast's surface stays a bare press target with no node of
+    // its own (#4429 review).
+    if report_action {
+        let name = crate::i18n::tr("Import warnings");
+        surface.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        ctx.accesskit_node_builder(toast_surface_id(), |node| node.add_action(egui::accesskit::Action::Click));
+    }
     let close = Rect::from_center_size(
         pos2(rect.right() - TOAST_PAD_X / 2.0 - TOAST_CLOSE / 2.0, rect.top() + TOAST_MIN_HEIGHT / 2.0),
         vec2(TOAST_CLOSE, TOAST_CLOSE),
@@ -307,6 +321,11 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect, report_action: bool) -> Opti
     // Enter or Space on the focused surface is the report's own action, never the Close button's
     // (#4429 review).
     if report_action && surface.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+        return Some(ToastPress::Surface);
+    }
+    // So is an assistive technology's Click on that node: only its request acts here, so a
+    // pointer press cannot open the report twice (#4429 review).
+    if report_action && ctx.input(|i| i.has_accesskit_action_request(toast_surface_id(), egui::accesskit::Action::Click)) {
         return Some(ToastPress::Surface);
     }
     // The ✕ sits inside the surface rectangle, and egui may deliver a press to either widget: Close

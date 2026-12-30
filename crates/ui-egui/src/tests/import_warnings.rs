@@ -2,7 +2,8 @@
 //! same thing about different photos are one counted line, the list is capped with "+N more",
 //! a single warning keeps its photo's path, a profile or Upright mode shared by several photos
 //! is named once with its count. A press on the toast dismisses it without reaching what is under
-//! it, and its ✕ does the same from the keyboard.
+//! it, its ✕ does the same from the keyboard, and a warning toast's surface is a named button an
+//! assistive technology opens the report with.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -405,6 +406,33 @@ fn the_toast_closes_from_the_keyboard_and_is_named() {
     assert!(node.label().is_some_and(|l| l.starts_with(crate::i18n::tr("Close"))), "{:?}", node.label());
     key(&mut h, "enter");
     assert_eq!(toast(&h), "", "Return on the ✕ dismissed the toast");
+}
+
+/// The warning toast's surface is a named button: an assistive technology can tell what it does
+/// and its Click opens the report through the handler a press uses (#4429 review).
+#[test]
+fn the_warning_toast_surface_is_a_named_button_an_assistive_technology_opens() {
+    let (mut h, dir, _text) = import("surface-name", &["AutoToneDigest"]);
+    assert!(h.app.ui.dialog.is_none(), "the review closed when the import ran");
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let hit = crate::control::widget_hit(&h.app, "toast").expect("the surface is registered");
+    let id = hit.id.accesskit_id();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let (_, node) = tree.nodes.iter().find(|(node_id, _)| *node_id == id).expect("the surface's node");
+    assert_eq!(node.role(), egui::accesskit::Role::Button, "the report action reads as a button");
+    assert!(node.label().is_some_and(|l| l.starts_with(crate::i18n::tr("Import warnings"))), "{:?}", node.label());
+    assert!(node.supports_action(egui::accesskit::Action::Click), "it offers Click");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: id,
+        data: None,
+    }));
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ImportWarnings { .. })), "the Click opens the report");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A warning that arrives while the report is open keeps its details when the report closes:

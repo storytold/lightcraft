@@ -80,12 +80,7 @@ mod notices {
 
     // Async reads can finish in different frames. Keep the current group until its
     // toast expires or is dismissed, without retaining every refused filename.
-    type Toast = (
-        String,
-        f64,
-        Option<lightcraft_engine::catalog::ColorLabel>,
-        Option<Vec<lightcraft_engine::import::ImportWarning>>,
-    );
+    type Toast = (String, f64, Option<lightcraft_engine::catalog::ColorLabel>, Option<Vec<lightcraft_engine::import::ImportWarning>>);
 
     #[derive(Default)]
     pub(crate) struct VisibleNotices {
@@ -180,12 +175,7 @@ mod notices {
                 lines.push(text.clone());
                 end = end.min(*expires);
             }
-            self.shown = Some((
-                lines.join("\n"),
-                end,
-                self.action.as_ref().and_then(|a| a.2),
-                self.action.as_ref().and_then(|a| a.3.clone()),
-            ));
+            self.shown = Some((lines.join("\n"), end, self.action.as_ref().and_then(|a| a.2), self.action.as_ref().and_then(|a| a.3.clone())));
             ui.toast.clone_from(&self.shown);
         }
     }

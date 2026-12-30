@@ -911,7 +911,7 @@ impl LightcraftApp {
             let message = warning.into_iter().chain([message]).collect::<Vec<_>>().join("\n");
             // (longer for more than one reason)
             let until = self.tick_now() + ERROR_TOAST_SECONDS * message.lines().count() as f64;
-            self.ui.toast = Some((message, until, None));
+            self.ui.toast = Some((message, until, None, None));
         }
         self.toast_unmoved(id, r);
         self.toast_relinked_preview_only(id, r);
