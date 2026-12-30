@@ -16,9 +16,9 @@ mod http;
 mod links;
 mod worker;
 
-pub use connect::{Connect, Intent};
+pub use connect::{AnswerPage, Connect, Intent};
 pub use desktop::{Desktop, Opened, Options, RemoteFile, Resolution, Resolved, Saved, SidecarSaved};
-pub use links::{Conflict, Link, PhotoRef};
+pub use links::{Conflict, Link, PhotoRef, same_file};
 pub use worker::{Event, Request, Snapshot, Worker};
 
 /// Why a Storage Craft operation did not finish. `Display` is safe to show.
@@ -37,6 +37,8 @@ pub enum Error {
     WouldOverwrite,
     /// The linked copy has changes that are not in Storage Craft yet.
     UnsavedChanges,
+    /// The person may open this file but not change it. The save stays local.
+    ViewOnly,
     /// Storage Craft answered with an error.
     Refused { status: u16, code: String, message: String },
     /// Storage Craft could not be reached.
@@ -58,6 +60,7 @@ impl std::fmt::Display for Error {
                 f.write_str("Someone else changed this file in Storage Craft. Your changes are saved on this computer and were not uploaded.")
             }
             Self::UnsavedChanges => f.write_str("This file has changes that are not in Storage Craft yet."),
+            Self::ViewOnly => f.write_str("You can only view this file in Storage Craft. Your save is on this computer."),
             Self::Refused { message, .. } => f.write_str(message),
             Self::Offline(_) => f.write_str("Storage Craft could not be reached."),
             Self::Disk(why) => write!(f, "The local file could not be used: {why}"),

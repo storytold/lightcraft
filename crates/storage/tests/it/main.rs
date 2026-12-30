@@ -127,6 +127,12 @@ fn keeping_both_continues_in_a_separate_file() {
     assert_eq!(lightcraft.save(&copy, false), Ok(Saved::Current));
     assert_eq!(photocraft.refresh(&mine).map(|fresh| fresh.replaced), Ok(false));
 
+    // Opening the original again must not touch the copy that was kept.
+    std::fs::write(&copy, "unsent").unwrap();
+    let original = lightcraft.open(&theirs, false).unwrap().path;
+    assert_eq!((text(&original).as_str(), text(&copy).as_str()), ("photocraft", "unsent"));
+    assert_ne!(lightcraft.link(&copy).unwrap().file, lightcraft.link(&original).unwrap().file);
+
     // In its own workspace the server makes the copy.
     let old = server.app("photocraft", &folder.path().join("second"));
     let mut second = old;
@@ -219,6 +225,12 @@ fn a_server_without_versioning_is_never_overwritten() {
     assert_eq!(server.versions(&file.id).len(), 2);
     let me = server.browser("GET", "/v1/me", &Value::Null);
     assert_eq!(me["reserved"], 0, "the refused save must not hold space");
+
+    // The person can still send it, as a file of its own.
+    assert_eq!(first.save_separately(&mine), Ok(Saved::Current));
+    assert_ne!(first.link(&mine).unwrap().file, file.id);
+    let theirs = first.open(&file, false).unwrap().path;
+    assert_eq!((text(&theirs).as_str(), text(&mine).as_str()), ("theirs", "mine"));
 }
 
 #[test]
@@ -255,4 +267,98 @@ fn saves_made_while_signed_out_are_sent_after_connecting() {
     }
     assert_eq!(saved, Some((large, Saved::Current)));
     assert_eq!(server.versions(&file).len(), 2);
+}
+
+/// Changes the stored links as an earlier run of the app could have left them.
+fn edit_links(folder: &Path, edit: impl FnOnce(&mut Value)) {
+    let file = folder.join("photocraft/links.json");
+    let mut links = serde_json::from_str(&text(&file)).unwrap();
+    edit(&mut links);
+    std::fs::write(file, links.to_string()).unwrap();
+}
+
+#[test]
+fn a_local_file_that_was_not_sent_is_never_replaced_or_sent_unasked() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = server.app("photocraft", folder.path());
+    server.connect(&mut app, &[]);
+    let added = write(folder.path(), "a.psd", "stored");
+    app.save_new(&added, "a.psd").unwrap();
+    let file = named(&mut app, "a.psd");
+    std::fs::remove_file(&added).unwrap();
+    let copy = app.open(&file, false).unwrap().path;
+    assert_ne!(copy, added);
+
+    // An agent or another program wrote it: only the person's own save sends it.
+    std::fs::write(&copy, "not mine").unwrap();
+    assert!(app.unsent().is_empty());
+    assert_eq!(app.refresh(&copy), Err(Error::UnsavedChanges));
+    app.note_saved(&copy).unwrap();
+    assert_eq!(app.unsent(), std::slice::from_ref(&copy));
+
+    // Without its link the file is unknown, so opening uses another name.
+    edit_links(folder.path(), |links| *links = Value::Array(Vec::new()));
+    let fresh = app.open(&file, false).unwrap().path;
+    assert_eq!((text(&fresh).as_str(), text(&copy).as_str()), ("stored", "not mine"));
+
+    edit_links(folder.path(), |links| links[0]["canEdit"] = Value::Bool(false));
+    std::fs::write(&fresh, "refused").unwrap();
+    app.note_saved(&fresh).unwrap();
+    assert_eq!(app.save(&fresh, false), Err(Error::ViewOnly));
+    assert!(app.unsent().is_empty());
+}
+
+#[test]
+fn a_save_after_a_lost_answer_does_not_conflict_with_itself() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = server.app("photocraft", folder.path());
+    server.connect(&mut app, &[]);
+    let mine = write(folder.path(), "b.psd", "base");
+    app.save_new(&mine, "b.psd").unwrap();
+    let file = app.link(&mine).unwrap().file.clone();
+
+    // The links as they are on disk while the save runs: what a crash before the answer leaves.
+    std::fs::write(&mine, "0123456789abcdef".repeat(1_000_000)).unwrap();
+    let stored = folder.path().join("photocraft/links.json");
+    let during = std::thread::scope(|scope| {
+        let seen = scope.spawn(|| {
+            loop {
+                let links = std::fs::read_to_string(&stored).unwrap_or_default();
+                if serde_json::from_str::<Value>(&links).is_ok_and(|links| links[0]["attempt"].is_object()) {
+                    return links;
+                }
+            }
+        });
+        assert_eq!(app.save(&mine, false), Ok(Saved::Current));
+        seen.join().unwrap()
+    });
+    std::fs::write(&stored, during).unwrap();
+
+    std::fs::write(&mine, "next").unwrap();
+    assert_eq!(app.save(&mine, false), Ok(Saved::Current));
+    assert_eq!(server.versions(&file).len(), 3);
+}
+
+#[test]
+fn a_failed_answer_from_the_server_ends_the_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = Desktop::new(lightcraft_storage::Options {
+        origin: "https://storage.craft.ing".into(),
+        app: "photocraft".into(),
+        callback: "/storage/callback".into(),
+        folder: folder.path().into(),
+        page: Default::default(),
+    })
+    .unwrap();
+    let connect = app.begin_connect(Intent::Workspace).unwrap();
+    let asked: std::collections::HashMap<_, _> = connect.url.query_pairs().into_owned().collect();
+    let answer = url::Url::parse(&asked["redirect"]).unwrap();
+    let host = format!("127.0.0.1:{}", answer.port().unwrap());
+    let state = asked["state"].clone();
+    let browser = std::thread::spawn(move || server::send(&host, "GET", &format!("/storage/callback?state={state}&error=server_error"), "", ""));
+    assert!(matches!(app.finish_connect(connect, &AtomicBool::new(false)), Err(Error::Protocol(_))));
+    assert_eq!(browser.join().unwrap().0, 200);
+    assert!(app.craft_id().is_none());
 }

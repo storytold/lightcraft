@@ -21,6 +21,7 @@ fn storage_craft() -> Option<lightcraft_storage::Options> {
         app: "lightcraft".into(),
         callback: "/storage/callback".into(),
         folder: lightcraft_engine::config::config_dir()?.join("Storage Craft"),
+        page: Default::default(),
     })
 }
 

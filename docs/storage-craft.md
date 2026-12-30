@@ -12,9 +12,12 @@ File ▸ Storage Craft… opens photos stored in Storage Craft and sends the edi
 * **A photo that changed later**, for example in PhotoCraft, still opens with its edits, with a note to check that they fit.
 * **Conflicts.** If someone else saved first, both versions are kept in Storage Craft, and the window asks which one is
   current. Nothing is overwritten.
-* **Offline or signed out.** Saves stay on this computer and are sent after the next connection.
+* **Offline or signed out.** Saves stay on this computer and are sent after the next connection, or with **Send Now**.
+  Saves made while offline, or while an earlier one is still being sent, arrive as one version with the newest contents.
+  Quitting during an upload leaves the save for the next connection.
 * **A server without versioning.** The client compares the current version before it uploads and again before it finishes,
-  and refuses to replace a version it has not seen.
+  and refuses to replace a version it has not seen. Such a server has no atomic check, so a version that finishes between
+  the second comparison and the end of the upload is still replaced.
 
 The client is `crates/storage`. All network and file work runs on its own thread (`Worker`); the window only sends
 requests and reads events. LightCraft and PhotoCraft carry the same client: craft-libs is where shared protocols belong,
@@ -25,7 +28,8 @@ but an app's craft-libs pin moves on its own schedule. Change both copies togeth
 Connect opens the browser, where the person signs in with their Craft ID and allows the app. The answer returns to a
 listener on this computer (OAuth-style code with PKCE). The access token stays in memory, lasts at most an hour, and is
 never written to disk or logged. Storage Craft allows one connection per app and person, so connecting LightCraft
-on a second computer ends the connection on the first.
+on a second computer ends the connection on the first. **Disconnect** forgets the token here; the server has no call for an
+app to end it, so it stays valid there until it expires.
 
 An app sees only its own files until the person picks others with **Choose Files from Other Apps…**, which the server
 offers when versioning is on.

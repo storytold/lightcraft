@@ -30,6 +30,8 @@ pub(crate) struct Attempt {
     pub(crate) key: String,
     pub(crate) sha256: String,
     pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) autosave: bool,
 }
 
 /// A local copy and the Storage Craft version it came from.
@@ -78,6 +80,12 @@ impl Links {
         Ok(Self { file, all })
     }
 
+    /// Another window of the app may have changed the file since.
+    pub(crate) fn reload(&mut self) -> Result<()> {
+        self.all = read(&self.file)?;
+        Ok(())
+    }
+
     pub(crate) fn find(&self, path: &Path) -> Option<&Link> {
         self.all.iter().find(|link| same_file(&link.path, path))
     }
@@ -105,7 +113,7 @@ impl Links {
         let mut next = read(&self.file)?;
         edit(&mut next);
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| Error::Protocol("unwritable links"))?;
-        write_atomically(&self.file, |out| Ok(out.write_all(&bytes)?))?;
+        write_atomically(&self.file, |out| Ok(out.write_all(&bytes)?), || Ok(()))?;
         self.all = next;
         Ok(())
     }
@@ -119,20 +127,57 @@ fn read(file: &Path) -> Result<Vec<Link>> {
     }
 }
 
-/// Apps may hand back a path through a symlink such as macOS's `/tmp`.
-fn same_file(a: &Path, b: &Path) -> bool {
+/// Apps may hand back a path through a symlink such as macOS's `/tmp`, or in
+/// another letter case where the disk ignores it.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+    let same = |a: Option<std::io::Result<PathBuf>>, b: Option<std::io::Result<PathBuf>>| matches!((a, b), (Some(Ok(a)), Some(Ok(b))) if a == b);
     a == b
-        || (a.file_name() == b.file_name()
-            && matches!((a.parent().map(Path::canonicalize), b.parent().map(Path::canonicalize)), (Some(Ok(a)), Some(Ok(b))) if a == b))
+        || (name(a) == name(b)
+            && (same(Some(a.canonicalize()), Some(b.canonicalize()))
+                || (a.file_name() == b.file_name() && same(a.parent().map(Path::canonicalize), b.parent().map(Path::canonicalize)))))
 }
 
-/// Writes beside the target, then renames over it, so a failure keeps the old file.
-pub(crate) fn write_atomically(path: &Path, write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>) -> Result<()> {
+/// Writes beside the target, then renames over it, so a failure keeps the old
+/// file. `check` runs last and can still refuse. A symlink and the permissions stay.
+pub(crate) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let target = path.canonicalize();
+    let path = target.as_deref().unwrap_or(path);
     let folder = path.parent().ok_or_else(|| Error::Disk("the file has no folder".into()))?;
     std::fs::create_dir_all(folder)?;
     let mut temporary = tempfile::Builder::new().prefix(".storage-craft-").tempfile_in(folder)?;
     write(temporary.as_file_mut())?;
+    if let Ok(old) = std::fs::metadata(path) {
+        temporary.as_file().set_permissions(old.permissions())?;
+    }
     temporary.as_file().sync_all()?;
+    check()?;
     temporary.persist(path).map_err(|error| Error::from(error.error))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::*;
+
+    #[test]
+    fn replacing_a_file_keeps_its_symlink_and_permissions_and_can_still_be_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let (file, link) = (folder.path().join("a.psd"), folder.path().join("link.psd"));
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
+        symlink(&file, &link).unwrap();
+        assert!(write_atomically(&link, |out| Ok(out.write_all(b"new")?), || Err(Error::UnsavedChanges)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        write_atomically(&link, |out| Ok(out.write_all(b"new")?), || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o664);
+    }
 }

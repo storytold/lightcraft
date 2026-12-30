@@ -69,6 +69,7 @@ The button that measures several selected scans of film negatives together (#578
 ## Storage Craft (file.storageCraft)
 
 The File menu's **Storage Craft…** opens the window for files in Storage Craft, and is named after that product of ours. The
-buttons **Get Latest Version**, **Use Mine** and **Use Theirs** are plain descriptions of what they do.
+buttons **Choose Files from Other Apps…**, **Get Latest Version**, **Send Now**, **Unlink**, **Use Mine** and **Use Theirs** are plain
+descriptions of what they do.
 
 No trademark list or register was searched for these words. This is a naming record, not a legal determination.

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ureq::http::Method;
 
-use crate::connect::{Connect, Intent, hash};
+use crate::connect::{AnswerPage, Connect, Intent, hash};
 use crate::http::Http;
 use crate::links::{Attempt, Links, write_atomically};
 use crate::{Conflict, Error, Link, PhotoRef, Result};
@@ -23,6 +23,7 @@ pub struct Options {
     pub callback: String,
     /// Holds `links.json` and the downloaded files.
     pub folder: PathBuf,
+    pub page: AnswerPage,
 }
 
 /// A file this app can open.
@@ -51,6 +52,8 @@ pub struct Opened {
     pub sidecar_outdated: bool,
     /// Storage Craft has a newer version, but this copy has unsent changes.
     pub newer: bool,
+    /// The person still has to choose between this copy's save and a newer version.
+    pub conflict: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +90,19 @@ pub struct Resolved {
     pub path: PathBuf,
     /// The local file now has different contents, so reload it.
     pub replaced: bool,
+    /// Both files are kept, but Storage Craft still asks about the original.
+    pub undecided: bool,
+}
+
+/// What [`Desktop::pull`] did.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Pulled {
+    /// The local file has the current version's contents now.
+    Replaced,
+    /// The copy already came from the current version.
+    Current,
+    /// There is a newer version, and the copy has changes of its own.
+    Behind,
 }
 
 /// One app's connection to Storage Craft and its linked copies.
@@ -96,6 +112,7 @@ pub struct Desktop {
     links: Links,
     craft_id: Option<String>,
     versioning: bool,
+    more: bool,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +203,7 @@ impl Desktop {
     pub fn new(options: Options) -> Result<Self> {
         let http = Http::new(&options.origin)?;
         let links = Links::open(&options.folder)?;
-        Ok(Self { options, http, links, craft_id: None, versioning: false })
+        Ok(Self { options, http, links, craft_id: None, versioning: false, more: false })
     }
 
     /// The connected Craft ID.
@@ -221,7 +238,7 @@ impl Desktop {
 
     /// Open the returned `url` in the system browser, then call [`Self::finish_connect`].
     pub fn begin_connect(&self, intent: Intent) -> Result<Connect> {
-        Connect::begin(&self.http.origin, &self.options.app, &self.options.callback, intent)
+        Connect::begin(&self.http.origin, &self.options.app, &self.options.callback, self.options.page.clone(), intent)
     }
 
     /// Waits for the browser. The access lasts up to an hour and is only kept
@@ -242,10 +259,16 @@ impl Desktop {
         let body = json!({ "app": self.options.app, "redirect": approved.redirect, "code": approved.code, "verifier": approved.verifier });
         let grant: Grant = self.http.json_with(Method::POST, "/v1/app/token", &[], Some(&body), &[], false)?;
         self.http.token = Some(grant.access_token);
-        let me: Me = self.call(Method::GET, "/v1/me", &[], None)?;
+        // A token without its account would send files to the wrong place.
+        let me: Me = self.call(Method::GET, "/v1/me", &[], None).inspect_err(|_| self.disconnect())?;
         self.versioning = me.versioning;
         self.craft_id = Some(grant.craft_user_id);
         Ok(())
+    }
+
+    /// The last [`Self::files`] left some out.
+    pub fn more(&self) -> bool {
+        self.more
     }
 
     /// Up to 100 recent files, or those matching `query`, after any files the
@@ -265,8 +288,11 @@ impl Desktop {
             items: Vec<Granted>,
         }
         let mut files = Vec::new();
+        let mut more = false;
         if self.versioning {
             let page: GrantedPage = self.call(Method::GET, "/v1/app-files", &[], None)?;
+            // The server lists the newest 200 and has no further pages.
+            more = page.items.len() >= 200;
             let wanted = query.trim().to_lowercase();
             files.extend(page.items.into_iter().filter(|file| file.name.to_lowercase().contains(&wanted)).map(|file| RemoteFile {
                 id: file.id,
@@ -283,6 +309,9 @@ impl Desktop {
             params.push(("q", query));
         }
         let page: Page = self.call(Method::GET, "/v1/items", &params, None)?;
+        self.more = more || page.next_offset.is_some();
+        // The person may also choose a file that is in this app's own folder.
+        files.retain(|file: &RemoteFile| !page.items.iter().any(|item| item.id == file.id));
         files.extend(page.items.into_iter().filter_map(|item| {
             Some(RemoteFile {
                 version: item.version_id?,
@@ -302,25 +331,32 @@ impl Desktop {
     pub fn open(&mut self, file: &RemoteFile, sidecar: bool) -> Result<Opened> {
         let account = self.account()?;
         let origin = self.http.origin.to_string();
+        self.links.reload()?;
         let known = self
             .links
             .all
             .iter()
             .find(|link| link.file == file.id && link.craft_id == account && link.origin == origin && link.path.exists())
             .cloned();
-        let (path, replaced, newer) = match known {
-            Some(link) => {
-                let (replaced, current) = self.pull(link.clone(), true)?;
-                (link.path, replaced, !current)
-            }
+        let link = match known {
+            Some(link) => link,
             None => {
-                let folder = self.options.folder.join("files").join(&hash(format!("{account}/{}", file.id).as_bytes())[..16]);
-                let path = folder.join(local_name(&file.name));
-                self.pull(self.new_link(path.clone(), file)?, false)?;
-                (path, true, false)
+                let folder = self.options.folder.join("files").join(&hash(format!("{origin}{account}/{}", file.id).as_bytes())[..16]);
+                self.new_link(self.free_path(&folder, &local_name(&file.name), &file.id), file)?
             }
         };
-        let mut opened = Opened { path, replaced, sidecar: None, sidecar_replaced: false, sidecar_outdated: false, newer };
+        let path = link.path.clone();
+        let pulled = self.pull(link)?;
+        let conflict = self.link(&path).is_some_and(|link| link.conflict.is_some());
+        let mut opened = Opened {
+            path,
+            replaced: pulled == Pulled::Replaced,
+            sidecar: None,
+            sidecar_replaced: false,
+            sidecar_outdated: false,
+            newer: pulled == Pulled::Behind && !conflict,
+            conflict,
+        };
         if sidecar
             && !file.granted
             && let Some(found) = self.find_sidecar(&file.name, file.parent.as_deref())?
@@ -328,12 +364,18 @@ impl Desktop {
             let path = opened.path.with_file_name(local_name(&found.name));
             let link = match self.link(&path) {
                 Some(link) if link.file == found.id && path.exists() => link.clone(),
-                _ if path.exists() => return Err(Error::UnsavedChanges),
+                // Edits made here that were never sent.
+                _ if path.exists() => {
+                    opened.newer = true;
+                    return Ok(opened);
+                }
                 _ => self.new_link(path.clone(), &found)?,
             };
-            let (replaced, current) = self.pull(link, true)?;
-            opened.sidecar_replaced = replaced;
-            opened.newer |= !current;
+            let pulled = self.pull(link)?;
+            let conflict = self.link(&path).is_some_and(|link| link.conflict.is_some());
+            opened.sidecar_replaced = pulled == Pulled::Replaced;
+            opened.newer |= pulled == Pulled::Behind && !conflict;
+            opened.conflict |= conflict;
             if let Some((photo, outdated)) = self.photo_link(&found.id)? {
                 opened.sidecar_outdated = outdated;
                 if let Some(link) = self.link(&path).cloned() {
@@ -348,8 +390,9 @@ impl Desktop {
     /// Records that the app saved this copy, so the save is sent later even if
     /// the app closes before [`Self::save`] finishes.
     pub fn note_saved(&mut self, path: &Path) -> Result<bool> {
+        self.links.reload()?;
         let Some(link) = self.link(path) else { return Ok(false) };
-        if !link.waiting {
+        if !link.waiting && link.can_edit {
             let link = Link { waiting: true, ..link.clone() };
             self.links.put(link)?;
         }
@@ -359,23 +402,50 @@ impl Desktop {
     /// Sends the local file as a new version based on the one it came from.
     pub fn save(&mut self, path: &Path, autosave: bool) -> Result<Saved> {
         let link = self.owned_link(path)?;
+        if link.file.is_empty() {
+            return self.save_new(path, &link.name);
+        }
+        if !link.can_edit {
+            return Err(Error::ViewOnly);
+        }
         self.upload(link, autosave)
     }
 
     /// Adds a local file to this app's Storage Craft folder and links it.
-    pub fn save_new(&mut self, path: &Path, name: &str) -> Result<()> {
-        if self.link(path).is_some_and(|link| !link.file.is_empty()) {
-            return self.save(path, false).map(drop);
+    pub fn save_new(&mut self, path: &Path, name: &str) -> Result<Saved> {
+        self.links.reload()?;
+        let Some(link) = self.link(path).cloned() else { return self.add(path, name, None, None) };
+        if !link.file.is_empty() {
+            return self.save(path, false);
         }
-        self.add(path, name, None).map(drop)
+        // An earlier try did not finish.
+        if self.check_account(&link).is_err() {
+            return self.add(path, name, None, None);
+        }
+        match self.upload(link, false) {
+            Err(Error::Refused { status: 409, code, .. }) if !is_limit(&code) => self.add(path, name, None, None),
+            result => result,
+        }
+    }
+
+    /// Adds this copy as a separate file and links it to that one instead.
+    pub fn save_separately(&mut self, path: &Path) -> Result<Saved> {
+        let link = self.owned_link(path)?;
+        self.fork(link)
     }
 
     /// Sends a photo's XMP sidecar and records the photo version it is for.
     pub fn save_sidecar(&mut self, photo: &Path, sidecar: &Path) -> Result<SidecarSaved> {
         let photo = self.owned_link(photo)?;
         let saved = match self.link(sidecar).cloned() {
-            Some(link) => {
+            Some(mut link) => {
                 self.check_account(&link)?;
+                // Changed edits belong to the photo as it is now. Until that is recorded below, no version is known.
+                if has_unsent(&link)?
+                    && let Some(photo) = &mut link.photo
+                {
+                    photo.version.clear();
+                }
                 self.upload(link, false)?
             }
             None => {
@@ -385,12 +455,12 @@ impl Desktop {
                 if !photo.granted && self.find_sidecar(&photo.name, parent.as_deref())?.is_some() {
                     return Err(Error::WouldOverwrite);
                 }
-                self.add(sidecar, &name, parent)?
+                self.add(sidecar, &name, parent, None)?
             }
         };
         let mut link = self.owned_link(sidecar)?;
         // Unchanged edits still belong to the photo version they were made for.
-        if saved != Saved::Unchanged || link.photo.is_none() {
+        if saved != Saved::Unchanged || link.photo.as_ref().is_none_or(|photo| photo.version.is_empty()) {
             let reference = PhotoRef { file: photo.file, version: photo.version };
             if !photo.granted && self.versioning && !self.link_photo(&link.file, &reference)? {
                 return Ok(SidecarSaved { saved, linked: false });
@@ -405,18 +475,18 @@ impl Desktop {
     /// whether the local file changed.
     pub fn refresh(&mut self, path: &Path) -> Result<Resolved> {
         let link = self.owned_link(path)?;
-        let (replaced, current) = self.pull(link, true)?;
-        if !current {
+        let pulled = self.pull(link)?;
+        if pulled == Pulled::Behind || has_unsent(&self.owned_link(path)?)? {
             return Err(Error::UnsavedChanges);
         }
-        Ok(Resolved { path: path.to_path_buf(), replaced })
+        Ok(Resolved { path: path.into(), replaced: pulled == Pulled::Replaced, undecided: false })
     }
 
     pub fn resolve(&mut self, path: &Path, action: Resolution) -> Result<Resolved> {
         let mut link = self.owned_link(path)?;
         let Some(conflict) = link.conflict.clone() else { return Err(Error::Protocol("there is no conflict to resolve")) };
         // Otherwise the next save would carry unsent edits over the version just chosen.
-        if action == Resolution::UseTheirs && Source::open(path)?.sha256 != link.synced {
+        if action == Resolution::UseTheirs && has_unsent(&link)? {
             return Err(Error::UnsavedChanges);
         }
         let name = match action {
@@ -434,30 +504,27 @@ impl Desktop {
                     }
                     Resolution::UseTheirs => {
                         self.links.put(link.clone())?;
-                        let (replaced, _) = self.pull(link, true)?;
-                        return Ok(Resolved { path: path.into(), replaced });
+                        return match self.pull(link)? {
+                            Pulled::Behind => Err(Error::UnsavedChanges),
+                            pulled => Ok(Resolved { path: path.into(), replaced: pulled == Pulled::Replaced, undecided: false }),
+                        };
                     }
                     Resolution::KeepBoth => {
-                        let copy: Item = self.item(&decision.copy_id.ok_or(Error::Protocol("the copy has no ID"))?)?;
-                        link.version = copy.version_id.ok_or(Error::Protocol("the copy has no version"))?;
-                        (link.file, link.name, link.parent, link.granted) = (copy.id, copy.name, copy.parent_id, false);
-                        self.links.put(link)?;
+                        link.file = decision.copy_id.ok_or(Error::Protocol("the copy has no ID"))?;
+                        (link.version, link.granted, link.attempt) = (String::new(), false, None);
+                        self.links.put(link.clone())?;
+                        // The copy exists either way. The next save asks again if this fails.
+                        let _ = self.describe(&mut link);
                     }
                 }
-                Ok(Resolved { path: path.into(), replaced: false })
+                Ok(Resolved { path: path.into(), replaced: false, undecided: false })
             }
             // Apps cannot add files to a workspace that only opened one file to
             // them, so the copy goes to this app's own folder.
             Err(Error::Refused { status: 403, .. }) if action == Resolution::KeepBoth => {
-                let original = link.clone();
-                let name = copy_name(&link.name);
-                self.links.remove(path)?;
-                if let Err(error) = self.add(path, &name, None) {
-                    self.links.put(original)?;
-                    return Err(error);
-                }
-                self.decide(&original, &conflict, "keep_current")?;
-                Ok(Resolved { path: path.into(), replaced: false })
+                self.fork(link.clone())?;
+                let undecided = self.decide(&link, &conflict, "keep_current").is_err();
+                Ok(Resolved { path: path.into(), replaced: false, undecided })
             }
             Err(Error::Refused { status: 409, code, message }) => {
                 let item = self.item(&link.file)?;
@@ -471,16 +538,16 @@ impl Desktop {
         }
     }
 
-    /// Paths whose local contents have not reached Storage Craft, for the
-    /// connected account.
+    /// Paths with a save of the person's that has not reached Storage Craft,
+    /// for the connected account.
     pub fn unsent(&self) -> Vec<PathBuf> {
         let Some(account) = self.craft_id() else { return Vec::new() };
         let origin = self.http.origin.as_str();
         self.links
             .all
             .iter()
-            .filter(|link| link.craft_id == account && link.origin == origin && link.can_edit)
-            .filter(|link| Source::open(&link.path).is_ok_and(|source| link.waiting || source.sha256 != link.synced))
+            .filter(|link| link.craft_id == account && link.origin == origin)
+            .filter(|link| link.waiting && link.can_edit && link.path.exists())
             .map(|link| link.path.clone())
             .collect()
     }
@@ -509,7 +576,8 @@ impl Desktop {
         Ok(())
     }
 
-    fn owned_link(&self, path: &Path) -> Result<Link> {
+    fn owned_link(&mut self, path: &Path) -> Result<Link> {
+        self.links.reload()?;
         let link = self.link(path).cloned().ok_or(Error::NotLinked)?;
         self.check_account(&link)?;
         Ok(link)
@@ -538,10 +606,27 @@ impl Desktop {
         self.call(Method::GET, &format!("/v1/items/{id}"), &[], None)
     }
 
-    /// Downloads the current version unless the copy already has it. Returns
-    /// whether the local file changed and whether it now matches the current
-    /// version. With `guard`, a copy with unsent changes is left alone.
-    fn pull(&mut self, mut link: Link, guard: bool) -> Result<(bool, bool)> {
+    /// Reads the file's name and current version into a link that has none yet.
+    fn describe(&mut self, link: &mut Link) -> Result<()> {
+        let item = self.item(&link.file)?;
+        link.version = item.version_id.ok_or(Error::Protocol("the file has no version"))?;
+        (link.name, link.parent) = (item.name, item.parent_id);
+        self.links.put(link.clone())
+    }
+
+    /// A name in `folder` that no other local copy uses.
+    fn free_path(&self, folder: &Path, name: &str, file: &str) -> PathBuf {
+        let (stem, extension) = split(name);
+        std::iter::once(name.to_owned())
+            .chain((2..).map(|count| format!("{stem} ({count}){extension}")))
+            .map(|name| folder.join(name))
+            .find(|path| !path.exists() && self.link(path).is_none_or(|link| link.file == file))
+            .unwrap_or_default()
+    }
+
+    /// Downloads the current version unless the copy already has it. A copy
+    /// with unsent changes is left alone.
+    fn pull(&mut self, mut link: Link) -> Result<Pulled> {
         let item = self.item(&link.file)?;
         let current = item.version_id.clone().ok_or(Error::Protocol("the file has no version"))?;
         link.name = item.name;
@@ -551,20 +636,20 @@ impl Desktop {
         if link.conflict.is_some() && (item.open_conflicts == Some(0) || current == link.version) {
             link.conflict = None;
         }
-        if current == link.version {
+        if current == link.version && link.path.exists() {
             self.links.put(link)?;
-            return Ok((false, true));
+            return Ok(Pulled::Current);
         }
-        if guard && !link.version.is_empty() && (link.conflict.is_some() || Source::open(&link.path)?.sha256 != link.synced) {
+        if link.conflict.is_some() || has_unsent(&link)? {
             self.links.put(link)?;
-            return Ok((false, false));
+            return Ok(Pulled::Behind);
         }
-        let result = self.http.download(&format!("/v1/items/{}/content", link.file));
+        let result = self.http.download(&format!("/v1/items/{}/content", link.file), item.size.unwrap_or_default());
         let (version, mut body) = self.watch(result)?;
         let version = version.ok_or(Error::Protocol("the download has no version"))?;
         let mut hasher = Sha256::new();
         let mut size = 0;
-        write_atomically(&link.path, |out| {
+        let receive = |out: &mut dyn std::io::Write| {
             let mut buffer = vec![0u8; 256 * 1024];
             loop {
                 let count = body.read(&mut buffer).map_err(|error| Error::Offline(error.to_string()))?;
@@ -579,17 +664,15 @@ impl Desktop {
             if version == current && item.size.is_some_and(|expected| expected != size) {
                 return Err(Error::Offline("the download stopped early".into()));
             }
-            // The app may have saved this copy while the download ran.
-            if guard && !link.version.is_empty() && Source::open(&link.path)?.sha256 != link.synced {
-                return Err(Error::UnsavedChanges);
-            }
             Ok(())
-        })?;
+        };
+        // The app may have saved this copy while the download ran.
+        write_atomically(&link.path, receive, || if has_unsent(&link)? { Err(Error::UnsavedChanges) } else { Ok(()) })?;
         link.version = version;
         link.synced = URL_SAFE_NO_PAD.encode(hasher.finalize());
         (link.waiting, link.conflict, link.attempt) = (false, None, None);
         self.links.put(link)?;
-        Ok((true, true))
+        Ok(Pulled::Replaced)
     }
 
     fn siblings(&mut self, parent: Option<&str>) -> Result<Vec<Item>> {
@@ -659,15 +742,21 @@ impl Desktop {
         self.call(Method::POST, &path, &[], Some(&json!({ "action": action, "currentVersion": conflict.current })))
     }
 
-    fn add(&mut self, path: &Path, name: &str, parent: Option<String>) -> Result<Saved> {
-        let taken = self.siblings(parent.as_deref())?.into_iter().map(|item| item.name.to_lowercase()).collect::<Vec<_>>();
+    fn add(&mut self, path: &Path, name: &str, parent: Option<String>, attempt: Option<Attempt>) -> Result<Saved> {
+        let name = match &attempt {
+            Some(attempt) => attempt.name.clone(),
+            None => {
+                let taken = self.siblings(parent.as_deref())?.into_iter().map(|item| item.name.to_lowercase()).collect::<Vec<_>>();
+                free_name(name, &taken)
+            }
+        };
         let link = Link {
             path: path.into(),
             origin: self.http.origin.to_string(),
             craft_id: self.account()?,
             file: String::new(),
             version: String::new(),
-            name: free_name(name, &taken),
+            name,
             parent,
             granted: false,
             can_edit: true,
@@ -675,9 +764,40 @@ impl Desktop {
             waiting: true,
             conflict: None,
             photo: None,
-            attempt: None,
+            attempt,
         };
         self.upload(link, false)
+    }
+
+    /// Continues this copy as a new file in this app's folder. The link stays
+    /// as it was if that fails, and remembers the attempt.
+    fn fork(&mut self, original: Link) -> Result<Saved> {
+        let path = original.path.clone();
+        let attempt = original.attempt.clone().filter(|attempt| attempt.name != original.name);
+        let result = self.add(&path, &copy_name(&original.name), None, attempt);
+        if result.is_err() {
+            let attempt = self.link(&path).and_then(|link| link.attempt.clone());
+            self.links.put(Link { attempt, ..original })?;
+        }
+        result
+    }
+
+    /// The answer to an earlier upload may have been lost. If it finished, the
+    /// next save continues from it; otherwise its reserved space is returned.
+    fn settle(&mut self, link: &mut Link) -> Result<()> {
+        let Some(attempt) = link.attempt.clone() else { return Ok(()) };
+        let upload = match self.begin(link, &attempt) {
+            Ok(upload) => upload,
+            Err(Error::Refused { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if upload.status == "open" {
+            let _ = self.http.json::<Value>(Method::DELETE, &format!("/v1/uploads/{}", upload.id), &[], None);
+            return Ok(());
+        }
+        let receipt: Receipt = self.call(Method::POST, &format!("/v1/uploads/{}/complete", upload.id), &[], None)?;
+        accept(link, receipt, attempt.sha256);
+        Ok(())
     }
 
     /// Creates the file, or adds a version based on `link.version`.
@@ -689,25 +809,40 @@ impl Desktop {
             return Ok(Saved::Unchanged);
         }
         link.waiting = true;
+        self.links.put(link.clone())?;
+        if !link.file.is_empty() && link.version.is_empty() {
+            self.describe(&mut link)?;
+        }
+        let new_attempt = |link: &Link| Attempt {
+            key: uuid::Uuid::new_v4().to_string(),
+            sha256: source.sha256.clone(),
+            name: link.name.clone(),
+            size: source.size,
+            autosave,
+        };
         let retry = link.attempt.as_ref().is_some_and(|attempt| attempt.sha256 == source.sha256 && attempt.name == link.name);
         if !retry {
-            link.attempt = Some(Attempt { key: uuid::Uuid::new_v4().to_string(), sha256: source.sha256.clone(), name: link.name.clone() });
+            self.settle(&mut link)?;
+            link.waiting = true;
+            link.attempt = Some(new_attempt(&link));
         }
         self.links.put(link.clone())?;
-        let mut begun = self.begin(&link, &source, autosave);
-        if retry && matches!(&begun, Err(Error::Refused { status: 404 | 409 | 410, code, .. }) if code != "version_limit" && code != "quota_exceeded")
-        {
+        let mut begun = self.begin_current(&link);
+        if retry && matches!(&begun, Err(Error::Refused { status: 404 | 409 | 410, code, .. }) if !is_limit(code)) {
             // The earlier attempt expired, or was sent with different details.
-            link.attempt = Some(Attempt { key: uuid::Uuid::new_v4().to_string(), sha256: source.sha256.clone(), name: link.name.clone() });
+            link.attempt = Some(new_attempt(&link));
             self.links.put(link.clone())?;
-            begun = self.begin(&link, &source, autosave);
+            begun = self.begin_current(&link);
         }
         let upload = begun?;
+        if upload.part_size == 0 {
+            return Err(Error::Protocol("the upload has no part size"));
+        }
         let open = upload.status == "open";
         if open {
             self.refuse_overwrite(&mut link, &upload)?;
         }
-        let parts = source.size.div_ceil(upload.part_size.max(1));
+        let parts = source.size.div_ceil(upload.part_size);
         let mut digests = String::new();
         let mut hasher = Sha256::new();
         for index in 0..parts {
@@ -736,25 +871,26 @@ impl Desktop {
             }
             self.call(Method::POST, &format!("/v1/uploads/{}/complete", upload.id), &[], None)?
         };
-        let conflicted = receipt.outcome.as_deref() == Some("conflict");
-        link.conflict = conflicted.then(|| Conflict { version: receipt.version_id.clone(), current: receipt.current_version_id.unwrap_or_default() });
-        // Later saves continue from this one, so they replace its conflict.
-        (link.file, link.version, link.synced) = (receipt.id, receipt.version_id, source.sha256);
-        (link.waiting, link.attempt) = (false, None);
+        accept(&mut link, receipt, source.sha256);
+        let saved = if link.conflict.is_some() { Saved::Conflict } else { Saved::Current };
         self.links.put(link)?;
-        Ok(if conflicted { Saved::Conflict } else { Saved::Current })
+        Ok(saved)
     }
 
-    fn begin(&mut self, link: &Link, source: &Source, autosave: bool) -> Result<Upload> {
-        let key = link.attempt.as_ref().map(|attempt| attempt.key.as_str());
-        let mut body = json!({ "requestKey": key, "name": link.name, "size": source.size, "mime": mime(&link.name) });
+    fn begin_current(&mut self, link: &Link) -> Result<Upload> {
+        let attempt = link.attempt.as_ref().ok_or(Error::Protocol("there is no upload to begin"))?;
+        self.begin(link, attempt)
+    }
+
+    fn begin(&mut self, link: &Link, attempt: &Attempt) -> Result<Upload> {
+        let mut body = json!({ "requestKey": attempt.key, "name": attempt.name, "size": attempt.size, "mime": mime(&attempt.name) });
         if link.file.is_empty() {
             body["parentId"] = json!(link.parent);
         } else {
             body["fileId"] = json!(link.file);
             if self.versioning {
                 body["baseVersionId"] = json!(link.version);
-                body["reason"] = json!(if autosave { "autosave" } else { "manual" });
+                body["reason"] = json!(if attempt.autosave { "autosave" } else { "manual" });
             }
         }
         self.call(Method::POST, "/v1/uploads", &[], Some(&body))
@@ -774,13 +910,38 @@ impl Desktop {
     }
 }
 
+/// Later saves continue from this one, so they replace its conflict.
+fn accept(link: &mut Link, receipt: Receipt, sha256: String) {
+    link.conflict = (receipt.outcome.as_deref() == Some("conflict"))
+        .then(|| Conflict { version: receipt.version_id.clone(), current: receipt.current_version_id.unwrap_or_default() });
+    (link.file, link.version, link.synced) = (receipt.id, receipt.version_id, sha256);
+    (link.waiting, link.attempt) = (false, None);
+}
+
+/// Whether the local file differs from the version it came from. A missing file
+/// has nothing to lose. One written while it was read counts as changed.
+fn has_unsent(link: &Link) -> Result<bool> {
+    if !link.path.try_exists()? {
+        return Ok(false);
+    }
+    let stamp = || std::fs::metadata(&link.path).and_then(|data| Ok((data.len(), data.modified()?)));
+    let before = stamp()?;
+    Ok(Source::open(&link.path)?.sha256 != link.synced || stamp()? != before)
+}
+
+/// The refusals that a new request key cannot change.
+fn is_limit(code: &str) -> bool {
+    matches!(code, "version_limit" | "quota_exceeded")
+}
+
 fn file_name(path: &Path) -> Result<String> {
     Ok(path.file_name().ok_or_else(|| Error::Disk("the file has no name".into()))?.to_string_lossy().into_owned())
 }
 
 fn split(name: &str) -> (&str, &str) {
     match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
+        // Anything longer is part of the name, not a file type.
+        Some(dot) if dot > 0 && name.len() - dot <= 32 => name.split_at(dot),
         _ => (name, ""),
     }
 }
@@ -847,5 +1008,6 @@ mod tests {
         }
         assert_eq!(local_name("Été 1.psd"), "Été 1.psd");
         assert!(local_name(&"é".repeat(400)).len() < 200);
+        assert!(local_name(&format!("a.{}", "b".repeat(300))).len() < 200);
     }
 }

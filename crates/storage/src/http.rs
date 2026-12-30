@@ -4,12 +4,15 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use ureq::http::{Method, Request, Response};
-use ureq::{Agent, Body};
+use ureq::{Agent, Body, RequestExt as _};
 use url::Url;
 
 use crate::{Error, Result};
 
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(1800);
+/// The slowest download worth waiting for, in bytes per second.
+const SLOWEST: u64 = 64 * 1024;
 
 pub(crate) struct Http {
     agent: Agent,
@@ -33,7 +36,6 @@ impl Http {
             .max_redirects_will_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_global(Some(Duration::from_secs(1800)))
             .build()
             .new_agent();
         Ok(Self { agent, origin, token: None })
@@ -48,7 +50,15 @@ impl Http {
         url
     }
 
-    fn send(&self, method: Method, url: &Url, headers: &[(&str, &str)], body: Option<&[u8]>, signed: bool) -> Result<Response<Body>> {
+    fn send(
+        &self,
+        method: Method,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        signed: bool,
+        timeout: Duration,
+    ) -> Result<Response<Body>> {
         let mut request = Request::builder().method(method).uri(url.as_str());
         for (name, value) in headers {
             request = request.header(*name, *value);
@@ -59,8 +69,8 @@ impl Http {
         }
         let invalid = |_| Error::Protocol("invalid request");
         let mut response = match body {
-            Some(bytes) => self.agent.run(request.body(bytes).map_err(invalid)?),
-            None => self.agent.run(request.body(()).map_err(invalid)?),
+            Some(bytes) => request.body(bytes).map_err(invalid)?.with_agent(&self.agent).configure().timeout_global(Some(timeout)).run(),
+            None => request.body(()).map_err(invalid)?.with_agent(&self.agent).configure().timeout_global(Some(timeout)).run(),
         }
         .map_err(|error| Error::Offline(error.to_string()))?;
         let status = response.status().as_u16();
@@ -100,19 +110,20 @@ impl Http {
         // A POST without a body still needs a content length.
         let empty = (method == Method::POST).then_some(&[][..]);
         let bytes = text.as_deref().map(str::as_bytes).or(empty);
-        let mut response = self.send(method, &self.url(path, query), &all, bytes, signed)?;
+        let mut response = self.send(method, &self.url(path, query), &all, bytes, signed, TIMEOUT)?;
         read_json(&mut response, JSON_LIMIT)
     }
 
     pub(crate) fn put(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.send(Method::PUT, &self.url(path, &[]), &[("content-type", "application/octet-stream")], Some(bytes), true)?;
+        self.send(Method::PUT, &self.url(path, &[]), &[("content-type", "application/octet-stream")], Some(bytes), true, TIMEOUT)?;
         Ok(())
     }
 
-    /// Returns the version from the `ETag` and the file's bytes.
-    pub(crate) fn download(&self, path: &str) -> Result<(Option<String>, impl Read + use<>)> {
-        let response = self.send(Method::GET, &self.url(path, &[]), &[], None, true)?;
-        let version = response.headers().get("etag").and_then(|tag| tag.to_str().ok()).map(|tag| tag.trim_matches('"').to_owned());
+    /// Returns the version from the `ETag` and the file's bytes. `size` sets how long a large file may take.
+    pub(crate) fn download(&self, path: &str, size: u64) -> Result<(Option<String>, impl Read + use<>)> {
+        let response = self.send(Method::GET, &self.url(path, &[]), &[], None, true, TIMEOUT + Duration::from_secs(size / SLOWEST))?;
+        let version =
+            response.headers().get("etag").and_then(|tag| tag.to_str().ok()).map(|tag| tag.trim_start_matches("W/").trim_matches('"').to_owned());
         Ok((version, response.into_body().into_with_config().limit(u64::MAX).reader()))
     }
 }

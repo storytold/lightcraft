@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lightcraft_catalog::{PhotoId, Source};
-use lightcraft_storage::{Error, Event, Intent, Link, RemoteFile, Request, Resolution, Saved, Snapshot, Worker};
+use lightcraft_storage::{AnswerPage, Error, Event, Intent, Link, RemoteFile, Request, Resolution, Saved, Snapshot, Worker, same_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +51,8 @@ struct Connection {
     worker: Worker,
     snapshot: Snapshot,
     files: Vec<RemoteFile>,
+    /// Storage Craft has more files than `files`.
+    more: bool,
     status: String,
     failed: bool,
     written: Written,
@@ -60,7 +62,7 @@ struct Connection {
 
 impl Connection {
     fn link(&self, path: &Path) -> Option<&Link> {
-        self.snapshot.links.iter().find(|link| link.path == path)
+        self.snapshot.links.iter().find(|link| same_file(&link.path, path) && !link.file.is_empty())
     }
 
     /// The linked sidecar of a linked photo.
@@ -84,10 +86,13 @@ enum Ask {
     Open(RemoteFile),
     Add(PathBuf),
     Resolve(PathBuf, Resolution),
+    Send(PathBuf, PathBuf),
+    Unlink(PathBuf),
 }
 
 pub fn open(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     connect_worker(app, ctx)?;
+    say(app, String::new());
     app.ui.dialog = Some(Dialog::StorageCraft { opts: StorageDialog::default() });
     Ok(json!({"dialog": "storageCraft"}))
 }
@@ -97,13 +102,19 @@ fn connect_worker(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<(), St
     if app.storage_craft.connection.is_some() {
         return Ok(());
     }
-    let options = app.services.storage_craft.clone().ok_or_else(|| crate::i18n::tr("Storage Craft is not available here.").to_string())?;
+    let mut options = app.services.storage_craft.clone().ok_or_else(|| crate::i18n::tr("Storage Craft is not available here.").to_string())?;
+    options.page = AnswerPage {
+        received: crate::i18n::tr("Storage Craft has your answer. Return to LightCraft to finish.").to_string(),
+        refused: crate::i18n::tr("The connection was not made. You can close this page.").to_string(),
+        unknown: crate::i18n::tr("This is not a Storage Craft answer.").to_string(),
+    };
     let wake = ctx.clone();
-    let worker = Worker::start(options, move || wake.request_repaint()).map_err(|error| explain(&error))?;
+    let worker = Worker::start(options, move || wake.request_repaint()).map_err(|error| explain(&error, false))?;
     app.storage_craft.connection = Some(Connection {
         snapshot: worker.snapshot(),
         worker,
         files: Vec::new(),
+        more: false,
         status: String::new(),
         failed: false,
         written: Written::default(),
@@ -119,7 +130,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         && app.services.storage_craft.as_ref().is_some_and(|options| options.folder.join("links.json").exists())
         && let Err(error) = connect_worker(app, ctx)
     {
-        log::warn!("Storage Craft: {error}");
+        // The links may be unreadable, so edits of linked photos would not be sent.
+        fail(app, ctx, format!("Storage Craft: {error}"));
     }
     let Some(connection) = app.storage_craft.connection.as_mut() else { return };
     // Another library brings a session without the hook.
@@ -168,19 +180,22 @@ fn send_written(connection: &mut Connection, ctx: &egui::Context) {
 
 fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
     match event {
-        Event::Browse(url) => {
-            let opened = app.services.open_url.as_mut().is_some_and(|open| open(&url).is_ok());
-            if !opened {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
+        Event::Browse(url) => match app.services.open_url.as_mut().map(|open| open(&url)) {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                ctx.copy_text(url);
+                let line = "The browser could not be opened. The address was copied: paste it into a browser to continue.";
+                fail(app, ctx, crate::i18n::tr(line).into());
             }
-        }
+            None => ctx.open_url(egui::OpenUrl::new_tab(url)),
+        },
         Event::Connected => say(app, String::new()),
-        Event::Files(files) => {
+        Event::Files { files, more } => {
             if files.is_empty() {
                 say(app, crate::i18n::tr("No photos were found.").to_string());
             }
             if let Some(connection) = app.storage_craft.connection.as_mut() {
-                connection.files = files;
+                (connection.files, connection.more) = (files, more);
             }
         }
         Event::Opened(opened) => {
@@ -193,7 +208,9 @@ fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
                 }
                 Err(error) => return fail(app, ctx, error),
             }
-            if opened.newer {
+            if opened.conflict {
+                conflict(app, ctx, &opened.path);
+            } else if opened.newer {
                 fail(
                     app,
                     ctx,
@@ -232,7 +249,7 @@ fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
             say(app, crate::i18n::tr("Your choice was saved.").to_string());
         }
         Event::Failed { path, error } => {
-            let why = explain(&error);
+            let why = explain(&error, path.is_some());
             fail(app, ctx, path.map_or_else(|| why.clone(), |path| format!("{}: {why}", file_name(&path))));
         }
     }
@@ -280,10 +297,6 @@ fn active_path(app: &LightcraftApp) -> Option<PathBuf> {
 }
 
 fn conflict(app: &mut LightcraftApp, ctx: &egui::Context, path: &Path) {
-    // The window asks the question itself.
-    if matches!(app.ui.dialog, Some(Dialog::StorageCraft { .. })) {
-        return say(app, String::new());
-    }
     let line = crate::i18n::tr_format!(
         "Someone else also edited {}. Both versions are in Storage Craft. Choose File → Storage Craft… to decide which one is current.",
         file_name(path)
@@ -312,9 +325,13 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// The reason in the interface language. Storage Craft words its own refusals.
-fn explain(error: &Error) -> String {
+/// The reason in the interface language; `saved` when it is about a file that was saved. Storage Craft words its own
+/// refusals.
+fn explain(error: &Error, saved: bool) -> String {
     let line = match error {
+        Error::SignIn if !saved => "Connect to Storage Craft to continue.",
+        Error::Offline(_) if !saved => "Storage Craft could not be reached.",
+        Error::ViewOnly => "You can only view this file in Storage Craft. Your edits are on this computer.",
         Error::SignIn => "Connect to Storage Craft to continue. Your edits are on this computer.",
         Error::Cancelled => "The connection was cancelled.",
         Error::OtherAccount => "This photo was opened with a different Craft ID.",
@@ -342,7 +359,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut StorageDialog) {
     let idle = !connection.snapshot.busy;
     let mut ask = None;
     match &connection.snapshot.craft_id {
-        None if connection.snapshot.connecting => {
+        // Choosing more files connects again, and that can be cancelled too.
+        _ if connection.snapshot.connecting => {
             ui.label(egui::RichText::new(crate::i18n::tr("Finish connecting in your browser.")).color(t.text_label));
             if button(ui, "button:storageCancel", crate::i18n::tr("Cancel Connection"), true) {
                 ask = Some(Ask::Cancel);
@@ -376,6 +394,10 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut StorageDialog) {
                     ask = Some(Ask::Search);
                 }
             });
+            if connection.more {
+                let line = "Storage Craft has more files. Search by name to find them.";
+                ui.label(egui::RichText::new(crate::i18n::tr(line)).color(t.text_dim));
+            }
             files(ui, connection, d);
             let picked = connection.files.iter().find(|file| file.id == d.picked);
             if button(ui, "button:storageOpen", crate::i18n::tr("Open"), idle && picked.is_some()) {
@@ -435,10 +457,21 @@ fn photo(ui: &mut egui::Ui, connection: &Connection, active: Option<PathBuf>, id
                 *ask = Some(Ask::Resolve(link.path.clone(), Resolution::UseTheirs));
             }
         });
-        return;
+        // Another photo's question does not hide what the photo in front can do.
+        if linked.and_then(|photo| connection.sidecar_of(photo)).is_some_and(|sidecar| sidecar.path == link.path) {
+            return;
+        }
+        ui.separator();
     }
     let Some(path) = active else { return };
     match linked {
+        Some(link) if Some(&link.craft_id) != connection.snapshot.craft_id.as_ref() => {
+            let line = crate::i18n::tr_format!("{} is linked with a different Craft ID. Unlink it to add it with this one.", link.name);
+            ui.label(egui::RichText::new(line).color(t.text_label));
+            if button(ui, "button:storageUnlink", crate::i18n::tr("Unlink"), idle) {
+                *ask = Some(Ask::Unlink(link.path.clone()));
+            }
+        }
         Some(link) => {
             let waiting =
                 connection.sidecar_of(link).is_some_and(|sidecar| sidecar.waiting) || connection.pending.values().any(|(photo, _)| *photo == path);
@@ -454,6 +487,11 @@ fn photo(ui: &mut egui::Ui, connection: &Connection, active: Option<PathBuf>, id
                     can_edit: link.can_edit,
                     granted: link.granted,
                 }));
+            }
+            if let Some(sidecar) = connection.sidecar_of(link).filter(|sidecar| sidecar.waiting)
+                && button(ui, "button:storageSend", crate::i18n::tr("Send Now"), idle)
+            {
+                *ask = Some(Ask::Send(link.path.clone(), sidecar.path.clone()));
             }
         }
         None => {
@@ -485,6 +523,8 @@ fn run(app: &mut LightcraftApp, d: &StorageDialog, ask: Ask) {
         Ask::Open(file) => Request::Open { file, sidecar: true },
         Ask::Add(path) => Request::SaveNew { name: file_name(&path), path },
         Ask::Resolve(path, action) => Request::Resolve { path, action },
+        Ask::Send(photo, sidecar) => Request::SaveSidecar { photo, sidecar },
+        Ask::Unlink(path) => Request::Unlink { path },
     };
     connection.worker.send(request);
 }

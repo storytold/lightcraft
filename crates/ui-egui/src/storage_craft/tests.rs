@@ -164,6 +164,7 @@ fn edits_to_ordinary_photos_start_no_connection() {
         app: "lightcraft".into(),
         callback: "/storage/callback".into(),
         folder: folder.path().join("links"),
+        page: Default::default(),
     };
     let mut person = Person::new(folder.path(), Some(options));
     let id = person.command("library.import", json!({"paths": [photo(folder.path())], "mode": "add"}))["imported"][0].clone();

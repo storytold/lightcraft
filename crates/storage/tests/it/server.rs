@@ -59,7 +59,13 @@ impl Server {
     }
 
     pub(crate) fn options(&self, app: &str, folder: &Path) -> Options {
-        Options { origin: self.origin.clone(), app: app.into(), callback: "/storage/callback".into(), folder: folder.join(app) }
+        Options {
+            origin: self.origin.clone(),
+            app: app.into(),
+            callback: "/storage/callback".into(),
+            folder: folder.join(app),
+            page: Default::default(),
+        }
     }
 
     pub(crate) fn versions(&self, file: &str) -> Vec<Value> {
@@ -74,7 +80,7 @@ impl Drop for Server {
     }
 }
 
-fn send(host: &str, method: &str, path: &str, origin: &str, body: &str) -> (u16, String) {
+pub(crate) fn send(host: &str, method: &str, path: &str, origin: &str, body: &str) -> (u16, String) {
     let mut socket = TcpStream::connect(host).unwrap();
     let body = if body == "null" { "" } else { body };
     write!(
