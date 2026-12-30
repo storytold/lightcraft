@@ -45,7 +45,7 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
             // (several versions can have one name: `index`, as the other version commands take it, says which)
             let version = match p.get("index").filter(|i| !i.is_null()) {
                 Some(i) => {
-                    let i = i.as_u64().ok_or_else(|| bad(C, "`index` must be a whole number"))? as usize;
+                    let i = i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "`index` must be the number of a version"))?;
                     photo.versions.get(i).ok_or_else(|| bad(C, format!("no version {i}")))?
                 }
                 None => {
