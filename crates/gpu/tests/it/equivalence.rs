@@ -277,6 +277,11 @@ fn camera_tone_and_relative_wb() {
             check(&format!("V31 Blacks {blacks} {name}"), &dark, raw, &v31, &RenderRequest::fit(320, 240));
         }
     }
+    // process V50 (issue #7268): Blacks below 0 on a rendered source, after a tone map that keeps Contrast, on the
+    // same dark frame
+    let mut v50 = DevelopSettings { process: Process::V50.version(), ..DevelopSettings::default() };
+    (v50.light.blacks, v50.light.contrast, v50.light.whites) = (-60.0, 30.0, 45.0);
+    check("V50 Blacks -60 rendered", &dark, &SourceInfo::default(), &v50, &RenderRequest::fit(320, 240));
     // Apple ProRAW's profile tone curve in Lightroom's chain: per channel, hue-preserving
     let proraw = SourceInfo { proraw: Some(proraw_tone()), relative_wb: false, ..info.clone() };
     let mut lr = DevelopSettings { process: Process::V17.version(), ..s.clone() };

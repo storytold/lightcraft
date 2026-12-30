@@ -146,6 +146,55 @@ fn v31_keeps_local_proraw_and_display_blacks() {
     }
 }
 
+/// From V50 Blacks below 0 moves the black point of a rendered image: it darkens all the way down the slider, crushes a
+/// large share of the frame to black at -100 where V48 barely does, and leaves white on white.
+#[test]
+fn v50_blacks_move_the_black_point_of_rendered_images() {
+    let src = scene(1.0);
+    let at = |process, b| luma(&src, &SourceInfo::default(), &settings(process, &[("light.blacks", b)]));
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let black = |v: &[f32]| v.iter().filter(|&&y| y == 0.0).count();
+
+    let sweep = [0., -25., -50., -75., -100.].map(|b| at(Process::V50, b));
+    let means = sweep.each_ref().map(|v| mean(v));
+    assert!(means.windows(2).all(|w| w[1] < w[0]), "{means:?}");
+
+    let (neutral, full, old) = (&sweep[0], &sweep[4], at(Process::V48, -100.0));
+    let gained = black(full).saturating_sub(black(neutral));
+    assert!(gained > neutral.len() / 4, "V50 gained {gained} black pixels");
+    let old_gained = black(&old).saturating_sub(black(neutral));
+    assert!(old_gained < gained / 4, "V48 gained {old_gained}, V50 {gained}");
+
+    // inside a clipped highlight
+    let white = 480 + 460;
+    assert!(full[white] >= neutral[white] - 0.5 && full[white] > 254.0, "white {} vs {}", full[white], neutral[white]);
+}
+
+/// V50 changes only Blacks below 0 on rendered images: Blacks above 0, Contrast, masked Blacks and every raw render as
+/// on V48, and a saved 49 renders as V48.
+#[test]
+fn v50_keeps_every_other_blacks_and_contrast() {
+    let src = scene(1.0);
+    let at = |info: &SourceInfo, v: ProcessVersion, s: &DevelopSettings| deep(&src, info, &DevelopSettings { process: v, ..s.clone() });
+    let same = |info: &SourceInfo, s: &DevelopSettings| at(info, Process::V48.version(), s) == at(info, Process::V50.version(), s);
+    let rendered = SourceInfo::default();
+
+    let darker = settings(Process::V48, &[("light.blacks", -50.0), ("light.contrast", 20.0)]);
+    assert!(!same(&rendered, &darker));
+    assert_eq!(at(&rendered, ProcessVersion(49), &darker), at(&rendered, Process::V48.version(), &darker), "a saved 49 renders as V48");
+
+    assert!(same(&rendered, &settings(Process::V48, &[("light.blacks", 50.0), ("light.contrast", 20.0)])), "Blacks +50");
+    assert!(same(&rendered, &settings(Process::V48, &[("light.contrast", 20.0)])), "Contrast alone");
+    let mut masked = settings(Process::V48, &[]);
+    masked.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: -50.0, ..Default::default() })];
+    assert!(same(&rendered, &masked), "masked Blacks");
+    for info in [raw(), camera_look(), default_curve(), crate::tests_proraw::proraw_info()] {
+        for blacks in [-50.0, 50.0] {
+            assert!(same(&info, &settings(Process::V48, &[("light.blacks", blacks), ("light.contrast", 20.0)])), "raw Blacks {blacks}");
+        }
+    }
+}
+
 /// 16-bit samples of renders with global Blacks (and Contrast) set, on every kind of raw and a rendered image, for
 /// processes up to V30.
 fn locked_samples() -> Vec<[u16; 3]> {

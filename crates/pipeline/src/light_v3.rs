@@ -1,5 +1,6 @@
 //! Process V4's Contrast and Blacks on the camera-look path, backed by `craft_develop::light_v3`, and from process
-//! V31 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371).
+//! V31 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371), and from process
+//! V50 V4's Blacks below 0 on rendered (non-raw) sources ([`rendered_blacks`], issue #7268).
 
 use std::ops::Deref;
 
@@ -22,11 +23,14 @@ impl Deref for LightOps {
     }
 }
 
-/// Whether `s` renders `info` with the V4 operators or V31's even Blacks (except ProRAW from process V17,
-/// whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators exactly then.
+/// Whether `s` renders `info` with the V4 operators, V31's even Blacks or V50's rendered-source Blacks (except ProRAW
+/// from process V17, whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators
+/// exactly then.
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
-        && (even_blacks(s, info) || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
+        && (even_blacks(s, info)
+            || rendered_blacks(s, info)
+            || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
 }
 
 /// Whether global Blacks on `info` is V31's even operator ([`linear_blacks`]): a raw from process V31 with Blacks
@@ -34,6 +38,12 @@ pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
 /// whose tone map then leaves Blacks out ([`crate::finish::base_tone`]). Never on the ProRAW chain.
 pub(crate) fn even_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
     info.raw && s.process.process() >= Process::V31 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
+}
+
+/// Whether global Blacks on `info` is V4's Blacks operator on a rendered source (issue #7268): not a raw, from process
+/// V50, with Blacks below 0. The tone map then leaves Blacks out ([`crate::finish::base_tone`]); Contrast stays in it.
+pub(crate) fn rendered_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    !info.raw && s.process.process() >= Process::V50 && s.light.blacks.is_finite() && s.light.blacks < 0.0
 }
 
 /// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
@@ -48,7 +58,7 @@ impl LightOps {
             return None;
         }
         let camera = camera_curve(s, info);
-        if even_blacks(s, info) {
+        let ops = if even_blacks(s, info) {
             // On a camera or default curve Contrast is V4's calibrated operator; on the generic curve it is
             // already in the tone map.
             let mut ops = Vec::with_capacity(2);
@@ -56,10 +66,14 @@ impl LightOps {
                 ops.extend(Operator::new(FITS[0], s.light.contrast));
             }
             ops.push(linear_blacks(s.light.blacks)?);
-            let (to_pro, from_pro) = prophoto_matrices();
-            return Some(LightOps(craft_develop::light_v3::LightOps { ops, to_pro, from_pro }));
-        }
-        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera).map(LightOps)
+            ops
+        } else if rendered_blacks(s, info) {
+            vec![Operator::new(FITS[1], s.light.blacks)?]
+        } else {
+            return craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera).map(LightOps);
+        };
+        let (to_pro, from_pro) = prophoto_matrices();
+        Some(LightOps(craft_develop::light_v3::LightOps { ops, to_pro, from_pro }))
     }
 }
 
