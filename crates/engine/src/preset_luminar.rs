@@ -574,6 +574,28 @@ mod tests {
         }
     }
 
+    /// The unreadable entries of a pack in a zip are each named by the pack's path too: with a long path and many of them
+    /// the names are cut off at a limit, and the rest are counted; the good look is still read (wanikhawar on #6385).
+    #[test]
+    fn many_unreadable_looks_in_a_deep_pack_are_named_up_to_a_limit() {
+        use crate::preset_import::read_presets_and_profiles;
+        use crate::preset_import::tests::zip;
+        let good = look(&layer("C", 1.0, "Normal", &[("MIPLClarityEffect", param("Clarity", 20.0))], ""), "<key>Name</key><string>Pop 1</string>");
+        let bad: Vec<String> = (0..200).map(|i| format!("Bad {i}.lmp")).collect();
+        let mut entries: Vec<(&str, &[u8])> = bad.iter().map(|name| (name.as_str(), &b"not a look"[..])).collect();
+        entries.push(("Pop 1.lmp", good.as_bytes()));
+        let path = format!("{}/Looks.mplumpack", "deep".repeat(10_000));
+        let in_zip = zip(&[(&path, &zip(&entries, true))], false);
+        let read = read_presets_and_profiles("download.zip", &in_zip, None);
+        assert_eq!(read.presets.map(|v| v.len()), Ok(1), "the good look is read");
+        let size: usize = read.entry_errors.iter().map(|(entry, why)| entry.len() + why.len()).sum();
+        assert!(size < bad.len() * path.len() / 4, "{size} bytes for {} failures under a path of {}", bad.len(), path.len());
+        let (rest, named) = read.entry_errors.split_last().unwrap();
+        assert!(!named.is_empty() && named.iter().all(|(entry, _)| entry.starts_with(&format!("{path}/Bad "))));
+        assert_eq!(rest.0, path, "the pack stands for the others");
+        assert!(rest.1.contains(&(bad.len() - named.len()).to_string()), "and says how many: {}", rest.1);
+    }
+
     /// A pack whose `PresetsInfo.plist` (its group) can't be unpacked fails whole, naming the plist, whether chosen on
     /// its own or inside a zip, instead of adding its looks under a group made up from the file name (CodeRabbit on
     /// #6385): a later import of a good copy would add every look a second time.

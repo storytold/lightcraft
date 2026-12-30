@@ -238,7 +238,7 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                     continue;
                 }
             };
-            // an entry that can't be unpacked is named by the zip's path and its own inside it, as `preset.import` and
+            // an entry that can't be unpacked, or read once it is, is named by the zip's path and its own inside it, as `preset.import` and
             // the `.cube` half of `profile.import` name it: two zips' damaged `look.xmp` are two rows that say which to
             // fix, and the rows for one entry are the same
             failed.extend(entries.failed.iter().map(|(inner, e)| json!([format!("{p}/{inner}"), e])));
@@ -252,7 +252,7 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 match read_xmp(&inner, &data, crate::preset_import::zip_look_group(&inner, &stem(path))) {
                     Ok(Some(l)) => out.push(l),
                     Ok(None) => {}
-                    Err(e) => failed.push(json!([stem(ip), e])),
+                    Err(e) => failed.push(json!([format!("{p}/{inner}"), e])),
                 }
             }
         } else if is_xmp(path) {

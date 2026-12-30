@@ -520,8 +520,9 @@ Every file read has one row: each file a later one stands in for is listed in `s
 `crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
 adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
 passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
-mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
-can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
+mask effects the zip gave, even when the rest of it could be read (`profile.import` names a zip's
+damaged XMP entry, and any entry that can't be unpacked, the same way, once; the zips it can't read at all are also in
+`failedZips`, as `[path, reason]`). A file whose copy in `Profiles/` can't be written (disk full, no
 access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
 files alike; the rest of the batch is imported and saved. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
 or `.dcp`) is minted by one rule: a slug of at most 96 bytes, then `-2`, `-3`… to keep it unique, of the profile's

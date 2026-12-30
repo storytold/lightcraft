@@ -746,7 +746,7 @@ fn unreadable_xmp_files_in_folders_and_zips_are_reported() {
     let zip = zip.to_string_lossy().to_string();
     let mut s = Session::with_demo();
     let r = s.execute("profile.import", &json!({"paths": [zip]})).unwrap();
-    assert!(r["failed"].as_array().unwrap().iter().any(|f| f[0] == "broken"), "{r}");
+    assert!(r["failed"].as_array().unwrap().iter().any(|f| f[0] == format!("{zip}/Bad/broken.xmp")), "{r}");
     let mut s = Session::with_demo();
     let r = s.execute("preset.import", &json!({"paths": [zip]})).unwrap();
     assert_eq!(r["lookProfiles"][0]["name"], "Zipped", "the profile is imported: {r}");

@@ -33,6 +33,29 @@ pub const PRESET_EXTS: &[&str] = &["xmp", "lrtemplate", "zip", "dng", "lmp", "mp
 pub const MAX_ZIP_ENTRY: usize = 256 << 20;
 /// The most a whole preset zip may hold unpacked.
 pub const MAX_ZIP_TOTAL: usize = 1 << 30;
+/// The most text a zip's Luminar packs may give for their entries that can't be read: each of those is named by the
+/// pack's whole path and its own, so a small archive could otherwise ask for gigabytes of names.
+const MAX_PACK_ERRORS: usize = 1 << 20;
+
+/// The failures `in_pack` of the pack at `pack` in a zip, named by their paths through the zip, while they fit in `left`
+/// bytes (which they spend); the rest are one row for the pack that counts them.
+fn pack_errors(pack: &str, in_pack: Vec<(String, String)>, left: &mut usize) -> Vec<(String, String)> {
+    let total = in_pack.len();
+    let mut rows = Vec::new();
+    for (entry, why) in in_pack {
+        // (counted before the name is made)
+        let size = pack.len().saturating_add(1).saturating_add(entry.len()).saturating_add(why.len());
+        let Some(rest) = left.checked_sub(size) else { break };
+        *left = rest;
+        rows.push((format!("{pack}/{entry}"), why));
+    }
+    match total.saturating_sub(rows.len()) {
+        0 => {}
+        n if rows.is_empty() => rows.push((pack.to_string(), format!("{n} of its files can't be read"))),
+        n => rows.push((pack.to_string(), format!("{n} more of its files can't be read"))),
+    }
+    rows
+}
 
 /// The files of a zip archive: (path inside the archive, bytes). Stored and deflated entries;
 /// directories, macOS resource forks and hidden files are skipped. An entry that unpacks past
@@ -718,6 +741,8 @@ fn read(
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
             // (archives themselves) unpack within it, not each with a budget of its own
             let mut budget = MAX_ZIP_TOTAL.saturating_sub(spent);
+            // and what they may say of their own entries, shared the same way
+            let mut errors_left = MAX_PACK_ERRORS;
             for (inner, data) in entries {
                 if take_effect(&inner, &data) {
                     local = true;
@@ -737,7 +762,7 @@ fn read(
                     // (what of the pack can't be read is named by its path through the zip)
                     let mut in_pack = Vec::new();
                     let read = crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget, &mut in_pack);
-                    errors.extend(in_pack.into_iter().map(|(look, e)| (format!("{inner}/{look}"), e)));
+                    errors.extend(pack_errors(&inner, in_pack, &mut errors_left));
                     read
                 } else {
                     // (zips inside are passed over above: no entry errors come from below)

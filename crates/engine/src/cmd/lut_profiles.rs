@@ -475,8 +475,9 @@ pub(crate) struct CubeFiles {
     files: Vec<(String, String, Option<String>)>,
     /// The files that couldn't be read (`[name, reason]`).
     pub(crate) failed: Vec<Value>,
-    /// The zips that couldn't be read (among `failed`): the profile XMP half doesn't read them again.
-    failed_zips: std::collections::HashSet<String>,
+    /// The zips that couldn't be read (among `failed`, by their stems), as path and reason: the profile XMP half doesn't
+    /// read them again.
+    failed_zips: std::collections::BTreeMap<String, String>,
     /// The rows of `failed` for a zip's entries that couldn't be unpacked, as text: the profile XMP half opens the zip
     /// again and finds them too.
     failed_entries: std::collections::HashSet<String>,
@@ -487,7 +488,7 @@ pub(crate) fn cube_files(paths: &[String]) -> CubeFiles {
     let mut out = Vec::new();
     let mut failed_entries = std::collections::HashSet::new();
     let mut failed = Vec::new();
-    let mut failed_zips = std::collections::HashSet::new();
+    let mut failed_zips = std::collections::BTreeMap::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
@@ -507,7 +508,7 @@ pub(crate) fn cube_files(paths: &[String]) -> CubeFiles {
                 Ok(b) => b,
                 Err(e) => {
                     failed.push(json!([stem(path), e.to_string()]));
-                    failed_zips.insert(p.clone());
+                    failed_zips.insert(p.clone(), e.to_string());
                     continue;
                 }
             };
@@ -516,7 +517,7 @@ pub(crate) fn cube_files(paths: &[String]) -> CubeFiles {
                 Ok(e) => e,
                 Err(e) => {
                     failed.push(json!([stem(path), e]));
-                    failed_zips.insert(p.clone());
+                    failed_zips.insert(p.clone(), e);
                     continue;
                 }
             };
@@ -647,7 +648,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read is
     // reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
     // same way are two rows.)
-    let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
+    let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains_key(*p)).cloned().collect();
     let (looks, look_failed) = crate::look_profiles::files(&look_paths);
     // (a zip's entry both halves couldn't unpack is one row: it is named by the zip's path and its own, so the same row
     // is the same entry. Each half reports what it read: the zip may have been replaced in between)
@@ -664,7 +665,12 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
     s.save_prefs()?;
-    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
+    let mut reply = json!({"imported": imported, "failed": failed, "skipped": skipped});
+    // the zips among `failed` that couldn't be read at all, by their paths: `preset.import` given the same zip names it so
+    if !failed_zips.is_empty() {
+        reply["failedZips"] = json!(failed_zips.into_iter().collect::<Vec<_>>());
+    }
+    Ok(reply)
 }
 
 /// A required text parameter: trimmed and not empty.
@@ -784,7 +790,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, failedZips?: [[path, reason]] (the zips among failed that can't be read at all), skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
             always,
             import
         ),

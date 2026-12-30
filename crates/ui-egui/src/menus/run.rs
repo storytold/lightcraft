@@ -3034,6 +3034,9 @@ struct ImportNews {
     parts: Vec<String>,
     /// `name: reason` for each file that couldn't be imported
     problems: Vec<String>,
+    /// The zips and zip entries among them that the profile half reported, by their paths, with the reason: the preset
+    /// half reading the same zip reports them again, and they are said once.
+    said: std::collections::HashSet<(String, String)>,
     /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
     /// reports them again, and they are said once.
     refused: Vec<String>,
@@ -3185,6 +3188,9 @@ fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut Import
             news.profile_at = Some(news.parts.len());
             merge_profile_rows(&mut news.profile_rows, v["imported"].as_array().map_or(&[], Vec::as_slice));
             news.problems.extend(failed_files(&v));
+            // (a zip that can't be read is named by its stem in `failed`, and by its path in `failedZips`)
+            let rows = [&v["failed"], &v["failedZips"]].into_iter().filter_map(Value::as_array).flatten();
+            news.said = rows.filter_map(|f| Some((f.get(0)?.as_str()?.to_string(), f.get(1)?.as_str()?.to_string()))).collect();
             // a file left out (`not imported`) is not imported: said with the failures, never passed over
             news.refused = refused_files(&v["skipped"]).collect();
             news.problems.extend(news.refused.iter().cloned());
@@ -3266,25 +3272,13 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // a zip goes to both halves: a failure the profile half already listed is left out of this half's, so the toast
         // counts it once (#6016) and the command's reply gives it once (in `profiles.failed`)
         if let Some(failed) = v["failed"].as_array_mut() {
-            let said: std::collections::HashSet<&str> = news.problems.iter().map(String::as_str).collect();
-            // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
-            // names a file by its path)
+            // (by the whole path and the reason: another zip of the same name is another file)
             failed.retain(|f| {
                 let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
-                let path = std::path::Path::new(name);
-                let is_zip = |p: &std::path::Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                // only a zip is sent to both halves: another file of the same name is another file
-                let zip = is_zip(path);
-                let stem = path.file_stem().and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                if zip && stem.is_some_and(|stem| said.contains(format!("{stem}: {reason}").as_str())) {
-                    return false;
-                }
-                // an entry of a zip that can't be unpacked: both halves name it by the zip's path and its own (#6073)
-                if path.ancestors().skip(1).any(is_zip) && said.contains(failed_line(f).as_str()) {
-                    return false;
-                }
-                true
+                // only a zip is sent to both halves: another file of the same name is another file
+                let in_zip = std::path::Path::new(name).ancestors().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
+                !(in_zip && news.said.contains(&(name.to_string(), reason.to_string())))
             });
         }
         news.parts.extend(presets_sentence(v, profile_news));

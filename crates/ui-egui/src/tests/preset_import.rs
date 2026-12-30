@@ -279,6 +279,49 @@ fn a_zip_that_gives_nothing_says_each_failure_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A zip with an entry that can't be unpacked and one that can but isn't readable XMP: both halves of the import fail on
+/// both, and each is given once, in the reply and in the toast (wanikhawar on #6385).
+#[test]
+fn a_zips_cut_and_malformed_entries_are_two_failures() {
+    let dir = temp_dir("zipmalformed");
+    let zip = dir.join("mixed.zip");
+    let cut = look_file("Entry Cut", "EEEE0003");
+    std::fs::write(&zip, zip_with(&[("Pack/cut.xmp", cut.as_str(), true), ("Pack/malformed.xmp", "<x:xmpmeta><rdf:RDF", false)])).unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&zip]);
+    assert_eq!(r["ok"], true, "{r}");
+    let reply = &r["result"];
+    let failed = [&reply["failed"], &reply["profiles"]["failed"]].map(|f| f.as_array().cloned().unwrap_or_default()).concat();
+    let mut names: Vec<&str> = failed.iter().filter_map(|f| f[0].as_str()?.rsplit('/').next()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["cut.xmp", "malformed.xmp"], "{reply}");
+    let t = toast(&h);
+    assert!(t.matches("cut.xmp").count() == 1 && t.matches("malformed.xmp").count() == 1, "{t}");
+    assert!(!t.contains("not readable"), "counted a second time as unreadable presets: {t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two damaged zips of the same name, one chosen itself and one in a chosen folder, are two failures: only the first is
+/// read by both halves of the import (wanikhawar on #6385).
+#[test]
+fn two_damaged_zips_of_one_name_are_two_failures() {
+    let dir = temp_dir("zipsamename");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    for d in [&a, &b] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("pack.zip"), b"this is not a zip").unwrap();
+    }
+    let mut h = app();
+    let r = import(&mut h, &[&a.join("pack.zip"), &b]);
+    assert_eq!(r["ok"], true, "{r}");
+    let reply = &r["result"];
+    let failed = [&reply["failed"], &reply["profiles"]["failed"]].map(|f| f.as_array().map_or(0, Vec::len));
+    assert_eq!(failed, [1, 1], "the folder's zip, then the chosen one: {reply}");
+    let t = toast(&h);
+    assert!(t.contains("1 file not readable") && t.matches("pack: ").count() == 1, "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A profile XMP file `name` in `group`, with `uuid` (none when empty).
 fn look_file(name: &str, uuid: &str) -> String {
     let uuid = if uuid.is_empty() { String::new() } else { format!(r#"crs:UUID="{uuid}""#) };
