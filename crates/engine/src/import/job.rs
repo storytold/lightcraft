@@ -1110,6 +1110,7 @@ fn import_sidecar(
         // Rendered files already have their embedded adjustments baked into the pixels.
         if !raw && let Some(sc) = &mut embedded {
             sc.develop = None;
+            sc.spot_values.clear();
             sc.upright = None;
             sc.warnings.clear();
         }

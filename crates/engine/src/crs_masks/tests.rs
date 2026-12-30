@@ -352,6 +352,24 @@ fn portrait_target_scales_spot_sizes() {
 }
 
 #[test]
+fn sidecar_spots_use_the_stored_width_when_the_frame_becomes_known() {
+    use crate::sidecar::{DevelopPatch, StoredFrame, parse_sidecar};
+    use lightcraft_geom::Orientation;
+
+    let mut sc = parse_sidecar(SPOTS, crate::crs::Target::Any).unwrap();
+    assert!(sc.needs_frame(), "the spots need the stored dimensions even without a crop");
+    for (orientation, scale) in [(Orientation::Normal, 2.0 / 3.0), (Orientation::Rotate90, 1.0)] {
+        sc.prepare_frame(StoredFrame::of_shown(orientation, 20.0, 30.0));
+        let Some(DevelopPatch::Partial(v)) = &sc.develop else { panic!("expected the sidecar's partial settings") };
+        let s = DevelopSettings::default().merged(v).unwrap();
+        assert!((s.spots[0].size - 0.01 * scale).abs() < 1e-9, "heal");
+        assert!((s.spots[1].size - 0.02 * scale).abs() < 1e-9, "clone");
+        assert_eq!(s.spots[2].size, 0.03, "a brush radius is already in long-edge units");
+        assert!((s.spots[3].size - 0.01 * scale).abs() < 1e-9, "circular gradient");
+    }
+}
+
+#[test]
 fn legacy_retouch_info_is_read_on_its_own() {
     let packet = SPOTS.replace("crs:RetouchAreas", "crs:Ignored");
     let d = lightcraft_meta::parse_xmp(&packet).unwrap();

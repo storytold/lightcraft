@@ -180,7 +180,7 @@ impl PacketRead {
         &self.orig
     }
 
-    /// Whether the packet's crop or saved Upright needs the original's stored frame ([`SidecarData::needs_frame`]).
+    /// Whether the packet's crop, spots or saved Upright need the original's stored frame ([`SidecarData::needs_frame`]).
     pub(crate) fn needs_frame(&self) -> bool {
         self.first.needs_frame()
     }
@@ -285,6 +285,8 @@ pub struct SidecarData {
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
     pub develop: Option<DevelopPatch>,
+    /// Only the retouch containers, so the original radii are available before the stored frame is known.
+    pub spot_values: crate::crs_masks::Values,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -496,6 +498,9 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                     mode: None,
                     fields: metadata.into_iter().map(str::to_string).collect(),
                 });
+            }
+            if partial.get("spots").is_some() {
+                out.spot_values = d.values.into_iter().filter(|(k, _)| crate::crs_masks::SPOT_CONTAINERS.contains(&k.as_str())).collect();
             }
             Some(DevelopPatch::Partial(partial))
         }
@@ -749,6 +754,21 @@ impl SidecarData {
     /// the warning stays, as it does for a frame whose size isn't known. Returns whether the saved
     /// Upright will be kept.
     pub fn set_frame(&mut self, frame: Option<StoredFrame>) -> bool {
+        // Only width-based spot radii change on a portrait original. Read them before clamping:
+        // scaling the already clamped sizes would shrink large spots and brushed removals too.
+        let aspect = |f: Option<StoredFrame>| f.as_ref().and_then(StoredFrame::aspect).unwrap_or(crate::crs_masks::DEFAULT_ASPECT);
+        if !self.spot_values.is_empty()
+            && aspect(frame).min(1.0) != aspect(self.frame).min(1.0)
+            && let Some(DevelopPatch::Partial(partial)) = &mut self.develop
+            && let Some(Value::Array(spots)) = partial.get_mut("spots")
+        {
+            // Keep any placement the caller has already applied to the points and source.
+            for (spot, original) in spots.iter_mut().zip(crate::crs_masks::spots(&self.spot_values, aspect(frame)).0) {
+                if let (Some(size), Some(radius)) = (spot.get_mut("size"), original.get("size")) {
+                    *size = radius.clone();
+                }
+            }
+        }
         // a size that isn't usable leaves the orientation alone: it is all an unstraightened crop needs
         self.frame = frame.map(|f| if f.sized() { f } else { StoredFrame { width: 0.0, height: 0.0, ..f } });
         self.placed_upright = None;
@@ -775,10 +795,10 @@ impl SidecarData {
         self.hold_unframed_crop()
     }
 
-    /// Whether the packet's crop or saved Upright needs the photo's stored frame. "No crop" (the
+    /// Whether the packet's crop, spots or saved Upright need the photo's stored frame. "No crop" (the
     /// whole image, not straightened) is the same in every frame.
     pub fn needs_frame(&self) -> bool {
-        self.upright.is_some() || matches!(&self.develop, Some(DevelopPatch::Partial(v)) if crop_needs_frame(v))
+        self.upright.is_some() || matches!(&self.develop, Some(DevelopPatch::Partial(v)) if !self.spot_values.is_empty() || crop_needs_frame(v))
     }
 
     /// When the file's orientation cannot be read, leave the photo's crop
@@ -961,6 +981,7 @@ impl SidecarData {
         }
         if other.develop.is_some() {
             self.develop = other.develop;
+            self.spot_values = other.spot_values;
             // (the profile reference goes with the settings it stands beside)
             self.look = other.look;
             self.upright = other.upright;
@@ -1688,6 +1709,7 @@ fn parse_packet(
     // keeps the develop settings in its embedded XMP (a sidecar's are always read).
     if photo.kind != MediaKind::Raw && from == Path::new(orig) {
         sc.develop = None;
+        sc.spot_values.clear();
         sc.upright = None;
         sc.warnings.clear();
     }
