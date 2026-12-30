@@ -1126,7 +1126,7 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
-        let host_fonts = crate::fonts::host_faces(host_fonts).await;
+        let host_fonts = crate::fonts::host_faces(host_fonts, !chinese_font.is_empty()).await;
         let runner = eframe::WebRunner::new();
         let r = runner
             .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font, host_fonts)?))))

@@ -96,9 +96,11 @@ This is the format of [craft-fonts](https://github.com/storytold/craft-fonts)' `
 - A line that can't be used is skipped, and the browser's console names it and the reason. At most 64 fonts are
   used, and a file larger than 256 KiB is not read. The page asks for the file once per start and doesn't wait longer than 1.5 seconds for it; without
   it nothing changes. Send `Cache-Control: no-cache` on it as well, so that a change shows at the next start.
-- The scripts of the fonts built into LightCraft (Simplified Chinese, Japanese, Thai, Hebrew and Georgian) keep using
-  those. A font listed for one of them is downloaded only for characters they lack. They have no bold style, so a listed
-  font can draw their bold text once it is there, and is downloaded for the bold text of the Georgian interface.
+- The scripts of the fonts built into LightCraft keep using those: Chinese (Simplified and Traditional), Japanese and
+  Korean, which one font draws, and Thai, Hebrew and Georgian. A font listed for one of them is downloaded only for
+  characters they lack, so it doesn't change how Korean or Traditional Chinese text looks; the console names the fonts
+  listed only for Chinese, Japanese or Korean. The built-in fonts have no bold style, so a listed font can draw their
+  bold text once it is there, and is downloaded for the bold text of the Georgian interface.
 - Letters join and read right to left within a word, but the words of a longer Persian, Arabic or Hebrew name are still
   placed from left to right. LightCraft's menus aren't translated into these languages.
 - These fonts are for LightCraft's own interface. Text drawn into a photo or a slideshow (watermarks, titles) uses only

@@ -18,6 +18,8 @@ const MAX_FACES: usize = 64;
 /// A file that isn't a manifest has a bad line for every line it has.
 const MAX_WARNINGS: usize = 8;
 
+const HOST_SUFFIX: &str = " (host)";
+
 /// The scripts Inter, LightCraft's own font, draws.
 const OWN_SCRIPTS: &[&str] = &["Latn", "Grek", "Cyrl"];
 
@@ -28,6 +30,10 @@ pub const SCRIPTS: &[&str] = &[
     "Kana", "Khmr", "Knda", "Kore", "Laoo", "Mlym", "Mong", "Mymr", "Orya", "Sinh", "Syrc", "Taml", "Telu", "Thaa", "Thai", "Tibt", "Zmth", "Zsye",
     "Zsym",
 ];
+
+/// The [`SCRIPTS`] that LightCraft's own Simplified Chinese font draws. The web app loads it at every start, and a font
+/// is asked for only when text has a character that no loaded one draws.
+const CHINESE_FONT_SCRIPTS: &[&str] = &["Bopo", "Hang", "Hani", "Hans", "Hant", "Hant-HK", "Hira", "Jpan", "Kana", "Kore"];
 
 /// What a host's font list says.
 #[derive(Debug, Default)]
@@ -101,6 +107,19 @@ pub fn read_manifest(text: &str) -> HostManifest {
     read
 }
 
+/// The families of `faces` listed only for scripts that LightCraft's own Simplified Chinese font draws: with that font
+/// loaded, they are used only for the characters it lacks.
+pub fn behind_chinese_font(faces: &[ServedFace]) -> Vec<&'static str> {
+    let mut families = Vec::new();
+    for face in faces.iter().filter(|face| face.scripts.iter().all(|script| CHINESE_FONT_SCRIPTS.contains(script))) {
+        let family = face.family.trim_end_matches(HOST_SUFFIX);
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    families
+}
+
 /// The scripts of `entry` that its font is fetched for, and the ones no text would ever ask it for.
 fn scripts_of(entry: &ManifestEntry) -> (Vec<&'static str>, Vec<&str>) {
     let (mut scripts, mut unknown) = (Vec::new(), Vec::new());
@@ -130,7 +149,7 @@ fn served_face(entry: &ManifestEntry, scripts: Vec<&'static str>) -> Result<Serv
     }
     Ok(ServedFace {
         // never the name of one of the app's own faces, which stay behind it for what the file lacks
-        family: leak(&format!("{} (host)", entry.family)),
+        family: leak(&format!("{}{HOST_SUFFIX}", entry.family)),
         style,
         scripts: scripts.leak(),
         index: entry.index,

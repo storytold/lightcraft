@@ -3,7 +3,7 @@
 
 use craft::ui::fonts::{FetchDone, FetchWake, FontFetcher};
 use lightcraft_engine::ServedFace;
-use lightcraft_engine::host_fonts::{MANIFEST_READ_BYTES, MANIFEST_URL, read_manifest};
+use lightcraft_engine::host_fonts::{MANIFEST_READ_BYTES, MANIFEST_URL, behind_chinese_font, read_manifest};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
@@ -59,11 +59,17 @@ pub fn request_host_manifest() -> js_sys::Promise {
 }
 
 /// The fonts of the list [`request_host_manifest`] asked for; none if there is none or it took too long.
-pub async fn host_faces(request: js_sys::Promise) -> Vec<ServedFace> {
+/// `chinese_font`: the app has its own Simplified Chinese font.
+pub async fn host_faces(request: js_sys::Promise, chinese_font: bool) -> Vec<ServedFace> {
     let text = JsFuture::from(request).await.ok().and_then(|text| text.as_string()).unwrap_or_default();
     let manifest = read_manifest(&text);
     for warning in &manifest.warnings {
         log::warn!("lightcraft: {MANIFEST_URL}: {warning}");
+    }
+    let behind = behind_chinese_font(&manifest.faces);
+    if chinese_font && !behind.is_empty() {
+        let behind = behind.join(", ");
+        log::warn!("lightcraft: {MANIFEST_URL}: used only for characters that LightCraft's own Chinese, Japanese and Korean font lacks: {behind}");
     }
     manifest.faces
 }

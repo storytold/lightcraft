@@ -1898,9 +1898,7 @@ mod tests {
             let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
             let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
             set_language(Locale::En);
-            // (without Chinese characters, also in a build that has the app's own font for them: that one draws them first)
-            let chinese = Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Regular.ttf")));
-            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese };
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese: web_chinese_test_face() };
             page.install();
             page
         }
@@ -1929,7 +1927,8 @@ mod tests {
     }
 
     /// What a host may list a font for is what text asks fonts for: a script of the list whose text asks for none would
-    /// take the font and never show it.
+    /// take the font and never show it. In a build with the app's own Chinese font, that one draws some of them, and the
+    /// host is told which of its fonts that concerns.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_host_font_is_asked_for_every_script_it_can_be_listed_for() {
@@ -1972,8 +1971,18 @@ mod tests {
             ("Zsym", "🯀"),
         ];
         assert_eq!(text.map(|(script, _)| script).as_slice(), lightcraft_engine::host_fonts::SCRIPTS);
-        let deaf: Vec<_> =
-            text.iter().filter(|(script, text)| HostPage::with(&[], &[("Host", HostPage::URL, script)], &[]).draw(text) != [HostPage::URL]).collect();
+        use lightcraft_engine::host_fonts::{behind_chinese_font, read_coverage};
+        let chinese = read_coverage((*web_chinese_test_face().font).as_ref(), 0).unwrap();
+        let mut deaf = Vec::new();
+        for (script, text) in text {
+            let page = HostPage::with(&[], &[("Host", HostPage::URL, script)], &[]);
+            if text.chars().all(|c| craft_fonts_build::coverage::contains(&chinese, c)) {
+                assert!(page.draw(text).is_empty(), "{script}: the app's own font draws it");
+                assert_eq!(behind_chinese_font(&page.fonts.faces()), ["Host"], "{script}");
+            } else if page.draw(text) != [HostPage::URL] {
+                deaf.push(script);
+            }
+        }
         assert!(deaf.is_empty(), "listed, but no text asks for the font: {deaf:?}");
     }
 
