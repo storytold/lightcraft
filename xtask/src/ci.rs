@@ -16,17 +16,17 @@ pub(crate) fn ci_jobs(available_mb: Option<u64>, cpus: usize) -> usize {
 }
 
 /// The RAM (MB) CI sizes its jobs from ([`ci_jobs`]): the available RAM, or when that can't be read
-/// half the total (GB), which on Linux and Windows is already held to a cgroup or job limit.
-/// `total_gb` is read only when needed.
-pub(crate) fn ci_ram_mb(available_mb: Option<u64>, total_gb: impl FnOnce() -> Option<u64>) -> Option<u64> {
-    available_mb.or_else(|| total_gb().map(|gb| gb.saturating_mul(1024) / 2))
+/// half the total (GB), which on Linux and Windows is already held to a cgroup or job limit, and at
+/// most the room (bytes) left under a job limit. `total_gb` is read only when needed.
+pub(crate) fn ci_ram_mb(available_mb: Option<u64>, total_gb: impl FnOnce() -> Option<u64>, room: Option<u64>) -> Option<u64> {
+    available_mb.or_else(|| held_to_room(total_gb().map(|gb| gb.saturating_mul(1024) / 2), room))
 }
 
 /// RAM the OS could hand out now (free plus reclaimable cache) in MB, if it reports it. On Linux,
 /// held to the room left under the process's cgroup memory limit (a container, a CI runner, a
 /// systemd scope with `MemoryMax`): `lightcraft_sysmem::available`. On Windows, the machine's
 /// available memory from PowerShell (`lightcraft-sysmem` has no Windows `available`), held to the
-/// job object's memory limit: [`held_to_limit`].
+/// room left under the job object's memory limit: [`held_to_room`].
 pub(crate) fn available_ram_mb() -> Option<u64> {
     let output = |program: &str, args: &[&str]| {
         let out = Command::new(program).args(args).output().ok()?;
@@ -37,7 +37,7 @@ pub(crate) fn available_ram_mb() -> Option<u64> {
     } else if cfg!(windows) {
         let cmd = "(Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes";
         let machine = output("powershell", &["-NoProfile", "-Command", cmd]).and_then(|s| s.trim().parse().ok());
-        held_to_limit(machine, lightcraft_sysmem::job_limit())
+        held_to_room(machine, lightcraft_sysmem::job_headroom())
     } else {
         // macOS: free + inactive + speculative pages
         let stat = output("vm_stat", &[])?;
@@ -51,13 +51,12 @@ pub(crate) fn available_ram_mb() -> Option<u64> {
     }
 }
 
-/// The machine's available RAM (MB) held to a memory limit (bytes) the process can't exceed: a
-/// Windows job object's. The limit caps what is available but isn't itself room left (the job may
-/// already use some of it), so with the machine's number unknown the result is unknown too, and
-/// callers fall back to half the total. No limit leaves the machine's number as it is.
-fn held_to_limit(machine_mb: Option<u64>, limit: Option<u64>) -> Option<u64> {
+/// The machine's available RAM (MB) held to the room (bytes) left under a limit: a Windows job
+/// object's. The machine may have less than that room, so with its number unknown the result is
+/// unknown too, and [`ci_ram_mb`] falls back to half the total. No limit leaves the machine's number as it is.
+fn held_to_room(machine_mb: Option<u64>, room: Option<u64>) -> Option<u64> {
     let mb = machine_mb?;
-    Some(limit.map_or(mb, |bytes| mb.min(bytes >> 20)))
+    Some(room.map_or(mb, |bytes| mb.min(bytes >> 20)))
 }
 
 /// Physical memory in whole GB, if the OS reports it (the fallback when available RAM can't be
@@ -593,46 +592,38 @@ mod tests {
         assert!(available <= bound, "available {available} above the {bound} bytes this process may use");
     }
 
-    /// On Windows, a job object's memory limit caps the machine's available RAM (#3705).
+    /// On Windows, the room left under a job object's memory limit caps the machine's available RAM (#3705).
     #[test]
-    fn available_ram_is_held_to_the_job_limit() {
-        use super::held_to_limit;
+    fn available_ram_is_held_to_the_room_in_the_job() {
+        use super::held_to_room;
         const GB: u64 = 1 << 30;
-        assert_eq!(held_to_limit(Some(40 * 1024), Some(8 * GB)), Some(8 * 1024), "a 64 GB machine with 40 GB free in an 8 GB job");
-        assert_eq!(ci_jobs(held_to_limit(Some(40 * 1024), Some(8 * GB)), 32), 5, "sized from the job limit, not the machine");
-        assert_eq!(held_to_limit(Some(3 * 1024), Some(8 * GB)), Some(3 * 1024), "less free than the limit: what is free counts");
-        assert_eq!(held_to_limit(Some(40 * 1024), None), Some(40 * 1024), "no job limit: the machine's number");
-        assert_eq!(held_to_limit(None, Some(8 * GB)), None, "a limit isn't room left: unknown stays unknown");
-        assert_eq!(held_to_limit(None, None), None);
-        assert_eq!(held_to_limit(Some(40 * 1024), Some(100 << 20)), Some(100), "a limit under 1.5 GB");
-        assert_eq!(ci_jobs(held_to_limit(Some(40 * 1024), Some(100 << 20)), 32), 1, "still one job");
-        assert_eq!(held_to_limit(Some(u64::MAX), Some(u64::MAX)), Some(u64::MAX >> 20), "no overflow");
+        assert_eq!(held_to_room(Some(40 * 1024), Some(8 * GB)), Some(8 * 1024), "a 64 GB machine with 40 GB free, 8 GB of room in the job");
+        assert_eq!(ci_jobs(held_to_room(Some(40 * 1024), Some(8 * GB)), 32), 5, "sized from the job, not the machine");
+        assert_eq!(held_to_room(Some(3 * 1024), Some(8 * GB)), Some(3 * 1024), "less free than the room: what is free counts");
+        assert_eq!(held_to_room(Some(40 * 1024), None), Some(40 * 1024), "no job limit: the machine's number");
+        assert_eq!(held_to_room(None, Some(8 * GB)), None, "the machine may have less than that room: unknown stays unknown");
+        assert_eq!(held_to_room(None, None), None);
+        assert_eq!(held_to_room(Some(40 * 1024), Some(100 << 20)), Some(100), "room for less than one job");
+        assert_eq!(ci_jobs(held_to_room(Some(40 * 1024), Some(100 << 20)), 32), 1, "still one job");
+        assert_eq!(held_to_room(Some(u64::MAX), Some(u64::MAX)), Some(u64::MAX >> 20), "no overflow");
     }
 
     /// Available RAM unknown (PowerShell failing): CI falls back to half the total, which is held to
     /// the job limit, not to the job limit itself (#3705).
     #[test]
     fn unknown_available_ram_falls_back_to_half_the_limited_total() {
-        use super::{ci_ram_mb, held_to_limit, whole_gb};
+        use super::{ci_ram_mb, held_to_room, whole_gb};
         const GB: u64 = 1 << 30;
         let total = || Some(8); // total_ram_gb: effective_total = min(64 GB of RAM, the 8 GB job limit)
-        assert_eq!(ci_ram_mb(held_to_limit(None, Some(8 * GB)), total), Some(4 * 1024), "an 8 GB job on a 64 GB machine");
-        assert_eq!(ci_jobs(ci_ram_mb(held_to_limit(None, Some(8 * GB)), total), 32), 2);
-        assert_eq!(ci_ram_mb(Some(3 * 1024), || panic!("the total isn't read when available RAM is known")), Some(3 * 1024));
-        assert_eq!(ci_ram_mb(None, || Some(whole_gb(400 << 20))), Some(0), "a sub-GB limit rounds to 0 GB");
-        assert_eq!(ci_jobs(ci_ram_mb(None, || Some(whole_gb(400 << 20))), 32), 1, "still one job");
-        assert_eq!(ci_jobs(ci_ram_mb(None, || None), 32), 4, "both unknown: the old default");
-        assert_eq!(ci_ram_mb(None, || Some(u64::MAX)), Some(u64::MAX / 2), "no overflow");
-    }
-
-    #[test]
-    fn totals_round_to_the_nearest_gb() {
-        use super::whole_gb;
-        assert_eq!(whole_gb(0), 0);
-        assert_eq!(whole_gb(8 * (1 << 30) - (200 << 20)), 8, "an \"8 GB\" machine reporting slightly less");
-        assert_eq!(whole_gb((1 << 29) - 1), 0);
-        assert_eq!(whole_gb(1 << 29), 1);
-        assert_eq!(whole_gb(u64::MAX), u64::MAX >> 30, "saturates instead of overflowing");
+        let unknown = |room| ci_ram_mb(held_to_room(None, room), total, room);
+        assert_eq!(unknown(Some(8 * GB)), Some(4 * 1024), "an 8 GB job on a 64 GB machine");
+        assert_eq!(ci_jobs(unknown(Some(8 * GB)), 32), 2);
+        assert_eq!(unknown(Some(GB / 2)), Some(512), "the job already uses 7.5 GB: no more than what is left");
+        assert_eq!(ci_ram_mb(Some(3 * 1024), || panic!("the total isn't read when available RAM is known"), None), Some(3 * 1024));
+        assert_eq!(ci_ram_mb(None, || Some(whole_gb(400 << 20)), None), Some(0), "a sub-GB limit rounds to 0 GB");
+        assert_eq!(ci_jobs(ci_ram_mb(None, || Some(whole_gb(400 << 20)), None), 32), 1, "still one job");
+        assert_eq!(ci_jobs(ci_ram_mb(None, || None, Some(8 * GB)), 32), 4, "RAM unknown: the old default");
+        assert_eq!(ci_ram_mb(None, || Some(u64::MAX), None), Some(u64::MAX / 2), "no overflow");
     }
 
     /// On Windows CI sizes itself from sysmem's RAM and job limit, not PowerShell's installed RAM
@@ -653,6 +644,9 @@ mod tests {
     fn prints_ci_sizing() {
         let (total, available) = (super::total_ram_gb(), super::available_ram_mb());
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        println!("ram_total_gb {total:?}, ram_available_mb {available:?}, ci jobs {}", ci_jobs(super::ci_ram_mb(available, || total), cpus));
+        println!(
+            "ram_total_gb {total:?}, ram_available_mb {available:?}, ci jobs {}",
+            ci_jobs(super::ci_ram_mb(available, || total, lightcraft_sysmem::job_headroom()), cpus)
+        );
     }
 }

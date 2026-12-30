@@ -21,7 +21,7 @@
 
 pub mod limits;
 
-pub use limits::{available, effective_total, job_limit};
+pub use limits::{available, effective_total, job_headroom, job_limit};
 
 /// Return free allocator pages to the system. Returns the number of bytes released (always 0 on
 /// platforms where freed large blocks are already unmapped). Safe to call at any time, from any
@@ -60,7 +60,8 @@ pub fn quiet_drive_errors<R>(f: impl FnOnce() -> R) -> R {
 #[allow(unsafe_code)]
 mod win32 {
     use windows_sys::Win32::System::JobObjects::{
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_LIMIT_VIOLATION_INFORMATION, JobObjectExtendedLimitInformation,
+        JobObjectLimitViolationInformation, QueryInformationJobObject,
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -146,6 +147,23 @@ mod win32 {
             process_memory: u64::try_from(info.ProcessMemoryLimit).unwrap_or(u64::MAX),
             job_memory: u64::try_from(info.JobMemoryLimit).unwrap_or(u64::MAX),
         })
+    }
+
+    /// The memory (bytes) all processes in this process's job have committed now (`None` if it is in none or the call
+    /// fails). Microsoft documents `JobMemory` only for a job over a notification limit; Windows fills it for any job,
+    /// which `job_headroom_leaves_out_what_the_job_uses` checks. Were it 0, a limit would count whole.
+    pub fn job_memory_used() -> Option<u64> {
+        let mut info = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
+        let len = u32::try_from(size_of::<JOBOBJECT_LIMIT_VIOLATION_INFORMATION>()).ok()?;
+        // SAFETY: as in `job_limits`: a null job handle names the calling process's job, and with
+        // `JobObjectLimitViolationInformation` (Windows 8 and later) the call writes at most `len` bytes, the size of
+        // the live, properly aligned `JOBOBJECT_LIMIT_VIOLATION_INFORMATION` local the pointer points to. The
+        // returned-length pointer is optional and passed as null. It keeps no pointer after returning; on failure it
+        // returns 0 and we don't read the fields.
+        let ok = unsafe {
+            QueryInformationJobObject(std::ptr::null_mut(), JobObjectLimitViolationInformation, (&raw mut info).cast(), len, std::ptr::null_mut())
+        };
+        (ok != 0).then_some(info.JobMemory)
     }
 }
 
@@ -260,6 +278,53 @@ mod tests {
         join(JOB_OBJECT_LIMIT_JOB_MEMORY, 0, below);
         assert_eq!(job_limit(), Some(below), "a whole-job limit below the RAM");
         assert_eq!(effective_total(), Some(below), "the total is held to a job limit below the RAM");
+    }
+
+    /// Memory the job's processes hold is not in its headroom, and is back once they free it. A child copy of this
+    /// test joins a job limited to half the RAM, so nothing else runs in that job.
+    #[test]
+    #[cfg(all(windows, target_pointer_width = "64"))] // the limit may not fit a 32-bit `usize`
+    #[allow(unsafe_code)]
+    fn job_headroom_leaves_out_what_the_job_uses() {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        use crate::limits::{JOB_OBJECT_LIMIT_JOB_MEMORY, job_headroom};
+
+        const CHILD: &str = "LIGHTCRAFT_SYSMEM_HEADROOM_TEST_CHILD";
+        const HELD: usize = 256 << 20;
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::job_headroom_leaves_out_what_the_job_uses", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "the child failed or didn't run the test:\n{text}");
+            return;
+        }
+        // SAFETY: as in `a_job_with_known_limits_is_read_back_exactly`: an unnamed job, limits read from a live local
+        // of the type and size passed, and this (child) process put in it; the handle stays open until the child exits.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            assert!(!handle.is_null());
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = usize::try_from(crate::win32::total_physical().unwrap() / 2).unwrap();
+            let len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap();
+            assert!(SetInformationJobObject(handle, JobObjectExtendedLimitInformation, (&raw const info).cast(), len) != 0);
+            assert!(AssignProcessToJobObject(handle, GetCurrentProcess()) != 0);
+        }
+        let held = vec![1u8; HELD];
+        let while_held = job_headroom().unwrap();
+        assert_eq!(std::hint::black_box(&held).len(), HELD);
+        drop(held);
+        let after = job_headroom().unwrap();
+        // half of it leaves room for what the test harness itself allocates meanwhile
+        assert!(after >= while_held + (HELD as u64) / 2, "{while_held} bytes of room with {HELD} held, {after} after");
     }
 
     #[test]

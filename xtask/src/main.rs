@@ -205,7 +205,7 @@ fn use_ci_caps(_slot: &Option<ci_lock::Held>) {
 fn ci_caps() -> &'static [(&'static str, String); 4] {
     static CAPS: std::sync::OnceLock<[(&'static str, String); 4]> = std::sync::OnceLock::new();
     CAPS.get_or_init(|| {
-        let ram_mb = ci_ram_mb(available_ram_mb(), total_ram_gb);
+        let ram_mb = ci_ram_mb(available_ram_mb(), total_ram_gb, lightcraft_sysmem::job_headroom());
         let jobs = ci_jobs(ram_mb, std::thread::available_parallelism().map_or(4, |n| n.get()));
         // More test threads barely shorten CI (a few heavy tests dominate) but make the
         // wall-clock frame-budget tests flaky on a loaded machine.
