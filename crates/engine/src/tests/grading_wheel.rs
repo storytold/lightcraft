@@ -359,4 +359,8 @@ fn a_linked_wheel_left_without_color_does_not_turn_the_others() {
     }
     let g = grading(&s);
     assert_eq!([g.shadows.sat, g.midtones.sat, g.highlights.sat], [0.0; 3]);
+    // the saturation of another wheel doesn't say that this one is left without color
+    s.execute("develop.set", &json!({"values": {"grading.midtones.hue": linked[1] + 20.0, "grading.global.sat": 20}})).unwrap();
+    let turned = linked.map(|hue| (hue + 20.0).rem_euclid(360.0));
+    assert!(hues(&s).iter().zip(turned).all(|(now, hue)| (now - hue).abs() < 1e-9), "{:?} from {linked:?}", hues(&s));
 }

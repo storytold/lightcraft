@@ -76,7 +76,7 @@ fn edit_wheel(s: &mut Session, command: &str, label: &str, name: &str, f: impl F
         let before = d.grading;
         f(wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?.0);
         if let Some(rule) = rule {
-            rule.follow(&before, &mut d.grading, true);
+            rule.follow(&before, &mut d.grading, |_| true);
         }
         Ok(())
     })

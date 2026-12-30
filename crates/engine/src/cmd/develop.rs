@@ -617,7 +617,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
                 let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
-                let wheel_color = vals.iter().any(|(k, _)| k.starts_with("grading.") && k.ends_with(".sat"));
+                let wheel_color = |wheel: crate::hue_rule::LinkedWheel| vals.iter().any(|(k, _)| k == wheel.sat_control());
                 let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
                     let before = d.crop.geometry;
                     if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
@@ -693,7 +693,7 @@ pub fn specs() -> Vec<CommandSpec> {
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
             if let Some(rule) = s.hue_rule(id) {
-                rule.follow(&grading, &mut d.grading, false);
+                rule.follow(&grading, &mut d.grading, |_| false);
             }
             s.names_wb = c.starts_with("wb.");
             s.set_develop_control(id, d, spec.label, Some(history_control_id(&c)))?;
@@ -836,7 +836,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
                 if let Some(rule) = rule {
-                    rule.follow(&grading, &mut d.grading, false);
+                    rule.follow(&grading, &mut d.grading, |_| false);
                 }
                 Ok(())
             })

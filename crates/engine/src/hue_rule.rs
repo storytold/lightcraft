@@ -73,10 +73,10 @@ impl HueRule {
     }
 
     /// After an edit that took the wheels from `before` to `after`: when it changed the hue of one wheel, the others
-    /// turn with it. An edit that changed more of them (a script that names each) stays as it is. `color`: the edit
-    /// set the wheel's whole color, so a saturation of 0 means "no color" and its hue, which then says nothing, stays
-    /// where the rule has it.
-    pub(crate) fn follow(self, before: &ColorGrading, after: &mut ColorGrading, color: bool) {
+    /// turn with it. An edit that changed more of them (a script that names each) stays as it is. `color`: whether the
+    /// edit set a wheel's saturation too, so that 0 means "no color" and its hue, which then says nothing, stays where
+    /// the rule has it.
+    pub(crate) fn follow(self, before: &ColorGrading, after: &mut ColorGrading, color: impl Fn(LinkedWheel) -> bool) {
         let mut turned = None;
         for ((name, old), new) in LinkedWheel::ALL.into_iter().zip(wheels(before)).zip(wheels(after)) {
             if old.hue != new.hue {
@@ -87,7 +87,7 @@ impl HueRule {
             }
         }
         match turned {
-            Some((name, hue, sat)) if color && sat == 0.0 => {
+            Some((name, hue, sat)) if sat == 0.0 && color(name) => {
                 for (wheel, _) in wheels_mut(after).into_iter().zip(LinkedWheel::ALL).filter(|(_, other)| *other == name) {
                     wheel.hue = hue;
                 }
@@ -109,6 +109,15 @@ pub(crate) enum LinkedWheel {
 impl LinkedWheel {
     /// In the order of [`HueRule::offsets`].
     const ALL: [Self; 3] = [Self::Shadows, Self::Midtones, Self::Highlights];
+
+    /// The control of its saturation.
+    pub(crate) fn sat_control(self) -> &'static str {
+        match self {
+            Self::Shadows => "grading.shadows.sat",
+            Self::Midtones => "grading.midtones.sat",
+            Self::Highlights => "grading.highlights.sat",
+        }
+    }
 
     /// The wheel whose hue stays when a rule is chosen without naming one: the most saturated, Midtones when none is.
     pub(crate) fn strongest(g: &ColorGrading) -> Self {
