@@ -161,12 +161,14 @@ pub struct Known {
     in_use: HashSet<String>,
     /// The stored paths of those photos, spelled as they are: what an import matches a file by.
     stored: HashSet<String>,
-    /// The other library photos, whose files may be staged ones reached through a link.
+    /// The other library photos, whose files may be staged ones reached through a link, and those of `in_use` whose
+    /// stored paths couldn't be resolved.
     linked: Linked,
 }
 
-/// Library photos whose stored paths don't name a staging folder. Such a path can still lead to a
-/// staged file, through a link to its folder. The disk is asked only about photos with the file
+/// Library photos whose stored paths don't name a staging folder, or name one but couldn't be resolved
+/// ([`Known::uses`]). Such a path can still lead to a staged file, through a link to its folder or
+/// above the staging folder. The disk is asked only about photos with the file
 /// name of a staged file that is there, and remembered ([`Known::ask_again`]): a library can hold
 /// thousands of photos on a network share. (A link to the file itself under another name isn't
 /// noticed.)
@@ -252,8 +254,13 @@ impl Known {
 
     /// A library photo uses the file at `path` as its original.
     pub fn uses(&mut self, path: &Path) {
-        if let Ok(real) = path.canonicalize() {
-            self.in_use.insert(path_key(&real));
+        match path.canonicalize() {
+            Ok(real) => {
+                self.in_use.insert(path_key(&real));
+            }
+            // it may go through a link that is away now, also one above the staging folder: asked about again with the
+            // linked photos
+            Err(_) => self.linked.add(&path.to_string_lossy()),
         }
         self.in_use.insert(path_key(path));
         self.stored.insert(path.to_string_lossy().into_owned());
@@ -1235,6 +1242,38 @@ mod tests {
             assert_staged(&cam, &r);
             assert!(a.is_file(), "the library's original stays");
         }
+    }
+
+    /// Also when that link is away as the library is read, and back before the cleanup: the stored path is resolved
+    /// again, so the file is neither handed out nor cleaned away.
+    #[test]
+    fn a_staged_original_is_kept_when_the_link_above_the_staging_folder_comes_back() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("link-above-back");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let a = PathBuf::from(&r.staged[0]);
+        let base = dir.parent().unwrap().parent().unwrap();
+        let link = base.join("shortcut");
+        link_folder(base, &link);
+        let path = link.join(a.strip_prefix(base).unwrap()).to_string_lossy().into_owned();
+        let mut c = lightcraft_catalog::Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let back = || {
+            std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link)).unwrap();
+            let known = Known::of(&c);
+            assert!(!known.in_use(&a, &GO), "nothing leads to it now");
+            link_folder(base, &link);
+            known
+        };
+        // the very same shot is not handed out from there
+        let r = fetch(&cam, "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert_ne!(Path::new(&r.staged[0]), a);
+        assert_staged(&cam, &r);
+        // and with nothing on the camera, the cleanup leaves it
+        fetch(&fake(Vec::new()), "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
     }
 
     /// Cancel ends the search for photos reached through a link: a file that wasn't asked about counts as used, and only
