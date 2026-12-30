@@ -4,7 +4,10 @@ use std::cell::Cell;
 use std::ffi::OsString;
 
 use super::fs::{ListedSources, folded_path, is_respelling};
-use super::moves::{OccupiedPackets, StemShare, StemShares, move_all_guarded, own_sidecars, share_of, sidecar_destination};
+use super::moves::{
+    OccupiedPackets, StemShare, StemShares, WantedName, left_behind_message, move_all_guarded, own_sidecars, share_key, share_of,
+    sidecar_destination, wanted_destinations,
+};
 use super::{HashMap, HashSet, MoveFs, Path, PathBuf, RenamePlan, Session, SidecarNaming};
 
 /// Sidecars that leave, by [`folded_path`], each with its photo. (Two that differ in case can be two files.)
@@ -74,6 +77,23 @@ fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String
     }
 }
 
+/// The photos of `moves` whose XMP sidecar needs a name that a different one takes with an earlier photo, each with why.
+/// Such photos come from different folders: the paths compare as spelled, as one folder has no two files of one name.
+fn sidecar_clashes(moves: &[(String, String)], files: &dyn MoveFs, wanted: impl Fn(&(String, String)) -> Vec<WantedName>) -> Vec<(String, String)> {
+    let same = |a: &Path, b: &Path| a == b || matches!((files.packet_version(a), files.packet_version(b)), (Ok(a), Ok(b)) if a == b);
+    let mut taken = HashMap::<PathBuf, PathBuf>::new();
+    let mut clashes = Vec::new();
+    for m in moves {
+        let names = wanted(m);
+        if let Some(w) = names.iter().find(|w| taken.get(&w.name).is_some_and(|other| !same(other, &w.packet))) {
+            clashes.push((m.0.clone(), left_behind_message(&m.1, &w.packet, &w.name, true, false)));
+        } else {
+            taken.extend(names.into_iter().filter(|w| w.taken).map(|w| (w.name, w.packet)));
+        }
+    }
+    clashes
+}
+
 impl MoveFs for Unchanged<'_> {
     fn exists(&self, p: &Path) -> bool {
         !self.departs(p) && self.files.exists(p)
@@ -131,6 +151,13 @@ impl Session {
                 {
                     refused.push((m.0.clone(), e.message));
                 }
+            }
+            // (only among the photos that can go: one that stays takes no name)
+            if refused.len() == before {
+                refused.extend(sidecar_clashes(&moves, &listed, |m| {
+                    let share = share_of(&shares, &m.0, &m.1).unwrap_or_default();
+                    wanted_destinations(&listed, m, share, self.xmp.naming, arrives_owning.contains(&share_key(&m.0, &m.1)))
+                }));
             }
             if refused.len() == before {
                 return refused;

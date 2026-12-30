@@ -196,6 +196,30 @@ fn only_the_sidecar_that_leaves_is_out_of_the_way() {
     }
 }
 
+/// `Rejects` and `rejects` lead to one folder. There `a.jpg.xmp` is where the sidecar of `a.jpg` goes, and that of
+/// `a.jpg.dng`: the second photo stays when they differ, and the first one can go.
+#[test]
+fn photos_whose_sidecars_need_one_name_do_not_go_together() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let plans = [plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"), plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng")];
+    for (second, expected) in [("jx", vec![]), ("dx", vec![host("/s/rejects/a.jpg.dng")])] {
+        let mut s = Session::new();
+        for (id, plan) in (1..).zip(&plans) {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &plan.from)) }).unwrap();
+        }
+        let fs = FakeFs::new(
+            false,
+            &[("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.jpg.xmp", "jx"), ("/s/rejects/a.jpg.dng", "d"), ("/s/rejects/a.jpg.xmp", second)],
+        );
+        let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
+        assert_eq!(refused, expected, "the second sidecar: {second}");
+        let going: Vec<_> = plans.iter().filter(|p| p.from_path.as_ref().is_some_and(|from| !refused.contains(from))).cloned().collect();
+        assert_eq!(s.apply_file_plans(&fs, &going, &|_| "Move".into()).unwrap(), going.len());
+    }
+}
+
 /// Compare the unfinished operation and every observed packet after partial progress.
 /// Companion order is incidental; paths and recorded content versions are exact.
 pub(crate) fn assert_repair_packets(actual: &SidecarMove, unfinished: &SidecarMove, packets: &[(PathBuf, &[u8])]) {

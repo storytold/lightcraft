@@ -397,24 +397,34 @@ fn lookup_at_destination(naming: SidecarNaming, share: StemShare, owns_stem_ther
     crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default() }
 }
 
+/// A name that must be free of another photo's packet before a move places its own.
+pub(super) struct WantedName {
+    pub name: PathBuf,
+    /// The packet of the move that needs it free.
+    pub packet: PathBuf,
+    /// That packet goes there. Otherwise the photo would only look there first.
+    pub taken: bool,
+}
+
 /// The names that must be free of another photo's packet before the move `(from, to)` places its own: where each of its
 /// packets goes, and the names its photo would look at first at the new name. Another spelling of the destination that no
 /// packet of the move goes to or hides isn't wanted.
-fn wanted_destinations(
+pub(super) fn wanted_destinations(
     fs: &dyn MoveFs,
     (from, to): &(String, String),
     share: StemShare,
     naming: SidecarNaming,
     owns_stem_there: bool,
-) -> Vec<PathBuf> {
+) -> Vec<WantedName> {
     let own = own_sidecars(fs, from, share, &HashMap::new());
     let mut wanted = Vec::new();
-    for (index, (_, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
+    for (index, (packet, kind, upper)) in present_packets(fs, &own, naming).into_iter().enumerate() {
         let (_, dst) = sidecar_destination(to, share, *kind, *upper);
         if index == 0 {
-            wanted.extend(lookup_at_destination(naming, share, owns_stem_there).candidates(to).take_while(|p| p != &dst));
+            let earlier = lookup_at_destination(naming, share, owns_stem_there).candidates(to).take_while(|p| p != &dst);
+            wanted.extend(earlier.map(|name| WantedName { name, packet: packet.clone(), taken: false }));
         }
-        wanted.push(dst);
+        wanted.push(WantedName { name: dst, packet: packet.clone(), taken: true });
     }
     wanted
 }
@@ -747,7 +757,7 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
 /// The message for a move that would leave `packet` behind, because `there` is taken. Undo and redo have fixed
 /// destinations (`fixed_destination`): they can't be asked for another name or folder, only for the way out of the file
 /// that is in the way.
-fn left_behind_message(to: &str, packet: &Path, there: &Path, delivered: bool, fixed_destination: bool) -> String {
+pub(super) fn left_behind_message(to: &str, packet: &Path, there: &Path, delivered: bool, fixed_destination: bool) -> String {
     let (packet, there) = (packet.display(), there.display());
     match (delivered, fixed_destination) {
         (true, false) => format!("Two selected photos need the same XMP sidecar name {there}. Choose different names or separate folders."),
@@ -830,7 +840,8 @@ pub(crate) fn move_all_guarded<'a>(
         };
         if let Some(naming) = naming {
             for m in moves {
-                let mut names = wanted_destinations(fs, m, share(&m.0, &m.1), naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
+                let needed = wanted_destinations(fs, m, share(&m.0, &m.1), naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
+                let mut names: Vec<_> = needed.into_iter().map(|w| w.name).collect();
                 // Arriving first can make a departing photo copy its stem packet for the new sibling. A packet
                 // with the same path that the departing photo treats as its full-name packet still moves.
                 let stem = crate::sidecar::sidecar_path(&m.1, SidecarNaming::Stem);
