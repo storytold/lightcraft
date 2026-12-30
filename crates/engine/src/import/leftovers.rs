@@ -1,13 +1,13 @@
 //! Removes what an import wrote when it will never reach the catalog.
 //!
 //! Finding out that a file is still the import's own means reading it and its original in full, so a worker does that
-//! and resolves the paths of the catalog and of the library's folder. The session's thread takes the answers in, a
-//! short while per frame: it checks each file against the claims of other imports and the catalog as they are at that
-//! moment, and only then removes it.
+//! and resolves the paths of the catalog and of the library's folder. It doesn't read a file another prepared import
+//! references: that one waits. The session's thread takes the answers in, a short while per frame: it checks each file
+//! against the claims of other imports and the catalog as they are at that moment, and only then removes it.
 
-use super::claims::ImportLibrary;
 #[cfg(test)]
 use super::claims::hooks;
+use super::claims::{ImportClaims, ImportLibrary};
 use super::{HashMap, Path, PathBuf, Photo, Session, Source};
 use crate::import_move::{FileId, Spare, Written, compare_key, compare_key_in, find_spare};
 use lightcraft_catalog::Aspects;
@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 /// How long one poll may take files off the disk.
 const POLL_TIME: Duration = Duration::from_millis(8);
 
-/// How long a library's folder that couldn't be resolved is left before it is asked for again.
+/// How long a library's folder that couldn't be resolved is left before it is asked for again, and how long after a
+/// thread didn't start the next poll is asked for.
 const ASK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 /// How many answers the worker may be ahead of the session. Each keeps the file's original open.
@@ -88,6 +89,8 @@ enum Answer {
     Catalog(CatalogPaths),
     /// The next file, in the order they were given. Without a `spare` it stays.
     File { key: PathBuf, spare: Option<Spare> },
+    /// The next file was not read, as another prepared import references it: it waits.
+    Claimed { key: PathBuf },
 }
 
 #[derive(Debug)]
@@ -158,6 +161,9 @@ struct Threads {
     /// While a test holds this, they wait before they do anything, as on a disk that doesn't answer.
     #[cfg(test)]
     stalled: std::sync::Arc<std::sync::Mutex<()>>,
+    /// While a test sets this, none starts.
+    #[cfg(test)]
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Threads {
@@ -170,6 +176,10 @@ impl Threads {
                 work();
             }
         };
+        #[cfg(test)]
+        if self.refused.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::other("no thread for the test"));
+        }
         std::thread::Builder::new().name("import-cleanup".into()).spawn(work)
     }
 }
@@ -185,6 +195,8 @@ pub(crate) struct ImportLeftovers {
     /// Staging folders to remove once the files made from them were looked at.
     folders: Vec<PathBuf>,
     removing: Option<JoinHandle<()>>,
+    /// When a thread the files need did not start: nothing under way asks for the poll that tries again.
+    not_started: Option<Instant>,
     threads: Threads,
 }
 
@@ -209,12 +221,17 @@ impl ImportLeftovers {
         self.library.as_ref().is_some_and(|l| matches!(l.is, Identity::Asked(_)))
     }
 
-    /// How long until the open library's folder is looked up again, when that didn't work and files wait to know it.
+    /// How long until files that wait are to be polled again: when a thread they need did not start, or the open
+    /// library's folder, which they wait to know, didn't resolve. `None`: there is no such reason.
     pub(crate) fn asks_again_in(&self) -> Option<Duration> {
-        match &self.library.as_ref()?.is {
-            Identity::Known { unresolved: Some(since), .. } if !self.waiting.is_empty() => Some(ASK_AGAIN.saturating_sub(since.elapsed())),
-            _ => None,
+        if self.waiting.is_empty() {
+            return None;
         }
+        let away = match &self.library {
+            Some(OpenLibrary { is: Identity::Known { unresolved, .. }, .. }) => *unresolved,
+            _ => None,
+        };
+        self.not_started.or(away).map(|since| ASK_AGAIN.saturating_sub(since.elapsed()))
     }
 
     /// The library that is open, once a thread looked its folder up. `None`: not yet.
@@ -234,6 +251,7 @@ impl ImportLeftovers {
                 Err(e) => {
                     log::warn!("import: the clean-up could not start: {e}");
                     self.library = None;
+                    self.not_started = Some(Instant::now());
                 }
             }
         }
@@ -267,6 +285,7 @@ impl ImportLeftovers {
 
     /// Start a worker on the files that can go now.
     fn start(&mut self, s: &Session) {
+        self.not_started = None;
         if self.waiting.is_empty() {
             return;
         }
@@ -281,9 +300,10 @@ impl ImportLeftovers {
         }
         let read_at = catalog_state(s);
         let paths: Vec<String> = catalog_files(s).map(str::to_string).collect();
-        let checks: Vec<Leftover> = files.iter().map(|w| w.file.clone()).collect();
+        let checks: Vec<(Leftover, Option<u64>)> = files.iter().map(|w| (w.file.clone(), w.owner)).collect();
+        let claims = s.import_claims.clone();
         let (tx, answers) = sync_channel(AHEAD);
-        match self.threads.start(move || check_all(&paths, &checks, &tx)) {
+        match self.threads.start(move || check_all(&paths, &checks, &claims, &tx)) {
             Ok(thread) => {
                 let (files, catalog) = (files.into(), CatalogPaths::default());
                 self.worker = Some(Worker { files, held: None, catalog, read_at, adding: None, answers, thread });
@@ -291,6 +311,7 @@ impl ImportLeftovers {
             Err(e) => {
                 log::warn!("import: the clean-up could not start: {e}");
                 self.waiting.extend(files);
+                self.not_started = Some(Instant::now());
             }
         }
     }
@@ -326,6 +347,10 @@ impl ImportLeftovers {
                     let Some(file) = worker.files.pop_front() else { break };
                     worker.held = spare.map(|spare| (file, key, spare));
                 }
+                Ok(Answer::Claimed { key }) => {
+                    let Some(file) = worker.files.pop_front() else { break };
+                    self.waiting.push(Waiting { key: Some(key), ..file });
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     // done, unless the worker died on a file: that one stays on disk, and the others are tried again
@@ -344,6 +369,8 @@ impl ImportLeftovers {
         self.waiting.extend(worker.held.map(|(file, ..)| file).into_iter().chain(worker.files));
         // (without a receiver it ends at its next answer)
         drop(worker.answers);
+        // (one that has ended has no file open: nothing is left to wait for)
+        self.stopped.retain(|thread| !thread.is_finished());
         self.stopped.push(worker.thread);
     }
 
@@ -398,26 +425,29 @@ fn file_of(photo: &Photo) -> Option<&str> {
     if let Source::File { path } = &photo.source { Some(path) } else { None }
 }
 
-/// The worker: resolve the catalog's `paths`, then read each file the catalog doesn't have. It ends when nobody listens.
-fn check_all(paths: &[String], files: &[Leftover], answers: &SyncSender<Answer>) {
+/// The worker: resolve the catalog's `paths`, then read each file the catalog doesn't have and no other prepared import
+/// references. `files` come with the claim of the import that wrote them. It ends when nobody listens.
+fn check_all(paths: &[String], files: &[(Leftover, Option<u64>)], claims: &ImportClaims, answers: &SyncSender<Answer>) {
     let mut catalog = CatalogPaths::default();
     let mut parents = catalog.add(paths);
-    // (these needn't be read)
-    let cataloged: Vec<bool> = files
-        .iter()
-        .map(|f| {
-            let key = compare_key_in(f.path(), &mut parents);
-            catalog.keys.contains(&key)
-        })
-        .collect();
+    // (these needn't be read: the key of each file the catalog has)
+    let cataloged: Vec<Option<PathBuf>> =
+        files.iter().map(|(f, _)| Some(compare_key_in(f.path(), &mut parents)).filter(|key| catalog.keys.contains(key))).collect();
     if answers.send(Answer::Catalog(catalog)).is_err() {
         return;
     }
-    for (file, cataloged) in files.iter().zip(cataloged) {
+    for ((file, owner), cataloged) in files.iter().zip(cataloged) {
         // (resolved when it is the file's turn: reading the others takes long enough for a link to lead elsewhere)
         let key = compare_key(file.path());
-        let spare = if cataloged { None } else { file.check() };
-        if answers.send(Answer::File { key, spare }).is_err() {
+        // (if it leads elsewhere by now, what was found above says nothing about it: the session asks the catalog)
+        let answer = if cataloged.as_ref() == Some(&key) {
+            Answer::File { key, spare: None }
+        } else if claims.lock().by_another(&key, *owner) {
+            Answer::Claimed { key }
+        } else {
+            Answer::File { key, spare: file.check() }
+        };
+        if answers.send(answer).is_err() {
             return;
         }
     }
@@ -450,6 +480,7 @@ fn remove_all(folders: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::claims::ImportClaim;
     use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
     use std::cell::Cell;
     use std::rc::Rc;
@@ -671,6 +702,81 @@ mod tests {
             assert!(copies.iter().all(|c| !c.exists()), "they go once its folder is there");
         }
         drop(s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Another import has readied one of the copies' paths: that copy isn't read while it has, and goes once it is gone.
+    #[test]
+    fn a_file_another_import_references_is_not_read_until_that_import_is_gone() {
+        let (base, mut s, batch, copies) = dropped_import("claimed");
+        let other = ImportClaim::new(s.import_claims.clone());
+        other.add(&copies[1]);
+        batch.discard_uncommitted(&mut s);
+        drop(batch);
+        // the worker's part on this thread, to see what it reads
+        let files: Vec<_> = s.import_leftovers.waiting.iter().map(|w| (w.file.clone(), w.owner)).collect();
+        let read = Rc::new(Cell::new(0));
+        let seen = read.clone();
+        crate::import_move::COMPARED.set(Some(Box::new(move |_| seen.set(seen.get() + 1))));
+        let (tx, _answers) = sync_channel(files.len() + 1);
+        check_all(&[], &files, &s.import_claims, &tx);
+        crate::import_move::COMPARED.set(None);
+        assert_eq!(read.get(), files.len() - 1, "all but the other import's");
+        s.finish_import_cleanup();
+        assert_eq!(copies.iter().map(|c| c.is_file()).collect::<Vec<_>>(), [false, true, false], "the other import's stays");
+        drop(other);
+        s.finish_import_cleanup();
+        assert!(copies.iter().all(|c| !c.exists()), "it goes once that import is gone");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A copy's path led to a catalog photo's file when the worker first looked, and no longer does at its turn.
+    #[test]
+    fn a_copy_a_link_led_to_the_catalog_for_a_moment_is_still_read() {
+        let base = std::env::temp_dir().join(format!("lc-import-leftovers-moment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cataloged, copies, link) = (base.join("cataloged"), base.join("copies"), base.join("link"));
+        std::fs::create_dir_all(&cataloged).unwrap();
+        std::fs::create_dir_all(&copies).unwrap();
+        let original = base.join("original.jpg");
+        for path in [original.clone(), cataloged.join("x.jpg"), copies.join("x.jpg"), copies.join("first.jpg")] {
+            std::fs::write(path, b"copy").unwrap();
+        }
+        if let Err(e) = link_folder(&copies, &link) {
+            lightcraft_testkit::skip!(System, "can't make a folder link here: {e}");
+        } else {
+            let files = [copies.join("first.jpg"), link.join("x.jpg")]
+                .map(|path| (Leftover::Written(Written::copy_of(&original, &path, None).unwrap()), None));
+            unlink_folder(&link).unwrap();
+            link_folder(&cataloged, &link).unwrap();
+            let paths = vec![cataloged.join("x.jpg").to_string_lossy().into_owned()];
+            // (no room: the worker gets to the second file only once the first one's answer is taken)
+            let (tx, answers) = sync_channel(0);
+            let worker = std::thread::spawn(move || check_all(&paths, &files, &ImportClaims::default(), &tx));
+            assert!(matches!(answers.recv(), Ok(Answer::Catalog(_))));
+            unlink_folder(&link).unwrap();
+            link_folder(&copies, &link).unwrap();
+            assert!(matches!(answers.recv(), Ok(Answer::File { spare: Some(_), .. })));
+            assert!(matches!(answers.recv(), Ok(Answer::File { spare: Some(_), .. })), "it is not the catalog's file");
+            worker.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_whose_clean_up_could_not_start_ask_to_be_polled_again() {
+        let (base, mut s, batch, copies) = dropped_import("no-thread");
+        batch.discard_uncommitted(&mut s);
+        drop(batch);
+        let refused = s.import_leftovers.threads.refused.clone();
+        refused.store(true, std::sync::atomic::Ordering::Relaxed);
+        s.finish_import_cleanup();
+        assert!(copies.iter().all(|c| c.is_file()));
+        assert!(s.import_cleanup_due().is_some());
+        refused.store(false, std::sync::atomic::Ordering::Relaxed);
+        s.finish_import_cleanup();
+        assert!(copies.iter().all(|c| !c.exists()));
+        assert_eq!(s.import_cleanup_due(), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
