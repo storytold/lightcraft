@@ -463,12 +463,19 @@ fn registry(what: &str) -> Result<BTreeSet<String>, String> {
 /// Most bytes of a file the document may point at (a source file or a doc, never a device or a log).
 const MAX_REFERENCED_BYTES: u64 = 16 << 20;
 
-/// The lines of the file a document names, when it is a regular file inside the checkout within [`MAX_REFERENCED_BYTES`]:
-/// a `..` or a link that leaves the checkout, a device (an endless read) or an oversized file counts as not found.
+/// Count the lines of a regular file inside the checkout, up to [`MAX_REFERENCED_BYTES`].
+/// A directory inside the checkout has no lines.
 fn referenced_lines(full: &Path, root: Option<&Path>) -> Option<usize> {
     use std::io::Read;
     let real = std::fs::canonicalize(full).ok()?;
     if !root.is_some_and(|r| real.starts_with(r)) {
+        return None;
+    }
+    let meta = std::fs::metadata(&real).ok()?;
+    if meta.is_dir() {
+        return Some(0);
+    }
+    if !meta.is_file() || meta.len() > MAX_REFERENCED_BYTES {
         return None;
     }
     let file = std::fs::File::open(&real).ok()?;
@@ -491,10 +498,7 @@ pub fn run(root: &Path, write: bool) -> Result<(), String> {
     commands.extend(ui.iter().cloned());
     let controls = registry("controls")?;
     let real_root = std::fs::canonicalize(root).ok();
-    let mut problems = check(&doc, &commands, &controls, |p| {
-        let full = root.join(p);
-        if full.is_dir() { Some(0) } else { referenced_lines(&full, real_root.as_deref()) }
-    });
+    let mut problems = check(&doc, &commands, &controls, |p| referenced_lines(&root.join(p), real_root.as_deref()));
     let gaps = std::fs::read_to_string(root.join(GAPS)).map_err(|e| format!("{GAPS}: {e}"))?;
     problems.extend(check_gaps(&gaps));
     problems.extend(check_headers(root)?);
@@ -637,6 +641,15 @@ old
         assert!(check_header("docs/e.md", trailing).is_some_and(|p| p.starts_with("docs/e.md:2: ")));
         let instead = "# Doc\n> **Last reviewed:** 2026-10-10 · **Changes:** minor (x)\n";
         assert!(check_header("docs/d.md", instead).is_some());
+    }
+
+    #[test]
+    fn counts_lines_only_inside_the_reference_root() {
+        let root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let src = root.join("src");
+        assert_eq!(referenced_lines(&src, Some(&root)), Some(0));
+        assert_eq!(referenced_lines(&root.join("Cargo.toml"), Some(&root)), Some(include_str!("../Cargo.toml").lines().count()));
+        assert_eq!(referenced_lines(&root, Some(&src)), None);
     }
 
     #[test]
