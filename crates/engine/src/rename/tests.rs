@@ -1890,13 +1890,14 @@ fn full_naming_undo_advises_renaming_incoming_stem_packet() {
     assert!(error.contains("b.cr3") && error.contains("a.jpg.xmp") && error.contains("/b.xmp") && error.contains("/a.xmp"), "{error}");
     assert!(!error.contains("b.cr3.xmp") && !error.contains("safe place"), "{error}");
 
-    // When the owner already has `<owner>.xmp`, renaming the incoming packet still avoids touching it.
+    // When the owner already has `<owner>.xmp`, that full-name packet is its active sidecar, so
+    // the shadowed `/b.xmp` is not attributed to `b.cr3` and Undo/Redo keeps the generic advice.
     let fs_with_full = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.cr3.xmp", "full")]);
     let error_full =
         move_all_guarded(&fs_with_full, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
             .unwrap_err()
             .message;
-    assert!(error_full.contains("a.jpg.xmp") && !error_full.contains("b.cr3.xmp"), "{error_full}");
+    assert!(error_full.contains("safe place") && error_full.contains("/b.xmp") && !error_full.contains("b.cr3"), "{error_full}");
 
     // When the destination full name is occupied, don't advise renaming the incoming packet onto a collision.
     let fs_to_taken = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.jpg.xmp", "taken")]);
