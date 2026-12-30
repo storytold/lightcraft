@@ -1275,6 +1275,20 @@ pub fn commit_batch(
             }
         }
     }
+    // Capture paths of purged deleted photos before committing so Move keeps any source that Undo
+    // would restore into Recently Deleted (#7205).
+    let purged_paths: Vec<String> = if purge.is_empty() {
+        Vec::new()
+    } else {
+        s.catalog
+            .photos()
+            .filter(|p| purged.contains(&p.id) || p.copy_of.is_some_and(|m| purged.contains(&m)))
+            .filter_map(|p| match &p.source {
+                Source::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
@@ -1309,7 +1323,7 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, log0, &purged_paths, &mut report);
     }
     Ok(report)
 }
@@ -1556,8 +1570,15 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
-/// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+/// so the log is flushed first. Sources that a purged deleted photo still points to stay too,
+/// because undoing this import restores that record.
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
+    log0: usize,
+    purged_paths: &[String],
+    report: &mut ImportReport,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -1568,6 +1589,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
+    let purged_canonical: std::collections::HashSet<PathBuf> = purged_paths.iter().filter_map(|old| std::fs::canonicalize(old).ok()).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
@@ -1579,6 +1602,23 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
             None => None,
         };
+        let is_purged_source = !purged_paths.is_empty()
+            && (purged_normalized.contains(&normalize_import_path(&from))
+                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
+        if is_purged_source {
+            let mut reason = match crate::import_move::destination_intact(&p) {
+                Ok(()) => format!(
+                    "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
+                    p.dst.display()
+                ),
+                Err(why) => format!("a deleted photo still points here if this import is undone; {why}"),
+            };
+            if let Some(why) = no_backup {
+                reason.push_str(&format!("; it has no backup copy ({why})"));
+            }
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
