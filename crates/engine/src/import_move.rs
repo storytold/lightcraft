@@ -553,22 +553,40 @@ impl HeldFile {
         Some(HeldFile { path: path.to_path_buf(), real, file, stamp })
     }
 
-    /// Whether the path still leads to the file that was opened, and nothing wrote to it since.
+    /// Whether the path still leads to the file that was opened, and nothing wrote to it since. `false` too when the disk
+    /// doesn't say which file is at the path: the other file may then be the last with these bytes, and stays.
     fn still_there(&self) -> bool {
-        let unchanged = |meta: io::Result<fs::Metadata>| meta.ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp);
-        // (some Windows shares give no file ID: there the size and times at the path have to do)
+        self.led_to() == Some(true) && self.unchanged(self.file.metadata())
+    }
+
+    /// [`HeldFile::still_there`], but where the disk doesn't say which file is at the path, its size and times there have
+    /// to do. Only for a Move's own copy: a Move onto such a share would never remove an original otherwise.
+    fn still_there_or_alike(&self) -> bool {
+        let there = match self.led_to() {
+            Some(there) => there,
+            None => fs::canonicalize(&self.path).is_ok_and(|p| p == self.real) && self.unchanged(fs::metadata(&self.real)),
+        };
+        there && self.unchanged(self.file.metadata())
+    }
+
+    /// Whether the path leads to the open file. `None`: the file has no ID (some Windows shares), so there is no telling.
+    fn led_to(&self) -> Option<bool> {
+        #[cfg(test)]
+        if NO_FILE_IDS.get() {
+            return None;
+        }
         #[cfg(windows)]
-        let no_id = lightcraft_catalog::safe_file::open_file_id(&self.file).is_none();
-        #[cfg(not(windows))]
-        let no_id = false;
-        fs::canonicalize(&self.path).is_ok_and(|p| p == self.real)
-            && (lightcraft_catalog::safe_file::names_handle(&self.real, &self.file) || (no_id && unchanged(fs::metadata(&self.real))))
-            && unchanged(self.file.metadata())
+        lightcraft_catalog::safe_file::open_file_id(&self.file)?;
+        Some(fs::canonicalize(&self.path).is_ok_and(|p| p == self.real) && lightcraft_catalog::safe_file::names_handle(&self.real, &self.file))
+    }
+
+    fn unchanged(&self, now: io::Result<fs::Metadata>) -> bool {
+        now.ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
     }
 }
 
-/// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there`]) right before
-/// `original` is removed.
+/// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there_or_alike`])
+/// right before `original` is removed.
 fn held_copy(original: &Path, copy: &Path) -> Option<HeldFile> {
     let mut held = HeldFile::open(copy, original)?;
     let (mut file, len) = open_input(original).ok()?;
@@ -583,6 +601,8 @@ thread_local! {
     /// Called once two files were compared, before one is removed, with the path of the one that stays; with the file's own
     /// path when its original is gone (tests only).
     pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// The file that stays has no ID, as on some Windows shares (tests only).
+    pub(crate) static NO_FILE_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many paths this thread asked the disk to resolve (tests only).
     pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -737,7 +757,7 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
     // (looked at again after the comparison: a large file leaves time to remove or replace the copy)
-    if !copy.is_some_and(|copy| copy.still_there()) {
+    if !copy.is_some_and(|copy| copy.still_there_or_alike()) {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
     fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
@@ -769,7 +789,7 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
             kept.push((path, format!("also the sidecar of {other}: kept beside it")));
             continue;
         }
-        if !copy.still_there() {
+        if !copy.still_there_or_alike() {
             kept.push((path, changed()));
             continue;
         }
