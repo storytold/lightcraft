@@ -55,10 +55,19 @@ fn result_left_photos_out(result: &serde_json::Value) -> bool {
     result["files"].as_array().is_some_and(|files| files.iter().any(|f| f["file"].is_string() && f["error"].is_string()))
 }
 
+/// Whether Edit In or Open Original says in its result that the editor didn't open a file (`failed`, as a text), or Edit
+/// In that a photo got no copy (`notMade`). They answer with the copies or files that are there: an error would invite a
+/// retry that makes or opens them again. (The `failed` of other results is a list, and says nothing here.)
+fn result_not_opened(result: &serde_json::Value) -> bool {
+    (result["copies"].is_array() || result["opened"].is_array()) && result["failed"].is_string()
+        || result["copies"].is_array() && result["notMade"].as_array().is_some_and(|photos| !photos.is_empty())
+}
+
 /// Whether a command that answered with a result still counts as failed for a runner of several commands: the library
-/// couldn't be saved, or an export left photos out.
+/// couldn't be saved, an export left photos out, Edit In made no copy of a photo, or the editor of Edit In or Open
+/// Original didn't open a file. (Photos Open Original skips, such as demo photos and missing files, don't count.)
 pub fn result_failed(result: &serde_json::Value) -> bool {
-    result_not_saved(result) || result_left_photos_out(result)
+    result_not_saved(result) || result_left_photos_out(result) || result_not_opened(result)
 }
 
 /// Default control-channel address of the desktop app (`lightcraft --control 7980`).

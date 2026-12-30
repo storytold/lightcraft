@@ -15,6 +15,11 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Import: a reloaded Duplicate isn't taken for the original
+- After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
+  Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
+  counts as the original.
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
@@ -373,6 +378,11 @@
   desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
   is finished).
 
+### Camera profiles from Panasonic, Olympus, Pentax, Samsung and other raws
+- `lightcraft-cli calibrate` found nothing in a folder of Panasonic RW2 files. It now reads every raw format whose colour
+  LightCraft fits to the camera's own JPEG: RW2, RWL and Panasonic's RAW, ORF, PEF, SRW, ERF, MRW and SR2 besides the
+  Sony, Nikon, Fujifilm and Canon ones (issue #4061).
+
 ### A new camera profile shows on photos you have open
 - When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
@@ -563,16 +573,57 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### A virtual copy relinked to another file keeps its own Upright correction
+- Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
+  original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode
+  and the other Geometry settings are still carried over (issue #7397).
+
 ### A photo with very many named faces no longer hangs the app
 - A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
+
+### Pin points to watch their pixel values
+- Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
+  and choose **Pin Pixel Values Here**, or choose **Pin a Point** from the menu on the strip. Each point has a numbered
+  ring on the photo and a row with its values, which change as you edit.
+- Drag a ring to move it, and use the × on its row to remove it. With the keyboard, Tab to a ring, move it with the arrow
+  keys (Shift for bigger steps) and remove it with Delete.
+- A point stays on its place in the photo when you crop, rotate or straighten. Points aren't part of the edit, and they
+  are gone when you close LightCraft.
+
+### Cancelling a quit keeps an import that had not started
+- After Quit Anyway at the question about running tasks, LightCraft may still ask about changes it couldn't save. Cancel
+  there now also brings back an import that had its files but had not started yet, with the choices made for it. Its
+  photos were left out without a word (issue #7455).
 
 ### LUT profiles look the same in every colour space
 - With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
+
+### Find Missing Photos can be stopped
+- The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
+  at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
+  started again (issue #7452).
+
+### Import leaves a deleted photo alone when the library has the same picture in use
+- With two photos of the same content, one of them in Recently Deleted, importing another copy of the file could offer to
+  restore the deleted one and bring it back next to the photo that was there all along. The file now counts as a
+  duplicate of the photo in use, in the import review and in the import (issue #7471).
+
+### A batch of commands stops when the editor doesn't open
+- For agents and scripts: when **Edit In** made its copies but the editor didn't open them, or a photo got no copy, a
+  batch counted the step as done and went on. The same went for **Open Original** when the editor didn't open some of
+  the files. The MCP `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as
+  failed and keep its result, which names what was copied or opened. `command_batch` and `run` stop there unless told to
+  go on; `snapshot` goes on and exits non-zero (issue #7405).
+
+### Reading a camera again keeps a library photo's original
+- A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
+  was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
+  link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
 
 ## 0.24.0 (2026-12-24)
 

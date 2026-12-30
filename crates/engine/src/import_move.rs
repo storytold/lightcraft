@@ -767,10 +767,8 @@ fn find_orphan(w: &Written) -> Option<Spare> {
     same.then(|| Spare { path: w.path.clone(), made: w.made.clone(), original: None })
 }
 
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
-pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+/// Verify that a placed photo's destination is still a regular file matching its source bytes.
+pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
     // The paths first: comparing the bytes opens both files, and either may have become a link out
     // of the roots since the copy was placed.
     crate::file_access::check_write_pair(&p.src, &p.dst)?;
@@ -782,6 +780,15 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     if !same {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
+    Ok(())
+}
+
+/// Remove a placed photo's source (its catalog record is committed and saved): only when the
+/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
+/// go afterwards ([`finish_sidecars`]).
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    // compare the bytes now: either file may have changed since the copy was verified
+    destination_intact(p)?;
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
