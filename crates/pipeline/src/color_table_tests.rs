@@ -51,13 +51,17 @@ fn render(id: &str, amount: f64) -> [f64; 3] {
 }
 
 fn render_in(id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
+    render_of(&source(), id, amount, space)
+}
+
+fn render_of(source: &Arc<Rgb32f>, id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
     let mut s = DevelopSettings::default();
     s.profile.id = id.into();
     s.profile.amount = amount;
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Linear;
     req.space = space;
-    let r = crate::render(&source(), &info(), &s, &req);
+    let r = crate::render(source, &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     // the middle pixel
     let i = (4 * 16 + 8) * 3;
@@ -104,6 +108,277 @@ fn a_table_that_swaps_red_and_green_applies_at_the_amount_in_its_space() {
         let cube = render(id, 100.0);
         assert!(close(cube, plain, 2e-3), "{cube:?}");
     });
+}
+
+/// Give profile `id` a `.cube` LUT of `f` in this test's renders.
+fn register_cube(id: &str, f: impl Fn([f64; 3]) -> [f64; 3]) {
+    register_lut(id, cube_of(33, [0.0, 1.0], f));
+}
+
+/// A `.cube` LUT of `n` points per axis over the domain `lo`–`hi` (on every channel), `f` of each point's position in
+/// 0–1 along its axes (not of the colour it stands for).
+fn cube_of(n: usize, [lo, hi]: [f32; 2], f: impl Fn([f64; 3]) -> [f64; 3]) -> crate::lut::Lut3d {
+    let at = |i: usize| i as f64 / (n - 1) as f64;
+    let data = (0..n * n * n).map(|i| f([at(i % n), at(i / n % n), at(i / (n * n))]).map(|v| v as f32)).collect();
+    crate::lut::Lut3d { size: n, data, domain_min: [lo; 3], domain_max: [hi; 3], title: None }
+}
+
+fn register_lut(id: &str, lut: crate::lut::Lut3d) {
+    PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { lut: Some(lut), ..Default::default() }));
+}
+
+/// The output spaces with a wider gamut, as they are named and as colour spaces.
+const WIDER: [(OutputSpace, lightcraft_color::RgbSpace); 2] =
+    [(OutputSpace::DisplayP3, lightcraft_color::DISPLAY_P3), (OutputSpace::AdobeRgb, lightcraft_color::ADOBE_RGB)];
+
+/// Issue #7331: the same `.cube` LUT was read as one for whatever space the render was for.
+#[test]
+fn a_cube_lut_gives_one_look_in_every_output_space() {
+    let id = "lut:test-cube-spaces";
+    let green = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.12, 0.25, 0.06]));
+    for source in [source(), green] {
+        let plain = render_of(&source, id, 100.0, OutputSpace::Srgb);
+        register_cube(id, |c| c.map(|x| x * x * (3.0 - 2.0 * x)));
+        for amount in [50.0, 100.0] {
+            let srgb = render_of(&source, id, amount, OutputSpace::Srgb);
+            assert!(!close(srgb, plain, 1e-2), "the LUT shows: {srgb:?}");
+            for (space, rgb) in WIDER {
+                let out = rgb.to_space(&SRGB).apply(render_of(&source, id, amount, space));
+                assert!(close(enc(out), enc(srgb), 4e-3), "{space:?} at {amount}: {:?} vs {:?}", enc(out), enc(srgb));
+            }
+        }
+        unregister(id);
+    }
+}
+
+/// An Amount above 100 can take a colour past white: an sRGB export cuts it there, and the other spaces' have to show
+/// the same colour, not the red their gamut still has room for.
+#[test]
+fn a_cube_lut_at_a_high_amount_clips_as_in_srgb() {
+    let id = "lut:test-cube-clips";
+    let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.2, 0.2, 0.2]));
+    let red = |c: [f64; 3]| [(c[0] + 0.3).min(1.0), c[1], c[2]];
+    register_cube(id, red);
+    let srgb = render_of(&grey, id, 200.0, OutputSpace::Srgb);
+    assert!(srgb[0] == 1.0 && srgb[1] < 0.5, "red is cut in sRGB: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_of(&grey, id, 200.0, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
+/// A colour only the wider space holds is neither cut to sRGB by a LUT that changes nothing, nor left with a tint by
+/// one that takes the colour out.
+#[test]
+fn a_cube_lut_goes_on_outside_srgb() {
+    let id = "lut:test-cube-wide";
+    let wide = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.05, 0.4, 0.04]));
+    for (space, rgb) in WIDER {
+        let plain = render_of(&wide, id, 100.0, space);
+        assert!(rgb.to_space(&SRGB).apply(plain).iter().any(|v| *v < -0.02), "{space:?}: outside sRGB: {plain:?}");
+        register_cube(id, |c| c);
+        let same = render_of(&wide, id, 100.0, space);
+        assert!(close(enc(same), enc(plain), 4e-3), "{space:?}: {same:?} vs {plain:?}");
+        register_cube(id, |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+        let (grey, srgb) = (render_of(&wide, id, 100.0, space), render_of(&wide, id, 100.0, OutputSpace::Srgb));
+        assert!(close(enc(grey), [enc(grey)[1]; 3], 4e-3), "{space:?}: {grey:?}");
+        assert!(close(enc(grey), enc(srgb), 0.02), "{space:?}: as bright as in sRGB: {:?} vs {:?}", enc(grey), enc(srgb));
+        unregister(id);
+    }
+}
+
+/// Grain takes a white past 1, and below full Amount part of that shows above what the LUT makes of white. A bake
+/// looked up at the colour cut to 0–1 lost it, so the grain of a P3 export was cut flat where an sRGB one's was not.
+#[test]
+fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
+    let id = "lut:test-cube-grain";
+    let white = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [4.0; 3]));
+    register_cube(id, |c| c.map(|v| v * 0.6));
+    let of = |space, amount| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = amount;
+        s.grain.amount = 100.0;
+        // (its grain reaches white itself)
+        s.process = lightcraft_develop::Process::V6.version();
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Linear;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&white, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    for amount in [50.0, 0.05] {
+        // (a neutral colour has the same encoded values in both)
+        let (srgb, p3) = (of(OutputSpace::Srgb, amount), of(OutputSpace::DisplayP3, amount));
+        let past = srgb.iter().fold(0.0, |a: f64, b| a.max(*b)) - (1.0 - 0.4 * amount / 100.0);
+        assert!(past > 1e-4, "at {amount} the grain goes past what the LUT makes of white: {past}");
+        assert!(p3.iter().all(|v| v.is_finite()), "at {amount}");
+        let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < past / 4.0, "at {amount} off by {off}, of {past}");
+    }
+    unregister(id);
+}
+
+/// A LUT that changes nothing keeps a dark colour outside sRGB, however little chroma the sRGB colour it is looked up
+/// at has (a dark ProPhoto blue's has next to none: the whole outside part was dropped), and one that takes the colour
+/// out leaves no tint.
+#[test]
+fn a_cube_lut_keeps_a_dark_colour_outside_srgb_whatever_chroma_its_srgb_colour_has() {
+    let space = color_table::ContinueSpace::new(&OutputSpace::ProPhoto.from_working(), 1.0);
+    let identity = cube_of(33, [0.0, 1.0], |c| c);
+    let grey = cube_of(33, [0.0, 1.0], |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+    let dark = 1.0 / 64.0;
+    for e in [[0.0, 0.0, dark], [0.0, dark, 0.0], [dark, 0.0, 0.0], [0.0, 0.002, dark]] {
+        let e = e.map(|v| v as f32);
+        for k in [0.5, 1.0, 2.0] {
+            let out = space.apply(&identity, k, e).map(f64::from);
+            assert!(close(out, e.map(f64::from), 1e-4), "identity at {k}: {out:?} for {e:?}");
+        }
+        let out = space.apply(&grey, 1.0, e).map(f64::from);
+        assert!(close(out, [out[1]; 3], 1e-3), "black and white: {out:?} for {e:?}");
+    }
+}
+
+/// A LUT whose steps are narrower than the bake's grid is looked up as it is, in sRGB: a neutral patch between two of
+/// the grid's points gets the white such a LUT gives it in every output space (a bake took the grid's black below it
+/// for most of it).
+#[test]
+fn a_cube_lut_with_a_narrow_domain_keeps_its_step_in_every_output_space() {
+    let id = "lut:test-cube-narrow";
+    let mut tried = 0;
+    for level in [0.05f32, 0.06, 0.07, 0.08, 0.09, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2] {
+        let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [level; 3]));
+        let plain = enc(render_of(&grey, id, 100.0, OutputSpace::Srgb))[0];
+        // (well inside a cell of the grid's 64: its black below, the step's end above that)
+        if !(0.3..0.7).contains(&(plain * 64.0).fract()) {
+            continue;
+        }
+        tried += 1;
+        let lo = plain as f32 - 0.0015;
+        register_lut(id, cube_of(2, [lo, lo + 0.001], |c| c));
+        let srgb = render_of(&grey, id, 100.0, OutputSpace::Srgb);
+        assert!(close(enc(srgb), [1.0; 3], 4e-3), "the step gives white in sRGB: {srgb:?}");
+        for (space, rgb) in WIDER {
+            let out = rgb.to_space(&SRGB).apply(render_of(&grey, id, 100.0, space));
+            assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+        }
+        unregister(id);
+    }
+    assert!(tried > 0, "a grey that falls inside a cell");
+}
+
+/// A LUT's step can lie off the bake's grid though its cells are no narrower: bounds halfway between grid points, one
+/// grid cell apart. A bake smeared that step, and one on the grid's points too for a colour other than grey, whose sRGB
+/// values fall between them.
+#[test]
+fn a_cube_lut_with_a_step_the_grid_cannot_hold_is_the_same_in_every_output_space() {
+    let id = "lut:test-cube-off-grid";
+    let same = |source: &Arc<Rgb32f>, what: &str| {
+        let srgb = render_of(source, id, 100.0, OutputSpace::Srgb);
+        for (space, rgb) in WIDER {
+            let out = rgb.to_space(&SRGB).apply(render_of(source, id, 100.0, space));
+            assert!(close(enc(out), enc(srgb), 4e-3), "{what}, {space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+        }
+    };
+    let mut tried = 0;
+    for level in [0.05f32, 0.06, 0.07, 0.08, 0.09, 0.1, 0.12, 0.14, 0.16, 0.18, 0.2] {
+        let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [level; 3]));
+        let at = enc(render_of(&grey, id, 100.0, OutputSpace::Srgb))[0] * 64.0;
+        if !(0.3..0.7).contains(&at.fract()) {
+            continue;
+        }
+        tried += 1;
+        let cell = at.floor() as f32;
+        register_lut(id, cube_of(2, [(cell + 0.5) / 64.0, (cell + 1.5) / 64.0], |c| c));
+        same(&grey, "bounds halfway between grid points");
+        unregister(id);
+    }
+    assert!(tried > 0, "a grey that falls inside a cell");
+
+    // (every point of this one is a point of the grid: only how steep its step in red is tells)
+    let colour = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.2, 0.08, 0.04]));
+    let cell = (enc(render_of(&colour, id, 100.0, OutputSpace::Srgb))[0] * 64.0).floor();
+    register_lut(id, cube_of(65, [0.0, 1.0], |c| [if c[0] * 64.0 > cell + 0.5 { 1.0 } else { 0.0 }, c[1], c[2]]));
+    same(&colour, "a step between two grid points");
+    unregister(id);
+}
+
+/// Above Amount 100 a LUT that goes past white is cut there, with the grain: taken off after the cut, the grain past
+/// white showed grey in P3 where an sRGB export has white.
+#[test]
+fn grain_past_white_is_cut_with_a_cube_lut_at_a_high_amount_as_in_srgb() {
+    let id = "lut:test-cube-grain-high";
+    let white = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [4.0; 3]));
+    register_cube(id, |_| [1.05; 3]);
+    let of = |space| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 200.0;
+        s.grain.amount = 100.0;
+        s.process = lightcraft_develop::Process::V6.version();
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Linear;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&white, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
+    assert!(srgb.iter().all(|v| *v > 0.999), "white in sRGB");
+    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-3, "off by {off}");
+    unregister(id);
+}
+
+/// At an Amount of next to nothing a LUT with samples past 1 still shows as much as in sRGB: its bake had the Amount
+/// in it, and the render blended it a second time.
+#[test]
+fn a_cube_lut_at_next_to_no_amount_shows_as_much_in_every_output_space() {
+    let id = "lut:test-cube-tiny";
+    let plain = render_of(&source(), id, 100.0, OutputSpace::Srgb);
+    let lut = crate::lut::Lut3d { size: 2, data: vec![[65535.0; 3]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    register_lut(id, lut);
+    let srgb = render_of(&source(), id, 0.00008, OutputSpace::Srgb);
+    assert!(enc(srgb)[0] > enc(plain)[0] + 0.02, "the LUT shows in sRGB: {srgb:?} vs {plain:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_of(&source(), id, 0.00008, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
+/// The cache charges a `.cube` LUT its key keeps alive for all it has allocated, a title and spare room in its samples
+/// included: one past the budget isn't kept, and with its profile gone nothing holds it.
+#[test]
+fn the_cache_charges_a_cube_lut_for_all_it_keeps_allocated() {
+    let to_out = OutputSpace::DisplayP3.from_working();
+    let mut spare = Vec::with_capacity(color_table::CACHE_BUDGET / std::mem::size_of::<[f32; 3]>() + 8);
+    spare.extend([[0.5f32; 3]; 8]);
+    for (title, data) in [(Some("x".repeat(color_table::CACHE_BUDGET)), vec![[0.5f32; 3]; 8]), (None, spare)] {
+        let lut = Arc::new(crate::lut::Lut3d { size: 2, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title });
+        let held = Arc::downgrade(&lut);
+        let table = color_table::ColorTable::of_cube(lut);
+        assert!(table.bake_cube(&to_out, 0.5).is_some());
+        drop(table);
+        assert!(held.upgrade().is_none(), "the cache keeps the LUT of a removed profile alive");
+        assert!(color_table::cache_retained() <= color_table::CACHE_BUDGET);
+    }
+}
+
+/// A `.cube` LUT baked at an Amount is kept as the render uses it (its values rewritten for the Amount), under that
+/// output matrix and Amount: the next render with them neither bakes nor rewrites it.
+#[test]
+fn a_cube_luts_final_bake_is_cached_per_matrix_and_amount() {
+    let table = color_table::ColorTable::of_cube(Arc::new(cube_of(17, [0.0, 1.0], |c| c.map(|v| v * v))));
+    let to_out = OutputSpace::DisplayP3.from_working();
+    let before = color_table::computing::count();
+    let (first, k) = table.bake_cube(&to_out, 0.5).unwrap();
+    let (again, k_again) = table.bake_cube(&to_out, 0.5).unwrap();
+    assert!(Arc::ptr_eq(&first, &again) && k == 0.5 && k_again == 0.5, "the same LUT, to blend at the Amount");
+    assert_eq!(color_table::computing::count() - before, 1, "baked once");
+    let (other, _) = table.bake_cube(&to_out, 0.25).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other), "another Amount, another LUT");
+    assert_eq!(color_table::computing::count() - before, 2);
 }
 
 #[test]
@@ -214,14 +489,24 @@ fn amount_fraction_is_within_the_slider_and_the_tables_range() {
 /// The middle pixel of a bright flat photo rendered in HDR (float output, values above SDR white
 /// kept) with `id` as its profile at 100 %.
 fn render_hdr(id: &str) -> [f64; 3] {
+    render_hdr_of([0.9, 0.85, 0.8], id, OutputSpace::Srgb)
+}
+
+fn render_hdr_of(colour: [f32; 3], id: &str, space: OutputSpace) -> [f64; 3] {
+    render_hdr_at(colour, id, 100.0, space)
+}
+
+fn render_hdr_at(colour: [f32; 3], id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
     let mut s = DevelopSettings::default();
     s.profile.id = id.into();
+    s.profile.amount = amount;
     s.hdr.enabled = true;
     s.hdr.max_ev = 3.0;
     s.light.exposure = 2.0;
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Hdr;
-    let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.9, 0.85, 0.8]));
+    req.space = space;
+    let src = Arc::new(Rgb32f::from_fn(16, 8, |_, _| colour));
     let r = crate::render(&src, &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     let i = (4 * 16 + 8) * 3;
@@ -240,6 +525,80 @@ fn in_hdr_a_clipping_table_clips_and_an_extending_one_carries_the_overshoot() {
     assert!(close(clip, dec([0.5; 3]), 0.02), "a clipping table: its result, nothing carried over: {clip:?}");
     let extend = with_table("lut:test-table-hdr-extend", &table(9, grey, (0, 1, 1, 0.0, 2.0)), || render_hdr("lut:test-table-hdr-extend"));
     assert!(extend.iter().all(|v| *v > dec([0.5; 3])[0] + 0.2), "an extending table carries the overshoot: {extend:?}");
+}
+
+/// The part of a highlight above SDR white was carried past a `.cube` LUT in the output's own space, so one the LUT
+/// colours had another colour in each.
+#[test]
+fn in_hdr_a_cube_lut_gives_a_highlight_one_colour_in_every_output_space() {
+    let id = "lut:test-cube-hdr-spaces";
+    let plain = render_hdr_of([0.5; 3], id, OutputSpace::Srgb);
+    assert!(plain.iter().all(|v| *v > 1.05), "a neutral above SDR white: {plain:?}");
+    register_cube(id, |c| [c[0] * 0.5, c[1], c[2]]);
+    let srgb = render_hdr_of([0.5; 3], id, OutputSpace::Srgb);
+    assert!(srgb[0] < srgb[1] - 0.3, "the LUT shows: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_hdr_of([0.5; 3], id, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    // at 200 % a LUT that takes most of the red out drives it below black: an sRGB export cuts it there, and the other
+    // spaces' have to show that colour, not the other primaries' reading of a negative red
+    register_cube(id, |c| [c[0] * 0.2, c[1], c[2]]);
+    let srgb = render_hdr_at([0.5; 3], id, 200.0, OutputSpace::Srgb);
+    assert!(srgb[0] < 1e-3 && srgb[1] > 1.05, "red is below black before the cut: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_hdr_at([0.5; 3], id, 200.0, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?} at 200 %: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
+/// [`a_cube_lut_goes_on_outside_srgb`] in HDR.
+#[test]
+fn in_hdr_a_cube_lut_goes_on_outside_srgb() {
+    let id = "lut:test-cube-hdr-wide";
+    let wide = [0.02, 0.35, 0.01];
+    for (space, rgb) in WIDER {
+        let plain = render_hdr_of(wide, id, space);
+        let outside = rgb.to_space(&SRGB).apply(plain);
+        assert!(outside.iter().any(|v| *v < -0.02) && plain[1] > 1.05, "{space:?}: outside sRGB, above SDR white: {plain:?}");
+        register_cube(id, |c| c);
+        let same = render_hdr_of(wide, id, space);
+        assert!(close(enc(same), enc(plain), 4e-3), "{space:?}: {same:?} vs {plain:?}");
+        // (below SDR white: nothing of the colour is carried over)
+        register_cube(id, |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+        let dim = wide.map(|v| v * 0.15);
+        let (grey, srgb) = (render_hdr_of(dim, id, space), render_hdr_of(dim, id, OutputSpace::Srgb));
+        assert!(close(enc(grey), [enc(grey)[1]; 3], 4e-3), "{space:?}: {grey:?}");
+        assert!(close(enc(grey), enc(srgb), 0.02), "{space:?}: as bright as in sRGB: {:?} vs {:?}", enc(grey), enc(srgb));
+        unregister(id);
+    }
+}
+
+/// Grain takes black below 0, and a LUT that lifts black shows it: in HDR too it is the same in every output space.
+#[test]
+fn in_hdr_grain_below_black_shows_through_a_cube_lut_as_in_srgb() {
+    let id = "lut:test-cube-hdr-grain";
+    register_cube(id, |c| c.map(|v| 0.2 + 0.8 * v));
+    let black = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [0.0; 3]));
+    let of = |space| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.grain.amount = 100.0;
+        s.process = lightcraft_develop::Process::V6.version();
+        s.hdr.enabled = true;
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Hdr;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&black, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
+    let below = 0.2 - srgb.iter().fold(1.0, |a: f64, b| a.min(*b));
+    assert!(below > 1e-3, "the grain goes below what the LUT makes of black: {below}");
+    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < below / 4.0, "off by {off}, of {below}");
+    unregister(id);
 }
 
 /// Bakes of one table from many rayon tasks at once (a small pool, so a worker that waits on its
