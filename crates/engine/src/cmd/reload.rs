@@ -130,6 +130,9 @@ struct FileReads {
     /// When each photo was last pointed at its file (a relink, a rename, the undo of either), counted with the reads. Apart
     /// from [`Self::applied`]: it supersedes no Reload of the photos that were at that file before.
     linked: std::collections::BTreeMap<PhotoId, u64>,
+    /// How often each photo got other facts of its file (its size or content) or was pointed at one: a job made before
+    /// that is for other facts than the photo has ([`ReadWatch::starts_now`]).
+    new_facts: std::collections::BTreeMap<PhotoId, u64>,
     /// The preview cache keys that got a picture of another shape than the photo's since: it shows what was in the
     /// file's place, and may not answer for the photo once the file was read again.
     strangers: std::collections::BTreeMap<(PhotoId, String), Vec<Hash128>>,
@@ -171,6 +174,8 @@ pub(crate) struct ReadWatch {
     /// The photo, and its file when the job was made.
     photo: Option<(PhotoId, (PhotoId, String))>,
     read: u64,
+    /// [`FileReads::new_facts`] of the photo when the job was made.
+    new_facts: u64,
 }
 
 impl ReadWatch {
@@ -186,14 +191,15 @@ impl ReadWatch {
         self.last(&self.files()) != self.read
     }
 
-    /// The job starts to read the file only now: the reads until now don't make it outdated. A relink does, as the job
-    /// reads the file the photo had before. Returns the last read that counts for it.
+    /// The job starts to read the file only now: the reads until now that found the file as the photo has it don't make it
+    /// outdated. One that found another size or content does, as the job was made for the ones before, and so does a
+    /// relink: the job reads the file the photo had then. Returns the last read that counts for it.
     pub(crate) fn starts_now(&mut self) -> u64 {
         let files = self.files();
         let last = self.last(&files);
-        let relinked = self.photo.as_ref().and_then(|(id, _)| files.linked.get(id)).is_some_and(|linked| *linked > self.read);
+        let as_made = self.photo.as_ref().is_none_or(|(id, _)| files.new_facts.get(id).copied().unwrap_or(0) == self.new_facts);
         drop(files);
-        if !relinked {
+        if as_made {
             self.read = last;
         }
         self.read
@@ -246,7 +252,17 @@ impl Tickets {
 
     /// What tells a render job of photo `p` that its file was read again.
     pub(crate) fn watch(&self, p: &Photo) -> ReadWatch {
-        ReadWatch { files: self.files.clone(), photo: file_of(p).map(|file| (p.id, file)), read: self.last_read(p) }
+        let new_facts = self.files().new_facts.get(&p.id).copied().unwrap_or(0);
+        ReadWatch { files: self.files.clone(), photo: file_of(p).map(|file| (p.id, file)), read: self.last_read(p), new_facts }
+    }
+
+    /// These photos got other facts of their file, or were pointed at one ([`FileReads::new_facts`]). Called before the read
+    /// or relink itself is noted, so that no job takes that up with the facts from before.
+    pub(crate) fn new_facts(&mut self, photos: Vec<PhotoId>) {
+        let mut files = self.files();
+        for id in photos {
+            *files.new_facts.entry(id).or_default() += 1;
+        }
     }
 
     /// Planning order shared by Reload and automatic raw rechecks.

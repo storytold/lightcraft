@@ -596,9 +596,10 @@ fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
 pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
-    // (the jobs may have been planned long ago: a Reload until now is no reason not to keep what they read from here on)
+    // (the jobs may have been planned long ago: a Reload until now is no reason not to keep what they read from here on,
+    // unless it gave the photo another size or content: then they are for the ones before, and the photo isn't built)
     for j in jobs.iter_mut().filter(|j| !matches!(j.source, crate::media::SourceRef::Loaded(_) | crate::media::SourceRef::Fit { .. })) {
-        j.last_read = j.shapes.reads_now();
+        j.last_read = j.shapes.reads_now(j.last_read);
     }
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;

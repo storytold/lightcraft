@@ -74,13 +74,13 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
     assert!((shown.width as f64 / shown.height as f64 - 1.5).abs() < 0.03, "{} × {}", shown.width, shown.height);
 }
 
-/// Once a render finds another picture in the photo's file, whichever render that is, the loupe no longer shows a view
+/// Once a render or a command finds another picture in the photo's file, whichever it is, the loupe no longer shows a view
 /// kept of the earlier one: neither the photo's, for a later session too, nor that of settings an undo brings back. A
 /// build that is given the photo twice lists it once.
 #[test]
 fn the_view_of_the_earlier_file_is_dropped() {
     let dir = TestDir::new("crop-earlier-view");
-    for found_by in ["loupe", "whole view", "thumbnail", "build"] {
+    for found_by in ["loupe", "whole view", "thumbnail", "build", "command"] {
         let file = dir.join(format!("{found_by}.png"));
         std::fs::write(&file, png(1200, 1800)).unwrap();
         let mut s = Session::new().with_fs();
@@ -96,6 +96,10 @@ fn the_view_of_the_earlier_file_is_dropped() {
         keep(&mut s);
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
         let (cache, key) = keep(&mut s);
+        // (as Auto Straighten reads the photo)
+        let decode = |s: &mut Session| s.source_now(id, crate::media::SourceLevel::Preview).unwrap();
+        decode(&mut s);
+        assert!(cache.get(key).is_some(), "{found_by}: as stored");
 
         std::fs::write(&file, png(1800, 1200)).unwrap();
         s.media.forget(id);
@@ -105,14 +109,18 @@ fn the_view_of_the_earlier_file_is_dropped() {
             assert!(cache.get(key).is_none(), "{found_by}");
             continue;
         }
-        let job = match found_by {
-            "loupe" => s.loupe_job(id, 1200, 1200, true),
-            "whole view" => s.loupe_job(id, 1200, 1200, false),
-            _ => s.thumb_job(id, 64),
-        };
-        let r = job.unwrap().run();
-        assert!(r.rendered.is_ok(), "{found_by}");
-        s.accept(&r);
+        if found_by == "command" {
+            decode(&mut s);
+        } else {
+            let job = match found_by {
+                "loupe" => s.loupe_job(id, 1200, 1200, true),
+                "whole view" => s.loupe_job(id, 1200, 1200, false),
+                _ => s.thumb_job(id, 64),
+            };
+            let r = job.unwrap().run();
+            assert!(r.rendered.is_ok(), "{found_by}");
+            s.accept(&r);
+        }
         assert!(cache.get(key).is_none(), "{found_by}");
         s.execute("edit.undo", &json!({})).unwrap();
         let before = s.loupe_job(id, 400, 400, true).unwrap();
@@ -495,6 +503,49 @@ fn a_build_keeps_nothing_it_read_before_a_reload() {
         assert!(crate::cmd::previews::run_photo(jobs, force), "{what}");
         assert!(slots.iter().all(|(cache, key)| cache.get(*key).is_some()), "{what}");
         shows_its_own_file(&mut s, id, &what);
+    }
+}
+
+/// A build whose jobs were made before a reload doesn't call the stored size wrong, as the reload corrected it: a photo
+/// whose jobs are for another size isn't built, and the next build builds it. When the reload found the photo's own file
+/// put back, the jobs are as good as new, also when the picture in its place was known as they were made.
+#[test]
+fn a_build_planned_before_a_reload_does_not_call_the_size_wrong() {
+    let dir = TestDir::new("crop-build-planned");
+    for (force, put_back) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("force {force}, put back {put_back}");
+        let file = dir.join(format!("{what}.png"));
+        let own = png(400, 600);
+        std::fs::write(&file, &own).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.forget(id);
+        std::fs::write(&file, png(600, 400)).unwrap();
+        if put_back {
+            s.render_now(id, 300, 300).unwrap();
+            assert!(s.stored_shape_is_wrong(id), "{what}");
+            s.media.forget_pixels(id);
+        }
+        s.media.rendered.clear();
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone().or(j.cache.clone())).collect();
+        assert_eq!(slots.len(), 2, "{what}: the view and the thumbnail");
+        if put_back {
+            std::fs::write(&file, &own).unwrap();
+        }
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+
+        let build = crate::cmd::previews::PreviewBuild { shapes: s.media.built_shapes.clone(), ..Default::default() };
+        assert_eq!(crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), force), Some(put_back), "{what}");
+        assert_eq!(build.json()["wrongSize"], json!([]), "{what}");
+        assert!(slots.iter().all(|(cache, key)| cache.get(*key).is_some() == put_back), "{what}");
+
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        assert!(crate::cmd::previews::run_photo(jobs, force), "{what}: the next build");
+        let view = s.loupe_job(id, 300, 300, true).unwrap().cached_view().unwrap();
+        assert_eq!(view.width < view.height, put_back, "{what}: {} × {}", view.width, view.height);
+        assert!(!s.stored_shape_is_wrong(id), "{what}");
     }
 }
 

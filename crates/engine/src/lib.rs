@@ -2002,6 +2002,8 @@ impl Session {
             let p = self.catalog.photo(id).filter(|p| invalidate_reads || p.source != *source)?;
             Some((id, cmd::reload::file_of(p)?))
         };
+        // photos that get another size or content, or are pointed at a file: a queued job was made for what they had
+        let mut new_facts = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2022,9 +2024,16 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
-                Op::SetContent { id, content_hash, .. } => {
+                Op::SetContent { id, width, height, file_size, content_hash, preview_only, .. } => {
                     invalidated.push((*id, true));
                     refiled.push(*id);
+                    // (a recheck that only notes which version looked, or words the reason for the preview anew, changes none of them)
+                    let changes = |p: &&Arc<Photo>| {
+                        (p.width, p.height, p.file_size) != (*width, *height, *file_size)
+                            || p.content_hash != *content_hash
+                            || p.preview_only.is_some() != preview_only.is_some()
+                    };
+                    new_facts.extend(self.catalog.photo(*id).filter(changes).map(|p| p.id));
                     // A change to file facts alone leaves the faces from the same bytes usable.
                     if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
@@ -2049,6 +2058,7 @@ impl Session {
                 Op::Relink { id, source, kind, .. } => {
                     invalidated.push((*id, true));
                     refiled.push(*id);
+                    new_facts.push(*id);
                     relinked.extend(relinks(*id, source));
                     if let Some(kind) = kind
                         && self.catalog.photo(*id).is_some_and(|p| p.kind != *kind)
@@ -2059,6 +2069,7 @@ impl Session {
                 Op::SetFile { id, source, .. } => {
                     invalidated.push((*id, true));
                     refiled.push(*id);
+                    new_facts.push(*id);
                     relinked.extend(relinks(*id, source));
                 }
                 Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
@@ -2142,6 +2153,7 @@ impl Session {
         for id in forget_measurements {
             self.media.forget_unmeasurable(id);
         }
+        self.reload_tickets.new_facts(new_facts);
         cmd::reload::relinked(self, relinked);
         for id in reads_only {
             self.reload_tickets.invalidate(id);

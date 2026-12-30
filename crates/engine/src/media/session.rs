@@ -916,7 +916,8 @@ impl crate::Session {
     }
 
     /// [`super::MediaCache::insert_source`], after which the other photos of the file know what the decode showed
-    /// ([`Self::tell_same_file`]).
+    /// ([`Self::tell_same_file`]). The views kept of photo `id`'s earlier file go here too: a command that decodes the file
+    /// may be the last to look at it in this session.
     fn insert_source(&mut self, id: PhotoId, level: SourceLevel, src: super::source::DecodedSource) -> bool {
         let known = self.catalog.photo(id).is_some_and(|p| self.media.decoded_shape_differs(p));
         let shape = src.shape().filter(|_| !known);
@@ -924,6 +925,7 @@ impl crate::Session {
         if let Some(shape) = shape.filter(|_| kept) {
             self.tell_same_file(id, shape);
         }
+        self.drop_outdated_views(id);
         kept
     }
 

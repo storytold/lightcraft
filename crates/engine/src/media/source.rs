@@ -239,7 +239,8 @@ pub(crate) struct ShapeWatch {
     stored: (usize, usize),
     develops_raw: bool,
     /// Only what was learnt after this tick counts. For a preview-only raw, whose embedded previews may be trimmed in
-    /// different ways: what an earlier one looked like must not keep every later view out of the cache.
+    /// different ways: what an earlier one looked like must not keep every later view out of the cache. And for a job that
+    /// starts after a Reload ([`Self::reads_now`]).
     after: Option<u64>,
     read: crate::cmd::reload::ReadWatch,
 }
@@ -261,9 +262,15 @@ impl ShapeWatch {
         self.read.outdated()
     }
 
-    /// The job reads the photo's file only now. Returns the last read of it before ([`super::RenderJob::last_read`]).
-    pub(crate) fn reads_now(&mut self) -> u64 {
-        self.read.starts_now()
+    /// The job, made after `last_read` ([`super::RenderJob::last_read`]), reads the photo's file only now. Returns the last
+    /// read of it that counts for the job. What was learnt of the file before a later one doesn't count: it may be of a
+    /// picture that was in its place.
+    pub(crate) fn reads_now(&mut self, last_read: u64) -> u64 {
+        let now = self.read.starts_now();
+        if now != last_read {
+            self.after = Some(lightcraft_preview::next_tick());
+        }
+        now
     }
 
     /// Whether the photo's file is known to be another by now.
