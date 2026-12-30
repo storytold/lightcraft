@@ -535,3 +535,42 @@ fn a_stalled_check_that_was_dropped_holds_up_no_flush_and_no_close() {
     fault::remove(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The check passes only once its own file is known to be removed. One that isn't at its name any more may still be in the
+/// folder: a name that can't be looked at says nothing about that.
+#[test]
+fn a_write_check_whose_file_was_not_removed_fails() {
+    let dir = temp_dir("check-moved");
+    let mut store = FsStore::open(&dir).unwrap();
+    store.append(LOG, b"0\n").unwrap();
+    store.flush().unwrap();
+    let folder = store.folder().clone();
+    drop(store);
+    let files = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let tmp = |p: &std::path::PathBuf| p.extension().is_some_and(|e| e == "tmp");
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(tmp).collect()
+    };
+    let asked = Arc::new(web_time::Instant::now());
+    let check = || crate::store::try_write(&folder, &dir.join(LOG), &Arc::downgrade(&asked));
+    check().unwrap();
+    assert!(files(&dir).is_empty(), "{:?}", files(&dir));
+    let moved = Arc::new(AtomicUsize::new(0));
+    let (n, d) = (moved.clone(), dir.clone());
+    fault::install(
+        &dir,
+        Arc::new(move |step| {
+            if step == Step::Sync {
+                for f in files(&d) {
+                    std::fs::rename(&f, f.with_extension("moved"))?;
+                    n.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }),
+    );
+    let answer = check();
+    fault::remove(&dir);
+    assert_eq!(moved.load(Ordering::SeqCst), 1, "its file was moved away: {answer:?}");
+    assert!(answer.is_err(), "the file it made is still in the folder");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -315,7 +315,7 @@ impl Writer {
                 Ok(())
             }
             Err(e) => {
-                crate::store::discard_staging(&self.folder, &self.tmp, &file);
+                let _ = crate::store::discard_staging(&self.folder, &self.tmp, &file);
                 Err(e)
             }
         }

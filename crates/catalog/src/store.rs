@@ -91,16 +91,15 @@ pub(crate) fn try_write(folder: &OpenedFolder, log: &Path, asked: &std::sync::We
         .write_all(&vec![0; CHECK_BYTES])
         .and_then(|()| crate::fault::check(folder.path(), crate::fault::Step::Sync))
         .and_then(|()| file.sync_all());
-    discard_staging(folder, &tmp, &file);
+    let removed = discard_staging(folder, &tmp, &file);
     written?;
-    // (on Windows it goes as the handle closes)
+    removed?;
+    // (on Windows it goes as the handle closes; one that a virus scanner still has open can't be looked at)
     drop(file);
-    match std::fs::symlink_metadata(&tmp) {
-        Ok(_) => Err(io::Error::other(format!("{} can't be removed again", tmp.display()))),
-        // (there a file that is removed but that a virus scanner still has open can't be looked at)
-        Err(e) if e.kind() == io::ErrorKind::NotFound || cfg!(windows) => Ok(()),
-        Err(e) => Err(e),
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        return Err(io::Error::other(format!("{} can't be removed again", tmp.display())));
     }
+    Ok(())
 }
 
 /// A new file in `dir` under a name of its own: one that exists, whoever made it, is never opened or removed.
@@ -484,21 +483,20 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
 /// Remove the staging file of a save that failed, unless the folder or the name came to belong to another save. Where
 /// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`]. On Windows it goes by
 /// its handle, when the caller's handle closes, so a file that takes the name between the check and the removal is
-/// safe; only where that is refused and the volume gives no file ID is it removed by name.
-pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) {
-    let ours = check_staging(folder, path, file).is_ok();
+/// safe; only where that is refused and the volume gives no file ID is it removed by name. An error says that the file may
+/// still be there.
+pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) -> io::Result<()> {
+    check_staging(folder, path, file)?;
     #[cfg(windows)]
-    let ours =
-        ours && (crate::safe_file::open_file_id(file).is_none() || check_held_file(path, file, "the snapshot staging file was replaced").is_ok());
-    if !ours {
-        return;
-    }
-    #[cfg(windows)]
-    if crate::safe_file::discard_open_output(file).is_err() && crate::safe_file::open_file_id(file).is_none() {
-        let _ = std::fs::remove_file(path);
+    {
+        let has_id = crate::safe_file::open_file_id(file).is_some();
+        if has_id {
+            check_held_file(path, file, "the snapshot staging file was replaced")?;
+        }
+        crate::safe_file::discard_open_output(file).or_else(|e| if has_id { Err(e) } else { std::fs::remove_file(path) })
     }
     #[cfg(not(windows))]
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_file(path)
 }
 
 /// Check that `path` still names the regular file held open by the caller.
@@ -587,7 +585,7 @@ impl Store for FsStore {
         if let Err(e) = staged {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
             // folder or a name that came to belong to another save keeps its file
-            discard_staging(&self.folder, &tmp, &f);
+            let _ = discard_staging(&self.folder, &tmp, &f);
             return Err(e);
         }
         self.sync_dir();
@@ -660,14 +658,14 @@ impl Store for FsStore {
         let n = match written {
             Ok(n) => n,
             Err(e) => {
-                discard_staging(&self.folder, &tmp, &file);
+                let _ = discard_staging(&self.folder, &tmp, &file);
                 return Err(e);
             }
         };
         check_staging(&self.folder, &tmp, &file)?;
         if let Err(e) = crate::safe_file::rename_over(&tmp, &self.path(name), Some(&file)) {
             // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
-            discard_staging(&self.folder, &tmp, &file);
+            let _ = discard_staging(&self.folder, &tmp, &file);
             return Err(e);
         }
         self.sync_dir();
