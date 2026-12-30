@@ -1332,10 +1332,11 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
     Ok(Some(f))
 }
 
-/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`), with
-/// `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a regular file ignores it; a FIFO
-/// opened to write with no reader fails with `ENXIO`), and on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (the link
-/// itself is opened, not what it points to; its handle is no regular file). `opts` itself is left as it is.
+/// `opts` with the system's own no-follow open: `O_NOFOLLOW` on Unix (an open of a link fails with `ELOOP`, or
+/// `EMLINK` on FreeBSD), with `O_NONBLOCK` so that a FIFO put there since the look never makes the open wait (a
+/// regular file ignores it; a FIFO opened to write with no reader fails with `ENXIO`), and on Windows
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (the link itself is opened, not what it points to; its handle is no regular file).
+/// `opts` itself is left as it is.
 fn no_follow(opts: &OpenOptions) -> OpenOptions {
     let o = opts.clone();
     #[cfg(unix)]
@@ -1357,11 +1358,11 @@ fn no_follow(opts: &OpenOptions) -> OpenOptions {
     o
 }
 
-/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix) or a FIFO no one reads
-/// (`O_NONBLOCK`'s `ENXIO`).
-fn refused_by_the_open(e: &io::Error) -> bool {
+/// The open failed because a link is at the name (`O_NOFOLLOW`'s `ELOOP` on Unix, or `EMLINK` on FreeBSD) or a FIFO
+/// no one reads (`O_NONBLOCK`'s `ENXIO`).
+pub(crate) fn refused_by_the_open(e: &io::Error) -> bool {
     #[cfg(unix)]
-    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO));
+    return matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK | libc::ENXIO));
     #[cfg(not(unix))]
     {
         let _ = e;

@@ -362,7 +362,10 @@ impl Session {
             self.commit(label, fix)?;
             return Ok(Vec::new());
         }
-        let mut inverse = match self.apply_catalog(fix.clone()) {
+        let copied = self.copied_file_moved_by(&fix);
+        let applied = self.apply_catalog(fix.clone());
+        self.follow_copied_file(copied);
+        let mut inverse = match applied {
             Ok(inverse) => inverse,
             Err(err) => {
                 if matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. })) {
