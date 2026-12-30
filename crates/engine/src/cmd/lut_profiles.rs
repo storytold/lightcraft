@@ -468,6 +468,17 @@ fn admit_table(retained: &mut usize, samples: usize) -> bool {
     true
 }
 
+fn import_table_usage(retained: usize, previous: Option<usize>, samples: usize) -> std::result::Result<usize, &'static str> {
+    let mut next = retained.saturating_sub(previous.unwrap_or(0));
+    if admit_table(&mut next, samples) {
+        Ok(next)
+    } else if previous.is_some() {
+        Err("The replacement exceeds the library memory limit. The previous table is still in use.")
+    } else {
+        Err("The table exceeds the library memory limit. Remove unused profiles and try again.")
+    }
+}
+
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {
     let b = lightcraft_catalog::safe_file::read_regular(path, MAX_CUBE_BYTES)?;
@@ -521,7 +532,8 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
             && !admit_table(&mut retained, table.data.capacity().saturating_mul(3))
         {
             warnings.push(format!(
-                "Profile “{}”: not loaded, the library's profiles already hold {} MiB of colour tables. Remove profiles you don't use.",
+                "Profile “{}” was not loaded. Its table would exceed the {} MiB limit. Photos that use this profile render without it. \
+                 When space is available, reopen the library or import this profile again.",
                 p.name,
                 MAX_RETAINED_TABLE_BYTES >> 20
             ));
@@ -664,31 +676,25 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        let full = "profile tables exceed the library memory limit, remove unused profiles and try again";
-        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
-            // published again: its copy may have been restored or changed since the library opened, so what is
-            // registered can be missing or another table. The new table takes the place of the registered one in
-            // the budget; one that doesn't fit leaves a registered table as it is, and fails with none registered
-            // (a library copy can still be on disk after registration ran out of space).
-            let table_bytes = |t: &Lut3d| t.data.capacity().saturating_mul(3 * std::mem::size_of::<f32>());
-            let registered = s.media.imported_profiles.lut(&p.id).map(|t| table_bytes(&t));
-            let mut next = retained.saturating_sub(registered.unwrap_or(0));
-            if admit_table(&mut next, lut.data.capacity().saturating_mul(3)) {
-                p.publish(&mut s.media.imported_profiles, Some(lut), None);
-                retained = next;
-            } else if registered.is_none() {
-                failed.push(json!([name, full]));
+        let existing = already_imported(s, dir.is_some(), &display, &group, &lut).cloned();
+        let previous = existing
+            .as_ref()
+            .and_then(|p| s.media.imported_profiles.lut(&p.id))
+            .map(|t| t.data.capacity().saturating_mul(3 * std::mem::size_of::<f32>()));
+        let next = match import_table_usage(retained, previous, lut.data.capacity().saturating_mul(3)) {
+            Ok(next) => next,
+            Err(reason) => {
+                failed.push(json!([name, reason]));
                 continue;
             }
+        };
+        if let Some(p) = existing {
+            p.publish(&mut s.media.imported_profiles, Some(lut), None);
+            retained = next;
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
             }
-            continue;
-        }
-        let mut next = retained;
-        if !admit_table(&mut next, lut.data.capacity().saturating_mul(3)) {
-            failed.push(json!([name, full]));
             continue;
         }
         let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
@@ -1089,6 +1095,15 @@ mod tests {
             assert!(!super::windows_device_name(fine), "{fine}");
             assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
         }
+    }
+
+    #[test]
+    fn a_replacement_can_reuse_only_the_bytes_of_its_previous_table() {
+        let full = super::MAX_RETAINED_TABLE_BYTES;
+        let previous = Some(3 * std::mem::size_of::<f32>());
+        assert_eq!(super::import_table_usage(full, previous, 3), Ok(full));
+        assert!(super::import_table_usage(full, previous, 6).unwrap_err().contains("previous table is still in use"));
+        assert!(super::import_table_usage(full, None, 3).is_err());
     }
 
     #[test]
