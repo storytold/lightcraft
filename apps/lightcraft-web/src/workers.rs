@@ -114,7 +114,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
-                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, 0));
+                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, None, 0));
                 }
                 None => cache_miss = true,
             }
