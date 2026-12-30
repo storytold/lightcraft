@@ -422,12 +422,20 @@ static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
 fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
+    read_and_shorten_with(file, to, &lightcraft_catalog::safe_file::write_atomic)
+}
+
+/// [`read_and_shorten`], with `write` for the shorter record. When it fails, the long one is as good.
+fn read_and_shorten_with(file: &Path, to: &mut ReadTo, write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Added> {
     let _changing = lock(&CHANGING);
     let added = read(file, to)?;
     if !added.anew || added.lines <= 2 * added.exports.len() + 1000 {
         return Ok(added);
     }
-    lightcraft_catalog::safe_file::write_atomic(file, &[shortened_now(), to_lines(&added.exports)?].concat())?;
+    if let Err(e) = write(file, &[shortened_now(), to_lines(&added.exports)?].concat()) {
+        log::warn!("{}: can't be shortened: {e}", file.display());
+        return Ok(added);
+    }
     *to = ReadTo::default();
     read(file, to)
 }
@@ -562,6 +570,11 @@ mod tests {
 
         // most of a long record no longer counting, it is written again without that
         append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
+        // a disk without room for the shorter record: what the long one says still counts, and it is read on from there
+        let mut long = ReadTo::default();
+        let kept = read_and_shorten_with(&file, &mut long, &|_, _| Err(std::io::Error::other("disk full"))).unwrap();
+        assert_eq!(kept.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
+        assert!(!read(&file, &mut long).unwrap().anew);
         let shortened = read_and_shorten(&file, &mut ReadTo::default()).unwrap();
         assert_eq!(shortened.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
         assert_eq!((all().exports, all().lines), (shortened.exports, 4), "its first line and the three exports");
