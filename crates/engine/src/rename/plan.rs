@@ -1,4 +1,4 @@
-use super::fs::{MoveFs, RealFs, folded_path};
+use super::fs::{ListedSources, MoveFs, RealFs, folded_path};
 use super::moves::{
     BatchMoveError, OccupiedPackets, SidecarDestinations, StemShare, StemShares, completed_destinations, has_stem_packet, move_all_guarded,
     other_file_of_stem, rest_after_move_back, reverse_completed, set_file_ops_to, share_key,
@@ -279,7 +279,7 @@ impl Session {
                 return Err(EngineError::Other(message));
             }
         };
-        ops.extend(Self::moved_sidecar_records(reads, &completed_destinations(&completed), None));
+        ops.extend(self.moved_sidecar_records(reads, &completed_destinations(&completed), None));
         let op = Op::Batch { ops };
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
@@ -319,20 +319,23 @@ impl Session {
             return Vec::new();
         }
         let to: HashMap<&str, &str> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        // (a folder that many of them leave is listed once, not for each)
+        let listed = std::cell::LazyCell::new(|| ListedSources::new(fs, moves));
         self.catalog
             .photos()
             .filter_map(|photo| {
                 let Source::File { path: from } = &photo.source else { return None };
                 let destination = *to.get(from.as_str())?;
                 let (_, read) = crate::sidecar::sidecar_read(photo)?;
-                let source = super::moves::sidecar_move_source(fs, from, read?.beside(from)?);
+                let source = super::moves::sidecar_move_source(&*listed, from, read?.beside(from)?);
                 Some(MovingSidecarRead { photo: photo.clone(), source, destination })
             })
             .collect()
     }
 
     /// Follow the packet the move actually delivered, including copies and renamed packets.
-    pub(crate) fn moved_sidecar_records(reads: Vec<MovingSidecarRead<'_>>, sidecars: &SidecarDestinations, history: Option<&Op>) -> Vec<Op> {
+    /// What Find Missing Photos saw of it goes along, as it was seen then.
+    pub(crate) fn moved_sidecar_records(&self, reads: Vec<MovingSidecarRead<'_>>, sidecars: &SidecarDestinations, history: Option<&Op>) -> Vec<Op> {
         if reads.is_empty() {
             return Vec::new();
         }
@@ -356,7 +359,9 @@ impl Session {
                         None if ending.beside(read.destination).as_ref() == Some(&read.source) => &read.source,
                         _ => return None,
                     };
-                    crate::sidecar::SidecarEnding::of(there, read.destination)
+                    let there = crate::sidecar::SidecarEnding::of(there, read.destination)?;
+                    self.found_sidecar_renamed(read.photo.id, ending, &there);
+                    Some(there)
                 })
             })
             .collect()
@@ -486,7 +491,7 @@ impl Session {
         set_file_ops_to(op, &to, &mut keep);
         reads.retain(|read| to.contains(read.destination));
         let sidecars = e.sidecar_destinations.into_iter().collect();
-        keep.extend(Self::moved_sidecar_records(reads, &sidecars, None));
+        keep.extend(self.moved_sidecar_records(reads, &sidecars, None));
         for op in &mut keep {
             super::moves::repair_inverse_names(op);
         }

@@ -2920,7 +2920,7 @@ impl Session {
                 return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
         };
-        let records = Self::moved_sidecar_records(reads, &rename::completed_destinations(&completed), Some(op));
+        let records = self.moved_sidecar_records(reads, &rename::completed_destinations(&completed), Some(op));
         let adjusted = (!records.is_empty()).then(|| {
             let mut ops = match op.clone() {
                 Op::Batch { ops } => ops,

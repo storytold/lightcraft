@@ -1421,7 +1421,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.copy_of = None;
         q.copy_name = None;
         // (no sidecar is copied: one that is beside the new file was never read)
-        q.sidecar_read_profile = crate::sidecar::sidecar_read(&ph).map(|(profile, _)| profile.to_string());
+        q.sidecar_read_profile = Some(crate::sidecar::sidecar_read(&ph).map_or(crate::sidecar::NONE_READ, |(profile, _)| profile).to_string());
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();

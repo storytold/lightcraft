@@ -175,7 +175,7 @@ struct Read {
     /// Where its sidecar was looked for.
     lookup: SidecarLookup,
     op: Op,
-    from: String,
+    from: PathBuf,
     /// What reading its sidecar had to say; reported only when the read is committed.
     warnings: Vec<crate::import::ImportWarning>,
     /// The sidecar named a profile made for another camera, so the photo kept its own: counted as `keptOwnProfile` by
@@ -379,15 +379,7 @@ impl FolderMetadataJob {
                     }
                     match (read, photo) {
                         (Ok(Some((op, from, warnings))), Some(photo)) => {
-                            self.reads.push(Read {
-                                id,
-                                photo,
-                                lookup,
-                                op,
-                                from: from.display().to_string(),
-                                warnings,
-                                kept_own_profile: kept.contains(&id),
-                            });
+                            self.reads.push(Read { id, photo, lookup, op, from, warnings, kept_own_profile: kept.contains(&id) });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -491,6 +483,7 @@ impl FolderMetadataJob {
             Direction::Read => {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
+                let mut sources = Vec::new();
                 let mut kept = Vec::new();
                 let reads = std::mem::take(&mut self.reads);
                 let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
@@ -501,13 +494,14 @@ impl FolderMetadataJob {
                             kept.push(r.id);
                         }
                         self.warnings.extend(r.warnings);
-                        read.push(json!({"id": r.id.0, "from": r.from}));
+                        read.push(json!({"id": r.id.0, "from": r.from.display().to_string()}));
+                        sources.push((r.id, r.from));
                     } else {
                         self.failed.push(json!({"id": r.id.0, "error": CHANGED_WHILE_READ}));
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
+                    s.commit_sidecar_reads("Read Metadata from Files", ops, &sources)?;
                     // the photos of this read that kept their own profile are said by the command that commits it
                     for id in kept {
                         s.note_kept_own_profile(id);

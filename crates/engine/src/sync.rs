@@ -1389,6 +1389,7 @@ impl SyncCommit {
         // Only count kept profiles if the commit goes through, matching a failed nested command.
         let before = s.take_kept_own_profile();
         let mut ops = Vec::new();
+        let mut sources = Vec::new();
         let mut held = Vec::new();
         // an entry's warnings and held crop count only once its metadata is in the library
         let mut warnings = Vec::new();
@@ -1397,6 +1398,7 @@ impl SyncCommit {
             if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
                 continue;
             }
+            let from = sc.as_ref().ok().and_then(|sc| sc.beside_file.as_ref()?.beside(&path));
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
                 // as Read Metadata from File: changed content is reloaded first, for pixels and geometry
                 s.sidecar_op_reloading(id, reload.as_ref().map(|r| &r.info), |base, _| match &reload {
@@ -1407,6 +1409,7 @@ impl SyncCommit {
             match built {
                 Ok((op, mut found, crop)) => {
                     ops.push(op);
+                    sources.extend(from.map(|from| (id, from)));
                     if let Some(crop) = crop {
                         held.push((id, path.clone(), stamp, crop));
                     }
@@ -1424,7 +1427,7 @@ impl SyncCommit {
         }
         let n = ops.len();
         if n > 0 {
-            match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
+            match s.commit_sidecar_reads("Read Metadata from File", ops, &sources) {
                 Ok(()) => {
                     report.kept_own_profile += noted.len();
                     for id in noted {

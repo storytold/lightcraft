@@ -1829,6 +1829,7 @@ pub(crate) fn catalog_photo(src: &CatalogPhoto, id: PhotoId, now: &str) -> Photo
     if is_catalog_video(src) {
         p.kind = lightcraft_catalog::MediaKind::Video;
     }
+    p.sidecar_read_profile = Some(crate::sidecar::NONE_READ.into());
     p
 }
 

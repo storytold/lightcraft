@@ -506,7 +506,7 @@ pub struct Photo {
     /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
     /// sidecar was read, or a save has since written LightCraft's settings beside the reference. After `.xmp/` or
     /// `.CR3.xmp/` when it was the sidecar beside the file that was read, named so after the photo's stem, not a packet in
-    /// the file or in a catalog (the engine's `sidecar_read`).
+    /// the file or in a catalog (the engine's `sidecar_read`). Empty when the photo came into the library without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).

@@ -1819,6 +1819,51 @@ fn saves_keep_what_a_never_read_sidecar_says() {
     }
 }
 
+/// LightCraft's settings in a sidecar don't say that this library knows its values: another library can have written it. The
+/// title there stays, whether the photo was located, its file is back, or it was imported before the sidecar came. Once
+/// this library has saved it, a title cleared is cleared there (review of #6787).
+#[test]
+fn saves_keep_what_the_sidecar_of_another_lightcraft_library_says() {
+    let demo = Session::with_demo();
+    let mut other = (**demo.catalog.photos().next().unwrap()).clone();
+    other.meta.title = "Teton dawn".into();
+    let theirs = crate::sidecar::sidecar_packet(&other, &demo.catalog);
+    assert!(lightcraft_meta::parse_xmp(&theirs).unwrap().lc_settings.is_some());
+    for (case, file) in [
+        ("located", "found/test.png"),
+        ("located, from an earlier version", "found/test.png"),
+        ("back", "originals/Photos/test.ARW"),
+        ("imported", "found/new.png"),
+    ] {
+        let (dir, mut s, imported) = never_read_photo(&format!("unread-other-library-{}", case.len()), None);
+        let file = dir.join(file);
+        write_png_with_exposure(&file, 8, None);
+        let id = if case == "imported" {
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            s.catalog.photos().find(|p| p.file_name == "new.png").unwrap().id
+        } else {
+            imported.id
+        };
+        if case.ends_with("earlier version") {
+            s.catalog.apply(lightcraft_catalog::Op::SetSidecarReadProfile { id, profile: None }).unwrap();
+        }
+        let sidecar = file.with_extension("xmp");
+        std::fs::write(&sidecar, &theirs).unwrap();
+        if case.starts_with("located") {
+            s.execute("photo.relink", &json!({"id": id.0, "path": file.to_string_lossy()})).unwrap();
+        }
+        let saved = || lightcraft_meta::parse_xmp(&std::fs::read_to_string(&sidecar).unwrap()).unwrap().metadata;
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+        assert_eq!((saved().rating, saved().title.as_deref()), (Some(4), Some("Teton dawn")), "{case}");
+        for (title, now) in [("Mine", Some("Mine")), ("", None)] {
+            s.execute("photo.setMeta", &json!({"ids": [id.0], "title": title})).unwrap();
+            assert_eq!(saved().title.as_deref(), now, "{case}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A packet inside the photo's file is not the sidecar beside it: one that another app adds after the import keeps its
 /// title when the photo is saved, until LightCraft reads it.
 #[test]
@@ -2021,6 +2066,67 @@ fn a_sidecar_replaced_after_the_relink_counts_as_unread_until_it_is_read() {
         }
         let title = (!read_again).then(|| "Teton dawn".to_string());
         assert_eq!(rated_sidecars(&mut s, &dir)[0], (Some(4), title), "read again: {read_again}");
+    }
+}
+
+/// A replaced sidecar is read when the read of its folder is committed: not by one that is dropped, as the photo was edited
+/// meanwhile, but by Read Metadata from Files and Synchronize Folder alike (review of #6787).
+#[test]
+fn a_sidecar_replaced_after_the_relink_is_read_once_a_folder_read_commits() {
+    use crate::cmd::folder_metadata::{Direction, FolderMetadataJob};
+
+    for case in ["dropped", "read", "synchronized"] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-folder-{case}"));
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+        let folder = dir.join("link").to_string_lossy().into_owned();
+        if case == "synchronized" {
+            s.execute("folder.synchronize", &json!({"path": folder, "importNew": false, "readMetadata": true})).unwrap();
+        } else {
+            let mut job = FolderMetadataJob::plan(&s, Direction::Read, &folder).unwrap();
+            while job.step(&mut s) {}
+            if case == "dropped" {
+                s.execute("photo.rate", &json!({"ids": ids, "rating": 2})).unwrap();
+            }
+            s.execute_fn("test.finish", |s| job.finish(s)).unwrap();
+        }
+        let read = case != "dropped";
+        assert!(s.catalog.photos().all(|p| (p.meta.title == "Teton dawn") == read), "{case}");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        let title = (!read).then(|| "Teton dawn".to_string());
+        assert_eq!(rated_sidecars(&mut s, &dir)[0], (Some(4), title), "{case}");
+    }
+}
+
+/// A rename takes along what the search saw of the sidecar, also under a full name (where a raw owns `first.xmp`) and back
+/// again: one that was replaced before it is still unread, and one that wasn't is still read (review of #6787).
+#[test]
+fn renaming_a_found_photo_does_not_make_its_replaced_sidecar_count_as_read() {
+    for (replaced, raw, undone, sidecar) in
+        [(true, false, false, "first.xmp"), (true, true, false, "first.jpeg.xmp"), (true, true, true, "one.xmp"), (false, false, false, "first.xmp")]
+    {
+        let case = format!("replaced {replaced}, raw {raw}, undone {undone}");
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-renamed-{replaced}-{raw}-{undone}"));
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        if replaced {
+            std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        }
+        if raw {
+            let raw = dir.join("link").join("first.dng");
+            std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+            s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        }
+        let ids = json!([s.catalog.photos().find(|p| p.file_name == "one.jpeg").unwrap().id.0]);
+        s.execute("photo.rename", &json!({"ids": ids, "template": "first"})).unwrap();
+        if undone {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = std::fs::read_to_string(dir.join("real").join(sidecar)).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&saved).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), replaced.then_some("Teton dawn")), "{case}");
     }
 }
 

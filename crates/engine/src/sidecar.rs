@@ -134,6 +134,11 @@ pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && !(listed(a) && listed(b))
 }
 
+/// Whether `path` is the sidecar with `ending` beside the file of `p`.
+fn is_sidecar_of(p: &Photo, ending: &SidecarEnding, path: &Path) -> bool {
+    file_path(p).and_then(|original| ending.beside(original)).is_some_and(|at| one_file(&at, path))
+}
+
 /// An existing sidecar for `original`: the preferred naming first, then the other one (also
 /// accepting `.XMP` and `.Xmp`, and a full name whose photo extension differs in case, such as
 /// `IMG_1.cr3.xmp` beside `IMG_1.CR3`, which a case-sensitive file system would otherwise miss).
@@ -1480,10 +1485,11 @@ const UNREAD: &str = "unread";
 /// The [`OWNED`] properties a save of `fresh` leaves in the sidecar `old`: those `old` states, `fresh` has no value
 /// for, and LightCraft never read. An empty field in the library then says nothing about the file, where after a read
 /// it says that the user cleared it. `read`: another app's sidecar was read into the photo since the last save
-/// ([`ProfileAtSave::read`]), so nothing is unread. In a sidecar LightCraft has saved, only what that save listed
+/// ([`ProfileAtSave::read`]), so nothing is unread. In a sidecar this library has saved, only what that save listed
 /// ([`UNREAD`]) still is; a property LightCraft has had a value for since is off the list, so clearing it clears it in
-/// the file. A rating always has a value (0 is one), so it is always LightCraft's.
-fn unread_properties(old: &str, fresh: &str, read: bool) -> Vec<&'static str> {
+/// the file. LightCraft's settings alone don't tell that: another library can have written them (`ours`,
+/// [`ProfileAtSave::ours`]). A rating always has a value (0 is one), so it is always LightCraft's.
+fn unread_properties(old: &str, fresh: &str, read: bool, ours: bool) -> Vec<&'static str> {
     const KEYWORDS: [&str; 2] = ["dc:subject", "lr:hierarchicalSubject"];
     if read {
         return Vec::new();
@@ -1491,7 +1497,7 @@ fn unread_properties(old: &str, fresh: &str, read: bool) -> Vec<&'static str> {
     let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
     let (Some(old), Some(fresh)) = (parse(old), parse(fresh)) else { return Vec::new() };
     let left = old.properties.get(&format!("lc:{UNREAD}")).and_then(|v| v.first()).map_or("", String::as_str);
-    let unread = |name: &str| old.lc_settings.is_none() || left.split_ascii_whitespace().any(|n| n == name);
+    let unread = |name: &str| !ours || old.lc_settings.is_none() || left.split_ascii_whitespace().any(|n| n == name);
     // (one list of keywords, written in two ways: the file's paths beside LightCraft's names would be read as both)
     let keywords = KEYWORDS.iter().any(|n| fresh.properties.contains_key(*n));
     let stated = |name: &str| fresh.properties.contains_key(name) || (keywords && KEYWORDS.contains(&name));
@@ -1547,12 +1553,18 @@ pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCr
 
 /// The profile `p` had when another app's packet was last read into it, and which sidecar beside its file that was, when
 /// it was one: `.xmp/lc.color`. A save to another one then doesn't take it for read. Records made before that was kept
-/// have none: they don't say what was read, and what a sidecar holds is not removed on a guess.
+/// have none: they don't say what was read, and what a sidecar holds is not removed on a guess. An empty profile: no
+/// packet was read ([`NONE_READ`]). `None`: the last one was LightCraft's own, saved or read, or the photo is from before
+/// that was told apart.
 pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarEnding>)> {
     let at_read = p.sidecar_read_profile.as_deref()?;
     let marked = at_read.starts_with('.').then(|| at_read.split_once('/')).flatten();
     Some(marked.map_or((at_read, None), |(ending, profile)| (profile, Some(SidecarEnding(ending.to_string())))))
 }
+
+/// The record of a photo that has neither read nor saved a sidecar beside its file: what one put there says is unread, also
+/// when another LightCraft library wrote it.
+pub(crate) const NONE_READ: &str = "";
 
 /// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has.
 pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> String {
@@ -1600,10 +1612,13 @@ pub(crate) fn sidecar_unread_after_search(p: &Photo, path: &str, compared: Optio
 }
 
 /// The op that takes the sidecar from the read record of `p`, unless `same` (given it and the path of `p`'s file) says that
-/// it is the photo's at its new place too.
+/// it is the photo's at its new place too. A photo without a record (LightCraft wrote its sidecar) doesn't say which one
+/// that was: it is asked of `IMG_1.xmp`.
 fn unread_unless(p: &Photo, same: impl FnOnce(&SidecarEnding, &str) -> bool) -> Option<Op> {
-    let (profile, ending) = sidecar_read(p)?;
-    let ending = ending?;
+    let (profile, ending) = match sidecar_read(p) {
+        Some((profile, ending)) => (profile, ending?),
+        None => (NONE_READ, SidecarEnding(".xmp".into())),
+    };
     let same = file_path(p).is_some_and(|old| same(&ending, old));
     (!same).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
 }
@@ -1662,6 +1677,9 @@ pub(crate) struct ProfileAtSave<'a> {
     /// That read was of the sidecar the save goes to: what the library has no value for was then cleared in LightCraft
     /// ([`unread_properties`]).
     pub read: bool,
+    /// Develop settings of LightCraft's in that sidecar are this library's, as far as the photo's record tells
+    /// ([`sidecar_read`]): not when it says that no sidecar was read, or that the one read was replaced since.
+    pub ours: bool,
     /// Which file that sidecar was when it was found to be the one that was read, where only that is known: another one in
     /// its place was not read.
     pub seen: Option<crate::import::RestoreStamp>,
@@ -1776,8 +1794,8 @@ fn sidecar_contents(
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
     // (looked at after its content was read: one put there in between counts as another)
-    let read = profile.read && profile.seen.is_none_or(|seen| sidecar_stamp(path) == Some(seen));
-    let unread = text.map(|old| unread_properties(old, &fresh, read)).unwrap_or_default();
+    let read = profile.read && profile.seen.is_none_or(|seen| sidecar_stamp(path).is_some_and(|now| now.same_after_rename(seen)));
+    let unread = text.map(|old| unread_properties(old, &fresh, read, profile.ours)).unwrap_or_default();
     owned.retain(|p| !unread.contains(p));
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
@@ -2426,17 +2444,18 @@ impl Session {
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = sidecar_read(p);
-        let read_here = |ending: &SidecarEnding| file_path(p).and_then(|original| ending.beside(original)).is_some_and(|at| one_file(&at, &path));
+        let read_here = |ending: &SidecarEnding| is_sidecar_of(p, ending, &path);
         let here = read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here));
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || matches!(read, Some((_, None)));
         let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seen = found.get(&id).filter(|found| found.is(&path)).map(|found| found.seen);
+        let seen = found.get(&id).filter(|found| found.endings.iter().any(read_here)).map(|found| found.seen);
         drop(found);
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
-            at_read: read.map(|(profile, _)| profile),
+            at_read: read.map(|(profile, _)| profile).filter(|profile| *profile != NONE_READ),
             read: here,
+            ours: !settled,
             seen,
             luts: &self.lut_profiles,
         };
@@ -2453,12 +2472,32 @@ impl Session {
         Ok(SidecarSaved { path, merged, backup })
     }
 
+    /// Commit the `ops` of reading the photos' packets, each of `reads` from its file, as one undo step. Only then are they
+    /// read: a dropped or failed read leaves what Find Missing Photos saw of the sidecar, so one replaced since stays unread.
+    pub(crate) fn commit_sidecar_reads(&mut self, label: &str, ops: Vec<Op>, reads: &[(PhotoId, PathBuf)]) -> Result<()> {
+        self.commit_keeping_wb(label, Op::Batch { ops })?;
+        for (id, from) in reads {
+            self.forget_found_sidecar(*id, from);
+        }
+        Ok(())
+    }
+
     /// The sidecar `path` of photo `id` was read or saved: how Find Missing Photos saw it says nothing any more. How it saw
     /// the photo's other sidecar still does.
     fn forget_found_sidecar(&self, id: PhotoId, path: &Path) {
+        let Some(p) = self.catalog.photo(id) else { return };
         let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if found.get(&id).is_some_and(|found| found.is(path)) {
+        if found.get(&id).is_some_and(|found| found.endings.iter().any(|ending| is_sidecar_of(p, ending, path))) {
             found.remove(&id);
+        }
+    }
+
+    /// LightCraft moves photo `id`, and its sidecar goes along from `was` to `now`: what Find Missing Photos saw of it holds
+    /// under both names, as the move can still fail or be undone.
+    pub(crate) fn found_sidecar_renamed(&self, id: PhotoId, was: &SidecarEnding, now: &SidecarEnding) {
+        let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = found.get_mut(&id).filter(|found| found.endings.contains(was) && !found.endings.contains(now)) {
+            found.endings.push(now.clone());
         }
     }
 
@@ -2517,7 +2556,6 @@ impl Session {
         if let Some(info) = &full {
             self.note_orientation(info);
         }
-        self.forget_found_sidecar(id, &from);
         let (op, mut warnings, _) = self.sidecar_op_reloading(id, full.as_ref(), |base, changed| {
             // (the packet is parsed again for the reloaded photo; the orientation the file states was read with the
             // packet, and stays what it was)
@@ -3150,7 +3188,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
             )
             .is_err()
         );
@@ -3174,7 +3212,7 @@ mod tests {
             "t",
             false,
             false,
-            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] },
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] },
         )
         .unwrap();
         assert!(!merged && data == fresh);
@@ -3203,7 +3241,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, seen: None, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
             )
             .is_err()
         );

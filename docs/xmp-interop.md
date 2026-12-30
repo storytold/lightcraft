@@ -135,7 +135,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
   for, except the rating, `lc:` and `lcKeep:maskCurves`: an empty title in the library then doesn't mean that the user cleared it. The save
   lists them in `lc:unread` (property names separated by spaces), so later saves keep them too. A property leaves the
   list once LightCraft has a value for it, and the list goes once the sidecar has been read; from then on, clearing
-  the field clears it in the file (issue #6544).
+  the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
+  have written it. Only a photo added by an earlier version, whose record doesn't say whether its library saved the
+  sidecar, still takes it for one, until the photo is relinked to a file in another folder or with another name.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
