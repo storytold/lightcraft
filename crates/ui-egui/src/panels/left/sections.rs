@@ -117,11 +117,17 @@ pub(super) fn pinned_header(app: &mut LightcraftApp, ui: &mut egui::Ui, placed: 
 /// Folders also offers the ways to fill it ([`IMPORT_WAYS`]), as rows.
 fn empty_hint(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection) {
     let t = Tokens::get(ui.ctx());
-    let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
-    register(ui, format!("sidebarEmpty:{}", section.id()), r);
+    // A deep tree in another section can make the content wider than the panel.
+    // Keep this message inside the viewport and let translations take another line.
+    let left = ui.cursor().left().max(ui.clip_rect().left()) + tree_label_lead(ui.ctx());
+    let right = visible_right(ui).min(ui.max_rect().right());
     let text = crate::i18n::tr(section.empty_hint());
-    let galley = ui.painter().layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text_dim);
-    ui.painter().galley(pos2(r.left() + tree_label_lead(ui.ctx()), r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+    let galley = ui.painter().layout(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text_dim, (right - left).max(1.0));
+    let size = galley.size();
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT.max(size.y)));
+    register(ui, format!("sidebarEmpty:{}", section.id()), r);
+    let label = Rect::from_min_size(pos2(left, r.center().y - size.y / 2.0), size);
+    ui.place(label, egui::Label::new(galley).selectable(false));
     if section == SidebarSection::Folders {
         folders_import_rows(app, ui);
     }

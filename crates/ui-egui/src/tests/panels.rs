@@ -3179,6 +3179,38 @@ fn tooltip_shown(h: &Headless) -> bool {
 
 const LONG_NAME: &str = "Lake Como Wedding-Day and a name much longer than any sidebar row can show";
 
+/// Hiding photo counts must not also hide the folder's colour label, or let its
+/// text run off the visible edge when the rows are wider than the panel.
+#[test]
+fn a_sidebar_without_counts_keeps_the_folder_mark_and_full_name_available() {
+    let path = format!("/pics/{LONG_NAME}");
+    let services = Services { png: None, local_places: Some(Vec::new()), ..Default::default() };
+    let mut h = folders_app_prepared(&[&format!("{path}/one/two/three/a.jpg")], [1100.0, 960.0], services, |app| {
+        app.ui.show_counts = false;
+        app.run("folder.label", json!({"path": path, "label": "red"})).unwrap();
+    });
+    h.view.ctx.enable_accesskit();
+    for width in [LEFT_WIDTH.max, LEFT_WIDTH.min] {
+        let reply = h.request("ui.set", json!({"leftWidth":width}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(SETTLE);
+        let name = widget(&h, &format!("label:libfolder:{path}"));
+        let mark = widget(&h, &format!("labelMark:libfolder:{path}"));
+        assert!(!has(&h, &format!("count:libfolder:{path}")));
+        assert!(name.right() < mark.left() && mark.right() <= sidebar_edge(&h), "name {name:?}, mark {mark:?} at {width}");
+    }
+    let at = widget(&h, &format!("source:libfolder:{path}")).center();
+    let reply = h.request("ui.move", json!({"x":at.x,"y":at.y}), T);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        h.step_until(T, |h| {
+            let tree = h.view.accesskit.as_ref().unwrap();
+            tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Label && node.value() == Some(LONG_NAME))
+        }),
+        "the tooltip shows the full folder name"
+    );
+}
+
 /// A name never runs past the photo count: it is cut with an ellipsis, in full on hover.
 #[test]
 fn a_long_name_stops_at_the_count_and_shows_in_full_on_hover() {
