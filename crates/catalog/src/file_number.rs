@@ -5,18 +5,20 @@ use std::fs::{File, Metadata};
 use std::path::Path;
 
 /// The number of the open `file` on its volume, and the volume's. `None` when the file system gives none. Whether the
-/// file has the same one when it is opened again depends on the file system ([`numbers_last`]).
-pub fn file_number(file: &File, meta: &Metadata) -> Option<(u64, u64)> {
+/// file has the same one when it is opened again depends on the file system ([`numbers_last`]). On Windows the number is
+/// the full 128-bit file ID, not the shorter index, which two files on ReFS can share; where the volume gives no full ID
+/// the result is `None`.
+pub fn file_number(file: &File, meta: &Metadata) -> Option<(u64, u128)> {
     #[cfg(unix)]
     let number = {
         use std::os::unix::fs::MetadataExt;
         let _ = file;
-        Some((meta.dev(), meta.ino()))
+        Some((meta.dev(), u128::from(meta.ino())))
     };
     #[cfg(windows)]
     let number = {
         let _ = meta;
-        winapi_util::file::information(file).ok().map(|i| (i.volume_serial_number(), i.file_index()))
+        lightcraft_wincolor::open_file_id(file).map(|(volume, id)| (volume, u128::from_le_bytes(id)))
     };
     #[cfg(not(any(unix, windows)))]
     let number = {

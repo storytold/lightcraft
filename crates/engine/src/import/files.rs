@@ -429,7 +429,7 @@ fn modified_differs(a: Option<std::time::Duration>, b: Option<std::time::Duratio
 }
 
 /// Whether the file at `path` has another number than `known`, on a disk whose numbers last. It opens the file.
-fn is_another_file(path: &str, known: Option<(u64, u64)>) -> bool {
+fn is_another_file(path: &str, known: Option<(u64, u128)>) -> bool {
     use lightcraft_catalog::file_number::{file_number, numbers_last};
     let Some((_, known)) = known else { return false };
     let now = || {
