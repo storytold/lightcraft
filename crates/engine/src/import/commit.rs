@@ -1589,11 +1589,16 @@ fn finish_moves(
         }
         return;
     }
+    let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
+    let purged_canonical: std::collections::HashSet<PathBuf> = purged_paths.iter().filter_map(|old| std::fs::canonicalize(old).ok()).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
-        if purged_paths.iter().any(|old| same_import_file(old, &from)) {
+        let is_purged_source = !purged_paths.is_empty()
+            && (purged_normalized.contains(&normalize_import_path(&from))
+                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
+        if is_purged_source {
             let reason = format!(
                 "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
                 p.dst.display()
