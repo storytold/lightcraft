@@ -573,6 +573,11 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### A virtual copy relinked to another file keeps its own Upright correction
+- Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
+  original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode
+  and the other Geometry settings are still carried over (issue #7397).
+
 ### A photo with very many named faces no longer hangs the app
 - A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few

@@ -758,6 +758,184 @@ fn transfers_between_files_carry_the_upright_mode_not_the_matrix() {
     }
 }
 
+/// Issue #7397: a virtual copy relinked to another file is a photo of that file, so its correction and the original's
+/// stay apart, whichever way the settings go. Relinked to the same picture elsewhere, it still takes the correction.
+#[test]
+fn a_virtual_copy_relinked_to_another_file_keeps_its_own_upright() {
+    let auto_sync = "develop.merge";
+    for (i, command) in ["develop.paste", "develop.sync", "develop.pastePrevious", auto_sync].into_iter().enumerate() {
+        for (same_picture, from_copy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let src = temp_dir(&format!("upright-relinked-{i}-{same_picture}-{from_copy}"));
+            let mut s = Session::new().with_fs();
+            let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+            let other = src.join("other.jpg");
+            if same_picture {
+                std::fs::copy(src.join("arch.jpg"), &other).unwrap();
+            } else {
+                write_jpeg_seeded(&other, 60, 40, 1, 99);
+            }
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+            s.execute("photo.relink", &json!({"id": copy.0, "path": other.to_string_lossy()})).unwrap();
+            assert_ne!(s.catalog.photo(copy).unwrap().source, s.catalog.photo(id).unwrap().source);
+            let (from, to) = if from_copy { (copy, id) } else { (id, copy) };
+            let set = |h: Homography| json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}});
+            let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+            s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+            s.execute("develop.merge", &set(own)).unwrap();
+            s.execute("library.select", &json!({"ids": [from.0]})).unwrap();
+            if command == auto_sync {
+                s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+                s.execute(command, &set(moved)).unwrap();
+            } else {
+                s.execute("develop.merge", &set(moved)).unwrap();
+                s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+                if command == "develop.sync" {
+                    s.selection = crate::Selection { ids: vec![from, to], active: Some(from) };
+                } else {
+                    s.execute("library.select", &json!({"ids": [to.0]})).unwrap();
+                }
+                s.execute(command, &json!({"groups": ["geometry"]})).unwrap();
+            }
+            let got = dev(&s, to).geometry;
+            let want = if same_picture { moved } else { own };
+            assert!(
+                got.upright == Upright::Auto && same(got.upright_transform, want),
+                "{command}, same picture {same_picture}, from the copy {from_copy}: {got:?}"
+            );
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+}
+
+/// Settings copied from a photo still count as its file's after the file is renamed or converted to DNG, and after that
+/// step is undone and redone: the virtual copy, which moved along, takes the copied correction. Neither file is told by a
+/// stored content hash: the renamed one has none, and the DNG has another.
+#[test]
+fn copied_upright_follows_its_file_through_a_rename_and_a_dng_conversion() {
+    for convert in [false, true] {
+        for steps in [&[][..], &["edit.undo"], &["edit.undo", "edit.redo"]] {
+            let src = temp_dir(&format!("upright-follow-{convert}-{}", steps.len()));
+            let mut s = Session::new().with_fs();
+            let id = if convert {
+                // a synthetic raw (stored as DNG, catalogued as a NEF so Convert to DNG takes it)
+                let raw = src.join("shot.dng");
+                std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+                s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+                let id = s.catalog.photos().next().unwrap().id;
+                let source = s.catalog.photo(id).unwrap().source.clone();
+                s.catalog
+                    .apply(lightcraft_catalog::Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None })
+                    .unwrap();
+                id
+            } else {
+                let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+                forget_hash(&mut s, id);
+                id
+            };
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+            let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+            copy_geometry_of(&mut s, copy, own, id, moved);
+            let before = s.catalog.photo(id).unwrap().source.clone();
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            if convert {
+                let r = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+                assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+            } else {
+                s.execute("photo.rename", &json!({"ids": [id.0], "template": "{name}-renamed"})).unwrap();
+            }
+            assert_ne!(s.catalog.photo(copy).unwrap().source, before);
+            for step in steps {
+                s.execute(step, &json!({})).unwrap();
+            }
+            s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+            s.execute("develop.paste", &json!({})).unwrap();
+            let got = dev(&s, copy).geometry;
+            assert!(same(got.upright_transform, moved), "convert {convert}, then {steps:?}: {got:?}");
+            let _ = std::fs::remove_dir_all(&src);
+        }
+    }
+}
+
+/// `photo.relink` can point at another picture, so settings copied before it stay the old file's: the virtual copy still
+/// at that file takes the correction, also once it is the only one left there and is renamed.
+#[test]
+fn copied_upright_stays_with_the_old_file_after_a_relink() {
+    for rename in [None, Some("original"), Some("copy")] {
+        let src = temp_dir(&format!("upright-follow-relink-{}", rename.unwrap_or("none")));
+        let mut s = Session::new().with_fs();
+        let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+        forget_hash(&mut s, id);
+        let other = src.join("other.jpg");
+        write_jpeg_seeded(&other, 60, 40, 1, 99);
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+        copy_geometry_of(&mut s, copy, own, id, moved);
+        s.execute("photo.relink", &json!({"id": id.0, "path": other.to_string_lossy()})).unwrap();
+        if let Some(which) = rename {
+            let target = if which == "copy" { copy } else { id };
+            s.execute("photo.rename", &json!({"ids": [target.0], "template": "{name}-renamed"})).unwrap();
+        }
+        s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+        s.execute("develop.paste", &json!({})).unwrap();
+        let got = dev(&s, copy).geometry;
+        assert!(same(got.upright_transform, moved), "renamed {rename:?}: {got:?}");
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+/// Give `target` the Upright correction `own` and `from` the correction `copied`, and copy `from`'s Geometry.
+fn copy_geometry_of(s: &mut Session, target: lightcraft_catalog::PhotoId, own: Homography, from: lightcraft_catalog::PhotoId, copied: Homography) {
+    for (id, h) in [(target, own), (from, copied)] {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}})).unwrap();
+    }
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+}
+
+/// Drop `id`'s stored content hash, as a catalog import that read only headers leaves it.
+fn forget_hash(s: &mut Session, id: lightcraft_catalog::PhotoId) {
+    let p = s.catalog.photo(id).unwrap();
+    let op = lightcraft_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: None,
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.content_stamp().to_owned(),
+    };
+    s.catalog.apply(op).unwrap();
+}
+
+/// The same for a copy relinked to a file that can't be read: the content on record was the original's.
+#[test]
+fn a_virtual_copy_relinked_to_an_unreadable_file_keeps_its_own_upright() {
+    let src = temp_dir("upright-relinked-unreadable");
+    let mut s = Session::new().with_fs();
+    let id = import_jpeg(&mut s, &src, "arch", 1, Some(&lightroom(1)));
+    let other = src.join("other.jpg");
+    std::fs::write(&other, b"not a picture").unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id": copy.0, "path": other.to_string_lossy()})).unwrap();
+    let set = |h: Homography| json!({"settings": {"geometry": {"upright": "auto", "upright_transform": h}}});
+    let (moved, own) = (placed(2, Orientation::Normal, 60.0, 40.0), placed(4, Orientation::Normal, 60.0, 40.0));
+    s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("develop.merge", &set(own)).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.merge", &set(moved)).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    let got = dev(&s, copy).geometry;
+    assert!(same(got.upright_transform, own), "{got:?}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A crop paste carries the source's rotation: the target's own Upright correction turns with it.
 #[test]
 fn a_crop_paste_that_turns_the_photo_turns_its_upright() {
