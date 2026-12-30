@@ -161,7 +161,7 @@ impl Visited {
 }
 
 /// Look at what is on show: another place than last time goes into the history, however it was reached. Called every
-/// frame, and after each command of a script, so that places visited within one frame count as well.
+/// frame, and after each request of a script, so that places visited within one frame count as well.
 pub(crate) fn note(app: &mut LightcraftApp) {
     let library = app.session.library_generation();
     if app.visited.library != library {

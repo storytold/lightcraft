@@ -112,6 +112,20 @@ fn back_passes_over_a_deleted_album() {
     assert_eq!(h.app.session.source, trip);
 }
 
+/// A view shown by `ui.set` counts as visited too when the script goes on to the next one before a frame is drawn.
+#[test]
+fn back_goes_through_views_set_within_one_frame() {
+    let mut h = demo();
+    let replies = ["map", "people"].map(|view| h.send("ui.set", json!({"view": view})).unwrap());
+    h.step();
+    for reply in replies {
+        let r = reply.try_recv().expect("answered within the one frame");
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    run(&mut h, "view.historyBack", json!({}));
+    assert_eq!(h.app.ui.view, ViewMode::Map);
+}
+
 /// Leaving an edited photo keeps a version of it. When that can't be written to disk, the place is reached all the same,
 /// not taken for one that is gone, and the error is told.
 #[test]
