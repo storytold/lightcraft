@@ -15,6 +15,11 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### File and folder names use the camera's plain name
+- `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
+  instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
+  names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+
 ### Import: a reloaded Duplicate isn't taken for the original
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
