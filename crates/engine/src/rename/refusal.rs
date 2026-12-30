@@ -77,22 +77,43 @@ fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String
     }
 }
 
+/// Where folders are, whatever links lead to them.
+#[derive(Default)]
+pub(crate) struct Folders(HashMap<PathBuf, PathBuf>);
+
+impl Folders {
+    /// `path` in the folder it is really in. As spelled when that can't be told.
+    pub(crate) fn place(&mut self, path: &Path) -> PathBuf {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return path.to_owned() };
+        if !self.0.contains_key(dir) {
+            // (a folder still to be made is in one that is there)
+            let to_make = || Some(dir.parent()?.canonicalize().ok()?.join(dir.file_name()?));
+            let real = dir.canonicalize().ok().or_else(to_make).unwrap_or_else(|| dir.to_owned());
+            self.0.insert(dir.to_owned(), real);
+        }
+        self.0.get(dir).map_or_else(|| path.to_owned(), |real| real.join(name))
+    }
+}
+
 /// The photos of `moves` that can't go with the ones before them, each with why: an XMP sidecar of one of the two takes a
 /// name that the other needs for a different one, to put it there or to find it.
-/// Such photos come from different folders: the paths compare as spelled, as one folder has no two files of one name.
+/// Such photos come from different folders, which can lead to one: the paths compare by where they are, with the names as
+/// spelled, as one folder has no two files of one name.
 fn sidecar_clashes(moves: &[(String, String)], files: &dyn MoveFs, wanted: impl Fn(&(String, String)) -> Vec<WantedName>) -> Vec<(String, String)> {
     let same = |a: &Path, b: &Path| a == b || matches!((files.packet_version(a), files.packet_version(b)), (Ok(a), Ok(b)) if a == b);
     let mut going = HashMap::<PathBuf, Vec<WantedName>>::new();
     let mut clashes = Vec::new();
+    let mut folders = Folders::default();
     for m in moves {
-        let names = wanted(m);
-        if let Some(w) =
-            names.iter().find(|w| going.get(&w.name).is_some_and(|all| all.iter().any(|o| (o.taken || w.taken) && !same(&o.packet, &w.packet))))
+        let names: Vec<(PathBuf, WantedName)> = wanted(m).into_iter().map(|w| (folders.place(&w.name), w)).collect();
+        if let Some((_, w)) = names
+            .iter()
+            .find(|(place, w)| going.get(place).is_some_and(|all| all.iter().any(|o| (o.taken || w.taken) && !same(&o.packet, &w.packet))))
         {
             clashes.push((m.0.clone(), left_behind_message(&m.1, &w.packet, &w.name, true, false)));
         } else {
-            for w in names {
-                going.entry(w.name.clone()).or_default().push(w);
+            for (place, w) in names {
+                going.entry(place).or_default().push(w);
             }
         }
     }

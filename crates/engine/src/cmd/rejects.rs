@@ -7,7 +7,7 @@ use lightcraft_catalog::{Catalog, Flag, Photo, PhotoId, Source, file_name_index_
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::rename::{RealFs, RenamePlan, relative_link};
+use crate::rename::{Folders, RealFs, RenamePlan, relative_link};
 use crate::{Result, Session};
 
 /// The folder's name on disk, in every language: moving back finds it by this name.
@@ -35,8 +35,9 @@ struct Moves {
     photos: Vec<(PhotoId, String, std::result::Result<String, &'static str>)>,
     /// The files looked at (virtual copies share one), with why one stays.
     files: HashMap<String, Option<String>>,
-    /// The new places given out, without regard to case.
+    /// The new places given out, without regard to case or to the links that lead there.
     taken: HashSet<String>,
+    folders: Folders,
 }
 
 impl Moves {
@@ -79,7 +80,7 @@ impl Moves {
         }
         let to = into.join(name);
         // (a link that leads nowhere is a name taken too)
-        if to.symlink_metadata().is_ok() || !self.taken.insert(to.to_string_lossy().to_lowercase()) {
+        if to.symlink_metadata().is_ok() || !self.taken.insert(self.folders.place(&to).to_string_lossy().to_lowercase()) {
             return Err(format!("{} already has a file of that name", into.display()));
         }
         // (two photos of one file would be one when it moves next)

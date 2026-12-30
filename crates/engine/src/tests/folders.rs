@@ -1592,6 +1592,30 @@ fn a_linked_sidecar_keeps_only_the_photo_it_belongs_to() {
     }
 }
 
+/// The `Rejects` of two shoots are links to one folder: what can't be there together doesn't go there together.
+#[cfg(unix)]
+#[test]
+fn rejects_folders_that_are_one_folder_do_not_mix_photos_up() {
+    let dir = Scratch::new("rejects-one-folder");
+    std::fs::create_dir_all(dir.0.join("all")).unwrap();
+    for shoot in ["one", "two"] {
+        std::fs::create_dir_all(dir.0.join(shoot)).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("all"), dir.0.join(shoot).join("Rejects")).unwrap();
+    }
+    // (the first `a.jpg` has no sidecar, and would read the DNG's as its own)
+    std::fs::write(dir.0.join("two/a.jpg.xmp"), "<dng/>").unwrap();
+    let mut s = Session::new();
+    let ids = ["one/a.jpg", "one/b.jpg", "two/a.jpg.dng", "two/b.jpg"].map(|path| add_file(&mut s, &dir.path(path), path));
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(r["moved"], 2, "{r}");
+    let files = ids.map(|id| file_of(&s, id));
+    assert_eq!(files, ["one/Rejects/a.jpg", "one/Rejects/b.jpg", "two/a.jpg.dng", "two/b.jpg"].map(|path| dir.path(path)), "{r}");
+    assert_eq!(std::fs::read_to_string(dir.0.join("two/a.jpg.xmp")).unwrap(), "<dng/>");
+}
+
 /// A link to `originals/x.jpg` would lead to `Rejects/originals/x.jpg` from there.
 #[cfg(unix)]
 #[test]
