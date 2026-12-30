@@ -319,11 +319,15 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan_with(src, info, s, req, false, None);
+    // Every dab counts, including those outside a render window. The whole output has the
+    // same scale as the window and needs no image proxies to count them.
+    let (settings, _) = resolve_render_settings(src, info, s, req.overlay);
+    let frame = frame_for(src, info, &settings, req.apply_crop);
+    let (w, h) = req.size(&frame);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
-                && masks::brush_over_budget(strokes, &p.frame.for_mask(m.on_photo), p.w, p.h)
+                && masks::brush_over_budget(strokes, &frame.for_mask(m.on_photo), w, h)
             {
                 return Err(format!("mask \"{}\": the brush strokes hold more than {} dabs at this size", m.name, masks::MAX_STROKE_DABS));
             }
@@ -666,7 +670,7 @@ pub struct Plan<'a> {
     /// Top-left of the rendered window in the whole output (zero for a whole-frame render).
     pub origin: (usize, usize),
     /// Set when Glow takes its light field from a separate whole-frame read ([`glow_field`]).
-    /// The cache combines this key with source identity.
+    /// The cache combines this key with source identity and any sampled alpha revision.
     pub glow_key: Option<u64>,
     alpha: bool,
     glow_size: (usize, usize),
@@ -689,7 +693,17 @@ pub fn plan_shared<'a>(src: &Arc<Rgb32f>, info: &SourceInfo, s: &'a DevelopSetti
     plan_with(src, info, s, req, true, Some(src))
 }
 
-// Scene-linear taps and brush validation use the frame without measuring a haze map.
+fn resolve_render_settings<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, overlay: Overlay) -> (Cow<'a, DevelopSettings>, bool) {
+    let (resolved, profile_look_applied) = profiles::resolve(s, info);
+    let mut settings = match resolved {
+        Cow::Borrowed(b) => upright::resolve(src, info, b),
+        Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
+    };
+    visualize::adjust_settings(overlay, &mut settings);
+    (settings, profile_look_applied)
+}
+
+// Scene-linear taps use the frame without measuring a haze map.
 fn plan_with<'a>(
     src: &Rgb32f,
     info: &SourceInfo,
@@ -698,12 +712,7 @@ fn plan_with<'a>(
     dehaze: bool,
     shared: Option<&Arc<Rgb32f>>,
 ) -> Plan<'a> {
-    let (resolved, profile_look_applied) = profiles::resolve(s, info);
-    let mut settings: Cow<'a, DevelopSettings> = match resolved {
-        Cow::Borrowed(b) => upright::resolve(src, info, b),
-        Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
-    };
-    visualize::adjust_settings(req.overlay, &mut settings);
+    let (mut settings, profile_look_applied) = resolve_render_settings(src, info, s, req.overlay);
     let mut frame = frame_for(src, info, &settings, req.apply_crop);
     frame.downscale = req.downscale.filter();
     let (full_w, full_h) = req.size(&frame);
@@ -712,8 +721,8 @@ fn plan_with<'a>(
     let native = ((nw.round() as usize).max(1), (nh.round() as usize).max(1));
     let downsized_glow = glow::active(&settings) && (native.0 > full_w || native.1 > full_h);
     let glow_size = if downsized_glow { native } else { (full_w, full_h) };
-    // Windows and the larger Glow read share spot sources picked from the whole frame.
-    if (req.window.is_some() || downsized_glow) && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
+    // A window shares its spot sources with other windows of the whole frame.
+    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
         let proxy = spots::SourceProxy::new(src, info, &settings);
         let picked: Vec<Option<lightcraft_geom::Point>> =
             settings.spots.iter().map(|sp| sp.source_offset.or_else(|| proxy.as_ref()?.pick(sp, None))).collect();
@@ -821,12 +830,13 @@ fn plan_with<'a>(
             key.finish()
         });
         hash_of((
-            (format!("{:?}", full.0), full.1, full.2, native_long),
+            (format!("{:?}", full.0), full.1, full.2, glow_size, native_long),
             local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
             format!("{:?}", (&s.process, &s.disabled_sections, &s.spots, &s.red_eye, &s.optics)),
             format!("{:?}", negative::enabled(s).then_some(&s.negative)),
             info.local_tone.as_ref().filter(|_| local_tone::enabled(info, s)).map(|lt| format!("{lt:?}")),
-            (signed_nr, looks::keeps_negatives(info), d.nr_outliers, alpha),
+            // The field's input can run signed NR at a different scale from the output.
+            (info.raw, signed_nr, looks::keeps_negatives(info), d.nr_outliers, alpha),
             lens_blur::key(s, limit),
             mattes,
             glow::key(s),
@@ -870,6 +880,14 @@ fn plan_with<'a>(
         glow_size,
         glow_source: shared.filter(|_| glow_key.is_some()).map(Arc::downgrade),
     };
+    if downsized_glow && req.window.is_none() && plan.settings.spots.iter().any(spots::uses_auto_source) {
+        // Resolve on exactly the scene the spots read at output size. Both renderers and
+        // the native Glow extraction then use those same source locations.
+        let (mut scene, _) = sample_scene(src, render_alpha(src, info, alpha), &plan);
+        prepare_spot_input(&mut scene, info, &plan);
+        let method = spots::HealMethod::of(&plan.settings);
+        spots::resolve_auto_sources(&scene, &mut plan.settings.to_mut().spots, &plan.frame, plan.px_per_long, method);
+    }
     if air_proxy.is_some() || context_proxy.is_some() {
         // (Glow brightens what Dehaze and the neighbourhood see: the proxies take the whole frame's light)
         let field = glow_field(src, info, &plan);
@@ -967,24 +985,46 @@ impl GlowSource {
     }
 }
 
-/// Light fields by source pixels, whole-frame settings and source metadata, oldest first.
-type GlowFields = Mutex<Vec<(GlowSource, u64, SourceInfo, Arc<glow::Field>)>>;
+/// The plan keys the pre-Glow stages. Weak references track shared RGB and alpha revisions
+/// without keeping their pixels alive.
+struct GlowFieldKey {
+    plan: u64,
+    source: GlowSource,
+    alpha: Option<Weak<Plane>>,
+}
+
+impl GlowFieldKey {
+    fn matches(&self, other: &Self) -> bool {
+        self.plan == other.plan
+            && self.source.matches(&other.source)
+            && match (&self.alpha, &other.alpha) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// Cached light fields, oldest first.
+type GlowFields = Mutex<Vec<(GlowFieldKey, Arc<glow::Field>)>>;
 
 fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<glow::Field>> {
-    let key = p.glow_key?;
-    let source = GlowSource::new(src, p.glow_source.as_ref());
+    let key = GlowFieldKey {
+        plan: p.glow_key?,
+        source: GlowSource::new(src, p.glow_source.as_ref()),
+        alpha: info.alpha.as_ref().filter(|_| p.alpha).map(Arc::downgrade),
+    };
     let lock = || cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let matches = |e: &(GlowSource, u64, SourceInfo, Arc<glow::Field>), source: &GlowSource| e.1 == key && e.0.matches(source) && e.2 == *info;
-    if let Some(e) = lock().iter().find(|e| matches(e, &source)) {
-        return Some(e.3.clone());
+    if let Some((_, field)) = lock().iter().find(|(k, _)| k.matches(&key)) {
+        return Some(field.clone());
     }
     let keep = |field: glow::Field| {
         let mut c = lock();
-        if let Some(e) = c.iter().find(|e| matches(e, &source)) {
-            return Some(e.3.clone());
+        if let Some((_, field)) = c.iter().find(|(k, _)| k.matches(&key)) {
+            return Some(field.clone());
         }
         let field = Arc::new(field);
-        c.push((source, key, info.clone(), field.clone()));
+        c.push((key, field.clone()));
         if c.len() > GLOW_FIELDS_KEPT {
             c.remove(0);
         }
@@ -1034,8 +1074,12 @@ fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'
             }
             lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &tile, black);
             denoise_and_blur(&mut img, info, &tile, noise.as_ref(), subject.as_ref(), limit);
-            let own = if g == t { img } else { img.crop(t.x - g.x, t.y - g.y, t.w, t.h) };
-            extraction.add_covered_tile(&own, (t.x, t.y), Some(full));
+            if g != t {
+                let (x, y) = (t.x - g.x, t.y - g.y);
+                img = img.into_crop(x, y, t.w, t.h);
+                alpha = alpha.map(|a| a.into_crop(x, y, t.w, t.h));
+            }
+            extraction.add_covered_tile(&img, alpha.as_ref(), (t.x, t.y), Some(full));
         }
     }
     keep(extraction.finish(s, p.px_per_long)?)
@@ -1110,7 +1154,7 @@ fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<g
     let limit = masks::max_masks(full, *fw, *fh);
     let subject = lens_blur::subject_estimate(src, s, reduced.mattes.as_deref());
     denoise_and_blur(&mut img, info, &reduced, colour_noise(src, info, &reduced).as_ref(), subject.as_ref(), limit);
-    glow::field_with_frame(&img, s, (*fw, *fh), p.px_per_long, Some(full))
+    glow::field_with_frame(&img, alpha.as_ref(), s, (*fw, *fh), p.px_per_long, Some(full))
 }
 
 /// Scale the pre-Glow stages to their own input frame. This subplan only runs the stages that seed the field.
@@ -1144,11 +1188,16 @@ fn glow_input_plan<'a>(src: &Rgb32f, info: &SourceInfo, p: &'a Plan<'_>, w: usiz
 /// Add Glow to the rendered scene-linear image. Reuse a whole-frame field where the render
 /// itself doesn't contain all the full-resolution pixels.
 pub fn apply_glow(img: &mut Rgb32f, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    apply_glow_with_alpha(img, None, src, info, p);
+}
+
+/// Apply Glow using the rendered image's post-retouch opacity when it preserves transparency.
+fn apply_glow_with_alpha(img: &mut Rgb32f, alpha: Option<&Plane>, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     if let Some(f) = glow_field(src, info, p) {
         f.add_to(img, p.origin, (p.full.1, p.full.2));
     } else {
         let size = (img.width, img.height);
-        if let Some(f) = glow::field_with_frame(img, &p.settings, size, p.px_per_long, Some(&p.frame)) {
+        if let Some(f) = glow::field_with_frame(img, alpha, &p.settings, size, p.px_per_long, Some(&p.frame)) {
             f.add_to(img, (0, 0), size);
         }
     }
@@ -1286,13 +1335,8 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
 /// [`lin_cpu`] of an image that keeps transparency: retouching moves its `alpha` with the colour.
 fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
-    // (the negative becomes a positive before anything edits it)
-    negative::apply_in(img, s, Some(&p.frame));
-    // (before the white balance: the gain's input is the as-shot development, as in the file)
-    local_tone::apply(img, info, p);
-    local::white_balance_for_nr(img, info, s, p.signed_nr);
+    prepare_spot_input(img, info, p);
     let measured = looks::keeps_negatives(info);
-    optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, measured);
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
     // A measured look needs signed healing even without colour NR. With no noise
@@ -1300,6 +1344,16 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     let black = black.filter(|_| p.signed_nr).or(measured.then_some(0.0));
     spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
+}
+
+/// The scene that spot removal reads, before any spot has written to it.
+fn prepare_spot_input(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    let s = &*p.settings;
+    // The negative becomes a positive first. The camera's gain takes the as-shot development.
+    negative::apply_in(img, s, Some(&p.frame));
+    local_tone::apply(img, info, p);
+    local::white_balance_for_nr(img, info, s, p.signed_nr);
+    optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, looks::keeps_negatives(info));
 }
 
 fn denoise_and_blur(
@@ -1310,11 +1364,16 @@ fn denoise_and_blur(
     subject: Option<&lens_blur::SubjectEstimate>,
     limit: usize,
 ) {
+    denoise_scene(img, info, p, noise);
+    lens_blur::apply_up_to(img, p, subject, limit, None);
+}
+
+fn denoise_scene(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, noise: Option<&nrc_joint::JointNoise>) {
     local::denoise(img, &p.settings, p.detail_scale, noise);
+    // Clamp signed samples after denoising so dark neutral areas keep their colour (#5639).
     if p.signed_nr && !looks::keeps_negatives(info) {
         local::clamp_after_nr(img);
     }
-    lens_blur::apply_up_to(img, &p.settings, &p.frame, p.px_per_long, p.mattes.as_deref(), subject, limit);
 }
 
 fn render_alpha<'a>(src: &Rgb32f, info: &'a SourceInfo, keep: bool) -> Option<&'a Plane> {
@@ -1478,7 +1537,7 @@ fn prepare_cpu(
             // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
             let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
             denoise_and_blur(&mut img, info, plan, colour_noise.as_ref().map(|c| &c.1), subject.as_ref(), masks::max_masks(frame, w, h));
-            apply_glow(&mut img, src_img, info, plan);
+            apply_glow_with_alpha(&mut img, alpha.as_ref(), src_img, info, plan);
             Arc::new(img)
         }
     };
@@ -1583,14 +1642,7 @@ fn render_impl(
 /// exposed scene colours, as [`MaskShape::ColorRange`](lightcraft_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
 pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, p: lightcraft_geom::Point) -> Option<[f64; 3]> {
-    with_select_image(src, info, s, req, |plan, img, gain| {
-        let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
-        let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
-        if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
-            return None;
-        }
-        Some(select_lab_3x3(img, 0..plan.w, 0..plan.h, cx as usize, cy as usize, gain))
-    })
+    ColorRangePicker::new(src, info, s, req, None).point(p)
 }
 
 /// Points of the sampling grid across each side of an area ([`color_range_sample_area`]).
@@ -1629,12 +1681,63 @@ pub fn color_range_sample_area(
     info: &SourceInfo,
     s: &DevelopSettings,
     req: &RenderRequest,
-    [a, b]: [lightcraft_geom::Point; 2],
+    area: [lightcraft_geom::Point; 2],
     near: Covered<'_>,
     max: usize,
 ) -> Option<AreaColors> {
-    with_select_image(src, info, s, req, |plan, img, gain| {
-        let to_out = plan.frame.norm_to_out(plan.w, plan.h);
+    ColorRangePicker::new(src, info, s, req, None).area(area, near, max)
+}
+
+/// The scene guide a Color Range mask samples, with the exposure gain used for colour comparison.
+pub struct ColorRangePicker {
+    img: Rgb32f,
+    frame: geometry::Frame,
+    gain: f32,
+}
+
+impl ColorRangePicker {
+    /// A mask used by Lens Blur picks from the input of its first blur pass. Other masks pick
+    /// after Glow. Pass `None` for the ordinary mask guide.
+    pub fn new(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, mask: Option<u32>) -> Self {
+        // Match the render's section eyes and HDR/SDR exposure.
+        let effective = s.effective();
+        let rendition = settings_for(&effective, req);
+        let plan = plan_with(src, info, &rendition, req, false, None);
+        let (mut img, mut alpha) = sample_scene(src, render_alpha(src, info, plan.alpha), &plan);
+        lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &plan, black_noise(src, info, &plan));
+
+        let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
+        let stop_before = mask.filter(|&id| lens_blur::reads_mask(&plan.settings, limit, id));
+        let glow = glow::active(&plan.settings);
+        if glow || stop_before.is_some() || plan.signed_nr {
+            denoise_scene(&mut img, info, &plan, colour_noise(src, info, &plan).as_ref());
+        }
+        if glow || stop_before.is_some() {
+            let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+            lens_blur::apply_up_to(&mut img, &plan, subject.as_ref(), limit, stop_before);
+        }
+        if glow && stop_before.is_none() {
+            apply_glow_with_alpha(&mut img, alpha.as_ref(), src, info, &plan);
+        }
+        let gain = (plan.settings.light.exposure as f32).exp2();
+        Self { img, frame: plan.frame, gain }
+    }
+
+    /// Pick a point as in [`color_range_sample`].
+    pub fn point(&self, p: lightcraft_geom::Point) -> Option<[f64; 3]> {
+        let (w, h) = (self.img.width, self.img.height);
+        let o = self.frame.norm_to_out(w, h).apply(p);
+        let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
+        if cx < 0 || cy < 0 || cx >= w as i64 || cy >= h as i64 {
+            return None;
+        }
+        Some(select_lab_3x3(&self.img, 0..w, 0..h, cx as usize, cy as usize, self.gain))
+    }
+
+    /// Pick representative colours as in [`color_range_sample_area`].
+    pub fn area(&self, [a, b]: [lightcraft_geom::Point; 2], near: Covered<'_>, max: usize) -> Option<AreaColors> {
+        let (w, h) = (self.img.width, self.img.height);
+        let to_out = self.frame.norm_to_out(w, h);
         let (a, b) = (to_out.apply(a), to_out.apply(b));
         if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite()) {
             return None;
@@ -1649,56 +1752,22 @@ pub fn color_range_sample_area(
             let past = (hi.min(len as f64).ceil() as usize).max(first + 1).min(len);
             Some((first, past - first))
         };
-        let (x0, nx) = span(a.x, b.x, plan.w)?;
-        let (y0, ny) = span(a.y, b.y, plan.h)?;
+        let (x0, nx) = span(a.x, b.x, w)?;
+        let (y0, ny) = span(a.y, b.y, h)?;
         // evenly spread: each pixel once when there are no more than the grid has
         let at = |first: usize, len: usize, i: usize| first + (2 * i + 1) * len / (2 * len.min(AREA_GRID));
         let mut points = Vec::with_capacity(nx.min(AREA_GRID) * ny.min(AREA_GRID));
         for j in 0..ny.min(AREA_GRID) {
             for i in 0..nx.min(AREA_GRID) {
                 // (nothing outside the rectangle is averaged in)
-                let lab = select_lab_3x3(img, x0..x0 + nx, y0..y0 + ny, at(x0, nx, i), at(y0, ny, j), gain);
+                let lab = select_lab_3x3(&self.img, x0..x0 + nx, y0..y0 + ny, at(x0, nx, i), at(y0, ny, j), self.gain);
                 if lab.iter().all(|v| v.is_finite()) {
                     points.push(lab);
                 }
             }
         }
         Some(representative_colors(points, near, max))
-    })
-}
-
-/// Run `f` on the image a colour-range mask picks from: the exposed-scene source of a render
-/// fitting `req` (before the exposure gain, which is passed along).
-fn with_select_image<R>(
-    src: &Rgb32f,
-    info: &SourceInfo,
-    s: &DevelopSettings,
-    req: &RenderRequest,
-    f: impl FnOnce(&Plan<'_>, &Rgb32f, f32) -> R,
-) -> R {
-    // Pick from the same settings as the render: disabled panels contribute nothing, and an
-    // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
-    let effective = s.effective();
-    let rendition = settings_for(&effective, req);
-    let plan = plan_with(src, info, &rendition, req, false, None);
-    let (mut img, mut alpha) = sample_scene(src, render_alpha(src, info, plan.alpha), &plan);
-    lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &plan, black_noise(src, info, &plan));
-    if glow::active(&plan.settings) {
-        let noise = colour_noise(src, info, &plan);
-        let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
-        let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
-        denoise_and_blur(&mut img, info, &plan, noise.as_ref(), subject.as_ref(), limit);
-        apply_glow(&mut img, src, info, &plan);
-    } else if plan.signed_nr {
-        // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
-        // noise of a dark area no longer averages out and tints the picked colour (#5639).
-        local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
-        if !looks::keeps_negatives(info) {
-            local::clamp_after_nr(&mut img);
-        }
     }
-    let gain = (plan.settings.light.exposure as f32).exp2();
-    f(&plan, &img, gain)
 }
 
 /// The mean selection-space OkLab of the 3 × 3 pixels around (`cx`, `cy`), those of them within the
@@ -1880,6 +1949,123 @@ fn glow_edit_keeps_noise_key() {
     let (a, b) = (plan(&src, &info, &base, &req), plan(&src, &info, &glowing, &req));
     assert_eq!(a.noise_key, b.noise_key);
     assert_ne!(a.pre_nr_key, b.pre_nr_key);
+}
+
+#[cfg(test)]
+#[test]
+fn glow_field_cache_tracks_sampled_alpha_without_retaining_it() {
+    let (w, h) = (32, 24);
+    let src = Arc::new(Rgb32f::filled(w, h, [0.5; 3]));
+    let mut info = SourceInfo { alpha: Some(Arc::new(Plane::filled(w, h, 0.5))), ..Default::default() };
+    let mut settings = DevelopSettings::default();
+    settings.effects.glow.amount = 100.0;
+    settings.effects.glow.range = 100.0;
+    let cache = GlowFields::default();
+    let field = |info: &SourceInfo, alpha| {
+        let req = RenderRequest { alpha, ..RenderRequest::fit(w / 2, h / 2) };
+        let p = plan_shared(&src, info, &settings, &req);
+        glow_field_in(&cache, &src, info, &p).expect("a downsized render's light field")
+    };
+    let flattened = field(&info, false);
+    let straight = field(&info, true);
+    assert!(Arc::ptr_eq(&straight, &field(&info, true)));
+
+    let alpha = info.alpha.as_mut().expect("the source alpha");
+    Arc::make_mut(alpha).data.fill(1.0);
+    let alpha = Arc::downgrade(alpha);
+    assert!(Arc::ptr_eq(&flattened, &field(&info, false)));
+    let changed = field(&info, true);
+    let light = |field: &glow::Field| {
+        let mut pixel = Rgb32f::new(1, 1);
+        field.add_to(&mut pixel, (w / 4, h / 4), (w / 2, h / 2));
+        pixel.get(0, 0)[0]
+    };
+    assert!(light(&changed) > light(&straight), "alpha changes the unflattened highlights");
+
+    drop(info);
+    assert!(alpha.upgrade().is_none(), "cached fields must release their source alpha");
+}
+
+#[cfg(test)]
+fn downsized_clone(highlight: f32) -> (Rgb32f, DevelopSettings, RenderRequest) {
+    use lightcraft_develop::{GlowStyle, Spot, SpotMode};
+    use lightcraft_geom::Point;
+
+    let src = Rgb32f::from_fn(512, 256, |x, y| if x.abs_diff(264) < 7 && y.abs_diff(136) < 7 { [highlight; 3] } else { [0.02; 3] });
+    let mut s = DevelopSettings::default();
+    s.effects.glow.style = GlowStyle::Bloom;
+    s.effects.glow.range = 0.0;
+    s.spots.push(Spot { mode: SpotMode::Clone, points: vec![Point::new(16.5 / 32.0, 8.5 / 16.0)], size: 0.001, feather: 0.0, ..Spot::default() });
+    (src, s, RenderRequest::fit(32, 16))
+}
+
+#[cfg(test)]
+#[test]
+fn downsized_glow_below_the_knee_keeps_the_automatic_clone() {
+    let (src, mut s, req) = downsized_clone(0.45);
+    let info = SourceInfo::default();
+    let cloned = render(&src, &info, &s, &req).image;
+    let mut without_clone = s.clone();
+    without_clone.spots.clear();
+    assert_ne!(cloned, render(&src, &info, &without_clone, &req).image);
+
+    s.effects.glow.amount = 100.0;
+    assert_eq!(cloned, render(&src, &info, &s, &req).image);
+}
+
+#[cfg(test)]
+#[test]
+fn native_glow_uses_the_patch_picked_at_output_size() {
+    let (src, mut s, req) = downsized_clone(8.0);
+    let info = SourceInfo::default();
+    let p = plan(&src, &info, &s, &req);
+    let (mut img, _) = sample_scene(&src, None, &p);
+    prepare_spot_input(&mut img, &info, &p);
+    let l = spots::layout(&s.spots[0], &p.frame, p.w, p.h, p.px_per_long).expect("a visible clone");
+    let (dx, dy) = spots::auto_source(&img, l.pts[0], l.r);
+    let (w, h) = (p.w, p.h);
+
+    s.effects.glow.amount = 100.0;
+    let light = |s: &DevelopSettings| {
+        let p = plan(&src, &info, s, &req);
+        let field = glow_field_in(&GlowFields::default(), &src, &info, &p).expect("a native light field");
+        let mut img = Rgb32f::new(p.w, p.h);
+        field.add_to(&mut img, (0, 0), (p.w, p.h));
+        img
+    };
+    let auto = light(&s);
+    s.spots[0].source_offset = Some(lightcraft_geom::Point::new(f64::from(dx.round()) / w as f64, f64::from(dy.round()) / h as f64));
+    assert_eq!(auto, light(&s));
+
+    // The bright patch covers the entire search at native size. Copying within it leaves more light.
+    s.spots[0].source_offset = Some(lightcraft_geom::Point::ZERO);
+    let total = |img: &Rgb32f| img.data.iter().map(|p| p[0]).sum::<f32>();
+    assert!(total(&auto) < total(&light(&s)));
+}
+
+#[cfg(test)]
+#[test]
+fn brush_budget_does_not_sample_the_glow_or_spot_proxies() {
+    use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+
+    let (src, mut s, mut req) = downsized_clone(0.45);
+    s.effects.glow.amount = 100.0;
+    s.masks.push(Mask {
+        visible: true,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::default(),
+            invert: false,
+            shape: MaskShape::Brush { strokes: vec![BrushStroke { points: vec![lightcraft_geom::Point::new(0.5, 0.5)], ..BrushStroke::default() }] },
+        }],
+        ..Mask::default()
+    });
+    // Dab counts need the geometry, so they can be validated before the pixels are available.
+    let dimensions_only = Rgb32f { data: Vec::new(), ..src };
+    let info = SourceInfo::default();
+    assert!(check_brush_budget(&dimensions_only, &info, &s, &req).is_ok());
+    req.window = Some(PixelWindow { x: 14, y: 6, w: 5, h: 5 });
+    assert!(check_brush_budget(&dimensions_only, &info, &s, &req).is_ok());
 }
 
 #[cfg(test)]

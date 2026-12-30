@@ -370,6 +370,11 @@ impl DevelopSettings {
             }
             Section::Color => self.treatment != base.treatment || self.wb.mode != base.wb.mode,
             Section::PointColor => self.point_colors != base.point_colors,
+            Section::Effects => {
+                let (a, b) = (&self.effects.glow, &base.effects.glow);
+                let active = |amount: f64| amount.is_finite() && amount > 0.0;
+                a.style != b.style && (active(a.amount) || active(b.amount))
+            }
             // the style only shows once the vignette has an amount
             Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
             Section::Detail => {
@@ -1059,6 +1064,19 @@ mod tests {
 mod glow_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn glow_style_marks_effects_when_glow_has_an_amount() {
+        let mut base = DevelopSettings::default();
+        let mut styled = base.clone();
+        styled.effects.glow.style = GlowStyle::Streak;
+        assert!(!styled.panel_differs(&base, "effects"));
+
+        base.effects.glow.amount = 60.0;
+        styled.effects.glow.amount = 60.0;
+        assert!(styled.panel_differs(&base, "effects"));
+    }
+
     #[test]
     fn glow_survives_roundtrip_copy_and_reset() {
         let s = DevelopSettings::default().merged(&json!({"effects":{"glow":{"style":"streak","amount":70,"spread":85,"direction":45}}})).unwrap();

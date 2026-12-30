@@ -7,9 +7,12 @@
 use lightcraft_color::{Mat3, REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, GlowStyle};
 use lightcraft_geom::Affine;
-use lightcraft_raster::{Image, Rgb32f, par_rows};
+use lightcraft_raster::{Image, Plane, Rgb32f, par_rows};
 
-use crate::{geometry::Frame, optics::Warp};
+use crate::{
+    geometry::{Frame, visible},
+    optics::Warp,
+};
 
 const GRID_EDGE: usize = 768;
 
@@ -46,7 +49,7 @@ pub struct Field {
     light: LightGrid,
     amount: f32,
     tint: [f32; 3],
-    diffusion_frame: Option<Frame>,
+    warp_frame: Option<Frame>,
 }
 
 enum LightGrid {
@@ -59,12 +62,19 @@ enum LightGrid {
 /// itself, or any image of it at least as large as [`grid_size`] (a reduced render of the frame).
 /// `None` when Glow is off or `img`/`px_per_long` is unusable.
 pub fn field(img: &Rgb32f, s: &DevelopSettings, full: (usize, usize), px_per_long: f64) -> Option<Field> {
-    field_with_frame(img, s, full, px_per_long, None)
+    field_with_frame(img, None, s, full, px_per_long, None)
 }
 
-pub(crate) fn field_with_frame(img: &Rgb32f, s: &DevelopSettings, full: (usize, usize), px_per_long: f64, frame: Option<&Frame>) -> Option<Field> {
+pub(crate) fn field_with_frame(
+    img: &Rgb32f,
+    alpha: Option<&Plane>,
+    s: &DevelopSettings,
+    full: (usize, usize),
+    px_per_long: f64,
+    frame: Option<&Frame>,
+) -> Option<Field> {
     let mut extraction = Extraction::at_size(s, full, (img.width, img.height))?;
-    extraction.add_covered_tile(img, (0, 0), frame);
+    extraction.add_covered_tile(img, alpha, (0, 0), frame);
     extraction.finish(s, px_per_long)
 }
 
@@ -80,7 +90,7 @@ pub struct Extraction {
     input: (usize, usize),
     seed: LightGrid,
     threshold: f32,
-    diffusion_frame: Option<Frame>,
+    warp_frame: Option<Frame>,
 }
 
 impl Extraction {
@@ -103,31 +113,32 @@ impl Extraction {
             GlowStyle::Diffusion => (LightGrid::Diffusion(Image::new(gw, gh)), highlight_threshold),
             _ => (LightGrid::Additive(Rgb32f::new(gw, gh)), highlight_threshold),
         };
-        Some(Self { full, input, seed, threshold, diffusion_frame: None })
+        Some(Self { full, input, seed, threshold, warp_frame: None })
     }
 
     /// Add `tile`, the pixels of the frame from `origin` on (output resolution).
     pub fn add_tile(&mut self, tile: &Rgb32f, origin: (usize, usize)) {
-        self.add_covered_tile(tile, origin, None);
+        self.add_covered_tile(tile, None, origin, None);
     }
 
-    /// `frame` describes the whole input, so its coverage is evaluated at the tile's absolute positions.
-    pub(crate) fn add_covered_tile(&mut self, tile: &Rgb32f, origin: (usize, usize), frame: Option<&Frame>) {
-        if matches!(&self.seed, LightGrid::Diffusion(_)) && self.diffusion_frame.is_none() {
-            self.diffusion_frame = frame.filter(|f| f.warp.is_some()).cloned();
+    /// `alpha` is the tile's post-retouch opacity. `frame` describes the whole input, so its
+    /// coverage is evaluated at the tile's absolute positions.
+    pub(crate) fn add_covered_tile(&mut self, tile: &Rgb32f, alpha: Option<&Plane>, origin: (usize, usize), frame: Option<&Frame>) {
+        if self.warp_frame.is_none() {
+            self.warp_frame = frame.filter(|f| f.warp.is_some()).cloned();
         }
         let coverage = frame.and_then(|f| f.warp.as_ref().map(|warp| (warp, f.out_to_oriented(self.input.0, self.input.1))));
         let threshold = self.threshold;
         match &mut self.seed {
-            LightGrid::Additive(seed) => add_seed(seed, tile, origin, self.input, coverage, |p| highlight_seed(p, threshold)),
-            LightGrid::Diffusion(seed) => add_seed(seed, tile, origin, self.input, coverage, |p| {
+            LightGrid::Additive(seed) => add_seed(seed, tile, alpha, origin, self.input, coverage, |p| highlight_seed(p, threshold)),
+            LightGrid::Diffusion(seed) => add_seed(seed, tile, alpha, origin, self.input, coverage, |p| {
                 let weight = 1.065 + 0.12 * highlight_weight(p, luminance(p), threshold, 0.08);
                 // Accumulate covered area along with RGB so only the supported part of the blur replaces the image.
                 [p[0] * weight, p[1] * weight, p[2] * weight, 1.0]
             }),
             LightGrid::Halation(seed) => {
                 let to_srgb = REC2020.to_space(&SRGB);
-                add_seed(seed, tile, origin, self.input, coverage, |p| [halation_seed(p, threshold, &to_srgb)]);
+                add_seed(seed, tile, alpha, origin, self.input, coverage, |p| [halation_seed(p, threshold, &to_srgb)]);
             }
         }
     }
@@ -142,7 +153,7 @@ impl Extraction {
 }
 
 fn field_from_seed(extraction: Extraction, s: &DevelopSettings, px_per_long: f64) -> Field {
-    let Extraction { full, seed, diffusion_frame, .. } = extraction;
+    let Extraction { full, seed, warp_frame, .. } = extraction;
     let g = &s.effects.glow;
     let amount = bounded(g.amount, 0.0, 100.0, 0.0) / 100.0;
     let amount = if g.style == GlowStyle::Streak { amount * 0.9 } else { amount };
@@ -170,7 +181,7 @@ fn field_from_seed(extraction: Extraction, s: &DevelopSettings, px_per_long: f64
             (LightGrid::Halation(halation_fringe(&seed, radius)), tint)
         }
     };
-    Field { light, amount, tint, diffusion_frame }
+    Field { light, amount, tint, warp_frame }
 }
 
 fn halation_fringe(seed: &Image<[f32; 1]>, radius: f32) -> Image<[f32; 1]> {
@@ -188,17 +199,17 @@ impl Field {
     /// Apply the light to `img`, the window of the frame `full` whose top-left pixel is `origin`.
     pub fn add_to(&self, img: &mut Rgb32f, origin: (usize, usize), full: (usize, usize)) {
         let (amount, tint) = (self.amount, self.tint);
+        let coverage = self.warp_frame.as_ref().and_then(|f| f.warp.as_ref().map(|warp| (warp, f.out_to_oriented(full.0, full.1))));
         match &self.light {
             LightGrid::Additive(light) => {
                 let to_srgb = REC2020.to_space(&SRGB);
-                add_light(img, origin, full, light, None, |p, glow| {
+                add_light(img, origin, full, light, coverage, |p, glow| {
                     let amount = amount * additive_transmission(p, &to_srgb);
                     std::array::from_fn(|c| amount * glow[c] * tint[c])
                 });
             }
             LightGrid::Diffusion(light) => {
                 let blend = amount * 0.42;
-                let coverage = self.diffusion_frame.as_ref().and_then(|f| f.warp.as_ref().map(|warp| (warp, f.out_to_oriented(full.0, full.1))));
                 add_light(img, origin, full, light, coverage, |p, glow| {
                     let covered = glow[3].clamp(0.0, 1.0);
                     let delta = std::array::from_fn(|c| glow[c] * tint[c] - covered * p[c]);
@@ -211,7 +222,7 @@ impl Field {
                 });
             }
             LightGrid::Halation(light) => {
-                add_light(img, origin, full, light, None, |p, [halo]| {
+                add_light(img, origin, full, light, coverage, |p, [halo]| {
                     let p = positive(p);
                     let brightness = 0.8 * luminance(p) + 0.2 * p[0].max(p[1]).max(p[2]);
                     let halo = halo / (1.0 + (brightness / 0.11).powi(4));
@@ -295,6 +306,7 @@ fn shares(i: usize, n: usize, cells: usize) -> impl Iterator<Item = (usize, f32)
 fn add_seed<const N: usize>(
     seed: &mut Image<[f32; N]>,
     img: &Rgb32f,
+    alpha: Option<&Plane>,
     origin: (usize, usize),
     full: (usize, usize),
     coverage: Option<(&Warp, Affine)>,
@@ -316,10 +328,16 @@ fn add_seed<const N: usize>(
                 if coverage.is_some_and(|(warp, map)| !warp.covers(&map, origin.0 + x, origin.1 + y)) {
                     continue;
                 }
+                let opacity = alpha.map_or(1.0, |a| a.get(x, y));
+                // Unflattening cannot recover colour below this opacity. Bleeding may also
+                // leave the original white matte in large transparent areas.
+                if !visible(opacity) {
+                    continue;
+                }
                 let v = extract(positive(img.get(x, y)));
                 let cell = &mut seed.data[cy * w + cx];
                 for c in 0..N {
-                    cell[c] += v[c] * sx * sy;
+                    cell[c] += v[c] * sx * sy * opacity;
                 }
             }
         }
@@ -329,7 +347,7 @@ fn add_seed<const N: usize>(
 #[cfg(test)]
 fn extract_seed(img: &Rgb32f, w: usize, h: usize, threshold: f32) -> Rgb32f {
     let mut seed = Rgb32f::new(w, h);
-    add_seed(&mut seed, img, (0, 0), (img.width, img.height), None, |p| highlight_seed(p, threshold));
+    add_seed(&mut seed, img, None, (0, 0), (img.width, img.height), None, |p| highlight_seed(p, threshold));
     seed
 }
 
@@ -524,6 +542,8 @@ fn trail(src: &Rgb32f, length: f32, angle: f32, symmetric: bool) -> Rgb32f {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) const STYLES: [GlowStyle; 5] = [GlowStyle::Bloom, GlowStyle::Diffusion, GlowStyle::Halation, GlowStyle::Motion, GlowStyle::Streak];
+
     pub(super) fn settings(style: GlowStyle) -> DevelopSettings {
         let mut s = DevelopSettings::default();
         s.effects.glow.style = style;
@@ -615,12 +635,32 @@ mod tests {
         s.set_section_enabled("effects", false);
         apply(&mut out, &s, 129.0);
         assert_eq!(out, src);
-        for style in [GlowStyle::Bloom, GlowStyle::Diffusion, GlowStyle::Halation, GlowStyle::Motion, GlowStyle::Streak] {
+        for style in STYLES {
             let mut black = Rgb32f::new(129, 129);
             apply(&mut black, &settings(style), 129.0);
             assert!(black.data.iter().all(|p| *p == [0.0; 3]));
         }
     }
+
+    #[test]
+    fn emitter_opacity_scales_glow_in_every_style() {
+        let src = lamp();
+        let full = (src.width, src.height);
+        for style in STYLES {
+            let s = settings(style);
+            let scatter = |opacity| {
+                let alpha = Plane::filled(full.0, full.1, opacity);
+                let field = field_with_frame(&src, Some(&alpha), &s, full, full.0 as f64, None).expect("a light field");
+                let mut receiver = Rgb32f::new(1, 1);
+                field.add_to(&mut receiver, (70, 64), full);
+                receiver.get(0, 0)[0]
+            };
+            let (clear, partial, opaque) = (scatter(0.0), scatter(0.25), scatter(1.0));
+            assert_eq!(clear, 0.0, "{style:?} gets no light from clear pixels");
+            assert!(clear < partial && partial < opaque, "{style:?}: {clear}, {partial}, {opaque}");
+        }
+    }
+
     #[test]
     fn styles_scatter_light_with_distinct_shapes_and_color() {
         let mut bloom = lamp();
@@ -822,7 +862,7 @@ mod tests {
 
 #[cfg(test)]
 mod integration_tests {
-    use super::tests::settings;
+    use super::tests::{STYLES, settings};
     use super::*;
     use crate::{DeepSamples, OutputDepth, PixelWindow, RenderRequest, SourceInfo, StageCache, render, render_cached};
     use std::sync::Arc;
@@ -896,6 +936,61 @@ mod integration_tests {
     }
 
     #[test]
+    fn only_visible_highlights_seed_whole_tiled_and_reduced_fields() {
+        use lightcraft_develop::{Spot, SpotMode};
+        use lightcraft_geom::Point;
+
+        let (w, h) = (crate::GLOW_TILE + 240, 128);
+        let (target, source, y) = (crate::GLOW_TILE + 48, w - 40, h / 2);
+        let receiver = (target, y + 12);
+        let alpha = Plane::from_fn(w, h, |x, y| if x >= w - 84 || y >= receiver.1 { 1.0 } else { 0.0 });
+        let src = Rgb32f::from_fn(w, h, |x, row| {
+            if alpha.get(x, row) == 0.0 {
+                [1.0; 3]
+            } else if x.abs_diff(source) < 10 && row.abs_diff(y) < 10 {
+                [3.0; 3]
+            } else {
+                [0.0; 3]
+            }
+        });
+        let info = SourceInfo { alpha: Some(Arc::new(alpha)), ..Default::default() };
+        let mut s = settings(GlowStyle::Bloom);
+        s.detail.nr_luminance = 0.0;
+        s.detail.nr_color = 0.0;
+        let light_at_receiver = |s: &DevelopSettings| {
+            let req = RenderRequest { alpha: true, ..RenderRequest::fit(w, h) };
+            let p = crate::plan(&src, &info, s, &req);
+            assert!(p.glow_key.is_none());
+            let whole = crate::prepare_for_finish(&src, &info, &p, &req).img.get(receiver.0, receiver.1)[0];
+
+            let preview = RenderRequest { alpha: true, ..RenderRequest::fit(w / 2, h / 2) };
+            let p = crate::plan(&src, &info, s, &preview);
+            let tiled = crate::glow_field_in(&crate::GlowFields::default(), &src, &info, &p).expect("a tiled light field");
+            let reduced = crate::reduced_glow_field(&src, &info, &p).expect("a light field from the fallback");
+            let sample = |field: &Field| {
+                let mut pixel = Rgb32f::new(1, 1);
+                field.add_to(&mut pixel, receiver, (w, h));
+                pixel.get(0, 0)[0]
+            };
+            [whole, sample(&tiled), sample(&reduced)]
+        };
+        let clear = light_at_receiver(&s);
+        s.spots.push(Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new((target as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64)],
+            size: 9.0 / w as f64,
+            feather: 0.0,
+            source_offset: Some(Point::new((source - target) as f64 / w as f64, 0.0)),
+            ..Default::default()
+        });
+        let cloned = light_at_receiver(&s);
+        for ((before, after), path) in clear.into_iter().zip(cloned).zip(["whole", "tiled", "reduced"]) {
+            assert!(before < 1e-5, "{path}: white under transparent pixels emitted light: {before}");
+            assert!(after > 0.01, "{path}: a highlight cloned into transparency should emit light: {after}");
+        }
+    }
+
+    #[test]
     fn canvas_gray_seeds_glow_only_where_the_photo_is_covered() {
         let (w, h) = (120, 80);
         let black = Rgb32f::new(w, h);
@@ -950,24 +1045,31 @@ mod integration_tests {
     }
 
     #[test]
-    fn diffusion_maps_warp_coverage_to_the_proxy_size() {
-        let src = Rgb32f::filled(120, 80, [0.02; 3]);
+    fn every_style_respects_warp_coverage_at_the_proxy_size() {
+        let src = Rgb32f::filled(120, 80, [3.0; 3]);
         let info = SourceInfo::default();
         let mut s = settings(GlowStyle::Diffusion);
         s.geometry.scale = 50.0;
         s.geometry.constrain_crop = false;
         let p = crate::plan(&src, &info, &s, &RenderRequest::fit(120, 80));
-        let field = field_with_frame(&src, &s, (p.w, p.h), p.px_per_long, Some(&p.frame)).expect("a diffusion field");
         let warp = p.frame.warp.as_ref().expect("the scaled photo has a warp");
         let size = (p.w / 2, p.h / 2);
         let map = p.frame.out_to_oriented(size.0, size.1);
         let y = size.1 / 2;
         let edge = (0..size.0).find(|&x| warp.covers(&map, x, y)).expect("the photo covers part of the proxy");
         assert!(edge > 0, "the proxy has empty canvas");
-        let mut proxy = Rgb32f::from_fn(size.0, size.1, |x, y| if warp.covers(&map, x, y) { [0.02; 3] } else { crate::geometry::BLANK });
-        field.add_to(&mut proxy, (0, 0), size);
-        assert_eq!(proxy.get(edge - 1, y), crate::geometry::BLANK);
-        assert!(proxy.get(edge, y)[0] > 0.02, "Diffusion reaches the covered proxy edge");
+        let row = Rgb32f::from_fn(size.0, 1, |x, _| if warp.covers(&map, x, y) { [0.02; 3] } else { crate::geometry::BLANK });
+        for style in STYLES {
+            let mut styled = s.clone();
+            styled.effects.glow.style = style;
+            let field = field_with_frame(&src, None, &styled, (p.w, p.h), p.px_per_long, Some(&p.frame)).expect("a light field");
+            let mut lit = row.clone();
+            field.add_to(&mut lit, (0, y), size);
+            assert!(lit.get(edge, 0)[0] > row.get(edge, 0)[0], "{style:?} lights the covered edge");
+            for (x, pixel) in lit.data.iter().enumerate().filter(|(x, _)| !warp.covers(&map, *x, y)) {
+                assert_eq!(*pixel, row.get(x, 0), "{style:?} changed empty canvas at x={x}");
+            }
+        }
     }
 
     #[test]

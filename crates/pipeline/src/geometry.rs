@@ -775,7 +775,7 @@ const VISIBLE: f32 = 1.0 / 1024.0;
 
 /// Whether a pixel of alpha `a` shows enough to have a colour of its own.
 #[inline]
-fn visible(a: f32) -> bool {
+pub(crate) fn visible(a: f32) -> bool {
     a.is_finite() && a >= VISIBLE
 }
 

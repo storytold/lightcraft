@@ -60,10 +60,13 @@ the same crop of the full render the 8-bit difference is at most 3 levels (brigh
 2.8 MP frame).
 
 Fit previews and resized exports extract highlights at the resolution of the supplied source
-before averaging them into the output light grid. Empty canvas outside the warped photo contributes
-no light. Renders that preserve transparency use straight colour and cache their light fields
-separately from flattened renders. Color Range point and area picks sample the same post-Glow
-colours used to evaluate the mask.
+before averaging them into the output light grid. Empty canvas outside the warped photo neither emits nor
+receives light. When an export preserves transparency, Glow weights the light from each pixel
+by its opacity after retouching. Fully transparent pixels contribute no light. Flattened renders
+use a separate light field.
+
+Color Range point and area picks normally sample the image after Glow. A mask that controls
+Lens Blur samples the image before its blur pass, when that mask is evaluated.
 
 Batches hold at most 4.2 MP of reads in total, including margins and complete spot source patches.
 When one read exceeds that budget, a spot source is too far to tile, or Lens Blur emits a pass, the light field comes

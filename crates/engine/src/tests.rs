@@ -2826,6 +2826,49 @@ fn color_range_sampling_selects_the_glowing_colour() {
     }
 }
 
+#[test]
+fn color_range_sampling_uses_the_lens_blur_guide() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_raster::Rgb32f;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "gray.png".into() }, "gray.png", "PNG", 48, 48, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = Selection::single(id);
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::filled(48, 48, [0.25; 3])));
+
+    let add_mask = |s: &mut Session| {
+        s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        s.active_mask.unwrap()
+    };
+    let (local, focus, ordinary) = (add_mask(&mut s), add_mask(&mut s), add_mask(&mut s));
+    s.execute("mask.adjust", &json!({"id": local, "values": {"lens_blur": 60}})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"enabled": true, "amount": 60, "focus_mask": focus}}})).unwrap();
+
+    let pick = |s: &mut Session, id, area| {
+        let mut params = json!({"id": id, "x": 0.5, "y": 0.5});
+        if area {
+            params["x2"] = json!(0.6);
+            params["y2"] = json!(0.6);
+        }
+        s.execute("mask.sampleColor", &params).unwrap()["samples"].clone()
+    };
+    for id in [local, focus, ordinary] {
+        s.execute("develop.set", &json!({"values": {"effects.glow.amount": 0, "effects.glow.range": 100}})).unwrap();
+        let before = [pick(&mut s, id, false), pick(&mut s, id, true)];
+        assert!(before.iter().all(|samples| samples.as_array().unwrap().len() == 1));
+
+        s.execute("develop.set", &json!({"values": {"effects.glow.amount": 100}})).unwrap();
+        let after = [pick(&mut s, id, false), pick(&mut s, id, true)];
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(before == after, id != ordinary, "Glow changes only the ordinary mask's picks");
+        }
+    }
+}
+
 /// Colour range: an area samples the colours under it, replacing the samples or (⇧) adding what
 /// they don't cover yet, in one undo step.
 #[test]
