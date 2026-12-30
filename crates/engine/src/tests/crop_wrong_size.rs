@@ -549,6 +549,69 @@ fn a_build_planned_before_a_reload_does_not_call_the_size_wrong() {
     }
 }
 
+/// The same when the photo gets the other size by a Redo, which reads nothing: the job was made for the size before it.
+#[test]
+fn a_build_planned_before_a_redo_does_not_call_the_size_wrong() {
+    let dir = TestDir::new("crop-build-redo");
+    let file = dir.join("a.png");
+    std::fs::write(&file, png(400, 600)).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    std::fs::write(&file, png(600, 400)).unwrap();
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().width, 400);
+    s.media.rendered.clear();
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().width, 600);
+
+    let build = crate::cmd::previews::PreviewBuild::default();
+    assert_eq!(crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), false), Some(false));
+    assert_eq!(build.json()["wrongSize"], json!([]));
+
+    // and when the Redo comes while a picture is being written
+    s.execute("edit.undo", &json!({})).unwrap();
+    let job = crate::cmd::previews::jobs_for(&mut s, id, Some(300)).remove(0);
+    let (cache, key) = job.view_cache.clone().or(job.cache.clone()).unwrap();
+    let image = std::sync::Arc::new(lightcraft_raster::Rgba8 { width: 2, height: 3, data: vec![[1, 2, 3, 255]; 6] });
+    let kept = job.shapes.keep(true, &cache, cache.generation(), key, |since| {
+        cache.put_since(since, cache.generation(), key, image);
+        s.execute("edit.redo", &json!({})).unwrap();
+    });
+    assert_eq!(s.catalog.photo(id).unwrap().width, 600);
+    assert!(kept.is_none() && cache.get(key).is_none());
+}
+
+/// A Reload clears what was learnt of the file until then, not what is learnt after it: a picture that was in the photo's
+/// place since, and may be again, still counts when a build that was planned before the Reload starts.
+#[test]
+fn a_mismatch_learnt_after_a_reload_counts_for_a_build_planned_before_it() {
+    let dir = TestDir::new("crop-build-learnt");
+    let file = dir.join("a.png");
+    let own = png(400, 600);
+    std::fs::write(&file, &own).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    s.media.forget(id);
+    s.media.rendered.clear();
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+    let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone()).collect();
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    std::fs::write(&file, png(600, 400)).unwrap();
+    s.media.forget_pixels(id);
+    s.render_now(id, 300, 300).unwrap();
+    assert!(s.stored_shape_is_wrong(id));
+    std::fs::write(&file, &own).unwrap();
+
+    let build = crate::cmd::previews::PreviewBuild::default();
+    crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), false);
+    assert_eq!(build.json()["wrongSize"], json!([id.0]));
+    assert!(!slots.is_empty() && slots.iter().all(|(cache, key)| cache.get(*key).is_none()));
+}
+
 /// A relink while a build's thumbnail of the picture in the photo's place is being written to the cache, past the look at
 /// whether the file was read again: that one is never there, and one kept under the same key meanwhile stays.
 #[test]

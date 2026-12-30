@@ -61,7 +61,7 @@ impl Item {
     }
 
     pub(super) fn source_is_current(&self, tickets: &Tickets) -> bool {
-        tickets.files().applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
+        tickets.files().applied.get(&(self.family, self.path.clone())).is_none_or(|latest| latest.0 <= self.ticket)
     }
 
     /// Newer source facts win for the whole family. A verified older read may still fill gaps in
@@ -122,14 +122,18 @@ pub struct Tickets {
 /// A picture that a job is putting in the preview cache: the photo, its file and [`ReadWatch::read`] of the job, and the key.
 type Writing = (PhotoId, (PhotoId, String), u64, Hash128);
 
+/// A read's number in [`Tickets`], and the tick at which it was noted ([`lightcraft_preview::next_tick`]): what was learnt of
+/// the file before may be of a picture that was in its place.
+type Noted = (u64, u64);
+
 /// What [`Tickets`] shares with the render jobs under way ([`ReadWatch`]), by a file's first photo and its path.
 #[derive(Debug, Default)]
 struct FileReads {
     /// The Reload or recheck that the file's photos last took their file information from.
-    applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    applied: std::collections::BTreeMap<(PhotoId, String), Noted>,
     /// When each photo was last pointed at its file (a relink, a rename, the undo of either), counted with the reads. Apart
     /// from [`Self::applied`]: it supersedes no Reload of the photos that were at that file before.
-    linked: std::collections::BTreeMap<PhotoId, u64>,
+    linked: std::collections::BTreeMap<PhotoId, Noted>,
     /// How often each photo got other facts of its file (its size or content) or was pointed at one: a job made before
     /// that is for other facts than the photo has ([`ReadWatch::starts_now`]).
     new_facts: std::collections::BTreeMap<PhotoId, u64>,
@@ -143,8 +147,12 @@ struct FileReads {
 impl FileReads {
     /// [`Tickets::last_read`] of photo `id`, whose file is `file`.
     fn last(&self, id: PhotoId, file: &(PhotoId, String)) -> u64 {
-        let read = self.applied.get(file).copied().unwrap_or(0);
-        read.max(self.linked.get(&id).copied().unwrap_or(0))
+        self.last_noted(id, file).0
+    }
+
+    fn last_noted(&self, id: PhotoId, file: &(PhotoId, String)) -> Noted {
+        let read = self.applied.get(file).copied().unwrap_or_default();
+        read.max(self.linked.get(&id).copied().unwrap_or_default())
     }
 
     /// Take the keys to drop now that `file` was read again, or a photo that had it was pointed at another: its
@@ -187,22 +195,32 @@ impl ReadWatch {
         self.photo.as_ref().map_or(0, |(id, file)| files.last(*id, file))
     }
 
+    /// Whether the photo still has the facts of its file that the job was made for. An undo or redo changes them too, without
+    /// a read.
+    fn same_facts(&self, files: &FileReads) -> bool {
+        self.photo.as_ref().is_none_or(|(id, _)| files.new_facts.get(id).copied().unwrap_or(0) == self.new_facts)
+    }
+
+    fn outdated_in(&self, files: &FileReads) -> bool {
+        self.last(files) != self.read || !self.same_facts(files)
+    }
+
     pub(crate) fn outdated(&self) -> bool {
-        self.last(&self.files()) != self.read
+        self.outdated_in(&self.files())
     }
 
     /// The job starts to read the file only now: the reads until now that found the file as the photo has it don't make it
     /// outdated. One that found another size or content does, as the job was made for the ones before, and so does a
     /// relink: the job reads the file the photo had then. Returns the last read that counts for it.
-    pub(crate) fn starts_now(&mut self) -> u64 {
+    pub(crate) fn starts_now(&mut self) -> Noted {
         let files = self.files();
-        let last = self.last(&files);
-        let as_made = self.photo.as_ref().is_none_or(|(id, _)| files.new_facts.get(id).copied().unwrap_or(0) == self.new_facts);
+        let (last, tick) = self.photo.as_ref().map_or_else(Noted::default, |(id, file)| files.last_noted(*id, file));
+        let as_made = self.same_facts(&files);
         drop(files);
         if as_made {
             self.read = last;
         }
-        self.read
+        (self.read, tick)
     }
 
     /// The job is about to put its picture in the cache under `key`, in a write announced there before
@@ -211,7 +229,7 @@ impl ReadWatch {
     /// job can't, as a newer one may be there under the same key by then.
     pub(crate) fn keeps(&self, key: Hash128) -> bool {
         let mut files = self.files();
-        if self.last(&files) != self.read {
+        if self.outdated_in(&files) {
             return false;
         }
         if let Some((id, file)) = &self.photo {
@@ -225,7 +243,7 @@ impl ReadWatch {
     /// again, so before a newer picture can be there under the key.
     pub(crate) fn kept(&self, key: Hash128, stranger: bool, still: impl FnOnce()) -> bool {
         let mut files = self.files();
-        if self.last(&files) != self.read {
+        if self.outdated_in(&files) {
             return false;
         }
         let own = |(id, file, read, written): &Writing| {
@@ -257,12 +275,17 @@ impl Tickets {
     }
 
     /// These photos got other facts of their file, or were pointed at one ([`FileReads::new_facts`]). Called before the read
-    /// or relink itself is noted, so that no job takes that up with the facts from before.
+    /// or relink itself is noted, so that no job takes that up with the facts from before. What is being written for the photos
+    /// goes with [`drop_strangers`]: an undo or redo brings no read that would drop it.
     pub(crate) fn new_facts(&mut self, photos: Vec<PhotoId>) {
         let mut files = self.files();
-        for id in photos {
-            *files.new_facts.entry(id).or_default() += 1;
+        for id in &photos {
+            *files.new_facts.entry(*id).or_default() += 1;
         }
+        let (outdated, writing): (Vec<_>, Vec<_>) = std::mem::take(&mut files.writing).into_iter().partition(|(id, ..)| photos.contains(id));
+        files.writing = writing;
+        drop(files);
+        self.strangers.extend(outdated.into_iter().map(|(.., key)| key));
     }
 
     /// Planning order shared by Reload and automatic raw rechecks.
@@ -305,7 +328,7 @@ pub(crate) fn relinked(s: &mut Session, photos: Vec<(PhotoId, (PhotoId, String))
         let now = s.reload_tickets.next();
         let gone = {
             let mut files = s.reload_tickets.files();
-            files.linked.insert(id, now);
+            files.linked.insert(id, (now, lightcraft_preview::next_tick()));
             files.take_outdated(&had)
         };
         s.reload_tickets.strangers.extend(gone);
@@ -347,7 +370,7 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
         let gone = {
             let mut files = tickets.files();
             let latest = files.applied.entry(key.clone()).or_default();
-            *latest = (*latest).max(item.ticket);
+            *latest = (*latest).max((item.ticket, lightcraft_preview::next_tick()));
             files.take_outdated(&key)
         };
         tickets.strangers.extend(gone);

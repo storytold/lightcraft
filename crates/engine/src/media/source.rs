@@ -266,9 +266,9 @@ impl ShapeWatch {
     /// read of it that counts for the job. What was learnt of the file before a later one doesn't count: it may be of a
     /// picture that was in its place.
     pub(crate) fn reads_now(&mut self, last_read: u64) -> u64 {
-        let now = self.read.starts_now();
+        let (now, noted) = self.read.starts_now();
         if now != last_read {
-            self.after = Some(lightcraft_preview::next_tick());
+            self.after = self.after.max(Some(noted));
         }
         now
     }
