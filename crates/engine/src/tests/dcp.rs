@@ -112,6 +112,160 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
     assert!((v17.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V17 keeps the file's own tone: {}", v17.apply(0.18));
 }
 
+/// Apple ProRAW renders in its own tone chain only on the file's own profile. An imported one takes it out, so it gets the
+/// tone of any raw on that profile, process V50's Shadows included (`docs/hs-range.md`).
+#[test]
+fn an_imported_profile_takes_proraw_out_of_its_chain() {
+    use lightcraft_raw::profile::ToneCurve;
+    let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.metadata.make = Some("Apple".into());
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.3, 1.0, 1.0]);
+    let dng = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    let load = |profile: Option<&DcpProfile>| crate::files::load_bytes_with(&dng, 64, profile).unwrap().1;
+    let own = load(None);
+    assert!(own.proraw.is_some() && own.default_tone.is_none());
+    let mut profile = swapping_profile("Swap");
+    let flat = load(Some(&profile));
+    assert!(flat.proraw.is_none() && flat.default_tone.is_some(), "a profile without a tone curve: the default curve");
+    profile.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    let curved = load(Some(&profile));
+    assert!(curved.proraw.is_none() && curved.default_tone.is_none(), "a profile with one: its own");
+}
+
+/// Process V50 changes global Shadows, and a raw on a profile without a tone curve even without an edit
+/// (`docs/hs-range.md`). Photos saved with V48 before it show neither after the library is opened again: they render as on
+/// V31, which has the same tones, until Update to Current Process (review on #6877).
+#[test]
+fn photos_saved_with_process_48_keep_their_look_until_updated() {
+    let dir = temp_dir("v48");
+    let (lib, raw, dcp) = (dir.join("lib"), dir.join("IMG_0001.dng"), dir.join("Swap.dcp"));
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(&dcp, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let unedited = r["imported"][0].as_u64().unwrap();
+    let profile = s.execute("profile.import", &json!({"paths": [dcp.to_string_lossy()]})).unwrap()["imported"][0]["id"].clone();
+    let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    };
+    set(&mut s, unedited, json!({"process": 48, "profile": {"id": profile}}));
+    let shadows = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+    set(&mut s, shadows, json!({"light": {"shadows": 60}}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for id in [unedited, shadows] {
+        let shot = |s: &mut Session| s.render_now(PhotoId(id), 32, 24).unwrap().image;
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 48);
+        let saved = shot(&mut s);
+        set(&mut s, id, json!({"process": 31}));
+        assert!(shot(&mut s) == saved, "photo {id} looks as it did");
+        set(&mut s, id, json!({"process": 48}));
+        s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
+        assert!(shot(&mut s) != saved, "photo {id} is updated");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Process V51 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V50, V48 or V37 before it keep their
+/// render after the library is opened again, until Update to Current Process.
+#[test]
+fn whites_and_blacks_saved_before_process_51_keep_their_look_until_updated() {
+    let dir = temp_dir("v50");
+    let (lib, raw) = (dir.join("lib"), dir.join("IMG_0001.dng"));
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    };
+    let shot = |s: &mut Session, id: u64| s.render_now(PhotoId(id), 32, 24).unwrap().image;
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let first = r["imported"][0].as_u64().unwrap();
+    let mut saved = Vec::new();
+    for (process, slider) in [(50, "whites"), (50, "blacks"), (48, "whites"), (48, "blacks"), (37, "whites"), (37, "blacks")] {
+        s.execute("library.select", &json!({"ids": [first]})).unwrap();
+        let id = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        // V31 has the same tones as both on the photo's own curve
+        set(&mut s, id, json!({"process": 31, "light": {slider: 60}}));
+        let look = shot(&mut s, id);
+        set(&mut s, id, json!({"process": process}));
+        saved.push((id, process, look));
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for (id, process, look) in saved {
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, process);
+        assert!(shot(&mut s, id) == look, "photo {id} looks as it did");
+        s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
+        assert!(shot(&mut s, id) != look, "photo {id} is updated");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A preview is developed from the binned mosaic and an export of the same size from the demosaiced one, which keep small
+/// bright details differently. Whites follows the photo's brightest tones, so it reads both from one
+/// picture, with the strength that Highlights has there (reviews on #6879). A smart preview keeps that picture for when the
+/// original is offline.
+#[test]
+fn whites_are_the_same_in_a_preview_and_an_export_of_a_raw_with_small_lights() {
+    let dir = temp_dir("metering");
+    let raw = dir.join("IMG_0001.dng");
+    // a dark ramp on the left, and a brighter one with clipped photosites on the right, at the bright end of the photo's range
+    let (w, h) = (4800usize, 1200usize);
+    let data = (0..w * h).map(|i| {
+        let (x, y) = (i % w, i / w);
+        match (x > w / 2, x % 4 == 0 && y % 4 == 0) {
+            (true, true) => 16000,
+            (true, false) => 500 + (y * 3000 / h) as u16,
+            (false, _) => 300 + (y * 500 / h) as u16,
+        }
+    });
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data.collect(), None, Default::default())).unwrap();
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.media.smart_dir = Some(dir.join("Smart Previews"));
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.execute("library.smartPreviews", &json!({"id": id.0})).unwrap()["built"], 1);
+    // the mean of the plain part, in a preview and in an export
+    let mean = |img: &lightcraft_raster::Rgba8| {
+        let px = (0..img.height).flat_map(|y| (0..img.width / 3).map(move |x| (x, y)));
+        px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / (img.height * (img.width / 3)) as f64
+    };
+    let plain = |s: &mut Session, whites: f64, highlights: f64| {
+        s.execute("develop.merge", &json!({"settings": {"light": {"whites": whites, "highlights": highlights}}})).unwrap();
+        let shots = [
+            s.render_now(id, 1600, 1600).unwrap().image,
+            s.render_export(id, 1600, 1600, lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8).unwrap().image,
+        ];
+        for level in [crate::SourceLevel::Preview, crate::SourceLevel::Full] {
+            assert!(s.media.has_source(id, level), "{level:?} is decoded");
+        }
+        shots.map(|img| mean(&img))
+    };
+    for highlights in [-100.0, 100.0, 0.0] {
+        let (off, on) = (plain(&mut s, 0.0, highlights), plain(&mut s, 100.0, highlights));
+        assert!(on[0] > off[0] + 0.5, "Whites brighten the plain part at Highlights {highlights}: {off:?} {on:?}");
+        assert!((off[0] - off[1]).abs() < 0.2 && (on[0] - on[1]).abs() < 0.2, "Highlights {highlights}: {off:?} {on:?}");
+    }
+    let online = plain(&mut s, 100.0, 0.0)[0];
+    std::fs::remove_file(&raw).unwrap();
+    s.media.forget(id);
+    let offline = mean(&s.render_now(id, 1600, 1600).unwrap().image);
+    assert!((offline - online).abs() < 0.5, "offline {offline}, online {online}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_choose_cache_persist_and_delete() {
     let dir = temp_dir("session");

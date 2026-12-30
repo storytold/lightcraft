@@ -2,7 +2,8 @@
 //! needs (edge-aware base layer for highlights/shadows, clarity/texture bands, dehaze veil),
 //! backed by `craft_develop::local`.
 
-use std::sync::Arc;
+use std::any::Any;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lightcraft_color::Xy;
 use lightcraft_develop::{DevelopSettings, Process};
@@ -10,7 +11,7 @@ use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_owned, gaussian_tap
 use lightcraft_raster::{Plane, Rgb32f, par_join};
 
 use crate::geometry::{Frame, ViewWindow};
-use crate::{Plan, Prepared, Quality, SourceInfo, for_rows, masks, timed};
+use crate::{Plan, Prepared, Quality, SourceInfo, Src, for_rows, masks, timed};
 
 pub use craft_develop::local::{
     AIRLIGHT_STEP, BASE_COARSE_STEP, BASE_DETAIL, BASE_DETAIL_MAX, BASE_EPS, BaseKey, CHROMA_SIGMA, CLARITY_EPS, NRC_SAMPLES, NrColor, NrLum,
@@ -392,6 +393,7 @@ pub(crate) struct Planes {
     pub pre_nr: u64,
     pub log_l: Option<Arc<Plane>>,
     pub base: Option<(BaseKey, Arc<Plane>)>,
+    pub starting_base: Option<(BaseKey, Arc<Plane>)>,
     pub clarity: Option<(u32, Arc<Plane>)>,
     pub texture: Option<(u32, Arc<Plane>)>,
     pub sharpen: Option<(SharpenKey, Arc<Plane>)>,
@@ -478,7 +480,14 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
 /// computed side by side (each one alone scales poorly: the guided filters work on small
 /// subsampled grids). On Apple ProRAW a windowed render reads Highlights / Shadows' neighbourhood
 /// from the whole frame ([`Plan::frame_context`]).
-pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mut Planes, alphas: Option<&mut masks::AlphaCache>) -> Prepared {
+pub(crate) fn prepare(
+    img: Arc<Rgb32f>,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    q: Quality,
+    planes: &mut Planes,
+    alphas: Option<&mut masks::AlphaCache>,
+) -> Prepared {
     let (s, frame, px_per_long, mattes) = (&*plan.settings, &plan.frame, plan.px_per_long, plan.mattes.as_ref());
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let sigmas = plane_sigmas(s, px_per_long, plan.native_long as f64, q, plan.lr_tone);
@@ -495,7 +504,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     } = sigmas;
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
-    let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
+    let Planes { base: sb, starting_base: ssb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| {
         let weighted = chroma_weighted(s, sg, img.width, img.height);
         let key = chroma_key(sg, weighted);
@@ -509,6 +518,12 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         }
     });
     let l = &log_l;
+    // The luminance of a source decoded for a look can lie at or below 0, where it says nothing of the light: Shadows reads
+    // the tones of the starting colour, whatever the look and its amount, as a plain decode has them (review on #6877).
+    let starting = crate::looks::Starting::of(s, info).filter(|_| crate::hs_range::shadows_relative(s, plan.lr_tone));
+    let starting_base = starting.zip(base_sigma.zip(base_key)).map(|(starting, (sg, key))| {
+        plane_at(ssb, key, || timed("starting base", || tone_base(&img.map(|c| log_lum(starting.apply(c))), sg, base_detail, base_keeps_gaps(s))))
+    });
     let (base, (clarity_blur, ((texture_blur, sharpen_blur), dark))) = par_join(
         || {
             base_sigma.zip(base_key).map(|(sg, key)| {
@@ -568,6 +583,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         img,
         log_l,
         base,
+        starting_base,
         clarity_blur,
         texture_blur,
         sharpen_blur,
@@ -581,8 +597,71 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     }
 }
 
+/// What was measured on the last sources, for their next renders. A source is known by its buffer: a sampled
+/// [`fingerprint`](crate::optics::fingerprint) takes two photos that differ between its samples for one (review on #6877),
+/// and to read all of its pixels would slow every frame of a drag. The weak reference keeps the buffer's address from
+/// being used again, and its pixels from being changed in place.
+pub(crate) struct SourceCache<K, V> {
+    entries: Mutex<Vec<(Weak<Rgb32f>, K, V)>>,
+    capacity: usize,
+}
+
+impl<K: PartialEq, V: Clone> SourceCache<K, V> {
+    pub(crate) const fn new(capacity: usize) -> Self {
+        SourceCache { entries: Mutex::new(Vec::new()), capacity }
+    }
+
+    /// What is kept, least recently used first.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Vec<(Weak<Rgb32f>, K, V)>> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|e| e.0.strong_count() > 0); // entries of a freed source can never hit
+        entries
+    }
+
+    /// What `measure` gives for `src`, kept under `key`: everything else it depends on. A borrowed source can't be known
+    /// again, so it is measured every time.
+    pub(crate) fn get(&self, src: Src<'_>, key: K, measure: impl FnOnce() -> V) -> V {
+        let Src::Shared(src) = src else { return measure() };
+        let same = |e: &(Weak<Rgb32f>, K, V)| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(src)) && e.1 == key;
+        {
+            let mut entries = self.lock();
+            if let Some(i) = entries.iter().position(same) {
+                let hit = entries.remove(i);
+                let value = hit.2.clone();
+                entries.push(hit);
+                return value;
+            }
+        }
+        let value = measure();
+        let mut entries = self.lock();
+        entries.retain(|e| !same(e)); // (a render at the same time may have kept it too)
+        entries.push((Arc::downgrade(src), key, value.clone()));
+        if entries.len() > self.capacity {
+            entries.remove(0);
+        }
+        value
+    }
+}
+
+/// A number for something a photo brings to its renders besides its pixels, such as its gain map, for the keys of what is made
+/// with it: the same for as long as it is the same buffer, and never given to another. As in [`SourceCache`], the weak
+/// reference keeps the buffer's address from being used again, and its content from being changed in place.
+pub(crate) fn id_of<T: Any + Send + Sync>(part: &Arc<T>) -> u64 {
+    static KNOWN: Mutex<(u64, Vec<(Weak<dyn Any + Send + Sync>, u64)>)> = Mutex::new((0, Vec::new()));
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last, parts) = &mut *known;
+    parts.retain(|(p, _)| p.strong_count() > 0);
+    if let Some((_, id)) = parts.iter().find(|(p, _)| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(part))) {
+        return *id;
+    }
+    let part: Arc<dyn Any + Send + Sync> = part.clone();
+    *last += 1;
+    parts.push((Arc::downgrade(&part), *last));
+    *last
+}
+
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
-pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
+pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> f32 {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
@@ -591,78 +670,147 @@ pub(crate) fn frame_airlight(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights ([`crate::hs_range`]): the base layer's
-/// percentiles on a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one photo
-/// share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
+/// The tonal range of the whole output frame for process V18's Highlights and process V50's Shadows ([`crate::hs_range`]),
+/// and its tones for process V51's Whites ([`crate::levels`]): measured in the base layer of a small render of it (`proxy_w` ×
+/// `proxy_h`), so that a window, a preview and an export of one photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
-/// `lin_cpu`).
+/// `lin_cpu`). The light that Shadows reads is measured on the tones after Dehaze and Exposure's compression too.
 ///
 /// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
-/// white balance, the local tone map and Convert Negative), so the renders of one slider drag measure it once (review on #4100).
-pub(crate) fn frame_range(
-    src: &Rgb32f,
-    info: &SourceInfo,
-    s: &DevelopSettings,
-    frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
-) -> Option<crate::hs_range::FrameRange> {
-    type Key = (u64, Frame, usize, usize, lightcraft_develop::Process, usize, bool, Option<[[u32; 3]; 3]>, Option<usize>, Option<String>);
-    type Entry = (Key, Option<crate::hs_range::FrameRange>);
-    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
-    let ppl = frame.px_per_long(proxy_w);
-    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| Arc::as_ptr(lt) as usize);
+/// white balance, the local tone map, what a decode for a look left out, Convert Negative, whether Whites reads the tones and, where Shadows reads the light,
+/// the source's transparency and the stages that move the light), so the renders of one slider drag measure it once (review on
+/// #4100), but for a drag of Dehaze, or of Exposure on a rendered source, with Shadows set.
+pub(crate) fn frame_range(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Option<crate::hs_range::FrameRange> {
+    type Light = ((f32, f32), Option<(u64, bool)>);
+    type Key = (Frame, usize, usize, Process, usize, [bool; 2], Option<[[u32; 3]; 3]>, [Option<u64>; 2], Option<String>, Option<Light>);
+    static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
+    let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), of.frame.downscale), ..of.frame.clone() };
+    let of = Measured { frame, ..of };
+    let ppl = frame.px_per_long(of.size.0);
+    let (stages, whites) = read_of_whole(info, s, of.whole);
     let key: Key = (
-        crate::optics::fingerprint(src),
         frame.clone(),
-        proxy_w,
-        proxy_h,
+        of.size.0,
+        of.size.1,
         s.process.process(),
         tone_base_detail(s, ppl),
-        base_keeps_gaps(s),
+        [base_keeps_gaps(s), whites],
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
-        local_tone,
+        [crate::local_tone::id(info, s), crate::looks::deferred_id(info)],
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
+        reads_light(info, s).then(|| (stages, info.alpha_of(src.image()).map(|alpha| (id_of(alpha), of.straight)))),
     );
-    if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
-        return e.1;
-    }
-    let range = frame_range_uncached(src, info, s, frame, proxy_w, proxy_h);
-    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    c.push((key, range));
-    if c.len() > FRAME_RANGES_KEPT {
-        c.remove(0);
-    }
-    range
+    CACHE.get(src, key, || frame_range_uncached(src, info, s, of))
 }
 
-/// How many frame ranges [`frame_range`] keeps (a few bytes each).
+/// The render that [`frame_range`] measures.
+#[derive(Clone, Copy)]
+pub(crate) struct Measured<'a> {
+    pub frame: &'a Frame,
+    /// Its width and height.
+    pub size: (usize, usize),
+    /// This measure gives Shadows the light and Whites the tones of the whole photo. Any other one takes them from there
+    /// ([`crate::hs_range::FrameRange::measured_on`]), so the tones and the stages that move only the light are left out for it.
+    pub whole: bool,
+    /// The output keeps the source's transparency ([`crate::RenderRequest::alpha`]): its pixels have their straight colour.
+    pub straight: bool,
+    /// This frame's map where the caller has built it. Those of a borrowed source are not kept, so asking
+    /// [`crate::haze::for_frame`] for it again would build it twice (review on #6877).
+    pub haze: Option<&'a Arc<crate::haze::HazeMap>>,
+}
+
+/// Whether a slider reads the light of [`frame_range`]: global Shadows, so far.
+fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
+    crate::hs_range::shadows_relative(s, crate::proraw::active(s, info).is_some())
+}
+
+/// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light and up to 5 MB more
+/// where Whites reads the tones).
 const FRAME_RANGES_KEPT: usize = 16;
 
+/// What [`frame_range`] measures on the whole photo alone, for a crop takes it from there: the
+/// [`uneven_stages`](crate::finish::uneven_stages) before the light, and whether Whites reads the tones.
+fn read_of_whole(info: &SourceInfo, s: &DevelopSettings, whole: bool) -> ((f32, f32), bool) {
+    if whole { (crate::finish::uneven_stages(s, info), crate::levels::whites_follow(s, info)) } else { ((1.0, 0.0), false) }
+}
+
 /// [`frame_range`], measured.
-fn frame_range_uncached(
-    src: &Rgb32f,
-    info: &SourceInfo,
-    s: &DevelopSettings,
-    frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
-) -> Option<crate::hs_range::FrameRange> {
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
-    // (the positive of a negative, as the render it stands in for sees it)
-    crate::negative::apply_in(&mut img, s, Some(frame));
-    crate::local_tone::apply_in(&mut img, info, s, frame);
-    white_balance(&mut img, info, s);
-    let ppl = frame.px_per_long(proxy_w);
-    let base = tone_base(&img.map(log_lum), (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
-    crate::hs_range::FrameRange::of(&base.data, 0.0)
+fn frame_range_uncached(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, of: Measured<'_>) -> Option<crate::hs_range::FrameRange> {
+    let (stages, whites) = read_of_whole(info, s, of.whole);
+    let (frame, (w, h)) = (of.frame, of.size);
+    let layer_at = |l: &Plane, ppl: f64| tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
+    let layer = |l: &Plane| layer_at(l, frame.px_per_long(w));
+    let prepared = |mut img: Rgb32f| {
+        // (the positive of a negative, as the render it stands in for sees it)
+        crate::negative::apply_in(&mut img, s, Some(frame));
+        crate::local_tone::apply_in(&mut img, info, s, frame);
+        white_balance(&mut img, info, s);
+        img
+    };
+    let img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w, h)));
+    let base = layer(&img.map(log_lum));
+    let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
+    let reads_light = reads_light(info, s);
+    if !reads_light && !whites {
+        return Some(range);
+    }
+    // A source decoded for a look lacks part of the photo's starting colour, and its channels may lie below 0. The light and
+    // the tones are those of the completed colour, whatever the look and its amount (review on #6877).
+    let starting = crate::looks::Starting::of(s, info);
+    let light = reads_light.then(|| {
+        // A transparent source comes flattened onto white. The light is that of its own colours, as far as they cover the frame, and
+        // not of that white (review on #6877). All outputs measure it so: a preview stays flattened, but keeps the Shadows of an
+        // export with transparency.
+        let proxy = info.alpha_of(src.image()).map(|alpha| straight_proxy(src, alpha, frame, w, h));
+        let own = proxy.as_ref().map(|p| prepared(p.0.clone()));
+        let cover = proxy.as_ref().map(|p| &p.1);
+        let own = match (&starting, own) {
+            (Some(starting), own) => Some(own.as_ref().unwrap_or(&img).map(|c| starting.apply(c))),
+            (None, own) => own,
+        };
+        let photo = own.as_ref().unwrap_or(&img);
+        let mean = layer(&photo.map(log_mean));
+        let to_mean = match &own {
+            Some(own) if of.straight || starting.is_some() => mean.zip_map(&layer(&own.map(log_lum)), |m, l| m - l),
+            Some(_) => layer(&img.map(log_mean)).zip_map(&base, |m, l| m - l),
+            None => mean.zip_map(&base, |m, l| m - l),
+        };
+        // Shadows reads the tones that Exposure and Dehaze leave, so its light is measured on them.
+        let haze = (stages.1 != 0.0).then(|| of.haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
+        let shift = crate::finish::uneven_shift(photo, stages, haze.as_deref());
+        let shifted = shift.map(|shift| mean.zip_map(&shift, |t, d| t + d));
+        let tones = shifted.as_ref().unwrap_or(&mean);
+        crate::hs_range::FrameLight::of(&mean.data, &tones.data, cover.as_ref().map(|c| c.data.as_slice()), to_mean)
+    });
+    // (Whites' tones are those before Dehaze, see docs/levels.md; Exposure compresses no raw)
+    let tones = whites.then(|| {
+        let (w, h) = crate::RenderRequest::fit(crate::levels::TONES_EDGE, crate::levels::TONES_EDGE).size(frame);
+        let mut small = prepared(Rgb32f::clone(&frame_proxy(src, frame, w.max(1), h.max(1))));
+        // (Highlights moves these tones by their base layer and by the photo's range, so both are the completed colour's: review
+        // on #6879)
+        let mut span = range.hi - range.lo;
+        if let Some(starting) = &starting {
+            small = small.map(|c| starting.apply(c));
+            let whole = layer(&img.map(|c| log_lum(starting.apply(c))));
+            span = crate::hs_range::FrameRange::of(&whole.data, 0.0).map_or(span, |r| r.hi - r.lo);
+        }
+        let base = layer_at(&small.map(log_lum), frame.px_per_long(w.max(1)));
+        Arc::new(crate::levels::FrameTones::of(&small.map(log_mean), &base, span))
+    });
+    Some(crate::hs_range::FrameRange { light: light.flatten(), tones, ..range })
+}
+
+/// log₂ of the mean of a colour's three channels (linear Rec.2020) from middle grey, as [`log_lum`] is of its luminance.
+#[inline]
+pub(crate) fn log_mean(c: [f32; 3]) -> f32 {
+    ((c[0] + c[1] + c[2]).max(3e-7) / (3.0 * crate::tone::GREY)).log2()
 }
 
 /// The whole output frame's neighbourhood for Lightroom's Highlights / Shadows on Apple ProRAW
 /// (log luminance blurred by [`crate::proraw::LR_CONTEXT_SIGMA`] of the long edge, as the base plane
 /// of a whole render), estimated on a small render of it (`proxy_w` × `proxy_h`): its σ spans far
 /// more than a zoomed window holds, so a windowed render reads it from here ([`context_window`]).
-pub(crate) fn frame_context(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
+pub(crate) fn frame_context(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, proxy_w: usize, proxy_h: usize) -> Plane {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
     crate::negative::apply_in(&mut img, s, Some(frame));
@@ -704,21 +852,34 @@ pub fn context_window(ctx: &Plane, view: ViewWindow, w: usize, h: usize) -> Plan
 /// How many airlight proxies [`frame_proxy`] keeps (one per photo and frame being zoomed into; each ≤ 1.8 MB).
 const FRAME_PROXIES_KEPT: usize = 4;
 
-fn frame_proxy(src: &Rgb32f, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
-    type Entry = (u64, Frame, usize, usize, Arc<Rgb32f>);
-    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
-    let key = crate::optics::fingerprint(src);
-    let found = |c: &[Entry]| c.iter().find(|e| e.0 == key && e.1 == *frame && (e.2, e.3) == (w, h)).map(|e| e.4.clone());
-    if let Some(img) = found(&CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
-        return img;
-    }
-    let img = Arc::new(frame.sample(src, w, h));
-    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    c.push((key, frame.clone(), w, h, img.clone()));
-    if c.len() > FRAME_PROXIES_KEPT {
-        c.remove(0);
-    }
-    img
+fn frame_proxy(src: Src<'_>, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
+    static CACHE: SourceCache<(Frame, usize, usize), Arc<Rgb32f>> = SourceCache::new(FRAME_PROXIES_KEPT);
+    CACHE.get(src, (frame.clone(), w, h), || Arc::new(frame.sample(src.image(), w, h)))
+}
+
+/// How far around a transparent pixel [`straight_proxy`] looks for colours (the σ of a Gaussian, in pixels of the proxy): about as
+/// far as the local base smooths where the proxy shows the whole photo.
+const SURROUNDINGS_SIGMA: f32 = 11.0;
+
+/// [`frame_proxy`] of a transparent source in its own colours, and how much each of its pixels counts. The less one counts, the
+/// more it has the mean colour of its surroundings instead, in which each pixel counts as much. So a part of the photo that turns
+/// visible comes in little by little, in the light and in the local base of the pixels beside it.
+fn straight_proxy(src: Src<'_>, alpha: &Arc<Plane>, frame: &Frame, w: usize, h: usize) -> Arc<(Rgb32f, Plane)> {
+    static CACHE: SourceCache<(Frame, usize, usize, u64), Arc<(Rgb32f, Plane)>> = SourceCache::new(FRAME_PROXIES_KEPT);
+    CACHE.get(src, (frame.clone(), w, h, id_of(alpha)), || {
+        let (mut img, alpha) = frame.sample_with_alpha(src.image(), alpha, w, h);
+        let share = alpha.map(crate::geometry::counted);
+        let taps = gauss_taps(SURROUNDINGS_SIGMA);
+        // (a mean in stops: a light farther away does not outshine the dark right beside the pixel)
+        let stops = img.zip_map(&share, |c, s| if s > 0.0 { c.map(|v| s * v.clamp(1e-5, 1e5).log2()) } else { [0.0; 3] });
+        let (stops, reach) = (gaussian_taps(&stops, &taps), gaussian_taps(&share, &taps));
+        for (((c, stops), &reach), &share) in img.data.iter_mut().zip(&stops.data).zip(&reach.data).zip(&share.data) {
+            if reach > 0.0 {
+                *c = [0, 1, 2].map(|i| share * c[i] + (1.0 - share) * (stops[i] / reach).exp2());
+            }
+        }
+        Arc::new((img, alpha.zip_map(&share, |a, share| a * share)))
+    })
 }
 
 /// Airlight estimate: bright end of the dark channel.
@@ -729,6 +890,11 @@ pub fn airlight(dark: &Plane) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What [`frame_range`] measures on a small render of the whole photo `frame`.
+    fn whole(frame: &Frame) -> Measured<'_> {
+        Measured { frame, size: (96, 64), whole: true, straight: false, haze: None }
+    }
 
     /// Colour noise reduction on a look decode's signed samples leaves a pixel whose luminance is at or below zero as it
     /// is: its chromaticity (divided by a 1e-6 floor) times a negative luminance would flip its channels and scale them up.
@@ -777,31 +943,49 @@ mod tests {
             },
             placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
         };
-        let info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
+        let mut info = SourceInfo { raw: true, local_tone: Some(Arc::new(local_tone)), ..Default::default() };
         let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
         s.light.highlights = -60.0;
         let range = |on: bool| {
             let mut s = s.clone();
             s.profile.camera_local_tone = on;
             let frame = crate::frame_for(&src, &info, &s, true);
-            frame_range(&src, &info, &s, &frame, 96, 64).expect("a range")
+            frame_range(Src::Borrowed(&src), &info, &s, whole(&frame)).expect("a range")
         };
         let (off, on) = (range(false), range(true));
         // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
         assert!(on.hi - off.hi > 1.0, "{off:?} -> {on:?}");
         assert!(on.hi - off.hi > on.lo - off.lo, "{off:?} -> {on:?}");
+
+        // another map is measured again, and so are the pixels made with it: neither is kept from the one before, also when it
+        // was changed in place (reviews on #6877)
+        s.profile.camera_local_tone = true;
+        let src = Arc::new(src);
+        let frame = crate::frame_for(&src, &info, &s, true);
+        let (req, stages) = (crate::RenderRequest::fit(96, 64), crate::StageCache::default());
+        let warm = |info: &SourceInfo| {
+            let range = frame_range(Src::Shared(&src), info, &s, whole(&frame)).expect("a range");
+            (range, crate::render_cached(&src, info, &s, &req, &stages).image)
+        };
+        let (before, old) = warm(&info);
+        Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
+        let (after, new) = warm(&info);
+        assert!(before.hi - after.hi > 1.0, "{before:?} -> {after:?}");
+        // (a copy of the pixels: nothing measured on `src` is kept for it)
+        let fresh = crate::render(&Rgb32f::clone(&src), &info, &s, &req).image;
+        assert!(old != new && new == fresh, "the render keeps pixels of the map before");
     }
 
     /// The cached frame range is always the one the settings would measure: a white balance or crop change measures
-    /// again, an exposure change (which the range does not depend on) reuses it.
+    /// again, and so does the first move of Shadows, which reads the light too, and what moves that light: Dehaze, and
+    /// Exposure on a rendered source. Any other exposure change (which the range does not depend on) reuses it.
     #[test]
     fn the_cached_range_follows_what_it_depends_on() {
         use lightcraft_develop::{DevelopSettings, Process};
-        let src = Rgb32f::from_fn(192, 128, |x, y| {
+        let src = Arc::new(Rgb32f::from_fn(192, 128, |x, y| {
             let t = 0.01 + 0.4 * ((x * 7 + y * 5) % 192) as f32 / 192.0;
             [t, t * 0.8, t * 0.5]
-        });
-        let info = SourceInfo { raw: true, ..Default::default() };
+        }));
         let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
         let mut variants = vec![base.clone()];
         for change in [
@@ -809,15 +993,106 @@ mod tests {
             |s| s.wb.temp = 3200.0,
             |s| s.wb.tint = 40.0,
             |s| s.crop.flip_h = true,
+            |s| s.process = Process::V50.version(),
+            |s| (s.process, s.light.shadows) = (Process::V50.version(), 40.0),
+            |s| (s.process, s.light.shadows, s.light.exposure) = (Process::V50.version(), 40.0, 1.5),
+            |s| (s.process, s.light.shadows, s.effects.dehaze) = (Process::V50.version(), 40.0, 60.0),
+            |s| (s.process, s.light.highlights) = (Process::V51.version(), -40.0),
+            |s| (s.process, s.light.highlights, s.light.whites) = (Process::V51.version(), -40.0, 40.0),
         ] {
             let mut s = base.clone();
             change(&mut s);
             variants.push(s);
         }
-        for s in variants.iter().chain(variants.iter()) {
-            let frame = crate::frame_for(&src, &info, s, true);
-            assert_eq!(frame_range(&src, &info, s, &frame, 96, 64), frame_range_uncached(&src, &info, s, &frame, 96, 64));
+        for raw in [true, false] {
+            let info = SourceInfo { raw, ..Default::default() };
+            for s in variants.iter().chain(variants.iter()) {
+                let frame = crate::frame_for(&src, &info, s, true);
+                let range = |src: Src<'_>| frame_range(src, &info, s, whole(&frame));
+                assert_eq!(range(Src::Shared(&src)), range(Src::Borrowed(&src)));
+            }
         }
+    }
+
+    /// How transparent a part of a photo is does not move the light of the rest, though the source has it flattened onto white
+    /// (review on #6877). A flattened output takes the light of one that keeps the transparency, and another transparency of
+    /// the same source is measured again.
+    #[test]
+    fn the_light_of_a_transparent_photo_is_that_of_its_own_colours() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+        s.light.shadows = 100.0;
+        // four grey bands from dark to bright, and the last one bright, half clear or gone
+        let alpha_at = |x: usize, last: f32| if x < 72 { 1.0 } else { last };
+        let photo = |last: f32| {
+            let white = 1.0 - last;
+            Arc::new(Rgb32f::from_fn(96, 64, |x, _| {
+                let own = [0.0012, 0.0097, 0.2, 0.2][x / 24];
+                [if x < 72 { own } else { own * last + white }; 3]
+            }))
+        };
+        let light = |src: &Arc<Rgb32f>, last: f32, straight: bool| {
+            let alpha = Arc::new(Plane::from_fn(96, 64, |x, _| alpha_at(x, last)));
+            let info = SourceInfo { alpha: Some(alpha), ..Default::default() };
+            let frame = crate::frame_for(src, &info, &s, true);
+            let light = frame_range(Src::Shared(src), &info, &s, Measured { straight, ..whole(&frame) }).unwrap().light.unwrap();
+            [light.dark, light.light, light.top]
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05);
+        let opaque = light(&photo(1.0), 1.0, true);
+        for last in [0.25, 0.0] {
+            let src = photo(last);
+            let kept = light(&src, last, true);
+            assert!(near(kept, opaque), "alpha {last}: {kept:?}, opaque {opaque:?}");
+            assert_eq!(light(&src, last, false), kept);
+            // read as opaque, the same pixels are a photo with a white band
+            assert!(!near(light(&src, 1.0, true), kept), "alpha {last}: kept from the transparency before");
+        }
+    }
+
+    /// A background next to nothing is seen of starts to count little by little, however large it is: a 16-bit file's alpha of
+    /// 64 is the first that gives it colours of its own, and Shadows does to a small opaque subject what it did at 63 (review on
+    /// #6877). Nor does anything set in at once where it starts to count in full.
+    #[test]
+    fn a_faint_background_fades_into_the_light_of_a_transparent_photo() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+        s.light.shadows = 100.0;
+        // the light of a photo given by its grey and 16-bit alpha, and its middle after Shadows
+        let render = |photo: &dyn Fn(usize, usize) -> (f32, u16)| {
+            let alpha = Plane::from_fn(512, 384, |x, y| f32::from(photo(x, y).1) / 65535.0);
+            let src = Arc::new(Rgb32f::from_fn(512, 384, |x, y| [photo(x, y).0 * alpha.get(x, y) + 1.0 - alpha.get(x, y); 3]));
+            let info = SourceInfo { alpha: Some(Arc::new(alpha)), ..Default::default() };
+            let frame = crate::frame_for(&src, &info, &s, true);
+            let light = frame_range(Src::Shared(&src), &info, &s, Measured { size: (384, 288), ..whole(&frame) }).unwrap().light.unwrap();
+            let image = crate::render(&src, &info, &s, &crate::RenderRequest::fit(512, 384)).image;
+            ([light.dark, light.light, light.top], image.get(256, 192)[1])
+        };
+        let apart = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let subject = |x: usize, y: usize| (224..288).contains(&x) && (160..224).contains(&y);
+        for bands in [[0.002, 0.02], [0.6, 0.9]] {
+            let [(below, dim), (above, same), (seen, _)] =
+                [63, 64, 257].map(|alpha| render(&|x, y| if subject(x, y) { (0.01, u16::MAX) } else { (bands[x / 64 % 2], alpha) }));
+            assert!(apart(below, above) < 0.02 && apart(below, seen) > 0.3, "{bands:?}: {below:?}, {above:?} and {seen:?}");
+            assert!(dim.abs_diff(same) <= 1, "{bands:?}: the subject jumps from {dim} to {same}");
+        }
+        // a bright half that counts in part, beside a dark one that comes to count in full
+        let [(part, _), (full, _)] = [254, 257].map(|alpha| render(&|x, _| if x < 256 { (0.5, 127) } else { (0.005, alpha) }));
+        assert!(apart(part, full) < 0.05, "{part:?} and {full:?}");
+    }
+
+    /// The renders of a drag measure their source once. Another buffer is measured even with the same pixels, and a
+    /// borrowed one every time.
+    #[test]
+    fn a_shared_source_is_measured_once() {
+        let cache = SourceCache::new(2);
+        let measured = std::cell::Cell::new(0);
+        let get = |src: Src<'_>| cache.get(src, "key", || measured.replace(measured.get() + 1));
+        let photo = || Arc::new(Rgb32f::from_fn(1, 1, |_, _| [0.5; 3]));
+        let (a, b) = (photo(), photo());
+        let shared = [&a, &a, &b, &a].map(|src| get(Src::Shared(src)));
+        assert_eq!(shared, [0, 0, 1, 0]);
+        assert_eq!([get(Src::Borrowed(&a)), get(Src::Borrowed(&a))], [2, 3]);
     }
 
     /// A zoomed window of a converted negative estimates the airlight from the positive, as the
@@ -831,9 +1106,9 @@ mod tests {
         });
         let mut s = DevelopSettings::default();
         let frame = crate::frame_for(&scan, &info, &s, true);
-        let plain = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        let plain = frame_airlight(Src::Borrowed(&scan), &info, &s, &frame, 48, 32);
         s.negative.enabled = true;
-        let converted = frame_airlight(&scan, &info, &s, &frame, 48, 32);
+        let converted = frame_airlight(Src::Borrowed(&scan), &info, &s, &frame, 48, 32);
         let mut positive = frame.sample(&scan, 48, 32);
         crate::negative::apply_in(&mut positive, &s, Some(&frame));
         white_balance(&mut positive, &info, &s);
@@ -853,9 +1128,9 @@ mod tests {
         });
         let mut s = DevelopSettings::default();
         let frame = crate::frame_for(&scan, &info, &s, true);
-        let plain = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let plain = frame_context(Src::Borrowed(&scan), &info, &s, &frame, 48, 32);
         s.negative.enabled = true;
-        let converted = frame_context(&scan, &info, &s, &frame, 48, 32);
+        let converted = frame_context(Src::Borrowed(&scan), &info, &s, &frame, 48, 32);
         let mut positive = frame.sample(&scan, 48, 32);
         crate::negative::apply_in(&mut positive, &s, Some(&frame));
         white_balance(&mut positive, &info, &s);

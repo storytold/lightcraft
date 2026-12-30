@@ -206,7 +206,25 @@ fn dehaze_masks_add_to_the_slider_and_leave_unselected_pixels_alone() {
 fn airlight_of(src: &Rgb32f) -> [f32; 3] {
     let s = settings(Process::V30, 50.0);
     let frame = crate::geometry::Frame::new(src.width, src.height, &s, false);
-    crate::haze::for_frame(src, &SourceInfo::default(), &s, &frame).air
+    crate::haze::for_frame(src.into(), &SourceInfo::default(), &s, &frame).air
+}
+
+// A map is kept by its photo's buffer: `optics::fingerprint` does not see this bright patch (on 64-bit targets).
+#[test]
+fn a_photo_changed_in_place_gets_a_haze_map_of_its_own() {
+    let mut photo = std::sync::Arc::new(Rgb32f::from_fn(384, 384, |x, _| [0.02 + 0.0002 * x as f32; 3]));
+    let s = settings(Process::V30, 100.0);
+    let (info, req) = (SourceInfo::default(), RenderRequest::fit(384, 384));
+    let before = render(&photo, &info, &s, &req).image;
+    let pixels = std::sync::Arc::make_mut(&mut photo);
+    for (i, p) in pixels.data.iter_mut().enumerate() {
+        if (40..80).contains(&(i % 384)) && (16..56).contains(&(i / 384)) {
+            *p = [0.9; 3];
+        }
+    }
+    let after = render(&photo, &info, &s, &req).image;
+    assert!(before.crop(200, 200, 100, 100) != after.crop(200, 200, 100, 100));
+    assert!(after == render(&*photo, &info, &s, &req).image);
 }
 
 // A clipped area wider than the skipped share must not set the airlight, also when it is uneven or

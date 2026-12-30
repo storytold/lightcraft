@@ -2,7 +2,8 @@ use super::colour::bin_factor;
 use super::preview::{fit_box, load_embedded_preview};
 use super::probe::preview_reason;
 use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
-use crate::media::RawDecode;
+use crate::media::{RawDecode, SourceLevel};
+use lightcraft_pipeline::{Metering, hs_range::PROXY_EDGE};
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
 ///
@@ -235,6 +236,13 @@ fn load_bytes_now(
             Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
             None => None,
         };
+        // The picture that the photo's light is measured on ([`SourceInfo::metering`]) is binned from the same mosaic, always in the
+        // blocks of a thumbnail.
+        let metered = match bin_factor(&raw, SourceLevel::Thumb.max_edge()) {
+            k if k == bin => binned.as_ref().map(|(img, _)| img.clone()),
+            Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?.map(|(img, _)| img),
+            None => None,
+        };
         let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
         let use_twin_mask = binned.is_some();
         let (img, clip_mask) = match binned {
@@ -265,12 +273,14 @@ fn load_bytes_now(
             tables: tables.as_ref(),
             hue_sat: hue_sat.as_ref(),
         };
+        // (through the filter that every output is measured with from V50)
+        let shrunk = |img: &Rgb32f| fit(img, PROXY_EDGE, PROXY_EDGE, Filter::Lanczos3).into_oriented(raw.orientation);
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
         // Unbinned denoised twins are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
         // colour into a uniform protected cell. Binned twins keep the existing block mask.
-        let finish = |mut img: Rgb32f, use_mask: bool| {
+        let finish = |mut img: Rgb32f, use_mask: bool, meters: bool| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));
             match (use_mask, &clip_mask) {
@@ -280,14 +290,23 @@ fn load_bytes_now(
             stages.push(("highlights", t0.elapsed()));
             colour.apply(&mut img);
             stages.push(("colour", t0.elapsed()));
+            let metering = meters.then(|| shrunk(&img));
             // a full-size render keeps the picture (fitting it to its own size would copy it, ~390 MB at 33 MP)
             let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Box) } else { img };
             stages.push(("fit", t0.elapsed()));
             let img = img.into_oriented(raw.orientation);
             stages.push(("orient", t0.elapsed()));
-            (img, stages)
+            (img, stages, metering)
         };
-        let (img, stages) = finish(img, true);
+        // (a mosaic that can't be binned is measured on its demosaic, which is a simpler one for thumbnails)
+        let (img, stages, demosaiced) = finish(img, true, metered.is_none());
+        // Without the clip mask only blocks that are clipped on average are rebuilt. With it one small light would turn its whole block
+        // white, and the light of the photo would be far from that of its export.
+        let metering = metered.map_or(demosaiced, |mut img| {
+            colour.rebuild_highlights(&mut img);
+            colour.apply(&mut img);
+            Some(shrunk(&img))
+        });
         if lightcraft_pipeline::profiling() {
             let mut prev = std::time::Duration::ZERO;
             let parts: Vec<String> = stages
@@ -300,7 +319,7 @@ fn load_bytes_now(
                 .collect();
             eprintln!("[profile] raw source {}×{} (max {max_edge}, ms after decode): {}", img.width, img.height, parts.join(", "));
         }
-        let twin = twin.map(|picture| finish(picture, use_twin_mask).0);
+        let twin = twin.map(|picture| finish(picture, use_twin_mask, false).0);
         // White balance re-evaluates the file's own colour model (when it has one and no file-local look sits
         // on top of it, whose matrix an accepted fit has already folded into the camera transform). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
@@ -353,6 +372,7 @@ fn load_bytes_now(
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                metering: metering.map(|image| Metering { image: Arc::new(image), alpha: None }),
             },
             used_reduced,
         ));

@@ -48,7 +48,20 @@ const FIELDS: &[(&str, usize)] = &[
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
+    ("SH_RANGE", 1),
+    ("SH_KNEE", 1),
+    ("SH_PEAK", 1),
+    ("SH_TOP", 1),
+    // `hs_range::FrameLight::mean`: its size and offset in `aux`
+    ("SH_MEAN_W", 1),
+    ("SH_MEAN_H", 1),
+    ("SH_MEAN_OFF", 1),
+    // `levels::BlacksLift`: its table in `aux`
+    ("BLACKS", 1),
+    ("BLACKS_OFF", 1),
+    ("BLACKS_EV", 1),
     ("STAGE_WHITES", 1),
+    ("STAGE_PHOTO_WHITES", 1),
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
     ("BLEND_MASK_COLOURS", 1),
@@ -405,6 +418,29 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
+/// Global Shadows relative to the frame (process V50, `hs_range::ShadowRange`), with its small plane appended to `aux`.
+fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
+    let Some(r) = fp.shadow_range() else { return };
+    p.b("SH_RANGE", true);
+    p.f("SH_KNEE", r.knee);
+    p.f("SH_PEAK", r.peak);
+    p.f("SH_TOP", r.top);
+    p.u("SH_MEAN_W", r.mean.width as u32);
+    p.u("SH_MEAN_H", r.mean.height as u32);
+    p.u("SH_MEAN_OFF", aux.len() as u32);
+    aux.extend_from_slice(&r.mean.data);
+}
+
+/// Process V51's Blacks above 0: its table.
+fn blacks_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
+    if let Some(lift) = &fp.blacks {
+        p.b("BLACKS", true);
+        p.u("BLACKS_OFF", aux.len() as u32);
+        p.f("BLACKS_EV", lift.curve_ev);
+        aux.extend_from_slice(&lift.table);
+    }
+}
+
 /// The LUT profile's fields of the `finish` parameter block (none without a table), its data at `lut_off` in `aux`.
 fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
     let Some((l, amount)) = fp.lut() else { return };
@@ -435,7 +471,7 @@ fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
 /// mask terms | mask Point Color | mask local-Curve slots and tables | light operator tables | ProRAW tone tables |
-/// LUT profile | haze compensation) for `fp` with `masks`. The crystal
+/// LUT profile | haze compensation | Shadows' small plane | Blacks' table) for `fp` with `masks`. The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve or local-Curve table whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
@@ -460,8 +496,12 @@ pub fn finish_block(
     let curve_off = aux.len();
     let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
     // process V18's stage (red, green, blue, then the base table) or the earlier processes' curves
-    // (and Whites alone after the base table, when Refine Saturation needs it)
-    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base]).chain(c.whites.iter())));
+    // (and after the base table V18's Whites alone, when Refine Saturation needs it, or V51's, never both)
+    let tables = fp
+        .curves
+        .iter()
+        .flatten()
+        .chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base]).chain(c.whites.iter()).chain(c.photo_whites.iter())));
     for l in tables {
         if l.v.len() != CURVE_N as usize {
             // a wrong-length curve would shift every later aux offset (CURVE_OFF, MASK_OFF and
@@ -521,6 +561,8 @@ pub fn finish_block(
         aux.extend(l.data.iter().flatten());
     }
     haze_fields(&mut p, &mut aux, fp, haze);
+    shadow_fields(&mut p, &mut aux, fp);
+    blacks_fields(&mut p, &mut aux, fp);
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
     // resident between renders ([`crate::Gpu::grain_tables`]) and the render copies them in
     let mut sat_off = [0u32; 2];
@@ -584,9 +626,10 @@ pub fn finish_block(
         p.f("VSTAGE_DARKEN", v.darken);
     }
     p.b("HS_RANGE", fp.hs_range.is_some());
-    p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
-    p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));
+    p.f("HS_RANGE_LO", fp.hs_range.as_ref().map_or(0.0, |r| r.lo));
+    p.f("HS_RANGE_HI", fp.hs_range.as_ref().map_or(0.0, |r| r.hi));
     p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
+    p.b("STAGE_PHOTO_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.photo_whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);

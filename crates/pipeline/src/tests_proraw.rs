@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use lightcraft_develop::{DevelopSettings, Process, ProcessVersion, WbMode, controls};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ProcessVersion, WbMode, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::proraw::{PRORAW_TONE_KNOTS, ProRawTone};
@@ -131,6 +131,81 @@ fn proraw_hdr_midtones_match_the_sdr_render() {
     }
     assert!(n > 100, "the scene should have midtones and shadows ({n})");
     assert!(hdr.iter().any(|v| *v > 1.0), "highlights go past SDR white");
+}
+
+/// The chain has its own Shadows, so the photo is not measured for that slider. Highlights in a mask still gets the range,
+/// without the light that only Shadows reads (review on #6877).
+#[test]
+fn proraw_shadows_measures_nothing() {
+    let (src, info) = (scene(), proraw_info());
+    let range = |s: &DevelopSettings| crate::plan(&src, &info, s, &RenderRequest::fit(96, 96)).hs_range;
+    let mut s = DevelopSettings::default();
+    s.light.shadows = 60.0;
+    assert!(range(&s).is_none());
+    s.masks.push(crate::tests_blacks::gradient(LocalAdjustments { highlights: -50.0, ..Default::default() }));
+    assert!(range(&s).is_some_and(|r| r.light.is_none()));
+}
+
+/// Where V50 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
+/// mask on none, and the darkest tones of an unedited photo on the default base curve only.
+#[test]
+fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
+    use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
+    let kinds = [
+        ("ProRAW", proraw_info()),
+        ("raw", raw()),
+        ("camera look", camera_look()),
+        ("default curve", default_curve()),
+        ("JPEG", SourceInfo::default()),
+    ];
+    for (kind, info) in kinds {
+        let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
+        let changes = |s: &DevelopSettings| at(Process::V48, s) != at(Process::V50, s);
+        let unedited = DevelopSettings::for_raw(5200.0, 4.0);
+        assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
+        let mut s = unedited.clone();
+        s.light.shadows = 60.0;
+        assert_eq!(changes(&s), kind != "ProRAW", "{kind}, Shadows");
+        s.light.shadows = 0.0;
+        s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
+        assert!(at(Process::V48, &s) != at(Process::V48, &unedited), "{kind}: the mask lifts something");
+        assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
+        // nor does the mask take V50's rule when the global slider brings it in
+        let masked = at(Process::V50, &s);
+        s.light.shadows = 0.01;
+        let off = at(Process::V50, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off < Some(200), "{kind}: {off:?} of 65535 levels when global Shadows leaves zero");
+    }
+}
+
+/// Where process V51 applies (docs/levels.md): Whites and Blacks above 0 on every raw but Apple ProRAW in its own chain, on no
+/// rendered photo, and both sliders in a mask on none.
+#[test]
+fn v51_leaves_proraw_rendered_photos_and_masks_as_they_were() {
+    use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
+    let kinds = [
+        ("ProRAW", proraw_info(), false),
+        ("raw", raw(), true),
+        ("camera look", camera_look(), true),
+        ("default curve", default_curve(), true),
+        ("JPEG", SourceInfo::default(), false),
+    ];
+    for (kind, info, covered) in kinds {
+        let changes = |s: &DevelopSettings| {
+            let [a, b] = [Process::V50, Process::V51].map(|p| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() }));
+            a != b
+        };
+        let unedited = DevelopSettings::for_raw(5200.0, 4.0);
+        assert!(!changes(&unedited), "{kind}, unedited");
+        for (whites, blacks) in [(60.0, 0.0), (0.0, 60.0), (-60.0, 0.0), (0.0, -60.0)] {
+            let mut s = unedited.clone();
+            (s.light.whites, s.light.blacks) = (whites, blacks);
+            assert_eq!(changes(&s), covered && whites + blacks > 0.0, "{kind}, Whites {whites}, Blacks {blacks}");
+            let mut s = unedited.clone();
+            s.masks.push(gradient(LocalAdjustments { whites, blacks, ..Default::default() }));
+            assert!(!changes(&s), "{kind}, Whites {whites}, Blacks {blacks} in a mask");
+        }
+    }
 }
 
 /// Lightroom's Highlights / Shadows on Apple ProRAW read a Gaussian neighbourhood of 6.4 % of the

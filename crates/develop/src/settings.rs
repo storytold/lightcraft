@@ -176,14 +176,23 @@ pub enum Process {
     /// V41 with overlapping mask colours blended in OkLab (#4522).
     /// Processes 42 to 47 are taken by open work and render as V41 in this build.
     V48,
+    /// V48, with global Shadows between the frame's light and its dark end (`lightcraft_pipeline::hs_range`,
+    /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
+    /// (`lightcraft_pipeline::default_tone`); V1 to V48 keep the fixed weight and the older curve.
+    /// Process 49 is taken by open work and renders as V48 in this build.
+    V50,
+    /// V50 with global Whites above 0 on raws following how bright the photo's tones reach, and global Blacks above 0 on
+    /// raws lifting the scene before the base curve (`lightcraft_pipeline::levels`, `docs/levels.md`, issue #523). V1 to
+    /// V50 use one Whites curve for every photo and lift Blacks after the base curve.
+    V51,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41).
-    pub const ALL: [Process; 26] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 49 names none and renders as V48).
+    pub const ALL: [Process; 28] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -210,8 +219,10 @@ impl Process {
         Process::V37,
         Process::V41,
         Process::V48,
+        Process::V50,
+        Process::V51,
     ];
-    pub const LATEST: Process = Process::V48;
+    pub const LATEST: Process = Process::V51;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -241,6 +252,8 @@ impl Process {
             Process::V37 => ProcessVersion(37),
             Process::V41 => ProcessVersion(41),
             Process::V48 => ProcessVersion(48),
+            Process::V50 => ProcessVersion(50),
+            Process::V51 => ProcessVersion(51),
         }
     }
 }

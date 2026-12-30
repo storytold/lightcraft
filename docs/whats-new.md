@@ -256,6 +256,28 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Whites follows the photo, and Blacks lifts more gently (process 51)
+- On raws, raising Whites now depends on how bright the photo's tones reach (issue #523). A dark or flat photo without
+  white in it gets a strong push towards white, and a photo that already holds white a gentle one, as in Lightroom. Before,
+  the same value did the same on every photo.
+- Raising Blacks on a raw now usually lifts the shadows less than before, closer to Lightroom.
+- Lowering either slider, both sliders in masks, JPEGs and other rendered images, and Apple ProRAW (unless it uses an
+  imported camera profile) are unchanged. New photos (and Reset) get this; photos you already edited keep their look
+  until Photo ▸ Update to Current Process. See [Whites and Blacks on raws](levels.md).
+
+### Shadows follows the photo's light (process 50)
+- Global Shadows now follows the photo (issue #523). A dark foreground under a bright sky that still has detail gets a
+  strong lift, and the same tones in an evenly lit or dark photo a gentle one, as in Lightroom. Before, the same value
+  moved the same tones by the same amount on every photo. The very darkest tones are lifted less than those just above them.
+- Raws with a camera profile that has no tone curve of its own, such as Adobe Standard, keep detail in their darkest
+  tones, which used to turn black.
+- Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
+  Reset) get this; photos already in your library keep their look, edited or not, until Photo ▸ Update to Current
+  Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v50).
+- Smart Previews now keep what Shadows needs to act the same while the original is offline. Those of raws, and of other
+  photos that are not JPEGs, are rebuilt when the library is opened with the originals online; for one that was offline
+  then, run Build Smart Previews once it is back.
+
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
   takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera

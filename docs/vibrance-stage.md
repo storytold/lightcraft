@@ -117,7 +117,8 @@ where V37's formula is at 0.87, 1.31, 1.68 and 2.09. On a colour chart at −25 
 ## Limits
 
 - LightCraft applies Contrast, Whites and Blacks after the tone curve, so they run after Vibrance. In Lightroom Whites
-  and Blacks run before it. This matters only at large amounts of both.
+  and Blacks run before it. This matters only at large amounts of both. From process V51 Blacks above 0 on a raw runs before
+  it here too ([levels.md](levels.md)).
 - Auto Settings and the built-in presets keep their Vibrance amounts, which were chosen with the earlier Vibrance.
 - On a camera curve only two photos were compared, on an imported profile's own curve and on the generic curve none.
 - Not measured: Vibrance together with other sliders below 0, Apple ProRAW, black & white, rendered images and HDR.

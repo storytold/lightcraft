@@ -1823,6 +1823,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+    // V50's darkest tones, in a dark frame
+    let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
+    let v50 = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+    check("V50 default curve", &dark, &plain, &v50, &req);
+    check("V50 default curve, offset", &dark, &shifted, &v50, &req);
 }
 
 /// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the
@@ -1886,6 +1891,82 @@ fn hs_range_matches() {
     check("V18 Highlights +60, Shadows, Exposure", &src, &raw, &s, &req);
     let win = RenderRequest { window: Some(lightcraft_pipeline::PixelWindow { x: 200, y: 120, w: 320, h: 240 }), ..req };
     check("V18 Highlights in a window", &src, &raw, &s, &win);
+}
+
+/// Process V50's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
+/// Dehaze and Shadows in a mask, in a window and at a zoom.
+#[test]
+fn hs_range_shadows_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+    s.light.shadows = 100.0;
+    check("V50 Shadows +100", &src, &raw, &s, &req);
+    s.light.shadows = -100.0;
+    check("V50 Shadows -100", &src, &raw, &s, &req);
+    s.light.shadows = 70.0;
+    s.light.highlights = -50.0;
+    s.light.exposure = 0.7;
+    s.effects.dehaze = 20.0;
+    check("V50 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    // (Exposure compresses a rendered source towards white)
+    check("V50 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
+    s.masks = vec![Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, shadows: 40.0, ..Default::default() },
+        ..Default::default()
+    }];
+    check("V50 Shadows, in a mask too", &src, &raw, &s, &req);
+    let zoomed = RenderRequest::fit(3600, 3600);
+    for (req, window) in [
+        (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
+        (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
+    ] {
+        check("V50 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+    }
+}
+
+/// Process V51's Whites and Blacks above 0 on raws (`levels`): on each kind of base curve, with the sliders they follow, in
+/// a window, and with a colour matrix before Blacks.
+#[test]
+fn levels_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let camera_tone = lightcraft_pipeline::default_tone::curve(0.0);
+    // (0.35: a camera with an exposure offset, which moves Blacks' table)
+    let default_tone = |ev: f32| SourceInfo { default_tone: Some(ev), ..raw.clone() };
+    for info in [default_tone(0.0), default_tone(0.35), SourceInfo { camera_tone, ..raw.clone() }, raw.clone()] {
+        let mut s = DevelopSettings { process: Process::V51.version(), ..Default::default() };
+        s.light.whites = 80.0;
+        check("V51 Whites +80", &src, &info, &s, &req);
+        s.light.blacks = 100.0;
+        s.light.contrast = 20.0;
+        check("V51 Whites +80, Blacks +100, Contrast", &src, &info, &s, &req);
+        s.light.exposure = -1.0;
+        s.light.highlights = -60.0;
+        s.light.shadows = 40.0;
+        s.calibration.red_hue = 30.0;
+        s.color.vibrance = 40.0;
+        check("V51 Whites and Blacks with Exposure, Highlights, Shadows, Calibration, Vibrance", &src, &info, &s, &req);
+        let window = lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 };
+        check("V51 Whites and Blacks in a window", &src, &info, &s, &RenderRequest { window: Some(window), ..req });
+        s.curve.lights = 30.0;
+        s.curve.refine_saturation = 40.0;
+        check("V51 Whites before the curves and Refine Saturation", &src, &info, &s, &req);
+    }
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
