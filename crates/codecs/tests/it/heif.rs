@@ -126,3 +126,14 @@ fn hostile_heic_is_an_error_never_a_panic() {
     let r = decode(&bytes, DecodeOptions { max_pixels: 64 * 96 - 1, ..Default::default() });
     assert!(matches!(r, Err(Error::TooLarge(64, 96))), "{r:?}");
 }
+
+/// An exported HEIC carries its own small thumbnail, so a file browser need not decode the picture.
+#[test]
+fn an_encoded_heic_has_a_thumbnail() {
+    let icc = icc::write_named(NamedSpace::Srgb);
+    let meta = EncodeMeta { icc: Some(&icc), ..Default::default() };
+    let rgb: Vec<u8> = (0..800 * 600 * 3).map(|i| (i % 251) as u8).collect();
+    let bytes = encode_heic(&EncodeImage::new(800, 600, 3, Samples::U8(&rgb)), 80, &meta).unwrap();
+    let t = craft_heif::decode_thumbnail(&bytes, 256, &Default::default()).unwrap().expect("an embedded thumbnail");
+    assert!(t.width.max(t.height) >= 256 && t.width < 800, "{}x{}", t.width, t.height);
+}

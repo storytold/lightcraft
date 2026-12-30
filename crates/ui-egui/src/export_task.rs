@@ -367,13 +367,19 @@ const LOW_LIMIT_QUALITY: u64 = 40;
 /// settled on across `files`, and what to do when that is low. None when the limit lowered no file.
 pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
     let q = files.iter().filter_map(|f| f.get("quality").and_then(Value::as_u64)).filter(|&q| q < u64::from(requested)).min()?;
-    let heic = |f: &Value| f["path"].as_str().is_some_and(|p| p.to_ascii_lowercase().ends_with(".heic"));
-    Some(if files.iter().any(heic) {
-        crate::i18n::tr_format!("HEIC quality {q} to fit the size limit", q = q)
-    } else if q < LOW_LIMIT_QUALITY {
-        crate::i18n::tr_format!("JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)", q = q)
-    } else {
-        crate::i18n::tr_format!("JPEG quality {q} to fit the size limit", q = q)
+    let heic = files.iter().any(|f| {
+        let ext = f["path"].as_str().and_then(|p| std::path::Path::new(p).extension()).and_then(|e| e.to_str());
+        ext.and_then(lightcraft_engine::export::ExportFormat::parse) == Some(lightcraft_engine::export::ExportFormat::Heic)
+    });
+    Some(match (heic, q < LOW_LIMIT_QUALITY) {
+        (false, false) => crate::i18n::tr_format!("JPEG quality {q} to fit the size limit", q = q),
+        (false, true) => {
+            crate::i18n::tr_format!("JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)", q = q)
+        }
+        (true, false) => crate::i18n::tr_format!("HEIC quality {q} to fit the size limit", q = q),
+        (true, true) => {
+            crate::i18n::tr_format!("HEIC quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)", q = q)
+        }
     })
 }
 

@@ -283,8 +283,11 @@ impl ExportOptions {
             }
             match k.as_str() {
                 "format" => {
-                    if ExportFormat::parse(string(cmd, k, v)?).is_none() {
-                        return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|heic|jxl|dng|original")));
+                    match ExportFormat::parse(string(cmd, k, v)?) {
+                        None => return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|heic|jxl|dng|original"))),
+                        // refused before anything is rendered
+                        Some(f) if !f.available() => return Err(bad(format!("`{k}`: HEIC export is not available in this build"))),
+                        Some(_) => {}
                     }
                 }
                 "quality" => {

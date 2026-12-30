@@ -1723,6 +1723,20 @@ fn heic_fits_a_size_limit() {
     assert!(fitted.len() <= kb as usize * 1024 && fitted.len() > free.len() / 8, "{} of {}, limit {kb} KB", fitted.len(), free.len());
 }
 
+/// A 10-bit HEIC takes the high-bit-depth path, which reports the quality the limit settled on like the 8-bit one.
+#[test]
+fn a_ten_bit_heic_reports_the_quality_of_its_size_limit() {
+    if !ExportFormat::Heic.available() {
+        return;
+    }
+    let r = noisy_render(0.02);
+    let o = ExportOptions { format: ExportFormat::Heic, bit_depth: Some(10), quality: 100, ..Default::default() };
+    let free = encode_rendered(&r, &o, None).unwrap();
+    let limited = ExportOptions { limit_kb: Some((free.len() / 1024).max(2) as u32 - 1), ..o };
+    let (bytes, quality) = super::encoding::encode_rendered_with_quality(&r, &limited, None).unwrap();
+    assert!(bytes.len() < free.len() && quality.is_some_and(|q| q < 100), "{quality:?}");
+}
+
 /// Issue #181: a command about to export refuses what `from_json` would silently default —
 /// unknown keys (naming the nearest known one) and values of the wrong kind or range.
 #[test]

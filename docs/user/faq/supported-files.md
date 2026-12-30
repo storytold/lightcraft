@@ -19,4 +19,4 @@ Yes. LightCraft imports Lightroom Classic catalogs. See [Move over from Lightroo
 
 ## What can I export?
 
-JPEG, PNG, TIFF, PSD, WebP, AVIF, JPEG XL and DNG, or the original files with XMP sidecars. See [Export photos](../guides/export-photos.md).
+JPEG, PNG, TIFF, PSD, WebP, AVIF, HEIC (in builds that open HEIC), JPEG XL and DNG, or the original files with XMP sidecars. See [Export photos](../guides/export-photos.md).

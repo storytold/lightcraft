@@ -411,8 +411,13 @@ pub fn hlg_signal(rgb: [f32; 3]) -> [f32; 3] {
 /// Whether [`encode_heic`] works in this build.
 pub const HEIC_AVAILABLE: bool = cfg!(all(feature = "heif", not(target_arch = "wasm32")));
 
-/// Encode a HEIC still (4:2:0 HEVC in tiles, as phones write it) with the ICC profile, EXIF and XMP of `meta`; alpha is
-/// dropped. 8-bit samples, or 16-bit ones of which 10 bits are kept. `quality` 1..=100. Returns [`Error::Encode`] without
+/// Long edge of the thumbnail written into a HEIC: enough for a file browser's largest common grid (256 px) without
+/// decoding the picture. A picture no larger than this gets none.
+#[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
+const HEIC_THUMBNAIL: u32 = 320;
+
+/// Encode a HEIC still (4:2:0 HEVC in tiles, as phones write it) with the ICC profile, EXIF and XMP of `meta` and a
+/// thumbnail; alpha is dropped and `meta.ppi` is not written. 8-bit samples, or 16-bit ones of which 10 bits are kept. `quality` 1..=100. Returns [`Error::Encode`] without
 /// a profile, for other samples, on wasm32 or when built without the `heif` feature ([`HEIC_AVAILABLE`]).
 pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
@@ -432,6 +437,7 @@ pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<
         let mut options = EncodeOptions::new(quality, Colour::Icc(icc));
         options.exif = meta.exif;
         options.xmp = meta.xmp.map(str::as_bytes);
+        options.thumbnail = HEIC_THUMBNAIL;
         match img.samples {
             Samples::U8(v) => encode(img.width, img.height, Pixels::Rgb8(&rgb(&v[..samples], img.channels)?), &options),
             Samples::U16(v) => {

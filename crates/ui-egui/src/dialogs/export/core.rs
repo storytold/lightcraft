@@ -330,6 +330,10 @@ fn export_format_rows(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: 
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
         opts.bit_depth = None;
     }
+    if opts.format == F::Heic {
+        let note = "HEIC stores color at half resolution and has no transparency: transparent areas are written white.";
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+    }
     let rendered = opts.format.is_rendered();
     let depths = lightcraft_engine::export::ExportOptions::bit_depths(opts.format);
     if rendered && depths.len() > 1 {

@@ -3,8 +3,10 @@
 ## Unreleased
 
 ### Export to HEIC
-- Export has a **HEIC** format, in the builds that open HEIC (macOS, Windows, Linux, FreeBSD, Nix): 8- or 10-bit, in any of the
-  export color spaces, with the photo's metadata. Apple Photos and iPhones open the files. **Limit file size** works for it as for JPEG (issue #1723). HDR photos are written as SDR.
+- Export has a **HEIC** format, in the builds that open HEIC: 8- or 10-bit, in any of the export color spaces, with the
+  photo's metadata and a small thumbnail for file browsers. **Limit file size** works for it as for JPEG (issue #1723).
+- HEIC stores color at half resolution (4:2:0) and has no transparency here: transparent areas are white. The
+  **Resolution (ppi)** value is not written into HEIC files. HDR photos are written as SDR.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
