@@ -309,7 +309,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     // panel calls this for every visible row on every frame, so the scaling base is built below only
     // and nothing here logs.
     if (amount - 1.0).abs() < 1e-9 {
-        return merged_or_keep(current, &with_measurement_border(settings));
+        return merged_or_keep(current, &with_measurement_choices(settings));
     }
     let cur = current.to_json();
     let mut base = blend_base(original);
@@ -337,19 +337,18 @@ fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings,
     }
 }
 
-/// `settings` with the border its negative's measurement was made with: a measurement made at the default
-/// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
-pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
-    let needs = settings
-        .get("negative")
-        .and_then(Value::as_object)
-        .is_some_and(|n| n.get("measured").is_some_and(crate::settings::is_complete_measurement) && !n.contains_key("measure_border"));
-    if !needs {
+/// `settings` with the choices its negative's measurement was made with: a measurement made at the default border, or
+/// balanced ([`crate::MEASURE_NEUTRAL_UNSTATED`]), leaves the choice out of the JSON, and the photo's own must not stay
+/// with another measurement.
+pub(crate) fn with_measurement_choices(settings: &Value) -> std::borrow::Cow<'_, Value> {
+    let Some(n) = settings.get("negative").and_then(Value::as_object) else { return std::borrow::Cow::Borrowed(settings) };
+    if !n.get("measured").is_some_and(crate::settings::is_complete_measurement) || MEASUREMENT_KEYS.iter().all(|k| n.contains_key(*k)) {
         return std::borrow::Cow::Borrowed(settings);
     }
     let mut s = settings.clone();
     if let Some(n) = s.get_mut("negative").and_then(Value::as_object_mut) {
-        n.insert("measure_border".to_string(), Value::from(crate::DEFAULT_MEASURE_BORDER));
+        n.entry("measure_border").or_insert(Value::from(crate::DEFAULT_MEASURE_BORDER));
+        n.entry("measure_neutral").or_insert(Value::from(crate::MEASURE_NEUTRAL_UNSTATED));
     }
     std::borrow::Cow::Owned(s)
 }

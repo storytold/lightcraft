@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Convert Negative keeps the scene's color by default
+- A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
+  also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
+  under Measure.
+- Photos you already converted, and presets and sidecars that hold a conversion, keep the look they have. To give such
+  a photo the new default, choose Scene Color under Measure.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

@@ -185,7 +185,8 @@ pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
     (&["negative", "base"], |s| serde_json::to_value(s.negative.base).unwrap_or(Value::Null)),
     (&["negative", "gray"], |s| serde_json::to_value(s.negative.gray).unwrap_or(Value::Null)),
     (&["negative", "measured"], |s| serde_json::to_value(s.negative.measured).unwrap_or(Value::Null)),
-    (&["negative", "measure_neutral"], |s| Value::Bool(s.negative.measure_neutral)),
+    // (what a conversion that leaves it out reads as, which is not the choice of a photo with no conversion: see [`read_shared`])
+    (&["negative", "measure_neutral"], |_| Value::Bool(lightcraft_develop::MEASURE_NEUTRAL_UNSTATED)),
     (&["negative", "measure_border"], |s| serde_json::to_value(s.negative.measure_border).unwrap_or(Value::Null)),
     (&["negative", "separation"], |s| serde_json::to_value(s.negative.separation).unwrap_or(Value::Null)),
     (&["negative", "highlight_hue"], |s| serde_json::to_value(s.negative.highlight_hue).unwrap_or(Value::Null)),
@@ -347,7 +348,13 @@ fn read_shared<'de, D: Deserializer<'de>>(d: D, current: bool) -> Result<Arc<Dev
         return if current { crate::shared::deserialize_current(d) } else { crate::shared::deserialize(d) };
     };
     let mut v = Value::deserialize(d)?;
+    // (a library states the balance choice of a stored conversion that leaves it out. A photo without one has made no
+    // choice: it has this build's, or every such photo would count as edited)
+    let no_conversion = v.get("negative").is_none();
     fill(&mut v, &defaults);
+    if no_conversion {
+        state(&mut v, &["negative", "measure_neutral"], Value::Bool(lightcraft_develop::Negative::default().measure_neutral));
+    }
     let s = DevelopSettings::deserialize(v).map_err(serde::de::Error::custom)?;
     Ok(crate::shared::share(Arc::new(s), current))
 }

@@ -140,8 +140,9 @@ impl DevelopSettings {
     /// `channel_mixer` names single coefficients, not zero-filled rows. Out-of-range values are brought back
     /// into range ([`DevelopSettings::keep_in_range`]).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        // a measurement that comes without its border was made at the default one: the photo's own border stays with its own measurement
-        let partial = &*presets::with_measurement_border(partial);
+        // a measurement that comes without its border or balance choice was made with the ones stored JSON leaves out: the
+        // photo's own stay with its own measurement
+        let partial = &*presets::with_measurement_choices(partial);
         let mut v = self.to_json_for_merge();
         presets::deep_merge(&mut v, partial);
         // An exact model identity is a single choice; a partial must never retain the

@@ -6,9 +6,11 @@ use serde_json::json;
 use crate::presets::{Preset, SettingsGroup, extract_groups};
 use crate::*;
 
+/// A conversion as stored before Scene Color was the default: measured with Neutral.
 fn on() -> DevelopSettings {
     let mut s = DevelopSettings::default();
     s.negative.enabled = true;
+    s.negative.measure_neutral = true;
     s.negative.preset = "Portra 400".into();
     s.negative.base = Some([0.6, 0.35, 0.15]);
     s.negative.gray = Some([0.4, 0.4, 0.4]);
@@ -147,8 +149,8 @@ fn a_partial_measurement_replaces_the_photos_whole() {
 }
 
 #[test]
-fn the_default_measure_balance_is_not_written_and_a_scene_one_round_trips() {
-    // neutral is the default: a stored conversion keeps its JSON, and so its hash and caches
+fn a_neutral_measure_balance_is_not_written_and_a_scene_one_round_trips() {
+    // a conversion stored while neutral was the default keeps its JSON, and so its hash and caches
     let neutral = on();
     assert!(neutral.negative.measure_neutral);
     assert!(neutral.to_json()["negative"].get("measure_neutral").is_none());
@@ -157,9 +159,24 @@ fn the_default_measure_balance_is_not_written_and_a_scene_one_round_trips() {
     assert_eq!(scene.to_json()["negative"]["measure_neutral"], json!(false));
     assert_ne!(scene.hash64(), neutral.hash64());
     assert_eq!(DevelopSettings::from_json(&scene.to_json()).unwrap(), scene);
-    // a file that predates the choice reads as neutral
+    // a file that predates the choice reads as neutral, and a photo with no conversion starts with scene color
     let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
     assert!(old.negative.measure_neutral);
+    assert!(!DevelopSettings::from_json(&json!({})).unwrap().negative.measure_neutral);
+}
+
+#[test]
+fn a_partial_measurement_without_its_balance_choice_is_a_neutral_one() {
+    // a preset or a merge from before the choice, on a photo that never had a conversion
+    let m = on().negative.measured;
+    let partial = json!({"negative": {"enabled": true, "measured": m}});
+    let fresh = DevelopSettings::default();
+    let preset = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: partial.clone(), favorite: false, builtin: false };
+    for n in [fresh.merged(&partial).unwrap().negative, preset.apply(&fresh, 1.0).negative, preset.apply(&fresh, 0.75).negative] {
+        assert_eq!((n.measure_neutral, n.measured), (true, m));
+    }
+    // without a measurement the photo's own choice stands
+    assert!(!fresh.merged(&json!({"negative": {"enabled": true}})).unwrap().negative.measure_neutral);
 }
 
 #[test]

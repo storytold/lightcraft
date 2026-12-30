@@ -12,8 +12,8 @@ saved in a preset and undone, and previews and exports convert with the same num
    measured, each measured on its own scan. A frame that is already converted, shown and measured is left as it
    is, with the measurement it has. The app says how many frames could not be measured (they convert from the
    preset's levels). Switching it on measures the scan once: the film base (the unexposed film,
-   orange on colour negative film), each channel's black and white point, and a balance that makes the
-   scene average grey (unless **Measure** in Advanced is set to Scene Color). The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
+   orange on colour negative film) and each channel's black and white point, which come out neutral. With
+   **Measure** in Advanced set to Neutral, also a balance that makes the scene average grey. The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
    and the sprocket holes stay out of it.
 2. **Simple** shows the film preset (Standard, Portra 160 / 400, Ektar 100, Gold 200, ColorPlus 200,
    UltraMax 400, Superia 400, C200, Pro 400H, CineStill 800, Monochrome) and six sliders: Exposure,
@@ -23,11 +23,12 @@ saved in a preset and undone, and previews and exports convert with the same num
      picked colour is the film base (black) over the measured one; the measured white point still
      applies. **Clear** goes back to the measurement.
    - **Gray Point**: the same selector for something in the scene that should come out grey.
-   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Neutral**
-     (the default) brings the three channels' medians together, so the scene averages grey. A scene
-     dominated by one colour (a field of green, a sunset) then comes out too neutral: **Scene Color**
-     keeps the scene's own colour and makes only the black and white points neutral. Changing it
-     measures the scan again. The choice is made in Advanced, but the measurement belongs to the scan
+   - **Measure**: how the scan is measured, which sets how the measurement balances colour. **Scene Color**
+     (the default) makes the black and white points neutral and keeps the scene's own colour. **Neutral**
+     also brings the three channels' medians together, so the scene averages grey: it can help a scan with a
+     cast the white point does not remove, and it over-corrects a scene dominated by one colour (a field of
+     green, a sunset, a night scene). Changing it measures the scan again. Photos converted before Scene Color
+     became the default keep Neutral and their measurement, also when they are measured again. The choice is made in Advanced, but the measurement belongs to the scan
      (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
      is active in Advanced, the measured balance does not affect the conversion (the gray point states
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
@@ -225,7 +226,7 @@ nothing changes):
 | `tone` | string | unchanged | `lab_standard`, `lab_soft`, `lab_hard`, `lab_highlight_soft`, `lab_highlight_hard`, `lab_shadow_soft`, `lab_shadow_hard`, `linear`, `linear_deep`, `linear_flat`, `cinematic`, `cinematic_flat`, `cinematic_rich`; `""` = the preset's |
 | `look` | string | unchanged | `neutral`, `lab_warm`, `lab_cool`, `print`, `clean`; `""` = the preset's |
 | `wb` | string | unchanged | `as_is`, `warm`, `cool`, `tungsten_film`; `""` = As Shot |
-| `balance` | string | unchanged (`neutral`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
+| `balance` | string | unchanged (`scene`) | `neutral`: the measurement brings the channel medians together, a grey scene average. `scene`: the scene keeps its own colour. A change measures the scan again in the same edit (also while off); Measure Again and switching on use the stored choice. The result states it as `balance` |
 | `measure` | bool | `false`, or `true` when `border` is stated | Measure the scan again (also while off). `false` together with `border` is an error |
 | `border` | number | the photo's (8 until one is stated) | % of each edge the measurement leaves out, 0 … 45. Stating it measures the scan again and the photo keeps it: a change of `balance`, `measure` and switching on later measure with it. The result's `border` is the one used |
 | `clearBase`, `clearGray` | bool | `false` | Forget the picked film base or gray point |

@@ -397,13 +397,13 @@ pub struct Negative {
     /// Advanced, else the preset's typical mask colour).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
     pub measured: Option<NegativeMeasurement>,
-    /// How the measurement balances colour: on (the default), it brings each channel's median to
-    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
-    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
-    /// is the choice the stored measurement was made with, so changing it measures again. The
-    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
-    /// choice. Left out of the stored JSON while on.
-    #[serde(skip_serializing_if = "is_true")]
+    /// How the measurement balances colour: off (the default), the black and white points are
+    /// neutral and the scene keeps its own colour; on, it brings each channel's median to the
+    /// common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour. It is the choice the stored measurement was made with, so changing it measures again.
+    /// The measurement belongs to the scan and applies in Simple too, though only Advanced offers
+    /// the choice. Left out of the stored JSON while on ([`MEASURE_NEUTRAL_UNSTATED`]).
+    #[serde(default = "measure_neutral_unstated", skip_serializing_if = "is_true")]
     pub measure_neutral: bool,
     /// The share of each edge the measurement leaves out (0..0.45), as the stored measurement was
     /// made with and as every later measurement of the photo is, unless it states another. It
@@ -452,6 +452,15 @@ pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
 /// How far the highlight and shadow toning reach until a photo states another (0..100): the film
 /// model's own default.
 pub const DEFAULT_TONING_REACH: f64 = 30.0;
+
+/// What [`Negative::measure_neutral`] is in a stored conversion that leaves it out: on, the only choice there was
+/// before the field and the default until Scene Color became it. A photo with no stored conversion at all has the
+/// default of [`Negative`].
+pub const MEASURE_NEUTRAL_UNSTATED: bool = true;
+
+fn measure_neutral_unstated() -> bool {
+    MEASURE_NEUTRAL_UNSTATED
+}
 
 fn is_default_reach(v: &f64) -> bool {
     *v == DEFAULT_TONING_REACH
@@ -511,7 +520,7 @@ impl Default for Negative {
             base: None,
             gray: None,
             measured: None,
-            measure_neutral: true,
+            measure_neutral: false,
             measure_border: DEFAULT_MEASURE_BORDER,
             separation: 0.0,
             highlight_hue: 0.0,
