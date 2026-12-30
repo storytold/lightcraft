@@ -851,6 +851,36 @@ fn a_chosen_vignette_centre_is_on_its_point_of_the_photo() {
     assert!(max <= 2, "the crop tool's vignette differs from the export's by {max} levels");
 }
 
+/// Strong distortion shows a point near the corner nowhere: the vignette is centred as if none were chosen, not in the
+/// opposite corner, and is on the point again when the distortion is reset.
+#[test]
+fn a_vignette_centre_the_lens_correction_shows_nowhere_waits_for_a_reset() {
+    use lightcraft_geom::Point;
+    // the vignette's middle in the render, as a part of its size
+    let middle = |s: &DevelopSettings, center: Option<Point>, apply_crop: bool| {
+        let mut s = s.clone();
+        s.vignette.center = center;
+        let frame = crate::geometry::Frame::new(300, 200, &s, apply_crop);
+        let (w, h) = frame.fit(300, 200);
+        let (a, size) = frame.vignette_frame(&s, w, h);
+        let p = a.inverse().unwrap().apply(Point::new(size.0 / 2.0, size.1 / 2.0));
+        Point::new(p.x / w as f64, p.y / h as f64)
+    };
+    let corner = Point::new(0.03, 0.03);
+    let mut distorted = DevelopSettings::default();
+    distorted.optics.distortion = 100.0;
+    for apply_crop in [true, false] {
+        let (without, at) = (middle(&distorted, None, apply_crop), middle(&distorted, Some(corner), apply_crop));
+        assert!(at.dist(without) < 1e-9, "crop {apply_crop}: {at:?}, {without:?} without a chosen centre");
+        let at = middle(&DevelopSettings::default(), Some(corner), apply_crop);
+        assert!(at.dist(corner) < 1e-6, "crop {apply_crop}: {at:?} after the reset");
+    }
+    // a point that only the crop leaves out is still the nearest one on the crop's edge
+    distorted.crop.geometry.rect = Rect { x0: 0.5, y0: 0.5, x1: 0.9, y1: 0.9 };
+    let at = middle(&distorted, Some(Point::new(0.25, 0.25)), true);
+    assert!(at.dist(Point::new(0.0, 0.0)) < 1e-6, "{at:?}");
+}
+
 /// Dragging the crop must preserve the frame used to cache earlier rendering stages.
 #[test]
 fn the_crop_tools_frame_does_not_change_with_the_crop() {

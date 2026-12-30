@@ -168,7 +168,8 @@ impl Frame {
 
     /// The vignette's frame `(a, size)` of a `w × h` render, moved so that its middle is on the point the vignette is
     /// centred on ([`lightcraft_develop::Vignette::center`]); its size, and so the vignette's shape, stays. A point the
-    /// crop leaves out counts as the nearest one on the crop's edge.
+    /// crop leaves out counts as the nearest one on the crop's edge; with one the lens correction shows nowhere, the
+    /// frame stays where it is.
     pub(crate) fn centred_vignette_frame(
         &self,
         s: &DevelopSettings,
@@ -176,7 +177,10 @@ impl Frame {
         (a, size): (Affine, (f64, f64)),
     ) -> (Affine, (f64, f64)) {
         let place = |center: Point| {
-            let p = a.apply(self.for_mask(true).mask_to_out(w, h)(center)?);
+            let on = Point::new(center.x * self.ow, center.y * self.oh);
+            // (a folded place is far out on the other side: brought to the edge, it would be in the wrong corner)
+            let at = self.warp.as_ref().map_or(Some(on), |warp| warp.from_source_unfolded(on))?;
+            let p = a.apply(self.norm_to_out(w, h).apply(Point::new(at.x / self.ow, at.y / self.oh)));
             (p.x.is_finite() && p.y.is_finite()).then(|| Vec2::new(size.0 / 2.0 - p.x.clamp(0.0, size.0), size.1 / 2.0 - p.y.clamp(0.0, size.1)))
         };
         match s.vignette.center.and_then(place) {
