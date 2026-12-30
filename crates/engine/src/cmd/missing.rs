@@ -748,6 +748,9 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
 /// [`plan_find_missing`] that leaves the disk alone from its next step on, and fails, once `cancel` is set.
 pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &AtomicBool) -> std::result::Result<FindPlan, String> {
     let stopped = || cancel.load(Ordering::Relaxed);
+    if stopped() {
+        return Err(STOPPED.into());
+    }
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
@@ -770,10 +773,10 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let walked = crate::import::expand_report_until(&[folder.to_string()], crate::walk::Limits::default(), cancel);
+    let walked = crate::walk::files_in_until(Path::new(folder), crate::walk::Limits::default(), crate::import::is_supported, cancel);
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
-    let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
+    let files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -934,12 +937,13 @@ pub fn split_volume<'a>(path: &'a str, user: Option<&str>) -> Option<(&'a str, &
 /// The drives there are now, to look for missing files on ([`plan_other_drives`]): on Windows the drive letters
 /// C: to Z: that exist, probed without the system's "No Disk" dialog for a drive with no medium in it
 /// ([`lightcraft_sysmem::quiet_drive_errors`]); on macOS the volumes under `/Volumes`; elsewhere the mounts under
-/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`.
-pub fn drive_roots() -> Vec<String> {
+/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`. Once `cancel` is set no more of them are probed.
+pub fn drive_roots(cancel: &AtomicBool) -> Vec<String> {
+    let there = |root: &Path| !cancel.load(Ordering::Relaxed) && root.is_dir();
     let mut roots = Vec::new();
     if cfg!(windows) {
         return lightcraft_sysmem::quiet_drive_errors(|| {
-            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
+            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| there(Path::new(root))).collect()
         });
     }
     let user = account_name();
@@ -960,7 +964,7 @@ pub fn drive_roots() -> Vec<String> {
             let path = entry.path();
             // `/media/<user>` is a parent of mounts, not a mount
             let user_dir = parent == "/media" && user.as_deref().is_some_and(|u| entry.file_name() == u);
-            if path.is_dir() && !user_dir {
+            if !user_dir && there(&path) {
                 roots.push(path.to_string_lossy().to_string());
             }
         }
@@ -1068,12 +1072,13 @@ pub fn plan_other_drives(
         return plan;
     }
     let user = account_name();
+    let stopped = || cancel.load(Ordering::Relaxed);
     let io = DriveIo {
-        exists: &|f| cancel.load(Ordering::Relaxed) || Path::new(f).exists(),
-        is_file: &|f| !cancel.load(Ordering::Relaxed) && Path::new(f).is_file(),
-        size: &|f| std::fs::metadata(f).map(|m| m.len()).ok(),
-        captured: &file_capture_time,
-        hash: &file_hash,
+        exists: &|f| stopped() || Path::new(f).exists(),
+        is_file: &|f| !stopped() && Path::new(f).is_file(),
+        size: &|f| if stopped() { None } else { std::fs::metadata(f).map(|m| m.len()).ok() },
+        captured: &|f| if stopped() { None } else { file_capture_time(f) },
+        hash: &|f| if stopped() { None } else { file_hash(f) },
     };
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
     let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
@@ -1189,7 +1194,8 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_while_trashing(C)?;
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
-    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref(), &AtomicBool::new(false));
+    let cancel = AtomicBool::new(false);
+    let plan = plan_other_drives(&find_candidates(s), &drive_roots(&cancel), verify_hash, only.as_ref(), &cancel);
     commit_find(s, plan, true, C)
 }
 

@@ -119,12 +119,6 @@ pub fn expand_report(paths: &[String], skip: Option<&Path>, limits: crate::walk:
     expand_report_knowing(paths, skip, limits, None, false, &|_| false)
 }
 
-/// [`expand_report`] whose walk ends at the next folder once `cancel` is set (what it found is part of it then).
-pub(crate) fn expand_report_until(paths: &[String], limits: crate::walk::Limits, cancel: &std::sync::atomic::AtomicBool) -> Expansion {
-    let mut on = |_: &Path, _, _, _| !cancel.load(std::sync::atomic::Ordering::Relaxed);
-    expand_report_knowing(paths, None, limits, Some(&mut on), false, &|_| false)
-}
-
 /// [`expand_noting`], taking the paths `known_file` says are files as files without asking the
 /// disk (a review hands over thousands of them, and telling a file from a folder is a round trip
 /// each on a network share). With `timed`, each folder's modification time goes to `note` too

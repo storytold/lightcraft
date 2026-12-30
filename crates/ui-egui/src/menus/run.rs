@@ -3123,6 +3123,9 @@ fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<S
         // Only a search that failed looks again, to tell a folder that is gone from one that couldn't be
         // checked: a search that has nothing to look for never opens the folder for listing.
         let (Some(gone), Err(failed)) = (gone, &plan) else { return plan };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return plan;
+        }
         use std::io::ErrorKind::{NotADirectory, NotFound};
         match std::fs::read_dir(&folder) {
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(gone),
@@ -3177,7 +3180,7 @@ fn spawn_drive_search(
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        let roots = missing::drive_roots();
+        let roots = missing::drive_roots(cancel);
         Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref(), cancel))
     };
     app.ui.last_find_missing = None;
