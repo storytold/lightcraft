@@ -42,7 +42,7 @@ pub fn enabled(s: &DevelopSettings) -> bool {
 /// The first process that converts for the edits that follow: the positive keeps its tones above white as linear
 /// values above 1, the Dynamic Range is automatic until one is set, and
 /// the Standard preset's tone profile is [`Tone::Film`].
-const CARRIED_FROM: Process = Process::V53;
+const CARRIED_FROM: Process = Process::OPEN_NEGATIVE;
 
 /// Whether the conversion of `s` keeps the tones above white for the later stages ([`CARRIED_FROM`]).
 pub fn carried(s: &DevelopSettings) -> bool {
@@ -65,8 +65,14 @@ pub fn preset_of(n: &Negative) -> &'static Preset {
 
 /// The conversion parameters and levels of `n`: the preset with the sliders on top, the advanced
 /// controls when the panel is in Advanced, and the levels from the measurement (with a picked film
-/// base as black), else from the film base alone.
+/// base as black), else from the film base alone. As the processes before [`CARRIED_FROM`] convert.
 pub fn params(n: &Negative) -> (Params, Analysis) {
+    params_for(n, false)
+}
+
+/// [`params`], or with `open` the ones since [`CARRIED_FROM`]: the preset's open tone profile and the automatic range,
+/// where none is chosen.
+fn params_for(n: &Negative, open: bool) -> (Params, Analysis) {
     // (numbers out of range or not numbers, and scan colours outside 0..1, never reach the film model)
     let n = &n.sanitized();
     let preset = preset_of(n);
@@ -115,16 +121,25 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         let m = measurement_of(&m);
         Some((m.analysis(picked)?, m.balance))
     });
-    let analysis = match measured {
-        Some((a, balance)) => {
-            // (a picked gray point states what is neutral: the scene-average balance, which acts
-            // on the mid-tones after the white balance, would tint it again. One that can't be made
-            // gray, on the film base for one, is ignored by the converter, and the balance stays)
-            p.balance = if gray_used(n, &a, &p) { [1.0; 3] } else { balance };
-            a
-        }
-        None => Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma),
+    let (analysis, balance) = match measured {
+        Some((a, balance)) => (a, Some(balance)),
+        None => (Analysis::from_base(picked.unwrap_or_else(|| preset.base_linear()), p.film_gamma), None),
     };
+    if open {
+        if tone_stated(n).is_none() {
+            p.tone = preset.open_tone();
+        }
+        if n.stated_range().is_none() {
+            p.range = automatic_range(n, &analysis) as f32;
+        }
+    }
+    if let Some(balance) = balance {
+        // (a picked gray point states what is neutral: the scene-average balance, which acts
+        // on the mid-tones after the white balance, would tint it again. One that can't be made
+        // gray, on the film base for one, is ignored by the converter, and the balance stays. Whether it can depends on
+        // the range, so this comes after it)
+        p.balance = if gray_used(n, &analysis, &p) { [1.0; 3] } else { balance };
+    }
     (p, analysis)
 }
 
@@ -167,11 +182,11 @@ fn gray_used(n: &Negative, a: &Analysis, p: &Params) -> bool {
     n.advanced && n.gray.is_some_and(|g| Converter::new(a, p, Encoding::Linear, Some(f32x3(g))).neutral_used())
 }
 
-/// Whether the picked gray point of `n` replaces the measured balance: it is used (Advanced, and it
+/// Whether the picked gray point of `s` replaces the measured balance in its conversion: it is used (Advanced, and it
 /// can be made gray).
-pub fn gray_overrides_balance(n: &Negative) -> bool {
-    let n = &n.sanitized();
-    let (p, a) = params(n);
+pub fn gray_overrides_balance(s: &DevelopSettings) -> bool {
+    let n = &s.negative.sanitized();
+    let (p, a) = params_for(n, carries(s));
     gray_used(n, &a, &p)
 }
 
@@ -207,17 +222,8 @@ fn converter_with(n: &Negative, (p, a): (Params, Analysis)) -> Converter {
 /// The converter `s` renders with.
 fn rendering_converter(s: &DevelopSettings) -> Converter {
     let n = &s.negative.sanitized();
-    let (mut p, a) = params(n);
-    if !carries(s) {
-        return converter_with(n, (p, a));
-    }
-    if tone_stated(n).is_none() {
-        p.tone = preset_tone(s);
-    }
-    if n.stated_range().is_none() {
-        p.range = automatic_range(n, &a) as f32;
-    }
-    converter_with(n, (p, a)).with_headroom()
+    let c = converter_with(n, params_for(n, carries(s)));
+    if carries(s) { c.with_headroom() } else { c }
 }
 
 /// The conversion of `s` one pixel at a time, for stages that read only some of the source's
@@ -871,6 +877,7 @@ mod tests {
         measured.balance = [0.8, 1.0, 1.25];
         let base = measured.base.map(f64::from);
         let mut n = Negative { enabled: true, advanced: true, measured: Some(measured), gray: Some(base), ..Negative::default() };
+        let gray_overrides_balance = |n: &Negative| gray_overrides_balance(&DevelopSettings { negative: n.clone(), ..Default::default() });
         assert!(!gray_overrides_balance(&n), "the base is black: nothing to make gray");
         assert_eq!(params(&n).0.balance, f32x3([0.8, 1.0, 1.25].map(f64::from)));
         n.gray = Some(scan_colour(raw.data[60 * 40 / 2 + 20]));
@@ -878,6 +885,25 @@ mod tests {
         assert_eq!(params(&n).0.balance, [1.0; 3]);
         n.advanced = false;
         assert!(!gray_overrides_balance(&n), "Simple ignores the gray point");
+    }
+
+    /// Whether a gray point next to black can be made gray depends on the range, so the balance goes by the range that
+    /// renders: a pick the automatic range can't use leaves the measured balance, though 3 stops could use it.
+    #[test]
+    fn a_gray_point_next_to_black_is_judged_at_the_range_that_renders() {
+        let mut measured = measure(&scan(200, 100), 0.12, true).unwrap();
+        measured.balance = [0.8, 1.0, 1.25];
+        let settings = |red: f64| {
+            let gray = Some([red, measured.white[1], measured.white[2]]);
+            DevelopSettings { negative: Negative { measured: Some(measured), gray, ..advanced() }, ..Default::default() }
+        };
+        let split = (1..4000)
+            .map(|i| settings(measured.black[0] * (1.0 - f64::from(i) * 1e-8)))
+            .find(|s| gray_overrides_balance(s) != gray_used(&s.negative, &params(&s.negative).1, &params(&s.negative).0))
+            .expect("a pick that one range can use and the other can't");
+        let (p, a) = params_for(&split.negative, true);
+        assert_eq!(p.balance == [1.0; 3], converter_with(&split.negative, (p, a)).neutral_used());
+        assert_eq!(gray_overrides_balance(&split), rendering_converter(&split).neutral_used());
     }
 
     #[test]

@@ -289,14 +289,14 @@ pub(crate) fn remeasure_for_choice(
 /// Whether `a` and `b` give the same positive of a scan.
 pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     use lightcraft_pipeline::negative::{carried, enabled};
-    enabled(a) == enabled(b) && carried(a) == carried(b) && (!enabled(a) || read_by_conversion(&a.negative) == read_by_conversion(&b.negative))
+    enabled(a) == enabled(b) && carried(a) == carried(b) && (!enabled(a) || read_by_conversion(a) == read_by_conversion(b))
 }
 
-/// `n` as the conversion reads it: out of range numbers fitted, and the Advanced-only choices
+/// The conversion settings of `s` as the conversion reads them: out of range numbers fitted, and the Advanced-only choices
 /// (including the picked base and gray point) left out in Simple. Advanced with all of them at their
 /// defaults converts as Simple does, so the flag alone is left out too.
-fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::Negative {
-    let mut n = n.sanitized();
+fn read_by_conversion(s: &DevelopSettings) -> lightcraft_develop::Negative {
+    let mut n = s.negative.sanitized();
     // (the balance choice reaches the positive only through the measurement it made, compared as stored)
     n.measure_neutral = Negative::default().measure_neutral;
     n.measure_border = Negative::default().measure_border;
@@ -346,7 +346,7 @@ fn read_by_conversion(n: &lightcraft_develop::Negative) -> lightcraft_develop::N
         simple.advanced = false;
         return simple;
     }
-    if lightcraft_pipeline::negative::gray_overrides_balance(&n) {
+    if lightcraft_pipeline::negative::gray_overrides_balance(s) {
         // (a picked gray point that can be made gray states what is neutral: the renderer ignores the measured balance)
         if let Some(m) = n.measured.as_mut() {
             m.balance = [1.0; 3];
