@@ -2784,6 +2784,48 @@ fn color_range_sampling_selects_the_clicked_colour() {
     assert!(s.execute("mask.sampleColor", &json!({"x": 1.5, "y": 0.5})).is_err());
 }
 
+#[test]
+fn color_range_sampling_selects_the_glowing_colour() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_pipeline::{MaskView, Overlay};
+    use lightcraft_raster::Rgb32f;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "gray.png".into() }, "gray.png", "PNG", 48, 48, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = Selection::single(id);
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::filled(48, 48, [0.25; 3])));
+
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    let mask_id = s.develop_of(id).unwrap().masks[0].id as u16;
+    let mask_centre = |s: &mut Session| {
+        let job = s.render_job(id, 48, 48, false, true).unwrap().with_overlay(Overlay::Mask {
+            id: mask_id,
+            view: MaskView::WhiteOnBlack,
+            color: [255, 0, 0],
+            opacity: 100,
+        });
+        let image = job.run().rendered.unwrap().image;
+        image.data[(image.height / 2) * image.width + image.width / 2][0]
+    };
+    let point = json!({"x": 0.5, "y": 0.5});
+    s.execute("mask.sampleColor", &point).unwrap();
+    s.execute("develop.set", &json!({"values": {"effects.glow.amount": 100, "effects.glow.range": 100}})).unwrap();
+
+    let area = json!({"x": 0.4, "y": 0.4, "x2": 0.6, "y2": 0.6});
+    for (kind, pick) in [("point", point), ("area", area)] {
+        let stale = mask_centre(&mut s);
+        assert!(stale < 100, "the pre-Glow sample falls out of range: {stale}");
+        s.execute("mask.sampleColor", &pick).unwrap();
+        let centre = mask_centre(&mut s);
+        assert!(centre > 200, "the {kind} pick selects the centre with Glow active: {centre}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// Colour range: an area samples the colours under it, replacing the samples or (⇧) adding what
 /// they don't cover yet, in one undo step.
 #[test]

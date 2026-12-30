@@ -51,13 +51,19 @@ pub struct Field {
 /// itself, or any image of it at least as large as [`grid_size`] (a reduced render of the frame).
 /// `None` when Glow is off or `img`/`px_per_long` is unusable.
 pub fn field(img: &Rgb32f, s: &DevelopSettings, full: (usize, usize), px_per_long: f64) -> Option<Field> {
-    if img.width == 0 || img.height == 0 || !usable(s, full, px_per_long) {
-        return None;
-    }
-    let (threshold, diffusion) = extraction_settings(s);
-    let (w, h) = grid_size(full.0, full.1);
-    let seed = extract_seed(img, w, h, threshold, diffusion);
-    Some(field_from_seed(seed, s, full, px_per_long))
+    field_with_frame(img, s, full, px_per_long, None)
+}
+
+pub(crate) fn field_with_frame(
+    img: &Rgb32f,
+    s: &DevelopSettings,
+    full: (usize, usize),
+    px_per_long: f64,
+    frame: Option<&crate::geometry::Frame>,
+) -> Option<Field> {
+    let mut extraction = Extraction::at_size(s, full, (img.width, img.height))?;
+    extraction.add_covered_tile(img, (0, 0), frame);
+    extraction.finish(s, px_per_long)
 }
 
 fn usable(s: &DevelopSettings, full: (usize, usize), px_per_long: f64) -> bool {
@@ -76,6 +82,7 @@ fn extraction_settings(s: &DevelopSettings) -> (f32, bool) {
 /// (an isolated 1-2 px lamp survives; a reduced copy of the frame would smear it below the knee).
 pub struct Extraction {
     full: (usize, usize),
+    input: (usize, usize),
     seed: Rgb32f,
     threshold: f32,
     diffusion: bool,
@@ -84,17 +91,28 @@ pub struct Extraction {
 impl Extraction {
     /// `None` when Glow is off.
     pub fn new(s: &DevelopSettings, full: (usize, usize)) -> Option<Self> {
-        if !active(s) || full.0 == 0 || full.1 == 0 {
+        Self::at_size(s, full, full)
+    }
+
+    /// Threshold pixels at `input` resolution, then scatter on the grid for `full`.
+    pub(crate) fn at_size(s: &DevelopSettings, full: (usize, usize), input: (usize, usize)) -> Option<Self> {
+        if !active(s) || full.0 == 0 || full.1 == 0 || input.0 == 0 || input.1 == 0 {
             return None;
         }
         let (gw, gh) = grid_size(full.0, full.1);
         let (threshold, diffusion) = extraction_settings(s);
-        Some(Self { full, seed: Rgb32f::new(gw, gh), threshold, diffusion })
+        Some(Self { full, input, seed: Rgb32f::new(gw, gh), threshold, diffusion })
     }
 
     /// Add `tile`, the pixels of the frame from `origin` on (output resolution).
     pub fn add_tile(&mut self, tile: &Rgb32f, origin: (usize, usize)) {
-        add_seed(&mut self.seed, tile, origin, self.full, self.threshold, self.diffusion);
+        self.add_covered_tile(tile, origin, None);
+    }
+
+    /// `frame` describes the whole input, so its coverage is evaluated at the tile's absolute positions.
+    pub(crate) fn add_covered_tile(&mut self, tile: &Rgb32f, origin: (usize, usize), frame: Option<&crate::geometry::Frame>) {
+        let coverage = frame.and_then(|f| f.warp.as_ref().map(|warp| (warp, f.out_to_oriented(self.input.0, self.input.1))));
+        add_seed(&mut self.seed, tile, origin, self.input, self.threshold, self.diffusion, coverage);
     }
 
     /// The light field once every tile of the frame was added. `None` when `px_per_long` is unusable.
@@ -181,13 +199,29 @@ fn shares(i: usize, n: usize, cells: usize) -> impl Iterator<Item = (usize, f32)
 /// Add to `seed` the light of `img`, the pixels from `origin` on of an image of `full` pixels.
 /// Area-averages the extracted radiance, rather than thresholding an already reduced image:
 /// tiny bright lamps must contribute even when a grid cell mostly contains dark pixels.
-fn add_seed(seed: &mut Rgb32f, img: &Rgb32f, origin: (usize, usize), full: (usize, usize), threshold: f32, diffusion: bool) {
+fn add_seed(
+    seed: &mut Rgb32f,
+    img: &Rgb32f,
+    origin: (usize, usize),
+    full: (usize, usize),
+    threshold: f32,
+    diffusion: bool,
+    coverage: Option<(&crate::optics::Warp, lightcraft_geom::Affine)>,
+) {
     let (w, h) = (seed.width, seed.height);
     let (iw, ih) = (img.width.min(full.0.saturating_sub(origin.0)), img.height.min(full.1.saturating_sub(origin.1)));
+    let coverage = match coverage.and_then(|(warp, map)| warp.block_coverage(&map, origin.0, origin.0 + iw, origin.1, origin.1 + ih)) {
+        Some(false) => return,
+        Some(true) => None,
+        None => coverage,
+    };
     let columns: Vec<(usize, usize, f32)> = (0..iw).flat_map(|x| shares(origin.0 + x, full.0, w).map(move |(cx, share)| (x, cx, share))).collect();
     for y in 0..ih {
         for (cy, sy) in shares(origin.1 + y, full.1, h) {
             for &(x, cx, sx) in &columns {
+                if coverage.is_some_and(|(warp, map)| !warp.covers(&map, origin.0 + x, origin.1 + y)) {
+                    continue;
+                }
                 let v = weighted(img.get(x, y), threshold, diffusion);
                 let cell = &mut seed.data[cy * w + cx];
                 for c in 0..3 {
@@ -198,9 +232,10 @@ fn add_seed(seed: &mut Rgb32f, img: &Rgb32f, origin: (usize, usize), full: (usiz
     }
 }
 
+#[cfg(test)]
 fn extract_seed(img: &Rgb32f, w: usize, h: usize, threshold: f32, diffusion: bool) -> Rgb32f {
     let mut seed = Rgb32f::new(w, h);
-    add_seed(&mut seed, img, (0, 0), (img.width, img.height), threshold, diffusion);
+    add_seed(&mut seed, img, (0, 0), (img.width, img.height), threshold, diffusion, None);
     seed
 }
 
@@ -353,7 +388,7 @@ fn trail(src: &Rgb32f, length: f32, angle: f32, symmetric: bool) -> Rgb32f {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn settings(style: GlowStyle) -> DevelopSettings {
+    pub(super) fn settings(style: GlowStyle) -> DevelopSettings {
         let mut s = DevelopSettings::default();
         s.effects.glow.style = style;
         s.effects.glow.amount = 100.0;
@@ -518,6 +553,7 @@ mod tests {
 
 #[cfg(test)]
 mod integration_tests {
+    use super::tests::settings;
     use super::*;
     use crate::{DeepSamples, OutputDepth, PixelWindow, RenderRequest, SourceInfo, StageCache, render, render_cached};
     use std::sync::Arc;
@@ -544,6 +580,144 @@ mod integration_tests {
         assert!(matches!(d.samples, DeepSamples::U16(_)));
         s.effects.glow.amount = 0.0;
         assert_eq!(before.image, render_cached(&src, &info, &s, &req, &cache).image);
+    }
+
+    #[test]
+    fn alpha_preserving_windows_use_their_own_light_fields() {
+        let (w, h) = (2000, 1280);
+        // Straight black at 50% alpha, stored flattened onto white.
+        let src = Arc::new(Rgb32f::from_fn(w, h, |_, _| [0.5; 3]));
+        let alpha = lightcraft_raster::Plane { width: w, height: h, data: vec![0.5; w * h] };
+        let info = SourceInfo { alpha: Some(Arc::new(alpha)), ..Default::default() };
+        let s = settings(GlowStyle::Bloom);
+        let win = PixelWindow { x: 800, y: 500, w: 32, h: 32 };
+        let mut req = RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) };
+        let cache = crate::GlowFields::default();
+        let opaque = crate::plan_shared(&src, &info, &s, &req);
+        let opaque_field = crate::glow_field_in(&cache, &src, &info, &opaque).expect("flattened light");
+        req.alpha = true;
+        let straight = crate::plan_shared(&src, &info, &s, &req);
+        let straight_field = crate::glow_field_in(&cache, &src, &info, &straight).expect("straight-colour light");
+        let light = |field: &Field, p: &crate::Plan<'_>| {
+            let mut pixel = Rgb32f::new(1, 1);
+            field.add_to(&mut pixel, p.origin, (p.full.1, p.full.2));
+            pixel.get(0, 0)[1]
+        };
+        assert!(light(&opaque_field, &opaque) > 0.1);
+        assert!(light(&straight_field, &straight) < 1e-6);
+        req.window = Some(PixelWindow { x: 1000, ..win });
+        let panned = crate::plan_shared(&src, &info, &s, &req);
+        let reused = crate::glow_field_in(&cache, &src, &info, &panned).expect("shared straight-colour light");
+        assert!(Arc::ptr_eq(&straight_field, &reused));
+        assert!(Arc::ptr_eq(&opaque_field, &crate::glow_field_in(&cache, &src, &info, &opaque).expect("shared flattened light")));
+
+        let mut larger = RenderRequest { max_w: 3000, max_h: 1920, alpha: false, ..req };
+        let mut blurred = s.clone();
+        blurred.lens_blur.enabled = true;
+        blurred.lens_blur.amount = 0.5;
+        let fallback = crate::plan_shared(&src, &info, &blurred, &larger);
+        assert!(fallback.glow_size.0 * fallback.glow_size.1 > crate::GLOW_WHOLE_PIXELS);
+        assert!(crate::glow_tile_batches(&fallback, 0).is_none(), "Lens Blur requires a whole-frame read");
+        let reduced_opaque = crate::glow_field_in(&cache, &src, &info, &fallback).expect("reduced flattened light");
+        assert!(light(&reduced_opaque, &fallback) > 0.1);
+        larger.alpha = true;
+        let fallback = crate::plan_shared(&src, &info, &blurred, &larger);
+        let reduced_straight = crate::glow_field_in(&cache, &src, &info, &fallback).expect("reduced straight-colour light");
+        assert!(light(&reduced_straight, &fallback) < 1e-5);
+    }
+
+    #[test]
+    fn canvas_gray_seeds_glow_only_where_the_photo_is_covered() {
+        let (w, h) = (120, 80);
+        let black = Rgb32f::new(w, h);
+        let gray = Rgb32f::from_fn(w, h, |_, _| crate::geometry::BLANK);
+        let info = SourceInfo::default();
+        let mut s = settings(GlowStyle::Bloom);
+        s.geometry.scale = 50.0;
+        s.geometry.constrain_crop = false;
+        for mut req in [RenderRequest::fit(w, h), RenderRequest::fit(2000, 1400)] {
+            let plan = crate::plan(&black, &info, &s, &req);
+            let (fw, fh) = (plan.w, plan.h);
+            let warp = plan.frame.warp.as_ref().expect("the scaled photo has a warp");
+            let map = plan.frame.out_to_oriented(fw, fh);
+            let y = fh / 2;
+            let edge = (0..fw).find(|&x| warp.covers(&map, x, y)).expect("the photo covers part of the frame");
+            assert!(edge > 0, "the photo borders empty canvas");
+            let x = edge + 2;
+            if fw * fh > EXACT_WINDOW_PIXELS {
+                req.window = Some(PixelWindow { x: x - 4, y: y - 4, w: 16, h: 16 });
+            }
+            let value = |src| {
+                let p = crate::plan(src, &info, &s, &req);
+                assert_eq!(p.glow_key.is_some(), req.window.is_some());
+                let prep = crate::prepare_for_finish(src, &info, &p, &req);
+                prep.img.get(x - p.origin.0, y - p.origin.1)[1]
+            };
+            assert!(value(&black) < 1e-6, "the canvas cannot light the black photo's edge");
+            assert!(value(&gray) > crate::geometry::BLANK[1] + 0.1, "real gray at the same edge still emits light");
+        }
+    }
+
+    #[test]
+    fn native_highlights_survive_fit_previews_and_resized_exports() {
+        let (w, h) = (192, 128);
+        let src = Rgb32f::from_fn(w, h, |x, _| [if x % 2 == 0 { 0.0 } else { 0.9 }; 3]);
+        let info = SourceInfo::default();
+        let mut on = settings(GlowStyle::Bloom);
+        on.effects.glow.range = 0.0;
+        let mut off = on.clone();
+        off.effects.glow.amount = 0.0;
+        let added_light = |req| {
+            let center = |s| {
+                let p = crate::plan(&src, &info, s, &req);
+                crate::prepare_for_finish(&src, &info, &p, &req).img.get(p.w / 2, p.h / 2)[1]
+            };
+            center(&on) - center(&off)
+        };
+        let native = added_light(RenderRequest::fit(w, h));
+        assert!(native > 0.1);
+        for req in [RenderRequest::fit(w / 2, h / 2), RenderRequest::fit(12, 8)] {
+            let resized = added_light(req);
+            assert!((resized - native).abs() < 0.02, "{resized} against {native} at source size");
+        }
+        let req = RenderRequest {
+            depth: OutputDepth::F32Linear,
+            omit_deep_preview: true,
+            downscale: crate::Downscale::Sharp,
+            ..RenderRequest::exact(w / 2, h / 2)
+        };
+        let export_center = |s| {
+            let deep = render(&src, &info, s, &req).deep.expect("linear export");
+            let DeepSamples::F32(samples) = deep.samples else { panic!("float samples expected") };
+            samples[(deep.height / 2 * deep.width + deep.width / 2) * 3 + 1]
+        };
+        assert!(export_center(&on) > export_center(&off) + 0.1);
+    }
+
+    #[test]
+    fn color_range_picks_match_the_mask_input_after_glow() {
+        use crate::{Covered, color_range_sample, color_range_sample_area, masks};
+        use lightcraft_develop::MaskShape;
+        use lightcraft_geom::Point;
+        let (w, h) = (24, 16);
+        let src = Rgb32f::from_fn(w, h, |_, _| [0.25; 3]);
+        let info = SourceInfo::default();
+        let mut s = settings(GlowStyle::Bloom);
+        s.effects.glow.range = 100.0;
+        let req = RenderRequest::fit(w, h);
+        let refine = 50.0;
+        let center = Point::new(0.5, 0.5);
+        let point = color_range_sample(&src, &info, &s, &req, center).expect("a point inside the image");
+        let area =
+            color_range_sample_area(&src, &info, &s, &req, [Point::new(0.25, 0.25), Point::new(0.75, 0.75)], Covered { colors: &[], refine }, 1)
+                .expect("an area inside the image");
+        let p = crate::plan(&src, &info, &s, &req);
+        let prep = crate::prepare_for_finish(&src, &info, &p, &req);
+        for samples in [vec![point], area.colors] {
+            let shape = MaskShape::ColorRange { samples, refine };
+            let mask = masks::shape_alpha(&shape, &p.frame, w, h, &prep.img, &prep.log_l, 0.0, None);
+            assert!(mask.data[h / 2 * w + w / 2] > 0.95);
+        }
     }
 
     /// An isolated 2 px highlight of a large frame keeps its halo in a window: the light field is

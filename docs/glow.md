@@ -48,12 +48,18 @@ cells of Glow's grid of at most 768 px per edge, so every pixel counts once and 
 whole-frame render. The first window of a large frame therefore reads all of its pixels
 once; later windows reuse the cached field. All windows share one field, so tiles never seam; measured against
 the same crop of the full render the 8-bit difference is at most 3 levels (bright lamps and a 2 px lamp on a
-2.8 MP frame). Whole-frame renders are unchanged.
+2.8 MP frame).
+
+Fit previews and resized exports extract highlights at the resolution of the supplied source
+before averaging them into the output light grid. Empty canvas outside the warped photo contributes
+no light. Renders that preserve transparency use straight colour and cache their light fields
+separately from flattened renders. Color Range point and area picks sample the same post-Glow
+colours used to evaluate the mask.
 
 Batches hold at most 4.2 MP of reads in total, including margins and complete spot source patches.
 When one read exceeds that budget, a spot source is too far to tile, or Lens Blur emits a pass, the light field comes
-from the whole frame at once, reduced to 4.2 MP when it is larger: in a zoomed view of such a photo, a light smaller
-than that reduction glows less than it does in the export.
+from the whole frame at once, reduced to 4.2 MP when it is larger. This fallback can soften
+glow from highlights smaller than a reduced pixel.
 
 Limitations: global effect only; no local-mask Glow, no Adobe `crs:Glow*` interoperability, and no
 measured equivalence with other products or interactive-performance guarantee. The first window

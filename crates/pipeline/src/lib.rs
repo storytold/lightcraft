@@ -665,9 +665,11 @@ pub struct Plan<'a> {
     pub frame_context: Option<Plane>,
     /// Top-left of the rendered window in the whole output (zero for a whole-frame render).
     pub origin: (usize, usize),
-    /// Set when Glow must take its light field from a whole-frame proxy ([`glow_field`]) because
-    /// only a window of a large frame is rendered. The cache combines this key with source identity.
+    /// Set when Glow takes its light field from a separate whole-frame read ([`glow_field`]).
+    /// The cache combines this key with source identity.
     pub glow_key: Option<u64>,
+    alpha: bool,
+    glow_size: (usize, usize),
     glow_source: Option<Weak<Rgb32f>>,
 }
 
@@ -702,9 +704,16 @@ fn plan_with<'a>(
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
     visualize::adjust_settings(req.overlay, &mut settings);
-    // a window must not choose a spot's source from the pixels it happens to hold: fix them
-    // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
+    let mut frame = frame_for(src, info, &settings, req.apply_crop);
+    frame.downscale = req.downscale.filter();
+    let (full_w, full_h) = req.size(&frame);
+    let alpha = render_alpha(src, info, req.alpha).is_some();
+    let (nw, nh) = frame.native_size();
+    let native = ((nw.round() as usize).max(1), (nh.round() as usize).max(1));
+    let downsized_glow = glow::active(&settings) && (native.0 > full_w || native.1 > full_h);
+    let glow_size = if downsized_glow { native } else { (full_w, full_h) };
+    // Windows and the larger Glow read share spot sources picked from the whole frame.
+    if (req.window.is_some() || downsized_glow) && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
         let proxy = spots::SourceProxy::new(src, info, &settings);
         let picked: Vec<Option<lightcraft_geom::Point>> =
             settings.spots.iter().map(|sp| sp.source_offset.or_else(|| proxy.as_ref()?.pick(sp, None))).collect();
@@ -713,9 +722,6 @@ fn plan_with<'a>(
         }
     }
     let s = &*settings;
-    let mut frame = frame_for(src, info, s, req.apply_crop);
-    frame.downscale = req.downscale.filter();
-    let (full_w, full_h) = req.size(&frame);
     // sizes and scale are those of the whole output; a window only narrows what is drawn
     let px_per_long = frame.px_per_long(full_w);
     let src_long = src.width.max(src.height);
@@ -728,7 +734,7 @@ fn plan_with<'a>(
     let mut context_proxy = None;
     let mut keep = None;
     let mut origin = (0, 0);
-    let mut glow_proxy = false;
+    let mut glow_proxy = downsized_glow;
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
     let hs_range = hs_range::wanted(s).then(|| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
@@ -755,7 +761,7 @@ fn plan_with<'a>(
                 if full_w.saturating_mul(full_h) <= glow::EXACT_WINDOW_PIXELS {
                     work = PixelWindow { x: 0, y: 0, w: full_w, h: full_h };
                 } else {
-                    glow_proxy = (work.w, work.h) != (full_w, full_h);
+                    glow_proxy |= (work.w, work.h) != (full_w, full_h);
                 }
             }
             // An exact Glow render measures its own neighbourhood and airlight before cropping.
@@ -781,10 +787,7 @@ fn plan_with<'a>(
     let (wb_t, wb_tint) = local::effective_wb(info, s);
     let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
     let d = &s.detail;
-    let signed_nr = info.raw
-        && s.process.process() >= lightcraft_develop::Process::V19
-        && local::nr_params(s, detail_scale).1.is_some()
-        && local::nrc_params(s, detail_scale).is_some();
+    let signed_nr = uses_signed_nr(s, info, detail_scale);
     let pre_nr_base = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
@@ -808,7 +811,8 @@ fn plan_with<'a>(
     let nr = [d.nr_luminance, d.nr_detail, d.nr_contrast, d.nr_color, d.nr_color_detail, d.nr_color_smoothness].map(f64::to_bits);
     let glow_context = glow::active(s).then(|| {
         let limit = masks::max_masks(&full.0, full.1, full.2);
-        let mattes = info.mattes.as_ref().filter(|_| lens_blur::blurs(s, limit, px_per_long)).map(|m| {
+        let blur_scale = px_per_long.max(full.0.px_per_long(glow_size.0));
+        let mattes = info.mattes.as_ref().filter(|_| lens_blur::blurs(s, limit, blur_scale)).map(|m| {
             use std::hash::{Hash, Hasher};
             let mut key = std::hash::DefaultHasher::new();
             for (kind, plane) in m.iter() {
@@ -822,7 +826,7 @@ fn plan_with<'a>(
             format!("{:?}", (&s.process, &s.disabled_sections, &s.spots, &s.red_eye, &s.optics)),
             format!("{:?}", negative::enabled(s).then_some(&s.negative)),
             info.local_tone.as_ref().filter(|_| local_tone::enabled(info, s)).map(|lt| format!("{lt:?}")),
-            (signed_nr, looks::keeps_negatives(info), d.nr_outliers),
+            (signed_nr, looks::keeps_negatives(info), d.nr_outliers, alpha),
             lens_blur::key(s, limit),
             mattes,
             glow::key(s),
@@ -862,6 +866,8 @@ fn plan_with<'a>(
         frame_context: None,
         origin,
         glow_key,
+        alpha,
+        glow_size,
         glow_source: shared.filter(|_| glow_key.is_some()).map(Arc::downgrade),
     };
     if air_proxy.is_some() || context_proxy.is_some() {
@@ -873,6 +879,13 @@ fn plan_with<'a>(
         (plan.fixed_air, plan.frame_context) = (air, context);
     }
     plan
+}
+
+fn uses_signed_nr(s: &DevelopSettings, info: &SourceInfo, detail_scale: f32) -> bool {
+    info.raw
+        && s.process.process() >= lightcraft_develop::Process::V19
+        && local::nr_params(s, detail_scale).1.is_some()
+        && local::nrc_params(s, detail_scale).is_some()
 }
 
 /// How many Glow light fields [`glow_field`] keeps (one per photo and view being zoomed into).
@@ -911,10 +924,9 @@ fn reads_joint_nr(s: &DevelopSettings, full_w: usize, full_h: usize, detail_scal
     }
 }
 
-/// The light field of the whole frame behind a windowed render of `p` ([`Plan::glow_key`]), computed
-/// from the frame's full-resolution pixels through the stages before Glow, and kept for
-/// the next window at the same view scale. `None` when `p` renders the whole
-/// frame (Glow then scatters its own pixels, [`glow::apply`]).
+/// The light field behind a window of a large frame or a downsized render ([`Plan::glow_key`]).
+/// It takes the stages before Glow through the source-resolution pixels, within the tile budget,
+/// and can be reused for another window at the same view scale.
 pub fn glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<Arc<glow::Field>> {
     static CACHE: GlowFields = Mutex::new(Vec::new());
     glow_field_in(&CACHE, src, info, p)
@@ -982,48 +994,48 @@ fn glow_field_in(cache: &GlowFields, src: &Rgb32f, info: &SourceInfo, p: &Plan<'
     let s = &*p.settings;
     let (full, fw, fh) = &p.full;
     let limit = masks::max_masks(full, *fw, *fh);
-    let batches = match glow_tile_batches(p, limit) {
+    let (iw, ih) = p.glow_size;
+    let input = glow_input_plan(src, info, p, iw, ih);
+    let batches = match glow_tile_batches(&input, limit) {
         Some(batches) => batches,
-        None if fw.saturating_mul(*fh) <= GLOW_WHOLE_PIXELS => {
-            let whole = PixelWindow { x: 0, y: 0, w: *fw, h: *fh };
+        None if iw.saturating_mul(ih) <= GLOW_WHOLE_PIXELS => {
+            let whole = PixelWindow { x: 0, y: 0, w: iw, h: ih };
             vec![vec![(whole, whole)]]
         }
         None => return keep(reduced_glow_field(src, info, p)?),
     };
     // Threshold full-resolution radiance so an isolated 1-2 px lamp still lights its surroundings.
     // Each read includes the neighbours its stages need; only the tile itself contributes to the seed.
-    let mut extraction = glow::Extraction::new(s, (*fw, *fh))?;
-    let eyes = redeye::resolve(src, s, full, *fw, *fh, p.px_per_long);
-    let noise = colour_noise(src, info, p);
-    let black = black_noise(src, info, p);
-    let subject = if lens_blur::blurs(s, limit, p.px_per_long) { lens_blur::subject_estimate(src, s, p.mattes.as_deref()) } else { None };
-    let mut sampler = full.window_sampler(src);
+    let mut extraction = glow::Extraction::at_size(s, (*fw, *fh), (iw, ih))?;
+    let noise = colour_noise(src, info, &input);
+    let black = black_noise(src, info, &input);
+    let subject = if lens_blur::blurs(s, limit, input.px_per_long) { lens_blur::subject_estimate(src, s, p.mattes.as_deref()) } else { None };
+    let mut sampler = full.window_sampler_with_alpha(src, render_alpha(src, info, p.alpha));
     for batch in batches {
         let reads: Vec<PixelWindow> = batch.iter().map(|(_, read)| *read).collect();
-        let sampled = sampler.sample(*fw, *fh, &reads);
-        for ((t, g), mut img) in batch.into_iter().zip(sampled) {
+        let sampled = sampler.sample_with_alpha(iw, ih, &reads);
+        for ((t, g), (mut img, mut alpha)) in batch.into_iter().zip(sampled) {
             let tile = Plan {
                 settings: Cow::Borrowed(s),
-                frame: if (g.w, g.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, g) },
+                frame: if (g.w, g.h) == (iw, ih) { full.clone() } else { full.window(iw, ih, g) },
                 w: g.w,
                 h: g.h,
-                eyes: eyes.iter().map(|e| redeye::shifted(e, g.x as f32, g.y as f32)).collect(),
-                full: p.full.clone(),
-                mattes: p.mattes.clone(),
+                eyes: input.eyes.iter().map(|e| redeye::shifted(e, g.x as f32, g.y as f32)).collect(),
+                full: input.full.clone(),
+                mattes: input.mattes.clone(),
                 frame_context: None,
                 haze: None,
-                glow_key: None,
                 glow_source: None,
-                ..*p
+                origin: (g.x, g.y),
+                ..input
             };
-            lin_cpu(&mut img, info, &tile, black);
-            local::denoise(&mut img, s, p.detail_scale, noise.as_ref());
-            if p.signed_nr && !looks::keeps_negatives(info) {
-                local::clamp_after_nr(&mut img);
+            if let Some(a) = &alpha {
+                geometry::bleed_colour(&mut img, a);
             }
-            lens_blur::apply_up_to(&mut img, s, &tile.frame, p.px_per_long, tile.mattes.as_deref(), subject.as_ref(), limit);
+            lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &tile, black);
+            denoise_and_blur(&mut img, info, &tile, noise.as_ref(), subject.as_ref(), limit);
             let own = if g == t { img } else { img.crop(t.x - g.x, t.y - g.y, t.w, t.h) };
-            extraction.add_tile(&own, (t.x, t.y));
+            extraction.add_covered_tile(&own, (t.x, t.y), Some(full));
         }
     }
     keep(extraction.finish(s, p.px_per_long)?)
@@ -1042,17 +1054,18 @@ fn glow_tile_batches(p: &Plan<'_>, lens_limit: usize) -> Option<Vec<Vec<(PixelWi
     let legacy_colour = if local::joint_colour_nr(s) { None } else { colour };
     let nr_halo = lum.map_or(0, |nr| halo(nr.sigma)) + legacy_colour.map_or(0, |nr| halo(nr.sigma));
     let defringe_halo = optics::defringe_params(s, p.px_per_long / optics::DEFRINGE_REF_LONG).map_or(0, |d| d.radius);
+    let bleed_halo = if p.alpha { geometry::BLEED_RINGS } else { 0 };
     let mut batches = Vec::new();
     let mut batch = Vec::new();
     let mut batch_pixels = 0;
     for y in (0..*fh).step_by(GLOW_TILE) {
         for x in (0..*fw).step_by(GLOW_TILE) {
             let tile = PixelWindow { x, y, w: GLOW_TILE.min(*fw - x), h: GLOW_TILE.min(*fh - y) };
-            // Work backwards: joint chroma and legacy NR, spot source and target patches, defringe.
+            // Work backwards: joint chroma and legacy NR, spot patches, defringe, and alpha bleed.
             let read = reads_joint_nr(s, *fw, *fh, p.detail_scale, tile);
             let read = grow_read(read, *fw, *fh, nr_halo);
             let read = spots::window_for_spot_reads(s, full, *fw, *fh, p.px_per_long, read)?;
-            let read = grow_read(read, *fw, *fh, defringe_halo);
+            let read = grow_read(read, *fw, *fh, defringe_halo + bleed_halo);
             let pixels = read.w.saturating_mul(read.h);
             if pixels > GLOW_WHOLE_PIXELS {
                 return None;
@@ -1086,17 +1099,34 @@ fn grow_read(win: PixelWindow, full_w: usize, full_h: usize, halo: usize) -> Pix
 fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<glow::Field> {
     let s = &*p.settings;
     let (full, fw, fh) = &p.full;
-    let k = (GLOW_WHOLE_PIXELS as f64 / fw.saturating_mul(*fh).max(1) as f64).sqrt().min(1.0);
-    let w = ((*fw as f64 * k) as usize).clamp(1, GLOW_WHOLE_PIXELS);
-    let h = ((*fh as f64 * k) as usize).clamp(1, GLOW_WHOLE_PIXELS / w);
+    let (iw, ih) = p.glow_size;
+    let k = (GLOW_WHOLE_PIXELS as f64 / iw.saturating_mul(ih).max(1) as f64).sqrt().min(1.0);
+    let w = ((iw as f64 * k) as usize).clamp(1, GLOW_WHOLE_PIXELS);
+    let h = ((ih as f64 * k) as usize).clamp(1, GLOW_WHOLE_PIXELS / w);
+    let reduced = glow_input_plan(src, info, p, w, h);
+    let (mut img, mut alpha) = sample_scene(src, render_alpha(src, info, p.alpha), &reduced);
+    lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &reduced, black_noise(src, info, &reduced));
+    // The fallback uses the same mask limit as the render it stands in for.
+    let limit = masks::max_masks(full, *fw, *fh);
+    let subject = lens_blur::subject_estimate(src, s, reduced.mattes.as_deref());
+    denoise_and_blur(&mut img, info, &reduced, colour_noise(src, info, &reduced).as_ref(), subject.as_ref(), limit);
+    glow::field_with_frame(&img, s, (*fw, *fh), p.px_per_long, Some(full))
+}
+
+/// Scale the pre-Glow stages to their own input frame. This subplan only runs the stages that seed the field.
+fn glow_input_plan<'a>(src: &Rgb32f, info: &SourceInfo, p: &'a Plan<'_>, w: usize, h: usize) -> Plan<'a> {
+    let s = &*p.settings;
+    let full = &p.full.0;
     let px_per_long = full.px_per_long(w);
-    let reduced = Plan {
+    let detail_scale = local::detail_scale(px_per_long, p.native_long);
+    Plan {
         settings: Cow::Borrowed(s),
         frame: full.clone(),
         w,
         h,
         px_per_long,
-        detail_scale: local::detail_scale(px_per_long, p.native_long),
+        detail_scale,
+        signed_nr: uses_signed_nr(s, info, detail_scale),
         eyes: redeye::resolve(src, s, full, w, h, px_per_long),
         fixed_air: None,
         keep: None,
@@ -1108,26 +1138,19 @@ fn reduced_glow_field(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<g
         haze: None,
         frame_context: None,
         ..*p
-    };
-    let mut img = full.sample(src, w, h);
-    lin_cpu(&mut img, info, &reduced, black_noise(src, info, &reduced));
-    local::denoise(&mut img, s, reduced.detail_scale, colour_noise(src, info, &reduced).as_ref());
-    if p.signed_nr && !looks::keeps_negatives(info) {
-        local::clamp_after_nr(&mut img);
     }
-    // (the masks the frame itself is blurred with: the reduced one would allow more)
-    let limit = masks::max_masks(full, *fw, *fh);
-    let subject = lens_blur::subject_estimate(src, s, reduced.mattes.as_deref());
-    lens_blur::apply_up_to(&mut img, s, full, px_per_long, reduced.mattes.as_deref(), subject.as_ref(), limit);
-    glow::field(&img, s, (*fw, *fh), p.px_per_long)
 }
 
-/// Glow on the scene-linear image `img` of `p`'s render: scattered from its own pixels for a
-/// whole-frame render, from the whole frame's light field for a window of a large frame.
+/// Add Glow to the rendered scene-linear image. Reuse a whole-frame field where the render
+/// itself doesn't contain all the full-resolution pixels.
 pub fn apply_glow(img: &mut Rgb32f, src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
-    match glow_field(src, info, p) {
-        Some(f) => f.add_to(img, p.origin, (p.full.1, p.full.2)),
-        None => glow::apply(img, &p.settings, p.px_per_long),
+    if let Some(f) = glow_field(src, info, p) {
+        f.add_to(img, p.origin, (p.full.1, p.full.2));
+    } else {
+        let size = (img.width, img.height);
+        if let Some(f) = glow::field_with_frame(img, &p.settings, size, p.px_per_long, Some(&p.frame)) {
+            f.add_to(img, (0, 0), size);
+        }
     }
 }
 
@@ -1279,6 +1302,36 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     redeye::apply(img, &p.eyes);
 }
 
+fn denoise_and_blur(
+    img: &mut Rgb32f,
+    info: &SourceInfo,
+    p: &Plan<'_>,
+    noise: Option<&nrc_joint::JointNoise>,
+    subject: Option<&lens_blur::SubjectEstimate>,
+    limit: usize,
+) {
+    local::denoise(img, &p.settings, p.detail_scale, noise);
+    if p.signed_nr && !looks::keeps_negatives(info) {
+        local::clamp_after_nr(img);
+    }
+    lens_blur::apply_up_to(img, &p.settings, &p.frame, p.px_per_long, p.mattes.as_deref(), subject, limit);
+}
+
+fn render_alpha<'a>(src: &Rgb32f, info: &'a SourceInfo, keep: bool) -> Option<&'a Plane> {
+    info.alpha.as_deref().filter(|a| keep && (a.width, a.height) == (src.width, src.height) && a.width.checked_mul(a.height) == Some(a.data.len()))
+}
+
+fn sample_scene(src: &Rgb32f, alpha: Option<&Plane>, p: &Plan<'_>) -> (Rgb32f, Option<Plane>) {
+    if let Some(a) = alpha {
+        let (mut img, alpha) = p.frame.sample_with_alpha(src, a, p.w, p.h);
+        // Fill hidden colour so spatial stages can read across transparent edges.
+        geometry::bleed_colour(&mut img, &alpha);
+        (img, Some(alpha))
+    } else {
+        (p.frame.sample(src, p.w, p.h), None)
+    }
+}
+
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for
 /// `req` up to the Defringe stage (resampled, white balance, exposure, lateral chromatic aberration corrected), with
 /// the Defringe sliders left out; and the frame it was sampled through, whose [`geometry::Frame::source_map`] says which
@@ -1388,30 +1441,24 @@ fn prepare_cpu(
     t: &mut Option<std::time::Instant>,
 ) -> (Prepared, Option<Plane>) {
     let src_img = src.image();
-    let Plan { ref frame, w, h, px_per_long, detail_scale, geo, lin_key, .. } = *plan;
+    let Plan { ref frame, w, h, geo, lin_key, .. } = *plan;
     let s = &*plan.settings;
 
     // an output that keeps transparency: the flattened pixels and their alpha are resampled
     // together and unflattened after (`Frame::sample_with_alpha`, issue #2976)
-    let alpha_src = info
-        .alpha
-        .as_deref()
-        .filter(|a| req.alpha && (a.width, a.height) == (src_img.width, src_img.height) && a.width.checked_mul(a.height) == Some(a.data.len()));
+    let alpha_src = render_alpha(src_img, info, plan.alpha);
     let shared = match (src, cache) {
         // (the straight colour is this render's own: no stage of an earlier render applies to it)
         (Src::Shared(a), Some(c)) if alpha_src.is_none() => Some((*a, c)),
         _ => None,
     };
     let cached = shared.and_then(|(a, c)| c.get(a, geo));
-    let (sampled, mut alpha) = match (&cached, alpha_src) {
-        (Some(e), _) => (e.sampled.clone(), None),
-        (None, Some(a)) => {
-            let (mut img, alpha) = frame.sample_with_alpha(src_img, a, w, h);
-            // (the white under transparent pixels must not reach their neighbours' edges)
-            geometry::bleed_colour(&mut img, &alpha);
-            (Arc::new(img), Some(alpha))
+    let (sampled, mut alpha) = match &cached {
+        Some(e) => (e.sampled.clone(), None),
+        None => {
+            let (img, alpha) = sample_scene(src_img, alpha_src, plan);
+            (Arc::new(img), alpha)
         }
-        (None, None) => (Arc::new(frame.sample(src_img, w, h)), None),
     };
     let cache_target = shared.map(|(source, cache)| (source, cache, Arc::clone(&sampled)));
     lap("sample", t);
@@ -1428,13 +1475,9 @@ fn prepare_cpu(
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
-            local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
-            if plan.signed_nr && !looks::keeps_negatives(info) {
-                local::clamp_after_nr(&mut img);
-            }
             // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
             let subject = lens_blur::subject_estimate(src_img, s, plan.mattes.as_deref());
-            lens_blur::apply_with(&mut img, s, frame, px_per_long, plan.mattes.as_deref(), subject.as_ref());
+            denoise_and_blur(&mut img, info, plan, colour_noise.as_ref().map(|c| &c.1), subject.as_ref(), masks::max_masks(frame, w, h));
             apply_glow(&mut img, src_img, info, plan);
             Arc::new(img)
         }
@@ -1638,9 +1681,15 @@ fn with_select_image<R>(
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
     let plan = plan_with(src, info, &rendition, req, false, None);
-    let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
-    if plan.signed_nr {
+    let (mut img, mut alpha) = sample_scene(src, render_alpha(src, info, plan.alpha), &plan);
+    lin_cpu_with_alpha(&mut img, alpha.as_mut(), info, &plan, black_noise(src, info, &plan));
+    if glow::active(&plan.settings) {
+        let noise = colour_noise(src, info, &plan);
+        let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
+        let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
+        denoise_and_blur(&mut img, info, &plan, noise.as_ref(), subject.as_ref(), limit);
+        apply_glow(&mut img, src, info, &plan);
+    } else if plan.signed_nr {
         // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
         // noise of a dark area no longer averages out and tints the picked colour (#5639).
         local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
