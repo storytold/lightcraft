@@ -363,7 +363,7 @@ impl Session {
         if crate::orientation_change(current.orientation, d.orientation).is_some() {
             let import_has_area = || photo.import_look.as_ref().is_some_and(|l| l.lens_blur.area.is_some());
             let supplied = crate::Supplied::of_preset(preset, amount, import_has_area);
-            self.turn_kept_geometry(id, photo, Some(&current), Some(&current), supplied, &mut d);
+            self.turn_kept_geometry(id, photo, Some(&current), supplied, &mut d);
         }
         Some(d)
     }

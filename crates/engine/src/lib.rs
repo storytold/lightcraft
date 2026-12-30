@@ -3593,7 +3593,7 @@ impl Session {
             _ => self.develop_of(id),
         };
         let now = self.develop_of(id);
-        self.turn_kept_geometry(id, target, before.as_deref(), now.as_deref(), supplied, &mut settings);
+        self.turn_kept_geometry(id, target, now.as_deref(), supplied, &mut settings);
         // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
         // the photo's own settings without it is recorded)
         if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
@@ -3614,25 +3614,26 @@ impl Session {
     }
 
     /// Attach unplaced masks onto the photo and turn kept masks, heal spots, red-eye corrections,
-    /// and Lens Blur geometry when an edit changes the photo's orientation.
+    /// and Lens Blur geometry from `now` (the photo's current mask-owning settings) when an edit
+    /// changes orientation.
     ///
-    /// Shared between committing an edit (`develop_op_with`) and composing preset previews
-    /// (`preset_composed`), so previews match what `preset.apply` commits (#7489).
+    /// Shared between committing an edit (`develop_op_with`, which keeps the interaction's
+    /// original separately for `IMPORT_STEP`) and composing preset previews (`preset_composed`),
+    /// so previews match what `preset.apply` commits (#7489).
     pub(crate) fn turn_kept_geometry(
         &self,
         id: PhotoId,
         target: &Photo,
-        before: Option<&DevelopSettings>,
         now: Option<&DevelopSettings>,
         supplied: Supplied,
         settings: &mut DevelopSettings,
     ) {
-        let turn = before.and_then(|b| orientation_change(b.orientation, settings.orientation));
+        let turn = now.and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.and_then(|b| self.mask_frame(id, b));
+            let kept_frame = now.and_then(|b| self.mask_frame(id, b));
             let new_frame = Some(mask_frame_of(target, settings));
             for m in &mut settings.masks {
-                let kept = !supplied.masks && before.is_some_and(|b| b.masks.contains(m));
+                let kept = !supplied.masks && now.is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
                     lightcraft_pipeline::mask_space::attach(m, f);
                 }
@@ -3641,10 +3642,6 @@ impl Session {
                 }
             }
         }
-        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
-        // settings, not `before`: an open interaction's original is stale once an edit is
-        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
-        // `rotate()` reads `develop_of` too.
         if let Some(now) = now {
             self.turn_kept_overlays(id, target, now, supplied, settings);
         }
