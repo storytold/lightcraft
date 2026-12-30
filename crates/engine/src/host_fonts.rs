@@ -52,12 +52,14 @@ impl HostManifest {
 /// The fonts' names live as long as the program, so call it once.
 pub fn read_manifest(text: &str) -> HostManifest {
     let mut read = HostManifest::default();
+    // (counted as downloaded, so that no more than [`MANIFEST_READ_BYTES`] tells it)
+    let too_large = text.len() > MAX_MANIFEST_BYTES;
     let text = text.trim_start_matches('\u{feff}');
     // a server that answers a missing file with its start page has no list
     if text.trim_start().starts_with('<') {
         return read;
     }
-    if text.len() > MAX_MANIFEST_BYTES {
+    if too_large {
         read.warnings.push(format!("the file is larger than {} KiB, so none of its fonts are used", MAX_MANIFEST_BYTES / 1024));
         return read;
     }
@@ -269,7 +271,10 @@ mod tests {
         let one = line("A", "fonts/a.ttf", "Arab", SHA);
         let long = line(&"a".repeat(MAX_LINE_BYTES), "fonts/a.ttf", "Arab", SHA);
         assert_eq!(families(&format!("{long}{one}")), 1, "only the short line");
-        assert_eq!(families(&format!("{one}{}", "# a comment\n".repeat(MAX_MANIFEST_BYTES / 10))), 0);
+        for start in ["", "\u{feff}"] {
+            let large = format!("{start}{one}{}", "# a comment\n".repeat(MAX_MANIFEST_BYTES / 10));
+            assert_eq!(families(&large[..MANIFEST_READ_BYTES]), 0, "what is downloaded of it");
+        }
     }
 
     /// Many servers answer a missing file with a page and "200 OK".
