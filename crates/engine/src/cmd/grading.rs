@@ -1,11 +1,13 @@
-//! Color Grading wheel commands: copy one wheel's hue, saturation and luminance, paste them onto
-//! another, and reset one wheel or all four.
+//! Color Grading wheel commands for copying, pasting, resetting, and choosing colors.
 
+use lightcraft_color::perceptual::{lch_to_lab, oklab_to_2020, rgb_to_hsv};
+use lightcraft_color::{REC2020, SRGB, transfer::linear_to_srgb};
 use lightcraft_develop::{ColorGrading, Wheel};
+use lightcraft_pipeline::finish::gamut_map_to;
 use serde_json::{Value, json};
 
 use super::develop::edit_if_changed;
-use super::{CommandSpec, bad, cmd, has_active, str_param};
+use super::{CommandSpec, bad, cmd, f64_req, has_active, str_param};
 use crate::{Result, Session};
 
 /// The wheel `name` of `g`, with its name for the history.
@@ -40,7 +42,7 @@ fn copy_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"hue": wheel.hue, "sat": wheel.sat, "lum": wheel.lum}))
 }
 
-/// A drag open on the active photo would turn a paste or reset into one of its previews, with no
+/// A drag open on the active photo would turn a wheel edit into one of its previews, with no
 /// undo step of its own and lost if the drag is cancelled, and a copy would take its uncommitted
 /// preview. A drag still open on another photo doesn't matter: an edit to the active photo then
 /// commits as its own step.
@@ -67,6 +69,48 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
         *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = copied;
         Ok(())
     })
+}
+
+fn apply_wheel_color(s: &mut Session, command: &str, (name, title): (&str, &str), hue: f64, sat: f64) -> Result<Value> {
+    edit_if_changed(s, command, &format!("{title} Grading Color"), false, false, |d| {
+        let (wheel, _) = wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?;
+        wheel.hue = hue;
+        wheel.sat = sat;
+        Ok(())
+    })?;
+    Ok(json!({"hue": hue, "sat": sat}))
+}
+
+fn set_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "grading.setWheelColor";
+    let wheel = wheel_param(p, C)?;
+    let hue = f64_req(p, "hue", C)?.clamp(0.0, 360.0);
+    let sat = f64_req(p, "sat", C)?.clamp(0.0, 100.0);
+    apply_wheel_color(s, C, wheel, hue, sat)
+}
+
+fn pick_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "grading.pickWheelColor";
+    let wheel = wheel_param(p, C)?;
+    let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    // Older callers can still pass the eye flags. Every wheel is neutral for a sample.
+    if let Some(value) = p.get("hidden").filter(|value| !value.is_null()) {
+        serde_json::from_value::<[bool; 4]>(value.clone()).map_err(|_| bad(C, "`hidden` must contain four booleans"))?;
+    }
+    let sample = super::color::grading_sample(s, C, x, y)?;
+    // An OkLCh chroma of 0.30 is a vivid sRGB colour and maps to full wheel saturation.
+    let sat = (sample[1] / 0.30 * 100.0).round().min(100.0);
+    let hue = if sat == 0.0 {
+        0.0
+    } else {
+        // Hue uses the same sRGB convention as the wheel and its swatch. Leave room for highlights above SDR white.
+        let working = oklab_to_2020(lch_to_lab(sample)).map(f64::from);
+        let linear = REC2020.to_space(&SRGB).apply(working).map(|v| v as f32);
+        let peak = linear.into_iter().fold(1.0, f32::max);
+        let (rgb, _) = gamut_map_to(linear, SRGB.luma().map(|v| v as f32), peak);
+        rgb_to_hsv(rgb.map(|v| linear_to_srgb((v / peak).clamp(0.0, 1.0))))[0].round().rem_euclid(360.0)
+    };
+    apply_wheel_color(s, C, wheel, f64::from(hue), f64::from(sat))
 }
 
 fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
@@ -111,6 +155,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{wheel: shadows|midtones|highlights|global} — the copied wheel's hue, saturation and luminance (grading.copyWheel) onto that wheel",
             can_paste_wheel,
             paste_wheel
+        ),
+        cmd!(
+            "grading.setWheelColor",
+            "Set Grading Wheel Color",
+            [],
+            None,
+            "{wheel: shadows|midtones|highlights|global, hue: degrees 0..360, sat: 0..100} — set hue and saturation → {hue, sat}",
+            can_edit_wheel,
+            set_wheel_color
+        ),
+        cmd!(
+            "grading.pickWheelColor",
+            "Pick Grading Wheel Color",
+            [],
+            None,
+            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates, hidden?: [shadows, midtones, highlights, global] booleans or null} — sample the photo in color at (x, y) with all grading wheels neutral, including any marked in hidden. Set the named wheel’s hue and chroma-based saturation in one undo step when they change and return {hue, sat}",
+            can_edit_wheel,
+            pick_wheel_color
         ),
         cmd!(
             "grading.resetWheel",
