@@ -1222,16 +1222,16 @@ impl<'a> Worker<'a> {
                 return;
             }
             if scanned {
-                if self.marks.is_some() {
-                    if self.mark_changed(p) {
-                        return;
-                    }
-                } else {
-                    let Some(fresh_symlink) = self.inspect_file(p) else {
-                        return;
-                    };
-                    symlink = fresh_symlink;
+                if self.stopped_at(p) {
+                    return;
                 }
+                if self.marks.is_some() && self.mark_changed(p) {
+                    return;
+                }
+                let Some(fresh_symlink) = self.inspect_file(p) else {
+                    return;
+                };
+                symlink = fresh_symlink;
             }
             if self.held(p.id, entry, None) {
                 self.share(p);
@@ -1570,6 +1570,9 @@ impl EntryOwners {
             if !owners.index_path(id, at, &mut ctx) {
                 return None;
             }
+        }
+        if (ctx.should_stop)() {
+            return None;
         }
         if let Some(p) = &progress
             && p.scan_total >= Self::PROGRESS_STEP

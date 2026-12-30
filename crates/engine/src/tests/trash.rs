@@ -3630,6 +3630,65 @@ fn a_file_replaced_during_the_lazy_owner_scan_stays_with_its_photo() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "replacement picture");
 }
 
+#[cfg(unix)]
+#[test]
+fn marked_trash_rechecks_symlink_target_after_lazy_owner_scan() {
+    let dir = Scratch::new("marked-symlink-target-gone");
+    let target = dir.file("real/a.jpg", "picture");
+    let link = dir.0.join("links/a.jpg");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let link_s = link.to_string_lossy().into_owned();
+    let mut s = session(&dir);
+    let il = add(&mut s, &link_s);
+    let marks = FileMarks::read([(PhotoId(il), Path::new(&link_s))], || false);
+    let never = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[PhotoId(il)], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&never, None);
+    let resolved = plan.resolve(&s, survey).unwrap().only_as_marked(marks);
+    let target_path = PathBuf::from(&target);
+    let removed = Arc::new(AtomicBool::new(false));
+    let removed_hook = Arc::clone(&removed);
+    crate::trash_job::on_next_owner_scan(move || {
+        std::fs::remove_file(&target_path).unwrap();
+        removed_hook.store(true, Ordering::Relaxed);
+    });
+    let work = resolved.work_real(&never, None);
+    assert!(removed.load(Ordering::Relaxed), "hook must fire during the lazy owner scan");
+    let err = s.finish_trash(work, "photo.trashFiles").unwrap_err().to_string();
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert!(has(&s, il), "catalog record must survive when symlink target disappears during scan");
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "symlink must not be removed when its target disappeared");
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_scan_cancellation_after_final_read_link_keeps_entry() {
+    let dir = Scratch::new("owner-scan-cancel-last-link");
+    let target = dir.file("real/a.jpg", "picture");
+    let link = dir.0.join("links/a.jpg");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let link_s = link.to_string_lossy().into_owned();
+    let mut s = session(&dir);
+    let it = add(&mut s, &target);
+    add(&mut s, &link_s);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let plan = TrashPlan::new(&s, &[PhotoId(it)], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let resolved = plan.resolve(&s, survey).unwrap();
+    let cancel_hook = Arc::clone(&cancel);
+    crate::trash_job::on_next_owner_scan(move || {
+        cancel_hook.store(true, Ordering::Relaxed);
+    });
+    let work = resolved.work_real(&cancel, None);
+    let err = s.finish_trash(work, "photo.trashFiles").unwrap_err().to_string();
+    assert!(err.contains("nothing was changed") || err.contains("stopped") || err.contains("cancelled"), "{err}");
+    assert!(has(&s, it), "catalog record must survive when owner scan is cancelled");
+    assert!(Path::new(&target).exists());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+}
+
 #[test]
 fn trash_task_progress_stays_monotonic_across_scan_and_moves() {
     struct RecordingBin {
