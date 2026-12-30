@@ -10,6 +10,8 @@ use craft_fonts_build::{ManifestEntry, ServedFace, UI_ROLE, coverage, parse_mani
 pub const MANIFEST_URL: &str = "fonts/manifest.txt";
 
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// How much of the file to download: enough for [`read_manifest`] to see that it is too large.
+pub const MANIFEST_READ_BYTES: usize = MAX_MANIFEST_BYTES + 1;
 /// Bounds every field of a line, and the number of its scripts, at once.
 const MAX_LINE_BYTES: usize = 2000;
 const MAX_FACES: usize = 64;
@@ -18,6 +20,14 @@ const MAX_WARNINGS: usize = 8;
 
 /// The scripts Inter, LightCraft's own font, draws.
 const OWN_SCRIPTS: &[&str] = &["Latn", "Grek", "Cyrl"];
+
+/// The scripts the UI's font stack asks other fonts for (craft-libs' `ui-contract`, `fonts/script.rs`). A font listed
+/// only for another one would never be fetched.
+pub const SCRIPTS: &[&str] = &[
+    "Arab", "Armn", "Beng", "Bopo", "Deva", "Ethi", "Geor", "Gujr", "Guru", "Hang", "Hani", "Hans", "Hant", "Hant-HK", "Hebr", "Hira", "Jpan",
+    "Kana", "Khmr", "Knda", "Kore", "Laoo", "Mlym", "Mong", "Mymr", "Orya", "Sinh", "Syrc", "Taml", "Telu", "Thaa", "Thai", "Tibt", "Zmth", "Zsye",
+    "Zsym",
+];
 
 /// What a host's font list says.
 #[derive(Debug, Default)]
@@ -70,7 +80,11 @@ pub fn read_manifest(text: &str) -> HostManifest {
             read.warn(line, &format!("only the first {MAX_FACES} fonts are used"));
             break;
         }
-        match served_face(&entry) {
+        let (scripts, unknown) = scripts_of(&entry);
+        if !unknown.is_empty() {
+            read.warn(line, &format!("LightCraft doesn't load fonts for {} (the hosting notes list the script codes)", unknown.join(", ")));
+        }
+        match served_face(&entry, scripts) {
             Ok(face) if read.faces.iter().any(|known| known.name() == face.name()) => read.warn(line, "this family and style are already listed"),
             Ok(face) => {
                 if face.integrity.is_empty() {
@@ -85,7 +99,21 @@ pub fn read_manifest(text: &str) -> HostManifest {
     read
 }
 
-fn served_face(entry: &ManifestEntry) -> Result<ServedFace, &'static str> {
+/// The scripts of `entry` that its font is fetched for, and the ones no text would ever ask it for.
+fn scripts_of(entry: &ManifestEntry) -> (Vec<&'static str>, Vec<&str>) {
+    let (mut scripts, mut unknown) = (Vec::new(), Vec::new());
+    for tag in &entry.scripts {
+        let code = script_code(tag);
+        match SCRIPTS.iter().find(|script| **script == code) {
+            Some(script) if !scripts.contains(script) => scripts.push(*script),
+            None if !OWN_SCRIPTS.contains(&code) => unknown.push(tag.as_str()),
+            _ => {}
+        }
+    }
+    (scripts, unknown)
+}
+
+fn served_face(entry: &ManifestEntry, scripts: Vec<&'static str>) -> Result<ServedFace, &'static str> {
     if entry.role.as_deref().is_some_and(|role| role != UI_ROLE) {
         return Err("a font with this role isn't used for other scripts");
     }
@@ -95,14 +123,8 @@ fn served_face(entry: &ManifestEntry) -> Result<ServedFace, &'static str> {
     if !inside_site(&entry.file) {
         return Err("the file must be a relative path inside the site");
     }
-    let mut scripts: Vec<&'static str> = Vec::new();
-    for script in entry.scripts.iter().filter_map(|tag| script_code(tag)) {
-        if !OWN_SCRIPTS.contains(&script) && !scripts.contains(&script) {
-            scripts.push(leak(script));
-        }
-    }
     if scripts.is_empty() {
-        return Err("no script code (such as Arab) other than Latn, Grek and Cyrl, which LightCraft's own font draws");
+        return Err("no script to use the font for (Latn, Grek and Cyrl are drawn in LightCraft's own font)");
     }
     Ok(ServedFace {
         // never the name of one of the app's own faces, which stay behind it for what the file lacks
@@ -150,10 +172,8 @@ fn inside_site(path: &str) -> bool {
 
 /// The script of `tag` as the font stack knows it: an ISO 15924 code. A region (`Arab-IR`) is dropped, but for the one
 /// that has letter shapes of its own there (`Hant-HK`).
-fn script_code(tag: &str) -> Option<&str> {
-    let code = tag.split('-').next().unwrap_or_default();
-    let valid = code.len() == 4 && code.bytes().enumerate().all(|(i, b)| if i == 0 { b.is_ascii_uppercase() } else { b.is_ascii_lowercase() });
-    valid.then_some(if tag == "Hant-HK" { tag } else { code })
+fn script_code(tag: &str) -> &str {
+    if tag == "Hant-HK" { tag } else { tag.split('-').next().unwrap_or_default() }
 }
 
 /// The Subresource Integrity value of a hex SHA-256; empty (no check) for anything else.
@@ -203,6 +223,16 @@ mod tests {
         assert_eq!(scripts("Arab-IR,Arab"), Some(vec!["Arab"]));
         assert_eq!(scripts("Hant-TW,Hant-HK"), Some(vec!["Hant", "Hant-HK"]));
         assert_eq!(scripts("Latn-US"), None, "Inter's own");
+    }
+
+    /// A font for a script no text asks for would never be fetched, and nothing would say why.
+    #[test]
+    fn a_script_the_app_loads_no_font_for_is_named() {
+        let read = read_manifest(&line("Noto Sans Cherokee", "fonts/cher.ttf", "Cher", SHA));
+        assert!(read.faces.is_empty() && read.warnings.iter().any(|w| w.contains("Cher")), "{read:?}");
+        let read = read_manifest(&line("Noto Sans", "fonts/a.ttf", "Latn,Cher,Arab", SHA));
+        assert_eq!(read.faces[0].scripts, ["Arab"]);
+        assert!(read.warnings.len() == 1 && read.warnings[0].contains("Cher") && !read.warnings[0].contains("Latn"), "{:?}", read.warnings);
     }
 
     #[test]

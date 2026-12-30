@@ -1926,6 +1926,55 @@ mod tests {
         assert_eq!(page.draw("سلام"), [HostPage::URL], "one file, for regular and strong text");
     }
 
+    /// What a host may list a font for is what text asks fonts for: a script of the list whose text asks for none would
+    /// take the font and never show it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_is_asked_for_every_script_it_can_be_listed_for() {
+        let text = [
+            ("Arab", "س"),
+            ("Armn", "Ա"),
+            ("Beng", "ক"),
+            ("Bopo", "ㄅ"),
+            ("Deva", "क"),
+            ("Ethi", "ሀ"),
+            ("Geor", "ა"),
+            ("Gujr", "ક"),
+            ("Guru", "ਕ"),
+            ("Hang", "한"),
+            ("Hani", "漢"),
+            ("Hans", "漢"),
+            ("Hant", "漢"),
+            ("Hant-HK", "漢"),
+            ("Hebr", "ש"),
+            ("Hira", "あ"),
+            ("Jpan", "あ"),
+            ("Kana", "ア"),
+            ("Khmr", "ក"),
+            ("Knda", "ಕ"),
+            ("Kore", "한"),
+            ("Laoo", "ກ"),
+            ("Mlym", "ക"),
+            ("Mong", "ᠠ"),
+            ("Mymr", "က"),
+            ("Orya", "କ"),
+            ("Sinh", "ක"),
+            ("Syrc", "ܐ"),
+            ("Taml", "க"),
+            ("Telu", "క"),
+            ("Thaa", "ހ"),
+            ("Thai", "ก"),
+            ("Tibt", "ཀ"),
+            ("Zmth", "⨌"),
+            ("Zsye", "🫠"),
+            ("Zsym", "🯀"),
+        ];
+        assert_eq!(text.map(|(script, _)| script).as_slice(), lightcraft_engine::host_fonts::SCRIPTS);
+        let deaf: Vec<_> =
+            text.iter().filter(|(script, text)| HostPage::with(&[], &[("Host", HostPage::URL, script)], &[]).draw(text) != [HostPage::URL]).collect();
+        assert!(deaf.is_empty(), "listed, but no text asks for the font: {deaf:?}");
+    }
+
     /// A host's file that lacks the characters, or isn't a font at all, leaves them to the app's own faces.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

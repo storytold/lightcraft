@@ -81,13 +81,18 @@ This is the format of [craft-fonts](https://github.com/storytold/craft-fonts)' `
   first time text needs one of its scripts, in place of LightCraft's own font for it. The first font listed for a
   script is used, then the next, then LightCraft's own for the characters they lack. Latin, Greek and Cyrillic (`Latn`, `Grek`, `Cyrl`)
   are always drawn in Inter: a font listed only for those is ignored.
+- **Supported codes:** `Arab`, `Armn`, `Beng`, `Deva`, `Ethi`, `Geor`, `Gujr`, `Guru`, `Hebr`, `Khmr`, `Knda`, `Laoo`,
+  `Mlym`, `Mong`, `Mymr`, `Orya`, `Sinh`, `Syrc`, `Taml`, `Telu`, `Thaa`, `Thai` and `Tibt`; for Chinese, Japanese and
+  Korean `Hans`, `Hant`, `Hant-HK`, `Jpan` and `Kore`, or their parts `Hani`, `Hira`, `Kana`, `Hang` and `Bopo`; `Zsym`
+  (symbols), `Zmth` (mathematics) and `Zsye` (emoji). LightCraft loads no fonts for other scripts, such as Cherokee
+  (`Cher`): their codes are skipped, and the console names them.
 - **Styles** are `Regular`, `SemiBold` and `Bold`. A family listed only as `Regular` is used for bold text too.
 - **Files** are `.ttf`, `.otf` or `.ttc` (`fonts/x.ttc#1` is the second font of a collection), not WOFF. The path stays
   inside the site: no `..`, no leading `/`, no other site, and no spaces or `%`.
 - **sha256** is checked by the browser, which refuses a file that differs. Without a valid one the font is loaded
   unchecked, and the console says so.
-- A line that can't be used is skipped, and the browser's console names it and the reason. At most 64 fonts and
-  256 KiB are read. The page asks for the file once per start and doesn't wait longer than 1.5 seconds for it; without
+- A line that can't be used is skipped, and the browser's console names it and the reason. At most 64 fonts are
+  used, and a file larger than 256 KiB is not read. The page asks for the file once per start and doesn't wait longer than 1.5 seconds for it; without
   it nothing changes. Send `Cache-Control: no-cache` on it as well, so that a change shows at the next start.
 - The scripts of the fonts built into LightCraft (Simplified Chinese, Japanese, Thai, Hebrew and Georgian) keep using
   those. A font listed for one of them is downloaded only for characters they lack. They have no bold style, so a listed
