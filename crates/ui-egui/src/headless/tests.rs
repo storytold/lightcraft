@@ -4933,6 +4933,160 @@ fn check_unbound_slider_arrow(panel: &str, control: &str) {
     assert!(value(&h, source) < before, "Left must reach the focused slider");
 }
 
+/// A Remove stroke belongs to the photo it began on: when another photo becomes active before the
+/// button is let go, neither photo gets a spot.
+#[test]
+fn a_remove_stroke_started_on_one_photo_lands_on_no_photo_after_the_photo_changes() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Spot { .. })), "the stroke is under way");
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]), "the next photo is active while the button is still down");
+    assert!(h.app.gesture.is_none(), "the stroke ended with the photo it began on");
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(22.0, 10.0)));
+    h.step();
+    h.events.push(button(at + egui::vec2(22.0, 10.0), false));
+    h.step();
+    h.step();
+    for id in &ids[..2] {
+        assert!(h.app.session.develop_of(*id).unwrap().spots.is_empty(), "a spot was added to photo {}", id.0);
+    }
+    // the release left nothing behind: the next stroke on the photo now active lands on it
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    h.events.push(button(at + egui::vec2(14.0, 6.0), false));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.develop_of(ids[1]).unwrap().spots.len(), 1, "the next stroke lands on the active photo");
+    assert!(h.app.session.develop_of(ids[0]).unwrap().spots.is_empty());
+}
+
+/// A step that stays on the photo already active (Right on the last one) leaves a Remove stroke
+/// painting: the gesture ends only when the active photo really changed.
+#[test]
+fn a_remove_stroke_survives_a_step_that_leaves_the_same_photo_active() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    let last = *ids.last().expect("the demo shows photos");
+    h.app.run("library.select", json!({"ids": [last.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(last), "the last photo stays active");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Spot { .. })), "the stroke carries on: the photo did not change");
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(22.0, 10.0)));
+    h.step();
+    h.events.push(button(at + egui::vec2(22.0, 10.0), false));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.develop_of(last).unwrap().spots.len(), 1, "the stroke lands on the photo it began on");
+}
+
+/// A release that never reached the photo leaves a Spot gesture behind; the next press starts a new
+/// stroke instead of continuing the one left over.
+#[test]
+fn a_press_starts_a_new_remove_stroke_over_one_a_missed_release_left_behind() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    let first = ids[0];
+    h.app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.app.gesture = Some(crate::panels::detail::Gesture::Spot {
+        photo: first,
+        points: vec![lightcraft_geom::Point::new(0.02, 0.02), lightcraft_geom::Point::new(0.05, 0.05)],
+    });
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.events.push(button(at + egui::vec2(14.0, 6.0), false));
+    h.step();
+    h.step();
+    let spots = &h.app.session.develop_of(first).unwrap().spots;
+    assert_eq!(spots.len(), 1, "the new stroke was added");
+    assert!(spots[0].points.iter().all(|q| q.x > 0.1 && q.y > 0.1), "the press kept the points of the stroke left over: {:?}", spots[0].points);
+}
+
+/// Auto Advance after a rating moves to the next photo through the session, not a UI step: the stroke
+/// left on the old photo takes no point on the new one, and its release adds no spot to either.
+#[test]
+fn auto_advance_mid_stroke_takes_no_more_points_on_the_next_photo() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.app.ui.auto_advance = true;
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    let points = |h: &Headless| match &h.app.gesture {
+        Some(crate::panels::detail::Gesture::Spot { points, .. }) => points.len(),
+        _ => 0,
+    };
+    let before = points(&h);
+    assert!(before > 0, "the stroke is under way");
+    h.request("ui.key", json!({"key": "2"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]), "Auto Advance moved to the next photo");
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(200.0, 150.0)));
+    h.step();
+    h.step();
+    assert_eq!(points(&h), before, "the stroke took no point on the photo now active");
+    h.events.push(button(at + egui::vec2(200.0, 150.0), false));
+    h.step();
+    h.step();
+    for id in &ids[..2] {
+        assert!(h.app.session.develop_of(*id).unwrap().spots.is_empty(), "a spot was added to photo {}", id.0);
+    }
+}
+
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
 /// between) must nudge the new photo's value, not be lost on the old photo's row.
 #[test]

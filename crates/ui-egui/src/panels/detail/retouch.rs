@@ -223,24 +223,37 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         && (resp.drag_started() || resp.dragged() || resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
     {
         let n = map.norm(q);
-        match &mut app.gesture {
-            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
-            Some(Gesture::Spot { points }) => {
-                let last = points.last().map(|l| map.screen(*l));
-                if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
-                    points.push(n);
-                }
+        let active = app.session.active();
+        // a press starts a stroke: a gesture a release that never reached the photo left behind (the
+        // button let go outside it, a window that lost the drag) is dropped, not continued
+        if resp.drag_started() || resp.clicked() {
+            if let Some(photo) = active {
+                app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
             }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+        } else if let Some(Gesture::Spot { photo, points }) = &mut app.gesture
+            // a photo command that does not pass through the run (`compare::advance`, Auto Advance after
+            // a rating) also switches photos: the stroke left on the old one takes no point on this one
+            && Some(*photo) == active
+        {
+            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
+            let last = points.last().map(|l| map.screen(*l));
+            if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
+                points.push(n);
+            }
         }
+        // (no press and no stroke being painted: one ended for another photo
+        // ([`LightcraftApp::cancel_retouch_gesture`]) paints nothing more until the button is let go)
     }
-    if let Some(Gesture::Spot { points }) = &app.gesture {
+    if let Some(Gesture::Spot { photo, points }) = &app.gesture
+        && Some(*photo) == app.session.active()
+    {
         let screen: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
         draw_spot(&p, &t, &screen, band, Stroke::new(1.25, t.mark(230)), false, true);
     }
     if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Spot { points }) = app.gesture.take()
+        && let Some(Gesture::Spot { photo, points }) = app.gesture.take()
         && let Some(mode) = brush
+        && Some(photo) == app.session.active()
     {
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
         let _ = app.run(
@@ -384,17 +397,21 @@ pub(super) fn eye_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         // from where the button went down (a drag is recognized only after some movement)
-        app.gesture = Some(Gesture::Eye { a: map.norm(q) });
+        if let Some(photo) = app.session.active() {
+            app.gesture = Some(Gesture::Eye { photo, a: map.norm(q) });
+        }
     }
-    if let Some(Gesture::Eye { a }) = app.gesture
+    if let Some(Gesture::Eye { photo, a }) = app.gesture
+        && Some(photo) == app.session.active()
         && let Some(q) = resp.interact_pointer_pos()
     {
         let (a, b) = (map.screen(a), q);
         p.add(egui::Shape::ellipse_stroke(a.lerp(b, 0.5), ((b - a) / 2.0).abs(), Stroke::new(1.0, t.photo_mark)));
     }
     if resp.drag_stopped()
-        && let Some(Gesture::Eye { a }) = app.gesture.take()
+        && let Some(Gesture::Eye { photo, a }) = app.gesture.take()
         && let Some(q) = resp.interact_pointer_pos()
+        && Some(photo) == app.session.active()
     {
         let (sa, sb) = (map.screen(a), q);
         let half = ((sb - sa) / 2.0).abs() / per_long;

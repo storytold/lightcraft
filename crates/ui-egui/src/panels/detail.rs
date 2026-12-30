@@ -93,6 +93,8 @@ pub enum Gesture {
         live: Option<(f64, usize)>,
     },
     Spot {
+        /// The photo the stroke began on: when another photo is active, the release paints nothing.
+        photo: PhotoId,
         points: Vec<Point>,
     },
     /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
@@ -169,8 +171,9 @@ pub enum Gesture {
         end: usize,
         from: Pos2,
     },
-    /// Red Eye: an ellipse being dragged from corner `a` (normalized).
+    /// Red Eye: an ellipse being dragged from corner `a` (normalized), on `photo`.
     Eye {
+        photo: PhotoId,
         a: Point,
     },
     /// Colour Range eyedropper: a rectangle being dragged from corner `a` (normalized) over `photo`,

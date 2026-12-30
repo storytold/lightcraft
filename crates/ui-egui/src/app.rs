@@ -442,6 +442,15 @@ impl LightcraftApp {
         }
     }
 
+    /// End a Remove stroke or a Red Eye ellipse being dragged, if one is: it belongs to the photo it
+    /// began on, and another photo now active (also by stepping with the arrow keys) or Undo ends it
+    /// first. The pointer still held paints nothing more until it is let go.
+    pub(crate) fn cancel_retouch_gesture(&mut self) {
+        if matches!(self.gesture, Some(crate::panels::detail::Gesture::Spot { .. } | crate::panels::detail::Gesture::Eye { .. })) {
+            self.gesture = None;
+        }
+    }
+
     /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
     /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
@@ -475,6 +484,13 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        // a Remove stroke or a Red Eye ellipse belongs to the photo it began on too: Undo / Redo take the
+        // strokes under it away, and a step ends it after the command, only when the photo really changed
+        // (Right on the last photo stays there, and the stroke with it)
+        if retouch_gesture_ends_before(id) {
+            self.cancel_retouch_gesture();
+        }
+        let photo_before = self.session.active();
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
@@ -484,6 +500,9 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        if retouch_gesture_follows_photo(id) && self.session.active() != photo_before {
+            self.cancel_retouch_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -1770,6 +1789,18 @@ pub(crate) fn brush_stroke_ends_before(id: &str) -> bool {
             | "edit.undo"
             | "edit.redo"
     )
+}
+
+/// Commands that end a Remove stroke or a Red Eye ellipse before they run ([`LightcraftApp::run_typed`]): picking
+/// another mask, and Undo / Redo, which change the strokes under it.
+pub(crate) fn retouch_gesture_ends_before(id: &str) -> bool {
+    matches!(id, "mask.select" | "edit.undo" | "edit.redo")
+}
+
+/// Commands that may switch the active photo: a Remove stroke or a Red Eye ellipse ends after one of them only when
+/// the photo really changed, so a step that stays on the same photo (Right on the last one) keeps the stroke.
+pub(crate) fn retouch_gesture_follows_photo(id: &str) -> bool {
+    matches!(id, "library.select" | "library.next" | "library.previous" | "library.up" | "library.down" | "slideshow.next" | "slideshow.previous")
 }
 
 #[cfg(test)]

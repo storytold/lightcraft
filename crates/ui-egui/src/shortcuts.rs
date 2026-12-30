@@ -1792,6 +1792,7 @@ fn up_down_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) {
     let drag_open = app.session.interaction.is_some();
     // A brush stroke ends first, as `run` does before the step.
     app.cancel_brush_gesture();
+    app.cancel_retouch_gesture();
     if app.try_end_drag().is_err() {
         return;
     }
