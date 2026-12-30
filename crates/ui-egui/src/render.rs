@@ -2708,11 +2708,13 @@ impl Renderer {
             _ => None,
         };
         let shown = self.textures.get(&slot).map(|t| t.key).or(live);
+        let replaces_another = self.pending.get(&slot).is_some_and(|(pending, _)| Some(*pending) != key);
         let asks = self.preview_asks.entry(slot).or_default();
         asks.saturated = saturated;
         if let Some(key) = key {
-            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done)
-            let done = Some(key) == shown && asks.keys.iter().any(|ask| ask.key == key && ask.done);
+            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done. One does
+            // while another key is awaited: [`Self::request_needed`])
+            let done = Some(key) == shown && !replaces_another && asks.keys.iter().any(|ask| ask.key == key && ask.done);
             asks.keys.retain(|ask| ask.key != key);
             if asks.keys.len() >= PREVIEW_ASKS_KEPT {
                 if let Some(at) = asks.keys.iter().position(|ask| ask.done && Some(ask.key) != shown) {
@@ -3759,6 +3761,27 @@ fn a_plot_of_the_other_blending_preview_answer_does_not_replace_the_last_one() {
     assert!(tx.send(measure(saturated)).is_ok());
     assert!(!r.advance_scope_measurement(&ctx));
     assert_eq!(r.scope_measurement(Waveform).map(|m| m.key), Some(normal), "the last plot stays with a full history");
+}
+
+#[test]
+fn the_shown_frame_asked_for_again_while_another_is_awaited_keeps_its_preview_answer() {
+    let photo = PhotoId(1);
+    let (shown, awaited) = (1, 2);
+    let image = Arc::new(lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
+    let space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+    let mut r = Renderer::default();
+    r.want_preview_state(Slot::Scopes, Some(shown), true);
+    r.preview_ask_done(Slot::Scopes, shown);
+    r.scope_frame = Some(ScopeFrame { photo, key: shown, space, image, develop: Default::default(), upright: None });
+    r.pending.insert(Slot::Scopes, (awaited, 0));
+    assert!(r.request_needed(Slot::Scopes, shown, 0), "it is rendered again");
+    r.want_preview_state(Slot::Scopes, Some(shown), true);
+    r.scope_frame = None;
+    for later in 0..PREVIEW_ASKS_KEPT as u64 {
+        r.want_preview_state(Slot::Scopes, Some(awaited + later), true);
+    }
+    r.want_preview_states(false);
+    assert!(r.preview_superseded(Slot::Scopes, shown), "its render still runs");
 }
 
 #[test]
