@@ -234,6 +234,22 @@ impl Warp {
         ((v.x - s.x).abs() < 1e-2 && (v.y - s.y).abs() < 1e-2).then_some(t)
     }
 
+    /// [`Warp::from_source`] without the places where the lens part is folded: strong distortion brings what is far out of
+    /// the picture back over it, and that is not where the transformed image shows `s`.
+    pub fn from_source_unfolded(&self, s: Point) -> Option<Point> {
+        let t = self.from_source(s)?;
+        // the lens part alone: a perspective folds nothing, but may well turn or mirror the photo
+        let c = self.to_corrected(t);
+        let h = 1e-4 * self.w.max(self.h).max(1.0);
+        let slope = |dx: f64, dy: f64| {
+            let (a, b) = (self.corrected_to_source(Point::new(c.x + dx, c.y + dy), 1), self.corrected_to_source(Point::new(c.x - dx, c.y - dy), 1));
+            ((a.x - b.x) / (2.0 * h), (a.y - b.y) / (2.0 * h))
+        };
+        let ((xx, xy), (yx, yy)) = (slope(h, 0.0), slope(0.0, h));
+        // past the fold it is flipped (negative determinant), and folded through the middle turned half round (negative trace)
+        (xx * yy - xy * yx > 0.0 && xx + yy > 0.0).then_some(t)
+    }
+
     /// Vignetting compensation gain at source position `src` (px).
     pub fn gain(&self, src: Point) -> f32 {
         let mut g = 1.0;

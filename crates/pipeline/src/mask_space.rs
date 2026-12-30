@@ -176,12 +176,11 @@ pub fn spot_on_frame<'a>(spot: &'a Spot, frame: &Frame) -> Cow<'a, Spot> {
 /// Where the corrected image of `f` ([`Frame::for_mask`]) shows place `p` of the photo; `None` where its warp takes nothing.
 fn shown_at(f: &Frame, p: Point) -> Option<Point> {
     let Some(warp) = f.mask_warp() else { return Some(p) };
-    let q = warp.from_source(Point::new(p.x * f.ow, p.y * f.oh)).map(|q| Point::new(q.x / f.ow, q.y / f.oh))?;
-    // strong distortion folds what is far out of the picture back over it, flipped or turned half round: that is not
-    // where it shows `p`
-    let l = f.ow.max(f.oh).max(1e-9);
-    let [a, b, c, d] = jacobian(&|p| f.norm_to_mask(p), q, f.ow / l, f.oh / l)?;
-    (a * d - b * c > 0.0 && a + d > 0.0).then_some(q)
+    let q = warp.from_source_unfolded(Point::new(p.x * f.ow, p.y * f.oh))?;
+    // past the horizon of the perspective its denominator has the other sign than in the middle of the photo
+    let (c, l, m) = (warp.to_corrected(q), f.ow.max(f.oh) / 2.0, &warp.persp.0);
+    let side = m[6] * (c.x - f.ow / 2.0) / l + m[7] * (c.y - f.oh / 2.0) / l + m[8];
+    (side * m[8] > 0.0).then(|| Point::new(q.x / f.ow, q.y / f.oh))
 }
 
 /// Spot `own`, which is on the photo, with its places edited on the corrected image of `frame`: `edited` is what
@@ -439,7 +438,8 @@ fn moved(s: &SegMask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp};
+    use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp, Upright};
+    use lightcraft_geom::Homography;
 
     fn comp(shape: MaskShape) -> MaskComponent {
         MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }
@@ -666,6 +666,55 @@ mod tests {
             attach_spot(&mut on, &frame);
             assert_eq!(on.on_photo, goes, "{on:?}");
             assert!(goes || on == spot, "{on:?}");
+        }
+    }
+
+    fn upright(m: [f64; 9]) -> DevelopSettings {
+        let mut s = DevelopSettings::default();
+        (s.geometry.upright, s.geometry.upright_transform) = (Upright::Auto, Some(Homography(m)));
+        s
+    }
+
+    /// A perspective that turns the photo half round or mirrors it is no fold: a spot stays visible, and what strong
+    /// distortion does fold is still found.
+    #[test]
+    fn a_spot_stays_on_a_photo_the_perspective_turns_or_mirrors() {
+        let (w, h) = (300usize, 200usize);
+        let middle = Point::new(0.5, 0.5);
+        // a dark speck in the middle, which the fill takes away
+        let photo = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            let d = (x as f64 + 0.5 - 150.0).hypot(y as f64 + 0.5 - 100.0);
+            [if d < 4.0 { 0.0 } else { 0.4 }; 3]
+        });
+        let fill = Spot { mode: SpotMode::Fill, points: vec![middle], size: 9.0 / w as f64, on_photo: true, ..Default::default() };
+        for m in [[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0], [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]] {
+            for distortion in [0.0, 100.0] {
+                let mut s = upright(m);
+                s.optics.distortion = distortion;
+                let case = format!("{m:?}, distortion {distortion}");
+                let frame = Frame::new(w, h, &s, false);
+                let back = spot_on_frame(&fill, &frame);
+                assert!(back.points.len() == 1 && back.points[0].dist(middle) < 1e-6, "{case}: {back:?}");
+                let mut img = frame.sample(&photo, w, h);
+                assert!(img.get(150, 100)[0] < 0.1, "{case}");
+                crate::spots::apply(&mut img, std::slice::from_ref(&fill), &frame, frame.px_per_long(w), crate::spots::HealMethod::of(&s));
+                assert!(img.get(150, 100)[0] > 0.35, "{case}: the fill is gone");
+                // (the distortion shows this place nowhere: inverting it ends on the part folded through the middle)
+                let corner = Spot { points: vec![Point::new(0.03, 0.03)], ..fill.clone() };
+                assert_eq!(spot_on_frame(&corner, &frame).points.is_empty(), distortion > 0.0, "{case}");
+            }
+        }
+    }
+
+    /// A place past the horizon of a perspective is on the other side of the photo: a spot reaching there stays on the frame.
+    #[test]
+    fn a_spot_reaching_past_the_horizon_stays_on_the_frame() {
+        // the horizon is one height of the photo above its top edge
+        let frame = Frame::new(300, 200, &upright([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 1.0]), false);
+        for (y, goes) in [(-0.5, true), (-1.5, false)] {
+            let mut spot = Spot { points: vec![Point::new(0.5, 0.5), Point::new(0.5, y)], ..Default::default() };
+            attach_spot(&mut spot, &frame);
+            assert_eq!(spot.on_photo, goes, "{spot:?}");
         }
     }
 
