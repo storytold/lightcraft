@@ -270,6 +270,9 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
         ops.push(Op::SetFolderRecord { folder, record: Some(record) });
     }
+    if version >= crate::journal::COPY_PROMOTION_FORMAT_VERSION {
+        ops.push(Op::SetCopy { id: PhotoId(9), copy_of: None, copy_name: None });
+    }
     ops
 }
 

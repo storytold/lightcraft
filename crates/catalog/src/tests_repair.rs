@@ -373,3 +373,101 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
         assert!(report.repaired.is_empty(), "{:?}", report.repaired);
     }
 }
+
+/// Issue #6868: undoing permanent deletion changes only `copy_of` and `copy_name`, so an export
+/// marker and published edit recorded after promotion survive undo and journal replay.
+#[test]
+fn undoing_original_delete_keeps_promoted_copys_export_marker() {
+    let mut c = Catalog::new();
+    let orig = c.alloc_photo_id();
+    let orig_photo = Photo::new(orig, Source::File { path: "/p/orig.jpg".into() }, "orig.jpg", "JPEG", 60, 40, "2026-01-01");
+    let c1 = c.alloc_photo_id();
+    let mut copy = orig_photo.clone();
+    copy.id = c1;
+    copy.copy_of = Some(orig);
+    copy.copy_name = Some("Copy 1".into());
+    let mut published = lightcraft_develop::DevelopSettings::default();
+    published.wb.temp += 500.0;
+    copy.develop = std::sync::Arc::new(published.clone());
+    copy.history.push(HistoryStep {
+        label: "Temp".into(),
+        settings: std::sync::Arc::new(published.clone()),
+        start: false,
+        control: Some(HistoryControl { id: "wb.temp".into(), serial: 7 }),
+    });
+    c.apply(Op::AddPhoto { photo: Box::new(orig_photo) }).unwrap();
+    c.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+
+    let m = MemStore::new();
+    let (mut j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
+    j.snapshot(&c).unwrap();
+
+    let delete = c.delete_permanently_ops(orig);
+    let inv = c.apply(delete.clone()).unwrap();
+    j.append(std::slice::from_ref(&delete)).unwrap();
+    assert_eq!((c.photo(c1).unwrap().copy_of, c.photo(c1).unwrap().copy_name.as_deref()), (None, None));
+
+    // Export records the marker without adding an undo step.
+    let export_op = Op::SetHistoryExports { id: c1, serials: vec![7] };
+    c.apply(export_op.clone()).unwrap();
+    j.append(std::slice::from_ref(&export_op)).unwrap();
+
+    // Undo the permanent deletion: original returns and c1 reverts to Copy 1, keeping its export marker.
+    c.apply(inv.clone()).unwrap();
+    j.append(std::slice::from_ref(&inv)).unwrap();
+    let after_undo = c.photo(c1).unwrap();
+    assert_eq!((after_undo.copy_of, after_undo.copy_name.as_deref()), (Some(orig), Some("Copy 1")));
+    assert_eq!(after_undo.history_exports, vec![7]);
+    assert_eq!(*after_undo.develop, published);
+    assert_eq!(after_undo.history.len(), 1);
+    drop(j);
+
+    let (_, replayed, _) = Journal::open(Box::new(m)).unwrap();
+    let replayed_copy = replayed.photo(c1).unwrap();
+    assert_eq!((replayed_copy.copy_of, replayed_copy.copy_name.as_deref()), (Some(orig), Some("Copy 1")));
+    assert_eq!(replayed_copy.history_exports, vec![7]);
+    assert_eq!(*replayed_copy.develop, published);
+    assert_eq!(replayed_copy.history.len(), 1);
+}
+
+/// Issue #6868: when an optional upgrade at open fails while an orphaned copy awaits repair,
+/// a later successful snapshot retries repairing the copy before persisting the upgraded file.
+#[test]
+fn deferred_optional_upgrade_retries_copy_repair_on_save() {
+    use crate::journal::{SNAPSHOT, VERSION};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REFUSE_SNAPSHOT: AtomicBool = AtomicBool::new(true);
+    REFUSE_SNAPSHOT.store(true, Ordering::SeqCst);
+
+    let mut c = Catalog::new();
+    let missing = c.alloc_photo_id();
+    let c1 = c.alloc_photo_id();
+    let mut copy = Photo::new(c1, Source::File { path: "/p/orig.jpg".into() }, "orig.jpg", "JPEG", 60, 40, "2026-01-01");
+    copy.copy_of = Some(missing);
+    copy.copy_name = Some("Copy 1".into());
+    c.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+
+    let m = MemStore::new();
+    let (mut old_j, _, _) = Journal::open(Box::new(m.clone())).unwrap();
+    old_j.snapshot(&c).unwrap();
+    drop(old_j);
+    let older = VERSION - 1;
+    let snap = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    let older_snap = snap.replacen(&format!("\"version\":{VERSION},"), &format!("\"version\":{older},"), 1);
+    assert_ne!(older_snap, snap);
+    m.set(SNAPSHOT, older_snap.into_bytes());
+
+    let store = crate::tests_format_version::Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT && REFUSE_SNAPSHOT.load(Ordering::SeqCst) };
+    let (mut j, loaded, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(loaded.photo(c1).unwrap().copy_of, Some(missing));
+
+    REFUSE_SNAPSHOT.store(false, Ordering::SeqCst);
+    j.snapshot(&loaded).unwrap();
+    drop(j);
+
+    let (_, reopened, reopen_report) = Journal::open(Box::new(m)).unwrap();
+    assert!(reopen_report.repaired.is_empty(), "{:?}", reopen_report.repaired);
+    assert_eq!((reopened.photo(c1).unwrap().copy_of, reopened.photo(c1).unwrap().copy_name.as_deref()), (None, None));
+}

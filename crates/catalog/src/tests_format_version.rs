@@ -1056,6 +1056,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
+            Op::SetCopy { .. } => 42,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -1075,6 +1076,7 @@ fn op_variants_are_versioned() {
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
         Op::SetHistoryExports { id, serials: Vec::new() },
+        Op::SetCopy { id, copy_of: None, copy_name: None },
     ];
     let mut versions = Vec::new();
     for op in &added {
@@ -1168,6 +1170,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
         41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
+        42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         _ => None,
     }
 }

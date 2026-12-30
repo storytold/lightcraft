@@ -194,6 +194,12 @@ pub enum Op {
         id: PhotoId,
         serials: Vec<u64>,
     },
+    /// Promote or repoint a virtual copy without replacing the rest of the photo record (#6868).
+    SetCopy {
+        id: PhotoId,
+        copy_of: Option<PhotoId>,
+        copy_name: Option<String>,
+    },
     AddAlbum {
         album: Album,
     },
@@ -1250,6 +1256,7 @@ impl Catalog {
                 self.touch(*id);
             }
             Op::SetDeleted { .. }
+            | Op::SetCopy { .. }
             | Op::SetLocal { .. }
             | Op::SetContent { .. }
             | Op::SetEmbeddedLens { .. }
@@ -1434,6 +1441,12 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 serials.drain(..serials.len().saturating_sub(HISTORY_LIMIT));
                 Op::SetHistoryExports { id, serials: std::mem::replace(&mut p.history_exports, serials) }
+            }
+            Op::SetCopy { id, copy_of, copy_name } => {
+                let p = self.photo_mut(id)?;
+                let old_of = std::mem::replace(&mut p.copy_of, copy_of);
+                let old_name = std::mem::replace(&mut p.copy_name, copy_name);
+                Op::SetCopy { id, copy_of: old_of, copy_name: old_name }
             }
             Op::AddAlbum { album } => {
                 self.plans = PlansMemo::default();
@@ -1802,15 +1815,8 @@ impl Catalog {
             let Some(&first) = copies.first() else { continue };
             for (rank, &id) in copies.iter().enumerate() {
                 let Some(orig_copy) = self.photos.get(&id) else { continue };
-                let mut updated = (**orig_copy).clone();
-                if rank == 0 {
-                    updated.copy_of = None;
-                    updated.copy_name = None;
-                } else {
-                    updated.copy_of = Some(first);
-                }
-                ops.push(Op::RemovePhoto { id });
-                ops.push(Op::AddPhoto { photo: Box::new(updated) });
+                let (copy_of, copy_name) = if rank == 0 { (None, None) } else { (Some(first), orig_copy.copy_name.clone()) };
+                ops.push(Op::SetCopy { id, copy_of, copy_name });
             }
         }
         ops
@@ -2118,6 +2124,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::PushHistory { .. }
         | Op::SetHistoryCursor { .. }
         | Op::SetHistoryExports { .. }
+        | Op::SetCopy { .. }
         | Op::RenameAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }

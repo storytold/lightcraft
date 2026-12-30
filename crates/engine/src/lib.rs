@@ -458,6 +458,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
             | Op::SetHistoryExports { id, .. }
+            | Op::SetCopy { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -528,6 +529,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::PushHistory { .. }
             | Op::SetHistoryCursor { .. }
             | Op::SetHistoryExports { .. }
+            | Op::SetCopy { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }

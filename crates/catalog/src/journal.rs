@@ -256,6 +256,7 @@ pub const FORMATS: &[Format] = &[
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
+    format(42, "promote virtual copies without replacing the whole photo (#6868)", NEW_OP, "`Op::SetCopy`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -325,6 +326,8 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
+/// The format that promotes or repoints virtual copies without replacing the photo (`Op::SetCopy`).
+pub(crate) const COPY_PROMOTION_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -551,6 +554,9 @@ pub struct Journal {
     /// build that didn't know one, and restating it failed at open): records are written whole
     /// ([`crate::stored::writing_full`]) until a snapshot, which states them all, is written.
     header_incomplete: bool,
+    /// An optional upgrade at open failed while orphaned virtual copies awaited promotion;
+    /// retry repairing them on the cloned snapshot written when the deferred upgrade succeeds.
+    deferred_copy_repair: bool,
 }
 
 /// A background snapshot in flight.
@@ -1243,6 +1249,7 @@ impl Journal {
             // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
             snapshot_due: !report.repaired.is_empty(),
             header_incomplete: false,
+            deferred_copy_repair: false,
         };
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
@@ -1388,6 +1395,7 @@ impl Journal {
             } else {
                 j.behind = Some(from);
                 j.behind_at = (j.seq, j.log_bytes);
+                j.deferred_copy_repair = how == Upgrade::May && catalog.has_orphaned_copies();
             }
         }
         if report.other_defaults && !rewritten {
@@ -1681,6 +1689,7 @@ impl Journal {
     /// now the library's way back, for [`Journal::take_kept`] to tell.
     fn upgraded_later(&mut self) {
         self.behind = None;
+        self.deferred_copy_repair = false;
         if let Some(kept) = self.kept_pending.take() {
             self.kept_written.extend(kept);
         }
@@ -1913,6 +1922,18 @@ impl Journal {
         Ok(())
     }
 
+    /// When an optional upgrade at open failed while orphaned virtual copies needed repair,
+    /// retry repairing them on a cloned snapshot when the deferred upgrade is saved.
+    fn snapshot_catalog<'a>(&self, catalog: &'a Catalog) -> std::borrow::Cow<'a, Catalog> {
+        if self.behind.is_some() && self.deferred_copy_repair && catalog.has_orphaned_copies() {
+            let mut next = catalog.clone();
+            next.repair_orphaned_copies();
+            std::borrow::Cow::Owned(next)
+        } else {
+            std::borrow::Cow::Borrowed(catalog)
+        }
+    }
+
     /// Write a snapshot of `catalog` (which must reflect every appended op) and reset the log.
     pub fn snapshot(&mut self, catalog: &Catalog) -> Result<()> {
         self.snapshot_with_unlogged(catalog, 0)
@@ -1936,7 +1957,8 @@ impl Journal {
             self.retry_at_records = self.log_records + self.policy.max_records;
             return Err(e);
         }
-        let mut timing = match write_snapshot(self.store.as_mut(), seq, catalog) {
+        let target = self.snapshot_catalog(catalog);
+        let mut timing = match write_snapshot(self.store.as_mut(), seq, &target) {
             Ok(t) => t,
             Err(e) => {
                 // nothing lost (the log is whole); don't retry on every append
@@ -1986,7 +2008,7 @@ impl Journal {
             return Err(e);
         }
         let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
-        let copy = catalog.clone();
+        let copy = self.snapshot_catalog(catalog).into_owned();
         let seq = self.seq;
         let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(move || write_snapshot_owned(writer.as_mut(), seq, copy));
         let worker = match spawned {
