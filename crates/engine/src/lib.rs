@@ -673,6 +673,9 @@ pub struct Interaction {
     /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`], both when a committed
     /// edit, an undo or a redo of the photo gives the interaction other settings to come back to ([`Self::superseded`]).
     pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
+    /// The rule that linked the photo's grading wheels when the interaction began. A drag of an unlinked wheel past the hue
+    /// where the rule fits again leaves the others alone ([`Session::hue_rule`]).
+    hue_rule: Option<hue_rule::HueRule>,
 }
 
 impl Interaction {
@@ -3745,6 +3748,7 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
+        let hue_rule = self.hue_rule(id);
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
         self.interaction = Some(Interaction {
@@ -3763,6 +3767,7 @@ impl Session {
             superseded: None,
             replaced_masks: Vec::new(),
             component_slots: Vec::new(),
+            hue_rule,
             masks_in_place: true,
             masks_changed: false,
         });

@@ -596,7 +596,13 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         && let Some(q) = pointer
     {
         let (hue, sat) = grab.map_or_else(|| wheel_pick(q - c, rad, None), |g| g.pick(q - c, rad));
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
+        let mut values = serde_json::Map::from_iter([(format!("grading.{key}.hue"), json!(hue.round()))]);
+        // a saturation that is held is not part of the edit: sent as 0, it would say that the wheel is left without
+        // color, and the wheels linked to it would not turn
+        if !matches!(grab.and_then(|g| g.lock()), Some(WheelLock::Sat(_))) {
+            values.insert(format!("grading.{key}.sat"), json!(sat.round()));
+        }
+        let _ = app.run("develop.set", json!({"values": values}));
     }
     if wheel_input && (drag_ended || resp.clicked()) {
         let _ = app.run("develop.endInteraction", json!({}));

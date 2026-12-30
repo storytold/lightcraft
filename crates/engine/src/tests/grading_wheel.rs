@@ -344,6 +344,48 @@ fn hues_moved_off_their_rule_do_not_jump_back() {
 }
 
 #[test]
+fn a_drag_of_a_wheel_keeps_the_link_it_began_with() {
+    let drag = |s: &mut Session, highlights: &[i32]| {
+        s.execute("develop.beginInteraction", &json!({"label": "Highlights Grading"})).unwrap();
+        for hue in highlights {
+            s.execute("develop.set", &json!({"control": "grading.highlights.hue", "value": hue})).unwrap();
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        hues(s)
+    };
+    for previews in [&[70][..], &[60, 70]] {
+        let mut s = tinted();
+        s.execute("grading.setHueRule", &json!({"rule": "same", "wheel": "midtones"})).unwrap();
+        s.execute("develop.set", &json!({"values": {"grading.shadows.hue": 60, "grading.midtones.hue": 60}})).unwrap();
+        assert_eq!((hues(&s), rule(&mut s).as_str()), ([60.0, 60.0, 30.0], "off"));
+        assert_eq!(drag(&mut s, previews), [60.0, 60.0, 70.0], "passing the others' hue doesn't link them: {previews:?}");
+        // a drag that ends on it does, for the next one
+        assert_eq!(drag(&mut s, &[60]), [60.0; 3]);
+        assert_eq!(drag(&mut s, previews), [70.0; 3], "{previews:?}");
+    }
+}
+
+#[test]
+fn quick_develop_turns_the_wheels_linked_on_each_photo() {
+    let mut s = Session::with_demo();
+    let linked = s.active().unwrap();
+    let other = s.catalog.photos().map(|p| p.id).find(|id| *id != linked).unwrap();
+    s.execute("grading.setHueRule", &json!({"rule": "same"})).unwrap();
+    let of = |s: &Session, id| {
+        let g = s.develop_of(id).unwrap_or_default().grading;
+        [g.shadows.hue, g.midtones.hue, g.highlights.hue]
+    };
+    let before = [linked, other].map(|id| of(&s, id));
+    let undo = s.undo.len();
+    s.execute("develop.quickAdjust", &json!({"control": "grading.midtones.hue", "delta": 10, "ids": [linked.0, other.0]})).unwrap();
+    let [on, off] = before;
+    assert_eq!([linked, other].map(|id| of(&s, id)), [on.map(|hue| hue + 10.0), [off[0], off[1] + 10.0, off[2]]]);
+    assert_eq!(s.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!([linked, other].map(|id| of(&s, id)), before);
+}
+
+#[test]
 fn a_linked_wheel_left_without_color_does_not_turn_the_others() {
     let mut s = tinted();
     s.execute("grading.setHueRule", &json!({"rule": "splitComplementary", "wheel": "shadows"})).unwrap();

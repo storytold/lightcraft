@@ -142,9 +142,13 @@ fn wheels_mut(g: &mut ColorGrading) -> [&mut Wheel; 3] {
 impl Session {
     /// The rule that links the hues of photo `id`'s wheels. A chosen rule counts only while the hues are where it puts
     /// them: after an undo, a preset or a paste that moved them it is off, so the next turn of a wheel doesn't make
-    /// the others jump. Kept until the library closes, not with the photo.
+    /// the others jump. Kept until the library closes, not with the photo. A drag keeps to what held when it began, so
+    /// where it ends doesn't depend on the hues it was previewed at.
     pub fn hue_rule(&self, id: PhotoId) -> Option<HueRule> {
-        let rule = *self.hue_rules.get(&id)?;
+        let rule = match self.interaction.as_ref().filter(|i| i.photo == id) {
+            Some(interaction) => interaction.hue_rule?,
+            None => *self.hue_rules.get(&id)?,
+        };
         rule.fits(&self.develop_of(id)?.grading).then_some(rule)
     }
 }

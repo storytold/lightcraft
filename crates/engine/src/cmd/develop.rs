@@ -1964,6 +1964,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
                         controls::set(&mut nd, &ctl, v + delta);
                         refit_crop_angle(ctl == CROP_ANGLE, before, &mut nd, crop_dims(s, id));
+                        if let Some(rule) = s.hue_rule(id) {
+                            rule.follow(&d.grading, &mut nd.grading, |_| false);
+                        }
                         if ctl == "wb.temp" || ctl == "wb.tint" {
                             nd.wb.mode = WbMode::Custom;
                         }

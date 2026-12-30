@@ -1163,6 +1163,15 @@ fn a_hue_rule_from_the_menu_turns_the_other_wheels_during_a_drag() {
     assert_ne!(hue, 40.0);
     assert_eq!(hues(&h), [(hue + 180.0).rem_euclid(360.0), hue, hue]);
     assert_eq!((sat, undo), (50.0, 1), "one undo step for all three wheels");
+    // a wheel without color turned round its centre, with its saturation held there, turns them too
+    set_wheel(&mut h, "midtones", hue, 0.0);
+    let linked = hues(&h);
+    let rad = wheel_radius(&h, "midtones");
+    let from = puck(200.0, 60.0, rad);
+    let ((hue, sat), undo) = drag_wheel(&mut h, from, puck(300.0, 60.0, rad) - from, &["cmd"]);
+    assert_ne!(hue, linked[1]);
+    assert_eq!(hues(&h), [(hue + 180.0).rem_euclid(360.0), hue, hue]);
+    assert_eq!((sat, undo), (0.0, 1));
     click(&mut h, "icon:grading-global");
     assert!(widget(&h, "dropdown:gradingHueRule").is_none(), "Global is not linked");
 }
