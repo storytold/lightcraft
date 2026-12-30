@@ -602,7 +602,7 @@ mod auto_wb_follows {
         let (mut s, _) = unreadable_auto();
         let merge = |s: &mut Session, n: serde_json::Value| s.execute("develop.merge", &json!({"settings": {"negative": n}})).unwrap();
         assert!(merge(&mut s, json!({"enabled": true})).get("autoWbKept").is_some(), "switching it on converts");
-        let r = merge(&mut s, json!({"measure_neutral": false}));
+        let r = merge(&mut s, json!({"measure_neutral": !lightcraft_develop::Negative::default().measure_neutral}));
         assert!(r.get("autoWbKept").is_none(), "{r}");
         let r = merge(
             &mut s,
@@ -1623,24 +1623,25 @@ fn the_balance_choice_measures_the_scan_again_in_one_edit() {
 #[test]
 fn measuring_again_and_switching_on_keep_the_stored_balance() {
     let mut s = cast_scan();
-    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
     s.execute("develop.negative", &json!({"measure": true})).unwrap();
     let n = negative(&s);
-    assert!(!n.measure_neutral);
-    assert_eq!(n.measured.unwrap().balance, [1.0; 3]);
+    assert!(n.measure_neutral);
+    let balance = n.measured.unwrap().balance;
+    assert_ne!(balance, [1.0; 3]);
     // off keeps the choice, and switching on again does not reset it
     s.execute("develop.negative", &json!({"on": false})).unwrap();
-    assert!(!negative(&s).measure_neutral);
+    assert!(negative(&s).measure_neutral);
     s.execute("develop.negative", &json!({})).unwrap();
     let n = negative(&s);
-    assert!(n.enabled && !n.measure_neutral, "switching on again keeps the choice");
-    assert_eq!(n.measured.unwrap().balance, [1.0; 3], "and the measurement it made");
+    assert!(n.enabled && n.measure_neutral, "switching on again keeps the choice");
+    assert_eq!(n.measured.unwrap().balance, balance, "and the measurement it made");
     s.execute("develop.negative", &json!({"on": false})).unwrap();
     // a change while off measures too
-    s.execute("develop.negative", &json!({"on": false, "balance": "neutral"})).unwrap();
+    s.execute("develop.negative", &json!({"on": false, "balance": "scene"})).unwrap();
     let n = negative(&s);
-    assert!(!n.enabled && n.measure_neutral);
-    assert_ne!(n.measured.unwrap().balance, [1.0; 3]);
+    assert!(!n.enabled && !n.measure_neutral);
+    assert_eq!(n.measured.unwrap().balance, [1.0; 3]);
     // the picker's first measurement uses the stored choice too
     // (the choice is stored without a measurement, so the picker measures first)
     let mut t = cast_scan();
@@ -1665,7 +1666,7 @@ fn a_bad_balance_is_an_error_and_changes_nothing() {
         json!({"balance": true}),
         json!({"balance": 1}),
         json!({"balance": "Scene"}),
-        json!({"balance": "scene", "tone": "spicy"}),
+        json!({"balance": "neutral", "tone": "spicy"}),
     ] {
         assert!(s.execute("develop.negative", &p).is_err(), "{p}");
         assert_eq!(negative(&s), before, "{p}");
@@ -1698,9 +1699,9 @@ fn a_merge_of_the_balance_choice_alone_measures_again() {
     assert_eq!((n.measure_neutral, n.measured), (false, neutral.measured));
     // without a measurement the choice is stored and nothing is measured
     let mut u = cast_scan();
-    u.execute("develop.merge", &choice(false)).unwrap();
+    u.execute("develop.merge", &choice(true)).unwrap();
     let n = negative(&u);
-    assert!(!n.measure_neutral && n.measured.is_none() && !n.enabled);
+    assert!(n.measure_neutral && n.measured.is_none() && !n.enabled);
 }
 
 /// A preset that names only the balance choice acts as a merge of it.
@@ -1844,16 +1845,16 @@ fn auto_sync_a_choice_without_a_measurement_leaves_a_measured_photo_whole() {
     let (mut s, [a, b, c]) = three_raws();
     let of = |s: &Session, id: lightcraft_catalog::PhotoId| s.develop_of(id).unwrap().negative.clone();
     s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
-    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
     let own = of(&s, b);
-    assert!(own.measured.is_some() && own.measure_neutral);
+    assert!(own.measured.is_some() && !own.measure_neutral);
     s.execute("library.select", &json!({"ids": [a.0, b.0, c.0], "active": a.0})).unwrap();
     assert!(of(&s, a).measured.is_none());
-    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": false}}})).unwrap();
-    assert!(!of(&s, a).measure_neutral);
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measure_neutral": true}}})).unwrap();
+    assert!(of(&s, a).measure_neutral);
     assert_eq!(of(&s, b).measured, own.measured, "B keeps its measurement");
-    assert!(of(&s, b).measure_neutral, "and the choice it was made with");
-    assert!(!of(&s, c).measure_neutral, "a photo without one takes the choice");
+    assert!(!of(&s, b).measure_neutral, "and the choice it was made with");
+    assert!(of(&s, c).measure_neutral, "a photo without one takes the choice");
     // a real clear on the active photo clears the others
     s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
     s.execute("develop.negative", &json!({"measure": true})).unwrap();

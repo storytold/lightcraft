@@ -337,6 +337,13 @@ fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings,
     }
 }
 
+/// How a measurement was made: each key of `negative` that says it, whether a value can be one, and what a measurement
+/// that leaves it out was made with.
+const UNSTATED_CHOICES: [(&str, fn(&Value) -> bool, fn() -> Value); 2] = [
+    ("measure_border", Value::is_number, || Value::from(crate::DEFAULT_MEASURE_BORDER)),
+    ("measure_neutral", Value::is_boolean, || Value::from(crate::MEASURE_NEUTRAL_UNSTATED)),
+];
+
 /// `settings` with the choices its negative's measurement was made with: a measurement made at the default border, or
 /// balanced ([`crate::MEASURE_NEUTRAL_UNSTATED`]), leaves the choice out of the JSON, and the photo's own must not stay
 /// with another measurement.
@@ -347,8 +354,9 @@ pub(crate) fn with_measurement_choices(settings: &Value) -> std::borrow::Cow<'_,
     }
     let mut s = settings.clone();
     if let Some(n) = s.get_mut("negative").and_then(Value::as_object_mut) {
-        n.entry("measure_border").or_insert(Value::from(crate::DEFAULT_MEASURE_BORDER));
-        n.entry("measure_neutral").or_insert(Value::from(crate::MEASURE_NEUTRAL_UNSTATED));
+        for (k, _, unstated) in UNSTATED_CHOICES {
+            n.entry(k).or_insert_with(unstated);
+        }
     }
     std::borrow::Cow::Owned(s)
 }
@@ -377,8 +385,8 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         if other_scale && matches!(k.as_str(), "temp" | "tint" | "scale") {
             continue;
         }
-        // the border goes with the measurement, from the side that measurement comes from (below)
-        if k == "measure_border" && patch.contains_key("measured") {
+        // the choices a measurement was made with go with it, from the side that measurement comes from (below)
+        if patch.contains_key("measured") && UNSTATED_CHOICES.iter().any(|(choice, ..)| k == choice) {
             continue;
         }
         let bv = get(k);
@@ -409,19 +417,20 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             out.insert(k.clone(), v);
         }
     }
-    // The border a measurement was made with goes with it, from the side whose measurement is chosen
-    // (the preset's from half amount up, the base's below). A measurement made at the default border
-    // leaves the border out of its JSON. A preset that clears the measurement names a border only if
-    // it states one, and a base without a measurement names none, so the photo keeps its own.
+    // The border and the balance choice a measurement was made with go with it, from the side whose measurement is chosen
+    // (the preset's from half amount up, the base's below). A measurement made with the choice stored JSON leaves out does
+    // not state it. A preset that clears the measurement names a choice only if it states one, and a base without a
+    // measurement names none, so the photo keeps its own.
     if patch.contains_key("measured") {
         let side = if t >= 0.5 { Some(patch) } else { base };
         let measured = side.and_then(|o| o.get("measured")).is_some_and(crate::settings::is_complete_measurement);
-        let stated = side.and_then(|o| o.get("measure_border")).filter(|v| v.is_number()).cloned();
-        // a base states its border also without a measurement: that border is nobody's, the photo's stays
-        let border = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
-        let border = border.or_else(|| measured.then(|| Value::from(crate::DEFAULT_MEASURE_BORDER)));
-        if let Some(border) = border {
-            out.insert("measure_border".to_string(), border);
+        for (k, is_choice, unstated) in UNSTATED_CHOICES {
+            let stated = side.and_then(|o| o.get(k)).filter(|v| is_choice(v)).cloned();
+            // a base states its choices also without a measurement: those are nobody's, the photo's stay
+            let choice = if t >= 0.5 { stated } else { stated.filter(|_| measured) };
+            if let Some(choice) = choice.or_else(|| measured.then(unstated)) {
+                out.insert(k.to_string(), choice);
+            }
         }
     }
     if other_scale {
@@ -1316,6 +1325,41 @@ mod tests {
         let stated = Preset { settings: json!({"negative": {"measured": m, "measure_border": 0.30}}), ..p.clone() };
         let out = stated.apply_on(&current, &original, 0.25);
         assert_eq!(out.negative.measure_border, crate::DEFAULT_MEASURE_BORDER, "base measured at the default border");
+    }
+
+    /// The balance choice goes with the measurement as the border does, at every amount, whether the preset states it or
+    /// leaves it out (a neutral one), for a preset and for a partial.
+    #[test]
+    fn an_amount_takes_the_balance_choice_with_the_measurement() {
+        let measured = |v: f64| crate::NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [v; 3], balance: [1.0; 3] };
+        let (own, preset) = (measured(0.1), measured(0.2));
+        let photo = |m, neutral| {
+            let mut s = DevelopSettings::default();
+            (s.negative.measured, s.negative.measure_neutral) = (m, neutral);
+            s
+        };
+        for neutral in [false, true] {
+            let mut stated = json!({"negative": {"measured": preset, "measure_neutral": neutral}});
+            for left_out in [false, true] {
+                if left_out {
+                    stated["negative"].as_object_mut().unwrap().remove("measure_neutral");
+                }
+                let from_preset = (Some(preset), left_out || neutral);
+                for own_neutral in [false, true] {
+                    let current = photo(Some(own), own_neutral);
+                    let p = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: stated.clone(), favorite: false, builtin: false };
+                    for t in [0.0, 0.25, 0.49, 0.5, 0.75, 1.0] {
+                        let want = if t < 0.5 { (Some(own), own_neutral) } else { from_preset };
+                        for out in [p.apply_on(&current, &current, t), apply_partial(&current, &stated, t)] {
+                            assert_eq!((out.negative.measured, out.negative.measure_neutral), want, "{stated} at {t}");
+                        }
+                    }
+                    // an import state that was never measured has no choice to give: the photo keeps its own
+                    let out = p.apply_on(&current, &photo(None, !own_neutral), 0.25);
+                    assert_eq!((out.negative.measured, out.negative.measure_neutral), (None, own_neutral));
+                }
+            }
+        }
     }
 
     /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never
