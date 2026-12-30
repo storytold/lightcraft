@@ -664,10 +664,13 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
     if !app.caches.faces_active {
         return None;
     }
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((p, r, i, h)) = &app.caches.face_hints
-        && (*p, *r, *i) == (photo, rev, indexed)
+    let (rev, generation, epoch) = (app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch);
+    // A model change or a replacement embedding can leave the number of indexed faces unchanged.
+    if let Some((p, r, i, e, h)) = &mut app.caches.face_hints
+        && (*p, *i, *e) == (photo, generation, epoch)
+        && crate::still_right(&app.session.catalog, *r, crate::READS_NO_DEVELOP)
     {
+        *r = rev;
         return Some(h.clone());
     }
     let answer = app.session.execute("faces.suggest", &json!({"ids": [photo], "budgetMs": 0})).ok()?;
@@ -681,7 +684,7 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
         );
     }
     let hints = std::sync::Arc::new(hints);
-    app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
+    app.caches.face_hints = Some((photo, rev, generation, epoch, hints.clone()));
     Some(hints)
 }
 
@@ -737,7 +740,7 @@ pub fn name_editor(
             let typed = edit.text.trim().to_lowercase();
             let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
             if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
+                for p in crate::panels::people::names_matching(people, &typed) {
                     if offered.len() >= 7 {
                         break;
                     }
@@ -941,6 +944,18 @@ mod faces_port110_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_hints_expire_when_the_model_changes_at_the_same_indexed_count() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+        let hints = std::sync::Arc::new(Hints::default());
+        app.caches.faces_active = true;
+        app.caches.face_hints = Some((1, app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch, hints.clone()));
+        assert!(std::sync::Arc::ptr_eq(&hints_for(&mut app, 1).unwrap(), &hints));
+
+        app.caches.faces_epoch += 1;
+        assert!(hints_for(&mut app, 1).is_none_or(|fresh| !std::sync::Arc::ptr_eq(&fresh, &hints)));
+    }
 
     #[test]
     fn the_scan_works_hard_only_when_nobody_is_in_the_way() {

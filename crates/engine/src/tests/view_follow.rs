@@ -69,6 +69,32 @@ fn library(n: usize) -> (Session, Vec<PhotoId>, u64, u64) {
     (s, ids, album, smart)
 }
 
+#[test]
+fn wide_steps_reuse_their_destinations_until_the_view_changes() {
+    let (mut s, _, _, _) = library(800);
+    let (_, ids) = s.visible_shared();
+    let start = ids.len() / 2;
+    let far = start + 300;
+    s.execute("library.select", &json!({"ids": [ids[start].0]})).unwrap();
+    let scans = s.visible_position_scans;
+    let copies = s.visible_copies();
+    for (cmd, at) in [("library.down", far), ("library.up", start), ("library.down", far)] {
+        s.execute(cmd, &json!({"rows": 300})).unwrap();
+        assert_eq!(s.selection, crate::Selection::single(ids[at]));
+    }
+    assert_eq!(s.visible_position_scans - scans, 1, "only the cold lookup needs the whole list");
+    assert_eq!(s.visible_copies(), copies);
+
+    let rating = if s.catalog.photo(ids[far]).unwrap().rating == 5 { 3 } else { 5 };
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": rating}]})).unwrap());
+    let (_, narrowed) = s.visible_shared();
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.active(), narrowed.first().copied(), "the old active photo is outside the narrowed view");
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.active(), narrowed.get(1).copied());
+    assert_eq!(s.visible_position_scans - scans, 2, "only one new scan after narrowing");
+}
+
 /// One edit at random: most touch a photo or a few (what it is rated, flagged, keyworded, developed; when it was
 /// taken; where its file is and what is in it; whether it is in the library at all), some change an album, a stack
 /// or the library's past, and now and then a photo is added (at times with the content of one the library has) or
@@ -288,6 +314,33 @@ fn relative_clock_direct_and_nested_smart_album_sources_expire() {
         *now.lock().unwrap() = "2026-10-24T12:01:00".to_string();
         assert!(s.visible_cloned().is_empty(), "nested={nested}");
         assert_eq!(s.catalog.revision, revision, "nested={nested}");
+    }
+}
+
+/// A folder of albums is a source too: a smart album inside it (at any depth) whose rules are relative to now
+/// ("in the last day") makes the folder's view and count change when the minute passes, as it does for the smart album itself.
+#[test]
+fn relative_clock_folder_of_albums_source_expires() {
+    for deeper in [false, true] {
+        let (mut s, now, ids) = relative_clock_session(&["2026-10-23T12:00:30"]);
+        let id_of = |r: Value| r["id"].as_u64().unwrap();
+        let folder = id_of(s.execute("album.create", &json!({"name": "Outer", "folder": true})).unwrap());
+        let parent =
+            if deeper { id_of(s.execute("album.create", &json!({"name": "Inner", "folder": true, "parent": folder})).unwrap()) } else { folder };
+        s.execute(
+            "album.createSmart",
+            &json!({"name": "Recent", "parent": parent, "rules": {"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}}}),
+        )
+        .unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": folder})).unwrap();
+        assert_eq!(s.visible_cloned(), ids, "deeper={deeper}");
+        assert_eq!(s.source_total(), Some(1), "deeper={deeper}");
+        let revision = s.catalog.revision;
+
+        *now.lock().unwrap() = "2026-10-24T12:01:00".to_string();
+        assert!(s.visible_cloned().is_empty(), "deeper={deeper}");
+        assert_eq!(s.source_total(), Some(0), "deeper={deeper}");
+        assert_eq!(s.catalog.revision, revision, "deeper={deeper}");
     }
 }
 

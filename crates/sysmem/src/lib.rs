@@ -6,14 +6,14 @@
 //! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
 //! Elsewhere (glibc, Windows) blocks this large are unmapped when freed: nothing to do.
 //!
-//! This is one of LightCraft's two crates allowed `unsafe` (the other is `wincolor`): FFI calls in
+//! This is one of LightCraft's crates allowed `unsafe` (with `wincolor` and `cameras`): FFI calls in
 //! `macos` (`malloc_zone_pressure_relief`) and `win32` (the thread's error mode, and
 //! `GlobalMemoryStatusEx` and `QueryInformationJobObject`, which only read numbers that [`limits`]
 //! interprets). Its API is safe, and a call that fails releases nothing or reports "unknown".
 //!
-//! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
-//! held to the process's cgroup limit on Linux, or to its job object's memory limit on Windows, for
-//! the engine's memory budget and `cargo xtask ci`.
+//! It also says how much memory the process may use ([`limits`], safe code): physical RAM held to
+//! the process's cgroup limit on Linux, or to its job object's memory limit on Windows, for the
+//! engine's memory budget and, on Linux, `cargo xtask ci`.
 //!
 //! And it lets a thread look at drives quietly ([`quiet_drive_errors`]): on Windows, a drive with no
 //! medium in it (an empty card reader) otherwise answers with a "No Disk" dialog the user must click.

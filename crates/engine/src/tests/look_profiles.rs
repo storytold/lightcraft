@@ -351,6 +351,30 @@ fn a_new_colour_table_alone_is_reported_as_updated_in_a_dry_run_too() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// The AI models look at the photo with its profile: a new version of the profile under the same id is another picture
+/// to them (#6851), the same file imported again is not.
+#[test]
+fn the_ai_models_look_again_after_a_new_version_of_the_photos_profile() {
+    let src = temp_dir("modelinput");
+    let mut s = Session::with_demo();
+    let photo = s.active().unwrap();
+    let swap = lightcraft_pipeline::color_table::decode::encode::table(17, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+    let v1 = write(&src, "v1.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&bw_table())));
+    let v2 = write(&src, "v2.xmp", &look_xmp("Tabled", Some("Model Input Pack"), "0DD7", SETTINGS, Some(&swap)));
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    let mut d = (*s.develop_of(photo).unwrap()).clone();
+    d.profile.id = s.lut_profiles.iter().find(|p| p.name == "Tabled").map(|p| p.id.clone()).unwrap();
+    s.set_develop(photo, d, "Profile").unwrap();
+    let (key, settings) = s.segment_key(photo).unwrap();
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    assert_eq!(s.segment_key(photo).unwrap().0, key, "the same profile again: the encoding stays usable");
+    s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
+    let (now, same) = s.segment_key(photo).unwrap();
+    assert_eq!(same, settings, "the photo's settings don't change with the profile");
+    assert_ne!(now, key, "another colour table: the photo is encoded again");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The profile's own settings are part of its look: they apply on top of the photo's sliders, in
 /// proportion to the Amount (0 % = none of them), and the sliders themselves don't move.
 #[test]
@@ -2741,6 +2765,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
         group: "Big Pack".into(),
         file: String::new(),
         look: Some(batch_file(i, "", "").info),
+        imported_as: None,
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
@@ -3098,9 +3123,9 @@ fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
         // an earlier step of the command kept this photo's profile
         s.note_kept_own_profile(id);
         let own = (*s.develop_of(id).unwrap()).clone();
-        let keep = crate::LensBlurKeep::default();
-        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
-        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        let supplied = crate::Supplied::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", supplied, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", supplied, true).is_none(), "a carry that kept the profile is a no-op");
         Ok(json!({}))
     })
     .unwrap();
@@ -3193,7 +3218,7 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     let path = folder.to_string_lossy().into_owned();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    // the first photo is read by this pump's worker; nothing is committed, so it says nothing of kept profiles
     let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
     assert_eq!(r["running"], true, "{r}");
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
@@ -3210,7 +3235,10 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
     s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
     s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
-    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // (a photo's files are read by a worker, so it takes a few pumps until the first is read)
+    while s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap()["done"] == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
     let r = loop {
         let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
@@ -3259,10 +3287,11 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(named.clone()))),
         ..Default::default()
     };
+    let file = photo.library_file().unwrap().to_string();
     let r = s
         .execute_fn("folder.synchronize", |s| {
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc.clone()))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc.clone()))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,
@@ -3281,7 +3310,7 @@ fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
         .execute_fn("folder.synchronize", |s| {
             s.note_kept_own_profile(other);
             let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
-            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc))]));
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), None, Ok(bad_sc))]));
             let report = commit.finish(s);
             Ok(json!({
                 "read": report.read,

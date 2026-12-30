@@ -4,6 +4,7 @@ use crate::{Selection, Session, command_specs};
 
 #[cfg(feature = "denoise")]
 mod aidefringe;
+mod album_folder_source;
 mod album_loops;
 mod album_missing;
 mod album_order;
@@ -12,6 +13,7 @@ mod albums_local;
 mod autosync_wb;
 mod batch_sidebar;
 mod bursts;
+mod camera_looks;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -38,12 +40,16 @@ mod folder_metadata;
 mod folders;
 mod forget_local;
 mod fuji;
+mod grading_wheel;
 mod history_cursor;
 mod hold_view;
 mod ids_params;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import;
 mod import_move;
 mod interaction;
+mod invalidation;
 mod keyword_list;
 mod lens_choice;
 mod lens_refresh;
@@ -52,7 +58,7 @@ mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod location;
-mod look_profiles;
+pub(crate) mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
@@ -73,6 +79,7 @@ mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
+mod recently_deleted;
 mod recheck;
 mod relocate;
 mod saved_locations;
@@ -660,6 +667,27 @@ fn lens_blur_brush_strokes_and_reset() {
     assert!(s.execute("lensBlur.brushReset", &json!({"mode": "nope"})).is_err());
     s.execute("lensBlur.brushReset", &json!({})).unwrap();
     assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
+}
+
+/// `lensBlur.bokeh` sets every shape by its JSON name (one undo step each); an unknown or missing
+/// name is an error and changes nothing.
+#[test]
+fn lens_blur_bokeh_sets_each_shape() {
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    for (name, b) in
+        [("bubble", Bokeh::Bubble), ("blades5", Bokeh::Blades5), ("ring", Bokeh::Ring), ("catEye", Bokeh::CatEye), ("circle", Bokeh::Circle)]
+    {
+        s.execute("lensBlur.bokeh", &json!({"bokeh": name})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, b, "{name}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye, "a shape is one undo step");
+    for bad in [json!({"bokeh": "heart"}), json!({"bokeh": 3}), json!({})] {
+        assert!(s.execute("lensBlur.bokeh", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye);
 }
 
 /// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
@@ -1712,6 +1740,36 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// Copy Before to After and Swap give the photo what the Before side shows: the before settings in
+/// the photo's current crop and rotation, also when the Before was chosen before the photo was cropped.
+#[test]
+fn copying_or_swapping_the_before_settings_keeps_the_crop_and_rotation() {
+    for (command, custom_before) in [("beforeAfter.copyBeforeToAfter", false), ("beforeAfter.swap", false), ("beforeAfter.copyBeforeToAfter", true)] {
+        let mut s = demo();
+        let import = s.catalog.photo(s.active().unwrap()).unwrap().import_defaults();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
+        if custom_before {
+            s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+        }
+        s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.7]})).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        s.execute("develop.set", &json!({"values": {"light.exposure": -1.0}})).unwrap();
+        let edited = active_dev(&s);
+        assert_ne!((edited.crop, edited.orientation), (import.crop, import.orientation), "{command}: cropped and rotated");
+        s.execute(command, &json!({})).unwrap();
+        let after = active_dev(&s);
+        assert_eq!((after.crop, after.orientation), (edited.crop, edited.orientation), "{command}, custom before {custom_before}");
+        let before_exposure = if custom_before { 1.5 } else { import.light.exposure };
+        assert_eq!(after.light.exposure, before_exposure, "{command}: the before side's adjustments");
+        if command == "beforeAfter.swap" {
+            // (swapping back returns the edit, still in the same crop and rotation)
+            s.execute(command, &json!({})).unwrap();
+            let back = active_dev(&s);
+            assert_eq!((back.crop, back.orientation, back.light.exposure), (edited.crop, edited.orientation, -1.0));
+        }
+    }
+}
+
 /// A preset made or updated from a photo that is not a negative leaves a negative converted;
 /// Sync states the whole conversion, so it switches it off.
 #[test]
@@ -2058,6 +2116,21 @@ fn auto_bw_mix_separates_colours() {
 }
 
 #[test]
+fn auto_bw_mix_preserves_builtin_creative_profile_at_non_default_amount() {
+    let mut s = demo();
+    s.execute("develop.autoBwMix", &json!({})).unwrap();
+    let plain_mix = active_dev(&s).bw_mix.bands();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("develop.profile", &json!({"id": "lc.bw.red-filter", "amount": 150})).unwrap();
+    s.execute("develop.autoBwMix", &json!({})).unwrap();
+    let with_profile = active_dev(&s);
+    assert_eq!(with_profile.profile.id, "lc.bw.red-filter");
+    assert_eq!(with_profile.profile.amount, 150.0);
+    assert_eq!(with_profile.bw_mix.bands(), plain_mix, "Auto B&W must not subtract built-in creative profile offsets");
+}
+
+#[test]
 fn auto_sync_carries_only_the_changed_settings() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();
@@ -2143,6 +2216,26 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
+}
+
+#[test]
+fn auto_sync_carries_a_ring_bokeh_back_to_a_circle() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.bokeh = Bokeh::Ring;
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // a circle is omitted from the stored JSON: going back to it is still a change Auto Sync carries
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.bokeh = Bokeh::Circle;
+    s.set_develop(ids[0], d, "Bokeh").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.bokeh, Bokeh::Circle);
 }
 
 #[test]
@@ -3002,6 +3095,45 @@ fn mask_components_invert_duplicate_rename_change_mode_and_delete() {
     assert_eq!(s.active_mask, None);
 }
 
+/// Deleting the last component of another mask (by id) deletes that mask and keeps the selection;
+/// deleting the selected mask's last component moves the selection to a mask that is left.
+#[test]
+fn mask_component_delete_of_another_mask_keeps_the_selection() {
+    let mut s = demo();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        ids.push(s.active_mask.unwrap());
+    }
+    let has = |s: &Session, id: u32| active_dev(s).masks.iter().any(|m| m.id == id);
+    s.execute("mask.select", &json!({"id": ids[0]})).unwrap();
+    let out = s.execute("mask.component", &json!({"id": ids[1], "component": 0, "action": "delete"})).unwrap();
+    assert!(!has(&s, ids[1]));
+    assert_eq!(s.active_mask, Some(ids[0]));
+    assert_eq!(out["activeMask"], json!(ids[0]));
+    s.execute("mask.component", &json!({"component": 0, "action": "delete"})).unwrap();
+    assert!(!has(&s, ids[0]));
+    assert_eq!(s.active_mask, Some(ids[2]));
+}
+
+/// Undoing "add mask" leaves the mask it took away selected; deleting another mask's last component then selects
+/// a mask that exists.
+#[test]
+fn mask_component_delete_replaces_a_selection_that_undo_took_away() {
+    let mut s = demo();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        ids.push(s.active_mask.unwrap());
+    }
+    s.undo_step().unwrap();
+    let left = |s: &Session| active_dev(s).masks.iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(left(&s), ids[..2]);
+    s.execute("mask.component", &json!({"id": ids[1], "component": 0, "action": "delete"})).unwrap();
+    assert_eq!(left(&s), ids[..1]);
+    assert_eq!(s.active_mask, Some(ids[0]));
+}
+
 #[test]
 fn curve_reset_by_channel_and_whole() {
     let mut s = demo();
@@ -3032,6 +3164,73 @@ fn curve_reset_by_channel_and_whole() {
     s.execute("curve.reset", &json!({})).unwrap();
     assert_eq!(active_dev(&s).curve, lightcraft_develop::ToneCurve::default());
     assert!(s.execute("curve.reset", &json!({"channel": "alpha"})).is_err());
+}
+
+#[test]
+fn a_masks_local_curve_through_the_curve_commands() {
+    let mut s = demo();
+    let s_curve = json!([[0.0, 0.0], [0.25, 0.15], [0.75, 0.85], [1.0, 1.0]]);
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let ids: Vec<u32> = active_dev(&s).masks.iter().map(|m| m.id).collect();
+    let curve_of = |s: &crate::Session, k: usize| active_dev(s).masks[k].curve.clone();
+    // a channel of one mask's curve: the other mask and the photo's Tone Curve stay linear
+    s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": ids[0]})).unwrap();
+    s.execute("develop.curve", &json!({"channel": "master", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": ids[0]})).unwrap();
+    assert_eq!(curve_of(&s, 0).red.len(), 4);
+    assert_eq!(curve_of(&s, 0).master.len(), 2);
+    assert!(curve_of(&s, 1).is_empty());
+    assert_eq!(active_dev(&s).curve, lightcraft_develop::ToneCurve::default());
+    // one undo step per change
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(curve_of(&s, 0).master.is_empty() && curve_of(&s, 0).red.len() == 4);
+    // a malformed point refuses the request: the mask's curve and the Tone Curve stay as they were
+    let before = active_dev(&s);
+    for bad in [json!([[0.5, "x"]]), json!([[0.0, 0.0], [0.5]]), json!([[0.0, 0.0], {"x": 1}]), json!([[0.0, 0.0, 1.0]])] {
+        assert!(s.execute("develop.curve", &json!({"channel": "red", "points": bad, "mask": ids[0]})).is_err(), "{bad}");
+        assert!(s.execute("develop.curve", &json!({"channel": "red", "points": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(active_dev(&s), before, "nothing changed");
+    // what isn't a mask's curve is refused, nothing changed
+    assert!(s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": 99})).is_err());
+    assert!(s.execute("develop.curve", &json!({"channel": "parametric", "points": s_curve, "mask": ids[0]})).is_err());
+    assert!(s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": "first"})).is_err());
+    assert!(s.execute("curve.reset", &json!({"channel": "parametric", "mask": ids[0]})).is_err());
+    assert_eq!(active_dev(&s), before);
+    // presets: applied to, matched on and saved from a mask's curve
+    s.execute("curve.applyPreset", &json!({"name": "Strong Contrast", "mask": ids[1]})).unwrap();
+    assert_eq!(s.execute("curve.presets", &json!({"mask": ids[1]})).unwrap()["current"], "Strong Contrast");
+    assert_eq!(s.execute("curve.presets", &json!({})).unwrap()["current"], "Linear", "the photo's curve is untouched");
+    assert!(active_dev(&s).curve.master.is_empty());
+    let reply = s.execute("curve.savePreset", &json!({"name": "Red Lift", "mask": ids[0]})).unwrap();
+    assert_eq!(reply["current"], "Red Lift", "the mask's curve is the one matched, not the photo's");
+    let saved = s.curve_presets.iter().find(|p| p.name == "Red Lift").unwrap().clone();
+    assert_eq!((saved.red.len(), saved.master.len()), (4, 0));
+    s.execute("curve.applyPreset", &json!({"name": "Red Lift"})).unwrap();
+    assert_eq!(active_dev(&s).curve.red.len(), 4, "a mask's curve as a preset for the Tone Curve");
+    // points on the diagonal that stop short of a corner are a curve, not Linear: saved and applied as they are
+    let inset = json!([[0.25, 0.25], [1.0, 1.0]]);
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let third = active_dev(&s).masks[2].id;
+    s.execute("develop.curve", &json!({"channel": "master", "points": inset, "mask": third})).unwrap();
+    assert_ne!(s.execute("curve.presets", &json!({"mask": third})).unwrap()["current"], "Linear");
+    s.execute("curve.savePreset", &json!({"name": "Inset", "mask": third})).unwrap();
+    s.execute("curve.reset", &json!({"mask": third})).unwrap();
+    s.execute("curve.applyPreset", &json!({"name": "Inset", "mask": third})).unwrap();
+    assert_eq!(curve_of(&s, 2).master.first().map(|p| (p.x, p.y)), Some((0.25, 0.25)));
+    assert_eq!(s.execute("curve.presets", &json!({"mask": third})).unwrap()["current"], "Inset");
+    // reset: the RGB curve by each name the Tone Curve's reset takes, another channel, then all of it
+    for name in ["master", "rgb", "luma"] {
+        s.execute("develop.curve", &json!({"channel": "master", "points": s_curve, "mask": ids[0]})).unwrap();
+        assert_eq!(curve_of(&s, 0).master.len(), 4);
+        s.execute("curve.reset", &json!({"channel": name, "mask": ids[0]})).unwrap();
+        assert!(curve_of(&s, 0).master.is_empty() && curve_of(&s, 0).red.len() == 4, "{name} resets the RGB curve only");
+    }
+    s.execute("curve.reset", &json!({"channel": "red", "mask": ids[0]})).unwrap();
+    assert!(curve_of(&s, 0).is_empty());
+    s.execute("curve.reset", &json!({"mask": ids[1]})).unwrap();
+    assert!(curve_of(&s, 1).is_empty());
+    assert_eq!(active_dev(&s).curve.red.len(), 4, "the Tone Curve stays");
 }
 
 #[test]
@@ -3569,6 +3768,33 @@ fn malformed_photo_targets_are_refused_not_widened() {
     // a preset's id is not a photo target
     let preset = s.presets.first().unwrap().id.clone();
     s.execute("preset.apply", &json!({"id": preset})).unwrap();
+}
+
+/// Sync Settings and Copy / Paste with the Light group from a photo without HDR switch HDR off on the target, as
+/// Auto Sync does. A group that doesn't hold HDR leaves it on.
+#[test]
+fn sync_and_paste_from_a_photo_without_hdr_switch_hdr_off() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let plain = s.develop_of(a).unwrap().hdr;
+    assert!(plain.is_default(), "default-HDR fixture");
+    let hdr_on = |s: &mut Session| {
+        s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+        s.execute("develop.hdr", &json!({"enabled": true})).unwrap();
+        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+        assert!(s.develop_of(b).unwrap().hdr.enabled);
+    };
+    hdr_on(&mut s);
+    s.execute("develop.sync", &json!({"groups": ["color"]})).unwrap();
+    assert!(s.develop_of(b).unwrap().hdr.enabled, "Color doesn't hold HDR");
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().hdr, plain, "Sync Settings");
+
+    hdr_on(&mut s);
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().hdr, plain, "Copy and Paste");
 }
 
 #[test]

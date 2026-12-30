@@ -8,13 +8,44 @@
 //! macOS oracle archive SHA256:
 //! ee70805cb60f18d5ed62548c4e595f6cee0a33407e15358eb1766a46afc1c16e.
 
-use lightcraft_raw::{RawData, RawFormat, decode, probe_info};
+use lightcraft_raw::{RawData, RawFormat, RawInfo, decode, probe_info};
 use std::path::PathBuf;
 
 fn corpus() -> PathBuf {
     std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+}
+
+/// The fixtures with samples above Canon's stated white level, whose decode raises `baseline_exposure`.
+/// On every other fixture the header and the decode agree on it.
+const WITH_HEADROOM: &[&str] = &[
+    "cr3-canon-1dxm3-craw.cr3",
+    "cr3-canon-90d-craw.cr3",
+    "cr3-canon-m50m2.cr3",
+    "cr3-canon-r10.cr3",
+    "cr3-canon-r100-craw.cr3",
+    "cr3-canon-r100-raw.cr3",
+    "cr3-canon-r50v.cr3",
+    "cr3-canon-r5m2-apsc-craw.cr3",
+    "cr3-canon-r5m2-apsc-raw.cr3",
+    "cr3-canon-r5m2-craw.cr3",
+    "cr3-canon-r5m2-raw.cr3",
+    "cr3-canon-r6m2-craw.cr3",
+    "cr3-canon-r6m3.cr3",
+    "cr3-canon-rp-craw-crop.cr3",
+    "cr3-canon-rp-craw.cr3",
+    "cr3-canon-rp-raw-crop.cr3",
+    "cr3-canon-rp-raw.cr3",
+];
+
+/// A full CR3 decode adds any white headroom it measures in the samples to `baseline_exposure`, which
+/// a header-only probe can't see. It never lowers the exposure, and everything else must match.
+pub(crate) fn assert_probe_matches_decode(name: &str, mut probed: RawInfo, decoded: RawInfo) {
+    let (header, full) = (probed.color.baseline_exposure, decoded.color.baseline_exposure);
+    assert!(full.is_finite() && full >= header, "{name}: baseline exposure {header} in the header, {full} decoded");
+    probed.color.baseline_exposure = full;
+    assert_eq!(probed, decoded, "{name}: probe_info differs from decode");
 }
 
 fn check(name: &str, hash: u64, sensor: (usize, usize), developed: (usize, usize)) {
@@ -34,7 +65,10 @@ fn check_against(name: &str, hash: u64, sensor: (usize, usize), developed: Optio
     if let Some(developed) = developed {
         assert_eq!(raw.info().developed_size(), developed);
     }
-    assert_eq!(raw.info(), probe_info(&bytes).unwrap());
+    let probed = probe_info(&bytes).unwrap();
+    let raised = raw.color.baseline_exposure > probed.color.baseline_exposure;
+    assert_eq!(raised, WITH_HEADROOM.contains(&name), "{name}: exposure raised for white headroom");
+    assert_probe_matches_decode(name, probed, raw.info());
     let RawData::U16(samples) = &raw.data else { panic!("{name}: integer sensor data expected") };
     let actual =
         samples.iter().flat_map(|v| v.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, byte| (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
