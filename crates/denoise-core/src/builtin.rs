@@ -212,7 +212,7 @@ pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &
         while by + b < ph {
             let mut bx = 1;
             while bx + b < pw {
-                if let Some(block) = noise_block(&at, bx, by, b) {
+                if let Some(block) = noise_block(&at, bx, by, b, CLIPPED) {
                     blocks.push(block);
                 }
                 bx += b;
@@ -224,7 +224,7 @@ pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &
 }
 
 /// Mean and noise variance in a square of one colour, with one sample of context on each side.
-fn noise_block(at: &impl Fn(usize, usize) -> f32, bx: usize, by: usize, b: usize) -> Option<(f32, f32)> {
+fn noise_block(at: &impl Fn(usize, usize) -> f32, bx: usize, by: usize, b: usize, clip: f32) -> Option<(f32, f32)> {
     let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
     for y in by..by + b {
         for x in bx..bx + b {
@@ -238,7 +238,7 @@ fn noise_block(at: &impl Fn(usize, usize) -> f32, bx: usize, by: usize, b: usize
     }
     let cells = (b * b) as f64;
     let (mean, variance) = ((sum / cells) as f32, (sq / cells / 36.0) as f32);
-    (top < CLIPPED && mean.is_finite() && variance.is_finite()).then_some((mean, variance))
+    (top < clip && mean.is_finite() && variance.is_finite()).then_some((mean, variance))
 }
 
 /// Fit `variance = a · signal + b` through the `(mean, variance)` of blocks: at each brightness (about 300 blocks of

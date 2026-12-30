@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use lightcraft_raster::Rgb32f;
 use rayon::prelude::*;
 
-use super::{MIN_VARIANCE, NoiseProbe, fit_quiet_blocks, noise_block};
+use super::{CLIPPED, MIN_VARIANCE, NoiseProbe, fit_quiet_blocks, noise_block};
 use crate::run::{Control, Error, MAX_PIXELS, allocate};
 
 type Pixel = [f32; 3];
@@ -14,7 +14,7 @@ type Noise = [(f32, f32); 3];
 
 /// Fit each channel separately. Adjacent pixels of a demosaiced image share samples, so use
 /// two-pixel differences where possible. Spread at most 64 × 64 blocks across the frame.
-fn estimate(input: &[Pixel], width: usize, height: usize) -> Noise {
+fn estimate(input: &[Pixel], width: usize, height: usize, clip: f32) -> Noise {
     let probe = NoiseProbe::default();
     let step = if width.min(height) >= 2 * (probe.block + 2) { 2 } else { 1 };
     let (w, h) = (width / step, height / step);
@@ -26,11 +26,18 @@ fn estimate(input: &[Pixel], width: usize, height: usize) -> Noise {
     std::array::from_fn(|c| {
         let at = |x: usize, y: usize| input[(y * width + x) * step][c];
         let mut blocks = Vec::with_capacity(nx.min(64) * ny.min(64));
-        for j in (0..ny).step_by(ny.div_ceil(64)) {
-            for i in (0..nx).step_by(nx.div_ceil(64)) {
-                if let Some(block) = noise_block(&at, 1 + i * side, 1 + j * side, side) {
-                    blocks.push(block);
+        // Prefer the conservative Bayer margin. A bright linear channel can have no
+        // blocks below it and still carry noise all the way up to its own clip level.
+        for limit in [CLIPPED.min(clip), clip] {
+            for j in (0..ny).step_by(ny.div_ceil(64)) {
+                for i in (0..nx).step_by(nx.div_ceil(64)) {
+                    if let Some(block) = noise_block(&at, 1 + i * side, 1 + j * side, side, limit) {
+                        blocks.push(block);
+                    }
                 }
+            }
+            if !blocks.is_empty() || limit >= clip {
+                break;
             }
         }
         fit_quiet_blocks(blocks, probe.quantile, probe.correction)
@@ -91,7 +98,7 @@ pub fn denoise(samples: &[f32], width: usize, height: usize, clip: f32, ctl: &Co
     if !clip.is_finite() || clip <= 0.0 || samples.iter().any(|v| !v.is_finite()) {
         return Err(Error::Input("invalid linear raw samples or white level".into()));
     }
-    let noise = estimate(input, width, height);
+    let noise = estimate(input, width, height, clip);
     let mut data = allocate(pixels, [0.0; 3])?;
     for (batch, out) in data.chunks_mut(BATCH).enumerate() {
         if cancelled() {
@@ -135,6 +142,26 @@ mod tests {
         for x in [w / 2 - 1, w / 2] {
             let mean = out.data.chunks_exact(w).map(|row| row[x][0]).sum::<f32>() / h as f32;
             assert!((mean - truth(x)[0]).abs() < 0.002, "red at column {x}: {mean}");
+        }
+    }
+
+    #[test]
+    fn linear_rgb_reduces_noise_on_a_bright_unclipped_field() {
+        let (w, h) = (97, 73);
+        let mut state = 23u32;
+        let input: Vec<Pixel> = (0..w * h)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if state >> 31 == 0 { 0.921875 } else { 0.9375 }
+                })
+            })
+            .collect();
+        let out = denoise(input.as_flattened(), w, h, 0.99, &Control::default()).unwrap();
+        let mean = (0.921875 + 0.9375) / 2.0;
+        for c in 0..3 {
+            let error = |pixels: &[Pixel]| pixels.iter().map(|p| (p[c] - mean).powi(2)).sum::<f32>();
+            assert!(error(&out.data) < error(&input) / 3.0, "channel {c}");
         }
     }
 

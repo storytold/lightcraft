@@ -67,6 +67,14 @@ pub(crate) use settings::{
 pub(crate) use state::State;
 pub use state::{Pace, PhotoState};
 
+/// An export must honour the selected model. A historical preview can show the plain
+/// picture if its saved model cannot process the original.
+#[derive(Clone, Copy)]
+pub(crate) enum ProductRequest {
+    Export,
+    Snapshot { make_missing: bool },
+}
+
 // Two stacked cfgs (not `all(test, feature = …)`): clippy only recognises a plain `cfg(test)`
 // module as test code, so the `allow-*-in-tests` settings in clippy.toml apply to its helpers.
 #[cfg(test)]

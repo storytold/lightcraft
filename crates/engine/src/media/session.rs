@@ -3,6 +3,7 @@ use super::render::{OriginalKeys, RenderJob, RenderResult};
 use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
+use crate::denoise::ProductRequest;
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
 /// Every render uses the same interpretation, including original-cache fallback
@@ -163,7 +164,7 @@ impl crate::Session {
         if settings.denoise_amount() > 0.0 && (other_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels()) {
             self.denoise_refresh_active(false);
             let make_missing = self.denoise_auto() && (other_model || !temporary);
-            let wanted = self.denoise_for_settings(&q, settings, make_missing).ok().flatten();
+            let wanted = self.denoise_for_settings(&q, settings, ProductRequest::Snapshot { make_missing }).ok().flatten();
             let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
             let mut source = self.media.source_ref_uncached(&q, level);
             if let SourceRef::File { denoise, .. } = &mut source {

@@ -8,7 +8,7 @@ use super::settings::{DIR, SETTINGS_TTL, builtin_pin, configured_pin, installed_
 use super::state::{AUTO_LOOK, Failure, MAX_QUEUE, Outcome, Pace, PhotoState, Running};
 use super::{
     Arc, DenoiseModelPin, DenoiseSpec, DenoiserManifest, DevelopSettings, HashMap, HashSet, MakeProduct, Mutex, Ordering, PairLoader, Path, PathBuf,
-    Photo, PhotoId, PoisonError, Selection, Session, Source, Value, json, product,
+    Photo, PhotoId, PoisonError, ProductRequest, Selection, Session, Source, Value, json, product,
 };
 
 impl Session {
@@ -705,7 +705,7 @@ impl Session {
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
         self.denoise_refresh_active(false);
         self.denoise_check_photo(id);
-        self.denoise_for_settings(&p, settings, true)
+        self.denoise_for_settings(&p, settings, ProductRequest::Export)
     }
 
     /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.
@@ -713,7 +713,7 @@ impl Session {
         &self,
         p: &Photo,
         settings: &DevelopSettings,
-        make_missing: bool,
+        request: ProductRequest,
     ) -> Result<Option<(DenoiseSpec, PairLoader)>, String> {
         let Some(loader) = self.media.denoise.loader.clone() else { return Ok(None) };
         if settings.denoise_amount() <= 0.0 || !eligible(p) {
@@ -722,7 +722,7 @@ impl Session {
         let name = &p.file_name;
         let active = self.denoise_resolve(settings).map_err(|why| format!("{name}: {why}"))?;
         let dir = self.denoise_products_dir().ok_or_else(|| format!("{name}: Denoise needs a library on disk to keep its pictures in"))?;
-        if !make_missing {
+        if matches!(request, ProductRequest::Snapshot { make_missing: false }) {
             let key = product_key(&active.fingerprint, p, hot_pixel_share(settings));
             return Ok(self.denoise.products.contains(&key).then(|| (DenoiseSpec { product: product_path(&dir, &key), key, make: None }, loader)));
         }
@@ -735,6 +735,10 @@ impl Session {
         let make: MakeProduct = Arc::new(move || match make_product(&spec, None) {
             Ok(_) => Ok(true),
             Err(MakeError::Unsupported(_)) => Ok(false),
+            Err(MakeError::Incompatible(why)) if matches!(request, ProductRequest::Snapshot { .. }) => {
+                log::warn!("Rendering the saved edit without denoise: {why}");
+                Ok(false)
+            }
             Err(MakeError::Failed(why) | MakeError::Incompatible(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
