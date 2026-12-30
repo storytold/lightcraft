@@ -852,6 +852,13 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Another program writes to `copy` while a Move holds it open. Windows refuses that, so there the copy stays as it was
+/// compared, and the original can go (CodeRabbit on #7499).
+fn write_while_held(copy: &Path) {
+    let wrote = std::fs::write(copy, b"another photo");
+    assert_eq!(wrote.is_err(), cfg!(windows), "{wrote:?}");
+}
+
 /// A copy that another program removes, replaces or writes to while it is compared with its original may leave the original
 /// as the last one: the original stays and is reported, for a Move by link, a Move by copy and a sidecar (#6848).
 #[test]
@@ -863,7 +870,7 @@ fn a_move_keeps_an_original_whose_copy_went_away_while_they_were_compared() {
         std::fs::write(&tmp, b"another photo").unwrap();
         std::fs::rename(&tmp, copy).unwrap();
     };
-    let write = |copy: &Path| std::fs::write(copy, b"another photo").unwrap();
+    let write = write_while_held;
     let changes: [(&str, Option<fn(&Path)>); 4] =
         [("untouched", None), ("removed", Some(remove)), ("replaced", Some(replace)), ("written", Some(write))];
     for (fault, sidecar) in [(Fault::None, false), (Fault::None, true), (Fault::NoLink, false), (Fault::NoLink, true)] {
@@ -895,7 +902,7 @@ fn a_move_keeps_an_original_whose_copy_went_away_while_they_were_compared() {
                 finish(&placed).err().into_iter().collect()
             };
             COMPARED.set(None);
-            if change.is_some() {
+            if change.is_some() && !(what == "written" && cfg!(windows)) {
                 assert!(kept.len() == 1 && kept[0].contains("missing or changed"), "{case}: {kept:?}");
                 assert!(std::fs::read(&original).is_ok_and(|b| b == before), "{case}: the original stays");
             } else {
@@ -914,7 +921,9 @@ fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
     use crate::import_move::{COMPARED, NO_FILE_IDS, finish, place};
     let swap = |original: &Path| {
         if original.extension().is_some_and(|x| x == "jpg") {
-            std::fs::write(original, b"other bytes").unwrap();
+            let tmp = original.with_extension("tmp");
+            std::fs::write(&tmp, b"other bytes").unwrap();
+            std::fs::rename(&tmp, original).unwrap();
         }
     };
     let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("swapped", Some(swap))];
@@ -939,7 +948,7 @@ fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
         let _ = std::fs::remove_dir_all(base);
     }
 
-    let write = |copy: &Path| std::fs::write(copy, b"another photo").unwrap();
+    let write = write_while_held;
     let changes: [(&str, Option<fn(&Path)>); 2] = [("untouched", None), ("written", Some(write))];
     for (what, change) in changes {
         let base = temp_dir(&format!("no-ids-finish-{what}"));
@@ -954,7 +963,8 @@ fn without_file_ids_a_refused_move_keeps_its_copy_and_a_move_still_finishes() {
         let finished = finish(&placed);
         NO_FILE_IDS.set(false);
         COMPARED.set(None);
-        assert_eq!((finished.is_ok(), original.exists()), (change.is_none(), change.is_some()), "{what}: {finished:?}");
+        let changed = change.is_some() && !cfg!(windows);
+        assert_eq!((finished.is_ok(), original.exists()), (!changed, changed), "{what}: {finished:?}");
         let _ = std::fs::remove_dir_all(base);
     }
 }

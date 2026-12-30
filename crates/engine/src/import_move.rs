@@ -548,7 +548,7 @@ impl HeldFile {
         if fs::canonicalize(other).ok()? == real {
             return None;
         }
-        let (file, _) = open_input(&real).ok()?;
+        let file = open_to_hold(&real).ok()?;
         let stamp = crate::import::RestoreStamp::from_metadata(file.metadata().ok()?)?;
         Some(HeldFile { path: path.to_path_buf(), real, file, stamp })
     }
@@ -583,6 +583,19 @@ impl HeldFile {
     fn unchanged(&self, now: io::Result<fs::Metadata>) -> bool {
         now.ok().and_then(crate::import::RestoreStamp::from_metadata) == Some(self.stamp)
     }
+}
+
+/// Opens the file that is to stay. On Windows no one else can write to it while it is held: the last-write time may tell of
+/// a write only once its writer closes the file, so [`HeldFile::unchanged`] alone could miss one. A file someone is writing
+/// to can't be held.
+fn open_to_hold(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new().read(true).share_mode(1 | 4).open(path) // FILE_SHARE_READ | FILE_SHARE_DELETE
+    }
+    #[cfg(not(windows))]
+    crate::read_file::open_for_read(path)
 }
 
 /// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there_or_alike`])
