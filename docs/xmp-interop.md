@@ -545,11 +545,18 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 
 ## Profiles: 3D LUTs (`.cube`)
 
-`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files, folders
-or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
-take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
-(trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files,
+folders or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's)
+name and take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded
+colour (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported). A `.cube` file doesn't say which
+colour space it is for, so every one is read as sRGB: for another output space, or a display with a colour profile, it
+is resampled as a colour table is (below), and the photo keeps its look. The resampling grid has 64 cells across 0–1,
+so a LUT is looked up in sRGB for each pixel instead when the grid can't hold it: a point of the LUT inside 0–1 falls
+between the grid's (33, 17 and 65 points over 0–1 fit; 32 points, or a `DOMAIN_MIN` / `DOMAIN_MAX` bound off the grid,
+don't), its cells are narrower than the grid's, a value lies outside 0–1, or a value changes more than four times as
+fast as its input. So is any LUT at an Amount above 100 % or below a millionth. A colour outside sRGB gets what its sRGB
+render does, plus the part outside as far as the LUT keeps that colour. A library on disk keeps a copy of each file in
+its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
 
