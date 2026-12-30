@@ -246,10 +246,41 @@ fn refused_settings_record_no_white() {
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5500.0, "scale": "kelvin"}}})).unwrap();
     assert_eq!((wb(&s, ids[0]), reads.load(Ordering::Relaxed)), ((5500.0, RIGHT.1), 1));
 
+    // (White Balance named as Custom takes the photo's white over for the merge: that stays out too)
+    let mut custom = preset.clone();
+    custom.id = "user.refusedCustom".into();
+    custom.settings["wb"]["mode"] = json!("custom");
     let (_dir, mut s, ids, reads) = imported("refused preset", WRONG);
-    s.presets.push(preset);
-    s.execute("preset.apply", &json!({"id": "user.refused"})).unwrap();
-    assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(WRONG), 0));
+    s.presets.extend([preset, custom]);
+    let before = s.develop_of(ids[0]).unwrap();
+    for id in ["user.refused", "user.refusedCustom"] {
+        s.execute("preset.apply", &json!({"id": id})).unwrap();
+        assert_eq!(s.develop_of(ids[0]).unwrap().wb, before.wb, "{id}");
+        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(WRONG), 0), "{id}");
+    }
+}
+
+/// Settings that measure a negative again decode its file, which brings the white it has now. The number they leave alone
+/// is that white's.
+#[test]
+fn a_white_that_a_measurement_brings_counts_for_the_other_number() {
+    let (_dir, mut s, ids, _) = imported("measured", WRONG);
+    let measured = json!({"base": [0.8, 0.6, 0.4], "black": [0.7, 0.5, 0.3], "white": [0.1, 0.1, 0.1]});
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true, "measured": measured}}})).unwrap();
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(WRONG), "not decoded yet");
+    s.media.file_loader = Some(Arc::new(|_, _, _| {
+        let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: RIGHT.0, as_shot_tint: RIGHT.1, ..Default::default() };
+        let mut scan = lightcraft_raster::Rgb32f::filled(60, 40, [0.0; 3]);
+        for (i, px) in scan.data.iter_mut().enumerate() {
+            let v = 0.05 + 0.6 * (i % 60) as f32 / 59.0;
+            *px = [v, v * 0.7, v * 0.5];
+        }
+        Ok((scan, info))
+    }));
+    let settings = json!({"wb": {"temp": 5500.0, "scale": "kelvin"}, "negative": {"measure_neutral": false}});
+    s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(RIGHT));
+    assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
 }
 
 /// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.

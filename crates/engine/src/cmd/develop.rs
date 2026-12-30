@@ -757,8 +757,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(d)
             };
             // (settings that are refused leave the photo's as-shot white as it is too)
+            let as_shot = |s: &Session| s.catalog.photo(id).and_then(|p| p.as_shot_wb);
+            let stored = as_shot(s);
             let mut d = merged(s)?;
-            if wb_partial_names_one_field(&partial) && !commit_works_out_auto(&partial, &before, &d) && s.recheck_as_shot_wb(&[id]) {
+            let keeps_a_number = wb_partial_names_one_field(&partial) && !commit_works_out_auto(&partial, &before, &d);
+            // (measuring a scan can decode the file, which records its white: the number kept above is the old one's then)
+            if keeps_a_number && (s.recheck_as_shot_wb(&[id]) || as_shot(s) != stored) {
                 d = merged(s)?;
             }
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
