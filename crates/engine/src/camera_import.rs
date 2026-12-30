@@ -20,10 +20,13 @@
 //!   when the staging folder's record ([`MANIFEST`]) says it came from this camera, at this path,
 //!   with the size and date the camera reports for it now, so a second try doesn't read the card
 //!   again. Without such a record (no date from the camera, another camera with the same name, a
-//!   different shot under the same name and size) it is read again. Anything else in the
+//!   different shot under the same name and size) it is read again, and so is one that library
+//!   photos use only under another path than this one (through a link, say): the import knows a
+//!   photo's own file by its stored path alone, and Move would take it away. Anything else in the
 //!   staging folder (files no longer on the camera, or now in the library) is removed, except a
 //!   file a library photo still uses: that file is its original. (Add in place is refused for
-//!   staged files, [`holds_staged`], but a library may already have one.)
+//!   staged files, [`holds_staged`], but a library may already have one, or reach one through a
+//!   link that doesn't name the staging folder.)
 //! - **Two files for one path** (a camera with two card slots): a file with the same name, size and
 //!   date as one already taken is its backup copy, read only when the camera fails to give the
 //!   first (a damaged card) and staged in its place; a different one is staged under
@@ -37,6 +40,7 @@
 //! temp folder can be shared), and nothing is written or removed through a link. Nothing on the camera is ever changed (the
 //! session is read-only).
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -97,8 +101,12 @@ fn read_manifest(dir: &Path) -> HashMap<String, StagedFile> {
     text.lines().filter_map(|l| serde_json::from_str::<StagedFile>(l).ok()).map(|e| (e.path.clone(), e)).collect()
 }
 
-/// Rewrite the record with just `entries` (written next to it, then renamed over it).
+/// Rewrite the record with just `entries` (written next to it, then renamed over it). Nothing is written when the
+/// staging folder or its parent has become a link ([`real_folders`]).
 fn write_manifest(dir: &Path, entries: &[&StagedFile]) {
+    if !real_folders(dir) {
+        return;
+    }
     let mut text = String::new();
     for e in entries {
         if let Ok(line) = serde_json::to_string(e) {
@@ -155,6 +163,77 @@ pub struct Known {
     /// stored and, when they exist, with links resolved (macOS's temp folder is under `/var`, a
     /// link to `/private/var`), each as a [`path_key`].
     in_use: HashSet<String>,
+    /// The stored paths of those photos, spelled as they are: what an import matches a file by.
+    stored: HashSet<String>,
+    /// The other library photos, whose files may be staged ones reached through a link, and those of `in_use` whose
+    /// stored paths couldn't be resolved.
+    linked: Linked,
+}
+
+/// Library photos whose stored paths don't name a staging folder, or name one but couldn't be resolved
+/// ([`Known::uses`]). Such a path can still lead to a staged file, through a link to its folder or
+/// above the staging folder. The disk is asked only about photos with the file
+/// name of a staged file that is there, and remembered ([`Known::ask_again`]): a library can hold
+/// thousands of photos on a network share. (A link to the file itself under another name isn't
+/// noticed.)
+#[derive(Default)]
+struct Linked {
+    /// The stored paths, by file name in lower case.
+    paths: HashMap<String, Vec<String>>,
+    found: RefCell<Found>,
+}
+
+/// What the disk said so far about [`Linked`] photos.
+#[derive(Default)]
+struct Found {
+    /// By file name in lower case: where the photos of that name really are, each as a [`path_key`].
+    files: HashMap<String, HashSet<String>>,
+    /// Whether a photo's folder can be reached: one on a drive that is away is asked about once,
+    /// not once per photo.
+    folders: HashMap<PathBuf, bool>,
+    /// Where photos were before the disk was asked again ([`Known::ask_again`]): a file one of them had stays theirs.
+    before: HashSet<String>,
+}
+
+impl Linked {
+    fn add(&mut self, path: &str) {
+        if let Some(name) = Path::new(path).file_name() {
+            self.paths.entry(path_key(Path::new(name))).or_default().push(path.to_string());
+        }
+    }
+
+    /// One of the photos is the file that really is at `real`. When `cancel` is set before every photo of that name was
+    /// asked about, it may be: `true`, and nothing is remembered.
+    fn reaches(&self, real: &Path, cancel: &AtomicBool) -> bool {
+        let Some(name) = real.file_name().map(|n| path_key(Path::new(n))) else { return false };
+        let Some(paths) = self.paths.get(&name) else { return false };
+        let Found { files, folders, before } = &mut *self.found.borrow_mut();
+        if before.contains(&path_key(real)) {
+            return true;
+        }
+        if let Some(places) = files.get(&name) {
+            return places.contains(&path_key(real));
+        }
+        let mut places = HashSet::new();
+        for path in paths.iter().map(Path::new) {
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            let folder = path.parent().unwrap_or(path);
+            if !*folders.entry(folder.to_path_buf()).or_insert_with(|| folder.is_dir()) {
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            if let Ok(place) = path.canonicalize() {
+                places.insert(path_key(&place));
+            }
+        }
+        let used = places.contains(&path_key(real));
+        files.insert(name, places);
+        used
+    }
 }
 
 impl Known {
@@ -166,10 +245,12 @@ impl Known {
             }
             // every photo that has its file in a staging folder, also in Recently Deleted (restoring
             // it needs the file) and browsed ones
-            if let lightcraft_catalog::Source::File { path } = &p.source
-                && Path::new(path).components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING))
-            {
-                k.uses(Path::new(path));
+            if let lightcraft_catalog::Source::File { path } = &p.source {
+                if Path::new(path).components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING)) {
+                    k.uses(Path::new(path));
+                } else {
+                    k.linked.add(path);
+                }
             }
         }
         k
@@ -177,15 +258,39 @@ impl Known {
 
     /// A library photo uses the file at `path` as its original.
     pub fn uses(&mut self, path: &Path) {
-        if let Ok(real) = path.canonicalize() {
-            self.in_use.insert(path_key(&real));
+        match path.canonicalize() {
+            Ok(real) => {
+                self.in_use.insert(path_key(&real));
+            }
+            // it may go through a link that is away now, also one above the staging folder: asked about again with the
+            // linked photos
+            Err(_) => self.linked.add(&path.to_string_lossy()),
         }
         self.in_use.insert(path_key(path));
+        self.stored.insert(path.to_string_lossy().into_owned());
     }
 
-    /// A library photo uses the file at `path` (as given or with links resolved).
-    fn in_use(&self, path: &Path) -> bool {
-        self.in_use.contains(&path_key(path)) || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)))
+    /// A library photo's stored path is `path`, spelled the same: only then does an import of `path` know the file for
+    /// that photo's own, and leave it where it is.
+    fn stored_as(&self, path: &Path) -> bool {
+        self.stored.contains(path.to_string_lossy().as_ref())
+    }
+
+    /// A library photo uses the file at `path` (as given or with links resolved, on either side), or may use it when
+    /// `cancel` ended the search.
+    fn in_use(&self, path: &Path, cancel: &AtomicBool) -> bool {
+        #[cfg(test)]
+        tests::looked_up(cancel);
+        self.in_use.contains(&path_key(path))
+            || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)) || self.linked.reaches(&real, cancel))
+    }
+
+    /// Ask the disk again about photos reached through a link: a folder that was away may be back. A file found to be a
+    /// photo's stays one, also when its folder is away by now.
+    fn ask_again(&self) {
+        let found = &mut *self.linked.found.borrow_mut();
+        found.folders.clear();
+        found.before.extend(found.files.drain().flat_map(|(_, places)| places));
     }
 
     pub fn add(&mut self, file_name: &str, size: u64, captured: Option<&str>) {
@@ -358,12 +463,38 @@ struct Wanted {
     backups: Vec<CameraFile>,
 }
 
+/// The first place under `dir` for camera file `f` that is neither `taken` nor a file a library photo uses: its folders on
+/// the card, else those in a numbered folder. `next` is the number to try for a path, so a listing of one name isn't
+/// quadratic. (Once `cancel` is set the library is no longer asked, and nothing may be written there.)
+fn free_place(dir: &Path, f: &CameraFile, taken: &HashSet<String>, known: &Known, next: &mut HashMap<String, u32>, cancel: &AtomicBool) -> PathBuf {
+    let mut path = staged_path(dir, f);
+    let base_key = path_key(&path);
+    while taken.contains(&path_key(&path)) || !cancel.load(Ordering::Relaxed) && known.in_use(&path, cancel) {
+        let n = next.entry(base_key.clone()).or_insert(2);
+        path = staged_path(&dir.join(n.to_string()), f);
+        *n += 1;
+    }
+    path
+}
+
 /// Where each of camera `files` is staged under `dir` (see the module docs), and how many of them
 /// are backup copies. `used` are the records of the staged files library photos use.
-fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile]) -> (Vec<Wanted>, usize) {
-    // this camera's used files, by the card's path (without a numbered folder), size and date
+fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: &[&StagedFile], cancel: &AtomicBool) -> (Vec<Wanted>, usize) {
+    // this camera's used files, by the card's path (without a numbered folder), size and date. Only one a photo stores
+    // under this very path, not one it reaches through a link (also one above the staging folder): the import knows a
+    // staged file for a photo's own by its stored path, and would move this one away from it. That shot is read again,
+    // into a place of its own.
     let mut originals: HashMap<(String, u64, String), PathBuf> = HashMap::new();
     for e in used.iter().filter(|e| e.camera == camera) {
+        // (the caller asks too, and drops what there is)
+        if cancel.load(Ordering::Relaxed) {
+            return (Vec::new(), 0);
+        }
+        #[cfg(test)]
+        tests::looked_up(cancel);
+        if !known.stored_as(&joined(dir, &e.path)) {
+            continue;
+        }
         let below = e.path.split_once('/').filter(|(n, _)| n.parse::<u32>().is_ok()).map(|(_, below)| below);
         for path in [Some(e.path.as_str()), below].into_iter().flatten() {
             originals.insert((path.to_string(), e.size, e.created.clone()), joined(dir, &e.path));
@@ -374,12 +505,13 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
     let mut taken = HashSet::new();
     // each shot's place in `wanted`
     let mut shots: HashMap<_, usize> = HashMap::new();
-    // the next numbered folder to try for a path, so a listing of one name isn't quadratic
     let mut next: HashMap<String, u32> = HashMap::new();
     for f in files {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let base = staged_path(dir, &f);
-        let base_key = path_key(&base);
-        let shot = f.size.zip(f.created.clone()).map(|(size, created)| (base_key.clone(), f.name.to_lowercase(), size, created));
+        let shot = f.size.zip(f.created.clone()).map(|(size, created)| (path_key(&base), f.name.to_lowercase(), size, created));
         if let Some(shot) = shot {
             match shots.entry(shot) {
                 Entry::Occupied(first) => {
@@ -399,15 +531,7 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
             .filter(|p| !taken.contains(&path_key(p)) && already_staged(&f, p));
         let path = match original {
             Some(p) => p.clone(),
-            None => {
-                let mut path = base;
-                while taken.contains(&path_key(&path)) || known.in_use(&path) {
-                    let n = next.entry(base_key.clone()).or_insert(2);
-                    path = staged_path(&dir.join(n.to_string()), &f);
-                    *n += 1;
-                }
-                path
-            }
+            None => free_place(dir, &f, &taken, known, &mut next, cancel),
         };
         taken.insert(path_key(&path));
         wanted.push(Wanted { file: f, path, backups: Vec::new() });
@@ -419,12 +543,11 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
 /// docs).
 pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progress: &Progress) -> Result<Fetched, Error> {
     let cancel = progress.cancel.clone();
+    let go_on = || if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
     own_staging(dir)?;
     let files = source.files(&cancel, &mut |n| progress.listed.store(n as u64, Ordering::Relaxed))?;
     // a ✕ that came as the listing ended: nothing is cleaned away
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
+    go_on()?;
     let mut out = Fetched { folder: dir.to_string_lossy().to_string(), ..Default::default() };
     let mut new = Vec::new();
     for f in files {
@@ -437,22 +560,47 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         }
     }
     let manifest = read_manifest(dir);
-    let used: Vec<&StagedFile> = manifest.values().filter(|e| known.in_use(&joined(dir, &e.path))).collect();
-    let (wanted, copies) = place(dir, camera, new, known, &used);
+    let used: Vec<&StagedFile> = manifest.values().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
+    go_on()?;
+    let (mut wanted, copies) = place(dir, camera, new, known, &used, &cancel);
     out.copies = copies;
-    clean_staging(dir, &wanted.iter().map(|w| w.path.clone()).collect(), known);
-    // what can be reused: staged, complete, and recorded as this very file from this camera
+    // a ✕ while a slow drive was asked about the library's photos: not every answer is in
+    go_on()?;
+    clean_staging(dir, &wanted.iter().map(|w| w.path.clone()).collect(), known, &cancel);
+    // what can be reused: staged, complete, and recorded as this very file from this camera; not one that photos use only
+    // under another path, also one that turns out to now that the cleanup asked the disk again (see `place`)
     let reusable: Vec<bool> = wanted
         .iter()
-        .map(|w| identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id)) && already_staged(&w.file, &w.path))
-        .collect();
+        .map(|w| {
+            go_on()?;
+            Ok(identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id))
+                && already_staged(&w.file, &w.path)
+                && (known.stored_as(&w.path) || !known.in_use(&w.path, &cancel)))
+        })
+        .collect::<Result<_, Error>>()?;
+    // a place that turns out to hold a library photo's file is not written over either
+    let mut taken: HashSet<String> = wanted.iter().map(|w| path_key(&w.path)).collect();
+    let mut next = HashMap::new();
+    for (w, _) in wanted.iter_mut().zip(&reusable).filter(|(_, reuse)| !**reuse) {
+        go_on()?;
+        if known.in_use(&w.path, &cancel) {
+            w.path = free_place(dir, &w.file, &taken, known, &mut next, &cancel);
+            taken.insert(path_key(&w.path));
+        }
+    }
     if dir.is_dir() {
         // keep the record to what is still staged and reusable, and to the files library photos use
         // (wanted now or not: once such a photo is deleted, a fetch finds its file again)
         let mut keep: Vec<&StagedFile> =
             wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|(w, _)| rel(dir, &w.path).and_then(|r| manifest.get(&r))).collect();
         let listed: HashSet<&str> = keep.iter().map(|e| e.path.as_str()).collect();
-        let others: Vec<&StagedFile> = used.iter().filter(|e| !listed.contains(e.path.as_str())).copied().collect();
+        // (asked again: a photo reached through a link may have turned up since the places were chosen)
+        let others: Vec<&StagedFile> = manifest
+            .values()
+            .take_while(|_| go_on().is_ok())
+            .filter(|e| !listed.contains(e.path.as_str()) && known.in_use(&joined(dir, &e.path), &cancel))
+            .collect();
+        go_on()?;
         keep.extend(others);
         write_manifest(dir, &keep);
     }
@@ -461,9 +609,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     progress.bytes_total.store(to_fetch.iter().filter_map(|w| w.file.size).fold(0u64, u64::saturating_add), Ordering::Relaxed);
     for (w, reuse) in wanted.iter().zip(reusable) {
         let (f, path) = (&w.file, &w.path);
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
+        go_on()?;
         if reuse {
             out.reused += 1;
             out.staged.push(path.to_string_lossy().to_string());
@@ -555,6 +701,11 @@ fn owned(d: &Path) -> bool {
     matches!((mine, theirs), (Ok(a), Ok(b)) if a == b)
 }
 
+/// `dir` and its parent are real folders, not links.
+fn real_folders(dir: &Path) -> bool {
+    [dir.parent(), Some(dir)].into_iter().all(|d| d.is_some_and(|d| d.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())))
+}
+
 /// Every folder between `dir` and `folder` that exists already is a real folder, not a link: a
 /// file made below it stays in `dir`. Missing folders are fine (they are made as real folders).
 fn no_links_below(dir: &Path, folder: &Path) -> bool {
@@ -614,26 +765,41 @@ fn fetch_one(source: &dyn Source, f: &CameraFile, dir: &Path, path: &Path, cance
 /// no longer on the camera or now in the library), then empty folders. Only regular files inside
 /// `dir` are touched, and only when `dir` is a staging folder of ours
 /// (`lightcraft-camera-import/<camera>`): never a folder someone pointed it at by mistake. A file a
-/// library photo uses (added in place) stays.
-fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known) {
+/// library photo uses (added in place) stays. All of them are looked at first: when `cancel` is set meanwhile, nothing
+/// is removed.
+fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known, cancel: &AtomicBool) {
     let ours = dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == STAGING);
-    let real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir());
-    if !ours || !real_dir(dir) || !dir.parent().is_some_and(real_dir) {
+    if !ours || !real_folders(dir) {
         return;
     }
     let files = crate::import::expand_within(&[dir.to_string_lossy().to_string()], None, crate::walk::Limits::default()).0;
     let parts = walk_parts(dir);
-    for f in files.into_iter().map(PathBuf::from).chain(parts) {
-        if f.starts_with(dir)
-            && reached_without_links(dir, &f)
-            && !keep.contains(&f)
-            && !known.in_use(&f)
-            && f.symlink_metadata().is_ok_and(|m| m.is_file())
-        {
-            let _ = std::fs::remove_file(&f);
+    known.ask_again();
+    let unused: Vec<PathBuf> = files
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(parts)
+        // (each file can mean asking a slow drive)
+        .take_while(|_| !cancel.load(Ordering::Relaxed))
+        .filter(|f| f.starts_with(dir) && reached_without_links(dir, f) && !keep.contains(f) && !known.in_use(f, cancel))
+        .collect();
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    remove_unused(dir, &unused);
+}
+
+/// Remove the `unused` files chosen in staging folder `dir`, then its empty folders. Choosing them can take long (a slow
+/// drive), so the folders are looked at again here: nothing is removed through a link that has taken a folder's place.
+fn remove_unused(dir: &Path, unused: &[PathBuf]) {
+    for f in unused {
+        if real_folders(dir) && reached_without_links(dir, f) && f.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(f);
         }
     }
-    remove_empty_dirs(dir, 0);
+    if real_folders(dir) {
+        remove_empty_dirs(dir, 0);
+    }
 }
 
 /// Every folder between `dir` and `file` is a real folder, not a link (which could lead out of it).
@@ -690,6 +856,9 @@ pub fn fetch_camera(id: &str, known: &Known, dir: &Path, progress: &Progress) ->
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// Nobody cancels.
+    static GO: AtomicBool = AtomicBool::new(false);
 
     /// A camera in memory: files and their bytes; `fail` is the name or object of a file whose read
     /// breaks off.
@@ -983,7 +1152,7 @@ mod tests {
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
         let mut c = lightcraft_catalog::Catalog::default();
-        let elsewhere = std::env::temp_dir().join("A.JPG");
+        let elsewhere = dir.parent().unwrap().parent().unwrap().join("elsewhere/A.JPG");
         for (id, path, deleted) in [(1, &a, false), (2, &b, true), (3, &elsewhere, false)] {
             let mut p =
                 Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into_owned() }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
@@ -991,9 +1160,160 @@ mod tests {
             c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         }
         let k = Known::of(&c);
-        assert!(k.in_use(&a) && k.in_use(&b));
-        assert!(k.in_use(&a.canonicalize().unwrap()), "found with links resolved");
-        assert!(!k.in_use(&elsewhere), "only files in a staging folder are tracked");
+        assert!(k.in_use(&a, &GO) && k.in_use(&b, &GO));
+        assert!(k.in_use(&a.canonicalize().unwrap(), &GO), "found with links resolved");
+        assert!(!k.in_use(&elsewhere, &GO), "a photo of that name in another folder");
+    }
+
+    /// A library photo added through a link to its folder doesn't name the staging folder (#7088):
+    /// its file is neither cleaned away nor replaced by another shot of that name.
+    #[test]
+    fn a_staged_original_reached_through_a_link_is_kept() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("behind-a-link");
+        let first =
+            fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08")), file("DCIM/100", "B.JPG", 16, Some("2026-10-11T09:17:09"))]);
+        let r = fetch(&first, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let (a, b) = (PathBuf::from(&r.staged[0]), PathBuf::from(&r.staged[1]));
+        let base = dir.parent().unwrap().parent().unwrap().to_path_buf();
+        let link = base.join("shortcut");
+        link_folder(a.parent().unwrap(), &link);
+        let mut c = lightcraft_catalog::Catalog::default();
+        for (id, folder, name) in [(1, link.clone(), "A.JPG"), (2, base.join("not-there"), "B.JPG")] {
+            let path = folder.join(name).to_string_lossy().into_owned();
+            let p = Photo::new(PhotoId(id), Source::File { path }, name, "JPEG", 8, 8, "2026-10-11T09:17:08");
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let before = std::fs::read(&a).unwrap();
+        // the camera's counter started over: another A.JPG, of another size and time
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 24, Some("2026-10-20T10:00:00"))]);
+        let r = fetch(&cam, "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), before, "the library's original is unchanged");
+        assert_staged(&cam, &r);
+        assert!(!b.exists(), "a staged file no photo leads to is still cleaned away");
+        // the link was away when it was first asked about, and is back before anything is removed or written
+        let back = || {
+            let known = Known::of(&c);
+            let away = base.join("away");
+            std::fs::rename(&link, &away).unwrap();
+            assert!(!known.in_use(&a, &GO), "nothing leads to it now");
+            std::fs::rename(&away, &link).unwrap();
+            known
+        };
+        // yet another A.JPG doesn't take the original's place, and nothing on the camera leaves it too
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 40, Some("2026-10-30T10:00:00"))]);
+        let r = fetch(&cam, "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), before, "the library's original is unchanged");
+        assert_staged(&cam, &r);
+        assert!(read_manifest(&dir).contains_key(&rel(&dir, &a).unwrap()), "and still on record as the shot it is");
+        // the very same shot is not handed out from there: a Move would take it away from the photo
+        for known in [Known::of(&c), back()] {
+            let r = fetch(&first, "cam-1", &known, &dir, &Progress::default()).unwrap();
+            assert_eq!(r.staged.len(), 2);
+            assert!(!r.staged.contains(&a.to_string_lossy().into_owned()));
+            assert_staged(&first, &r);
+        }
+        let r = fetch(&first, "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+        fetch(&fake(Vec::new()), "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
+        assert!(!Path::new(&r.staged[0]).exists());
+        // the link is there when it is first asked about, and away before anything is removed
+        let known = Known::of(&c);
+        assert!(known.in_use(&a, &GO));
+        std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link)).unwrap();
+        fetch(&fake(Vec::new()), "cam-1", &known, &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
+    }
+
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link).is_ok();
+        // a junction: a symbolic link needs a permission most Windows users don't have
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success();
+        assert!(made, "can't link {link:?}");
+    }
+
+    /// A link above the staging folder leaves its name in the stored path. The import doesn't know the file by that
+    /// path, so it is not handed out again: a Move would take it away from the photo.
+    #[test]
+    fn a_staged_original_stored_through_a_link_above_the_staging_folder_is_not_handed_out() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("link-above");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let a = PathBuf::from(&r.staged[0]);
+        let base = dir.parent().unwrap().parent().unwrap();
+        let link = base.join("shortcut");
+        link_folder(base, &link);
+        let path = link.join(a.strip_prefix(base).unwrap()).to_string_lossy().into_owned();
+        let mut c = lightcraft_catalog::Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // (the second time, the copy read the first time is reused)
+        for reused in [0, 1] {
+            let r = fetch(&cam, "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+            assert_ne!(Path::new(&r.staged[0]), a);
+            assert_eq!(r.reused, reused);
+            assert_staged(&cam, &r);
+            assert!(a.is_file(), "the library's original stays");
+        }
+    }
+
+    /// Also when that link is away as the library is read, and back before the cleanup: the stored path is resolved
+    /// again, so the file is neither handed out nor cleaned away.
+    #[test]
+    fn a_staged_original_is_kept_when_the_link_above_the_staging_folder_comes_back() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("link-above-back");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let a = PathBuf::from(&r.staged[0]);
+        let base = dir.parent().unwrap().parent().unwrap();
+        let link = base.join("shortcut");
+        link_folder(base, &link);
+        let path = link.join(a.strip_prefix(base).unwrap()).to_string_lossy().into_owned();
+        let mut c = lightcraft_catalog::Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let back = || {
+            std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link)).unwrap();
+            let known = Known::of(&c);
+            assert!(!known.in_use(&a, &GO), "nothing leads to it now");
+            link_folder(base, &link);
+            known
+        };
+        // the very same shot is not handed out from there
+        let r = fetch(&cam, "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert_ne!(Path::new(&r.staged[0]), a);
+        assert_staged(&cam, &r);
+        // and with nothing on the camera, the cleanup leaves it
+        fetch(&fake(Vec::new()), "cam-1", &back(), &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
+    }
+
+    /// Cancel ends the search for photos reached through a link: a file that wasn't asked about counts as used, and only
+    /// until it is asked about. Nothing is cleaned away then, not even what no photo could lead to.
+    #[test]
+    fn a_cancelled_search_takes_no_staged_file_for_unused() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("cancelled-search");
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("A.JPG");
+        std::fs::write(&staged, b"a").unwrap();
+        let path = dir.join("not-there/A.JPG").to_string_lossy().replace(STAGING, "elsewhere");
+        let mut c = lightcraft_catalog::Catalog::default();
+        let p = Photo::new(PhotoId(1), Source::File { path }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let known = Known::of(&c);
+        assert!(known.in_use(&staged, &AtomicBool::new(true)));
+        let other = dir.join("B.JPG");
+        std::fs::write(&other, b"b").unwrap();
+        clean_staging(&dir, &HashSet::new(), &known, &AtomicBool::new(true));
+        assert!(staged.is_file() && other.is_file());
+        assert!(!known.in_use(&staged, &GO));
+        clean_staging(&dir, &HashSet::new(), &known, &GO);
+        assert!(!staged.exists() && !other.exists());
     }
 
     /// The staging folder is found whatever its case: some file systems ignore it.
@@ -1004,7 +1324,7 @@ mod tests {
         let mut c = lightcraft_catalog::Catalog::default();
         let p = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-        assert!(Known::of(&c).in_use(&path));
+        assert!(Known::of(&c).in_use(&path, &GO));
     }
 
     /// File sizes come from the camera: their sum saturates instead of overflowing.
@@ -1097,6 +1417,52 @@ mod tests {
         assert!(v.get("write").is_none(), "the automation result keeps {{name, error}}: {v}");
     }
 
+    thread_local! {
+        /// How often it was asked whether a library photo uses a file ([`Known::in_use`], and [`Known::stored_as`] in
+        /// [`place`]), and the time it is to set `cancel` at.
+        static LOOKUPS: std::cell::Cell<(usize, Option<usize>)> = const { std::cell::Cell::new((0, None)) };
+    }
+
+    pub(super) fn looked_up(cancel: &AtomicBool) {
+        let (n, cancel_at) = LOOKUPS.get();
+        LOOKUPS.set((n + 1, cancel_at));
+        if cancel_at == Some(n + 1) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Each question whether a library photo uses a file can wait for a slow drive.
+    #[test]
+    fn a_cancel_before_the_reading_asks_about_no_further_file() {
+        let dir = temp("cancel-lookups");
+        let shot = |name: &str| file("DCIM/100", name, 1000, Some("2026-10-11T09:00:00"));
+        fetch(&fake(vec![shot("A.RAF"), shot("B.RAF"), shot("C.RAF")]), "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        // A was deleted from the staging folder: its record is one the rebuild asks about
+        std::fs::remove_file(staged_path(&dir, &shot("A.RAF").0)).unwrap();
+        let cam = fake(vec![shot("B.RAF"), shot("C.RAF"), shot("D.RAF"), shot("E.RAF")]);
+        // (also with B and C library photos' files by now: their records are then asked about by the stored paths too)
+        let mut used = Known::default();
+        ["B.RAF", "C.RAF"].iter().for_each(|n| used.uses(&staged_path(&dir, &shot(n).0)));
+        for (known, passes) in [(Known::default(), 10), (used, 5)] {
+            let mut at = 1;
+            loop {
+                LOOKUPS.set((0, Some(at)));
+                let r = fetch(&cam, "cam-1", &known, &dir, &Progress::default());
+                let (asked, _) = LOOKUPS.replace((0, None));
+                if asked < at {
+                    r.unwrap();
+                    break;
+                }
+                assert_eq!(r, Err(Error::Cancelled));
+                assert_eq!(asked, at, "asked on after the cancel");
+                assert!(cam.reads.lock().unwrap().is_empty());
+                at += 1;
+            }
+            assert!(at > passes, "every pass was cancelled in: {at}");
+            cam.reads.lock().unwrap().clear();
+        }
+    }
+
     #[test]
     fn a_cancelled_fetch_resumes_without_reading_again() {
         let dir = temp("resume");
@@ -1178,7 +1544,7 @@ mod tests {
         let outside = dir.parent().unwrap().parent().unwrap().join("Originals");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("KEEP.RAF"), b"x").unwrap();
-        let cam = fake(vec![file("DCIM/100", "A.RAF", 10, None)]);
+        let cam = fake(vec![file("DCIM/100", "A.RAF", 10, Some("2026-10-11T09:00:00"))]);
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!(r.fetched, 1);
         assert!(!dir.join("DCIM/099_OLD").exists(), "stale files and their empty folder are gone");
@@ -1187,9 +1553,26 @@ mod tests {
         let other = std::env::temp_dir().join(format!("lc-camimport-notours-{}", std::process::id()));
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("MINE.RAF"), b"x").unwrap();
-        clean_staging(&other, &HashSet::new(), &Known::default());
+        clean_staging(&other, &HashSet::new(), &Known::default(), &GO);
         assert!(other.join("MINE.RAF").is_file());
         let _ = std::fs::remove_dir_all(&other);
+        // a folder that became a link after its files were chosen: nothing is removed or written through it
+        let chosen = dir.join("DCIM/100/A.RAF");
+        std::fs::create_dir_all(dir.join("DCIM/EMPTY")).unwrap();
+        let away = dir.parent().unwrap().parent().unwrap().join("away");
+        for folder in [dir.join("DCIM"), dir.to_path_buf(), dir.parent().unwrap().to_path_buf()] {
+            std::fs::rename(&folder, &away).unwrap();
+            link_folder(&away, &folder);
+            remove_unused(&dir, std::slice::from_ref(&chosen));
+            assert!(chosen.is_file() && dir.join("DCIM/EMPTY").is_dir(), "{folder:?}");
+            // (with a link inside the staging folder, the record beside it is still the folder's own)
+            if dir.starts_with(&folder) {
+                write_manifest(&dir, &[]);
+                assert!(!read_manifest(&dir).is_empty(), "{folder:?}");
+            }
+            std::fs::remove_dir(&folder).or_else(|_| std::fs::remove_file(&folder)).unwrap();
+            std::fs::rename(&away, &folder).unwrap();
+        }
     }
 
     #[test]

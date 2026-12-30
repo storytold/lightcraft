@@ -21,7 +21,7 @@ use crate::store::storage_key;
 
 thread_local! {
     /// Messages for the user, shown by the app on its next frame.
-    static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static NOTICES: RefCell<crate::notices::Notices> = RefCell::default();
     static TAB_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -29,12 +29,18 @@ thread_local! {
 pub fn notice(text: impl Into<String>) {
     let text = text.into();
     log::warn!("{text}");
-    NOTICES.with(|n| n.borrow_mut().push(text));
+    NOTICES.with(|n| n.borrow_mut().messages.push(text));
+    crate::web::request_repaint();
+}
+
+pub fn memory_refused(name: &str) {
+    log::warn!("{name}: {}", crate::notices::memory_reason());
+    NOTICES.with(|n| n.borrow_mut().refuse(name));
     crate::web::request_repaint();
 }
 
 /// Messages queued since the last call.
-pub fn take_notices() -> Vec<String> {
+pub fn take_notices() -> crate::notices::Notices {
     NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }
 

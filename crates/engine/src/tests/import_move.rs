@@ -992,7 +992,8 @@ fn an_abandoned_import_keeps_a_preexisting_backup() {
     let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
     assert!(dest.join("a.png").is_file() && dest.join("b.png").is_file(), "both copies were made");
     assert!(backup.join("b.png").is_file(), "the missing backup was made");
-    prepared.discard_uncommitted(&s);
+    prepared.discard_uncommitted(&mut s);
+    s.finish_import_cleanup();
     assert!(!dest.join("a.png").exists() && !dest.join("b.png").exists(), "the copies are removed");
     assert!(backup.join("a.png").is_file(), "the backup that was already there stays");
     assert!(!backup.join("b.png").exists(), "the backup this import made is removed");
@@ -1546,4 +1547,36 @@ fn a_backup_file_that_is_the_same_file_on_disk_is_refused() {
         assert!(card.join("a.png").is_file(), "{fault:?}: original stays: {r}");
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+/// Issue #7205: importing a file with Move and `onDeleted: fresh` replaces the trashed photo in
+/// the same undoable batch. Removing the source would leave that restored photo pointing at a
+/// missing file after Undo, so the source stays in place.
+#[test]
+fn move_with_fresh_keeps_a_source_that_undo_would_restore() {
+    let base = temp_dir("fresh-keeps-trashed-source");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    let src = card.join("a.png");
+    write_png(&src, 11);
+    let mut s = session();
+    let added = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let old = added["imported"][0].as_u64().unwrap();
+    s.execute("photo.delete", &json!({"ids": [old]})).unwrap();
+
+    let r = import_move(&mut s, &[src.as_path()], &dest, json!({"organize": "flat", "onDeleted": "fresh"}));
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    let new = r["imported"][0].as_u64().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(len(&r, "moved"), 0, "{r}");
+    assert_eq!(len(&r, "kept"), 1, "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("deleted photo"), "{r}");
+    assert!(src.is_file(), "source stays for undo: {r}");
+    assert!(dest.join("a.png").is_file(), "new photo uses the moved copy: {r}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let restored = s.catalog.photo(lightcraft_catalog::PhotoId(old)).expect("undo restores the trashed photo");
+    assert!(restored.deleted, "restored photo is back in Recently Deleted");
+    assert!(src.is_file(), "restored photo's file still exists");
+    assert!(s.catalog.photo(lightcraft_catalog::PhotoId(new)).is_none());
+    let _ = std::fs::remove_dir_all(&base);
 }
