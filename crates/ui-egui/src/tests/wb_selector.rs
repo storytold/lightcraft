@@ -242,3 +242,30 @@ fn with_the_loupe_off_there_is_none() {
     point_at(&mut h, 0.4, 0.4);
     assert_eq!(rect_of(&h, "wbLoupe"), None);
 }
+
+/// The tools that read a colour from the photo do nothing on the empty canvas beside it, and stay armed: such a point was
+/// taken for one on the photo's edge. The same gesture just inside the edge does its work.
+#[test]
+fn a_pick_beside_the_photo_changes_nothing() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_image("pick-beside", |_, _| [150, 128, 110, 255]);
+    let mut h = detail(&lib);
+    let photo = h.app.session.active().expect("an active photo");
+    let image = rect_of(&h, "canvas:image").expect("the photo on screen");
+    let mut wrong = Vec::new();
+    for tool in ["wbPicker", "mixerPicker", "pointColor", "tat:lum"] {
+        for (x, picks) in [(image.left() - 12.0, false), (image.left() + 12.0, true)] {
+            h.app.ui.tool = tool.into();
+            h.step();
+            let before = h.app.session.develop_of(photo);
+            let y = image.center().y;
+            let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": if tool.starts_with("tat:") { y - 60.0 } else { y }}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let changed = h.app.session.develop_of(photo) != before;
+            if changed != picks || (!picks && h.app.ui.tool != tool) {
+                wrong.push((tool, picks));
+            }
+        }
+    }
+    assert_eq!(wrong, [], "(tool, whether the gesture was on the photo)");
+}

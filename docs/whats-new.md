@@ -20,6 +20,11 @@
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
   counts as the original.
 
+### Colour pickers: a click beside the photo changes nothing
+- With the White Balance Selector, the Channel Mixer's or Point Color's picker, the Film Base or Gray Point selector or a
+  targeted adjustment armed, a click or drag on the empty canvas beside the photo no longer counts as one on the photo's
+  edge. The photo keeps its settings and the tool stays armed (#7530).
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).

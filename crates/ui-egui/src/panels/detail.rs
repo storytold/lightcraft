@@ -1953,7 +1953,7 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// in one interaction = one undo step).
 fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
     if resp.drag_started()
-        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(q) = resp.interact_pointer_pos().filter(|q| map.rect.contains(*q))
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -2196,8 +2196,9 @@ fn general_interaction(
         // in the view clicked
         let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
+        // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| map.rect.contains(*q))
         {
             point_pick::pick_at(app, ui, map, q);
         }
