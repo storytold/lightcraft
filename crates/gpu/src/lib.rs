@@ -831,6 +831,17 @@ pub fn will_try(req: &RenderRequest) -> bool {
     handles(req.depth, uses_device_proof(req), req.overlay)
 }
 
+/// The settings the GPU renders `req` with, natively and in a browser, or [`Fallback::NotTried`] for a render only the
+/// CPU does: a request [`will_try`] refuses, a measured look, or a source decoded for one (neither has a GPU stage,
+/// `lightcraft_pipeline::looks`).
+fn gpu_settings<'a>(s: &'a DevelopSettings, info: &SourceInfo, req: &RenderRequest) -> Result<std::borrow::Cow<'a, DevelopSettings>, Fallback> {
+    if !will_try(req) {
+        return Err(Fallback::NotTried);
+    }
+    let s = lightcraft_pipeline::settings_for(s, req);
+    if lightcraft_pipeline::looks::needs_cpu(&s, info) { Err(Fallback::NotTried) } else { Ok(s) }
+}
+
 /// Most Point Color samples the masks of one render may carry together (the table `params::finish_block` puts in `aux`);
 /// a render with more goes to the CPU.
 const MAX_MASK_POINTS: usize = 128;
@@ -1022,14 +1033,10 @@ fn run(
         // sections switched off with their eye render as if at their defaults (issue #316)
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
-        if !enabled() || !handles(req.depth, uses_device_proof(req), req.overlay) {
+        if !enabled() {
             return Err(Fallback::NotTried);
         }
-        let s = &*lightcraft_pipeline::settings_for(s, req);
-        // measured looks, and sources decoded for one, have no GPU stage (`lightcraft_pipeline::looks`)
-        if lightcraft_pipeline::looks::needs_cpu(s, info) {
-            return Err(Fallback::NotTried);
-        }
+        let s = &*gpu_settings(s, info, req)?;
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
@@ -1174,6 +1181,29 @@ mod tests {
             assert!(!super::handles(depth, false, Overlay::HdrRange));
         }
         assert!(super::handles(OutputDepth::U8, false, Overlay::Spots(50)));
+    }
+
+    /// The GPU has no stage for a measured look or a source decoded for one: such a render goes to the CPU.
+    #[test]
+    fn a_measured_look_or_a_source_decoded_for_one_is_left_to_the_cpu() {
+        use lightcraft_pipeline::looks::{Axis, CameraRgb, Look, LookLabel, register, unregister};
+        let axis = |min, max| Axis { min, max, n: 2 };
+        let label = LookLabel { id: "look:test/gpu", model: "X-T4", name: "Test", group: "Test", description: "" };
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        register(Look::new(label, identity, [1.0; 3], axis(0.0, 100.0), axis(-168.0, 168.0), vec![[0.5; 3]; 8]).unwrap());
+        let decoded = |deferred| {
+            let matrix = identity.map(|row| row.map(|v| v as f32));
+            let camera = CameraRgb { model: "X-T4".into(), matrix, hue_sat: None, deferred, exposure: 1.0 };
+            super::SourceInfo { raw: true, camera_rgb: Some(std::sync::Arc::new(camera)), ..Default::default() }
+        };
+        let req = super::RenderRequest::fit(8, 8);
+        let plain = super::DevelopSettings::default();
+        let mut look = plain.clone();
+        look.profile.id = label.id.into();
+        assert!(super::gpu_settings(&plain, &decoded(false), &req).is_ok());
+        assert!(matches!(super::gpu_settings(&look, &decoded(false), &req), Err(super::Fallback::NotTried)));
+        assert!(matches!(super::gpu_settings(&plain, &decoded(true), &req), Err(super::Fallback::NotTried)));
+        unregister(label.id);
     }
 
     // An older AMD card keeps the GPU off unless the environment asks for it or the app's preference

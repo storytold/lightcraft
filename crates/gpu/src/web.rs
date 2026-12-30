@@ -51,10 +51,10 @@ pub async fn try_render(
     stages: Option<&StageCache>,
 ) -> Result<Rendered, Fallback> {
     let effective = s.effective();
-    if !crate::enabled() || !crate::will_try(req) {
+    if !crate::enabled() {
         return Err(Fallback::NotTried);
     }
-    let s = &*lightcraft_pipeline::settings_for(&effective, req);
+    let s = &*crate::gpu_settings(&effective, info, req)?;
     let gpu = crate::existing_device().ok_or(Fallback::NotTried)?;
     let _turn = Turn::take().ok_or(Fallback::NotTried)?;
     let ext = stages.map(|c| c.extension::<GpuStages>());
