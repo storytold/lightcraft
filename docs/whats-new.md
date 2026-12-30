@@ -246,8 +246,9 @@
 - Shadows in masks is unchanged, and so is Shadows on Apple ProRAW without an imported camera profile. New photos (and
   Reset) get this; photos already in your library keep their look, edited or not, until Photo ▸ Update to Current
   Process. See [Shadows relative to the photo's light](hs-range.md#shadows-process-v42).
-- Smart Previews now keep what Shadows needs to look the same while the original is offline. Those of raws, and of other
-  photos that are not JPEGs, are built again once, when you open the library with the originals connected.
+- Smart Previews now keep what Shadows needs to act the same while the original is offline. Those of raws, and of other
+  photos that are not JPEGs, are rebuilt when the library is opened with the originals online; for one that was offline
+  then, run Build Smart Previews once it is back.
 
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it

@@ -836,17 +836,26 @@ fn frame_proxy(src: Src<'_>, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
     CACHE.get(src, (frame.clone(), w, h), || Arc::new(frame.sample(src.image(), w, h)))
 }
 
-/// [`frame_proxy`] of a transparent source in its own colours, and how much each of its pixels counts.
+/// How far around a transparent pixel [`straight_proxy`] looks for colours (the σ of a Gaussian, in pixels of the proxy): about as
+/// far as the local base smooths where the proxy shows the whole photo.
+const SURROUNDINGS_SIGMA: f32 = 11.0;
+
+/// [`frame_proxy`] of a transparent source in its own colours, and how much each of its pixels counts. The less one counts, the
+/// more it has the mean colour of its surroundings instead, in which each pixel counts as much. So a part of the photo that turns
+/// visible comes in little by little, in the light and in the local base of the pixels beside it.
 fn straight_proxy(src: Src<'_>, alpha: &Arc<Plane>, frame: &Frame, w: usize, h: usize) -> Arc<(Rgb32f, Plane)> {
     static CACHE: SourceCache<(Frame, usize, usize, u64), Arc<(Rgb32f, Plane)>> = SourceCache::new(FRAME_PROXIES_KEPT);
     CACHE.get(src, (frame.clone(), w, h, id_of(alpha)), || {
-        let (own, alpha) = frame.sample_with_alpha(src.image(), alpha, w, h);
+        let (mut img, alpha) = frame.sample_with_alpha(src.image(), alpha, w, h);
         let share = alpha.map(crate::geometry::counted);
-        let mut img = own.clone();
-        // (only pixels that count in full pass their colour on)
-        crate::geometry::bleed_colour(&mut img, &share.map(f32::floor));
-        for ((c, own), share) in img.data.iter_mut().zip(&own.data).zip(&share.data) {
-            *c = [0, 1, 2].map(|i| c[i] + share * (own[i] - c[i]));
+        let taps = gauss_taps(SURROUNDINGS_SIGMA);
+        // (a mean in stops: a light farther away does not outshine the dark right beside the pixel)
+        let stops = img.zip_map(&share, |c, s| if s > 0.0 { c.map(|v| s * v.clamp(1e-5, 1e5).log2()) } else { [0.0; 3] });
+        let (stops, reach) = (gaussian_taps(&stops, &taps), gaussian_taps(&share, &taps));
+        for (((c, stops), &reach), &share) in img.data.iter_mut().zip(&stops.data).zip(&reach.data).zip(&share.data) {
+            if reach > 0.0 {
+                *c = [0, 1, 2].map(|i| share * c[i] + (1.0 - share) * (stops[i] / reach).exp2());
+            }
         }
         Arc::new((img, alpha.zip_map(&share, |a, share| a * share)))
     })
@@ -1020,30 +1029,33 @@ mod tests {
 
     /// A background next to nothing is seen of starts to count little by little, however large it is: a 16-bit file's alpha of
     /// 64 is the first that gives it colours of its own, and Shadows does to a small opaque subject what it did at 63 (review on
-    /// #6877).
+    /// #6877). Nor does anything set in at once where it starts to count in full.
     #[test]
     fn a_faint_background_fades_into_the_light_of_a_transparent_photo() {
         use lightcraft_develop::{DevelopSettings, Process};
         let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
         s.light.shadows = 100.0;
-        let subject = |x: usize, y: usize| (224..288).contains(&x) && (160..224).contains(&y);
-        let render = |bands: [f32; 2], alpha: u16| {
-            let a = f32::from(alpha) / 65535.0;
-            let photo = |x: usize, y: usize| if subject(x, y) { 0.01 } else { bands[x / 64 % 2] * a + 1.0 - a };
-            let src = Arc::new(Rgb32f::from_fn(512, 384, |x, y| [photo(x, y); 3]));
-            let alpha = Arc::new(Plane::from_fn(512, 384, |x, y| if subject(x, y) { 1.0 } else { a }));
-            let info = SourceInfo { alpha: Some(alpha), ..Default::default() };
+        // the light of a photo given by its grey and 16-bit alpha, and its middle after Shadows
+        let render = |photo: &dyn Fn(usize, usize) -> (f32, u16)| {
+            let alpha = Plane::from_fn(512, 384, |x, y| f32::from(photo(x, y).1) / 65535.0);
+            let src = Arc::new(Rgb32f::from_fn(512, 384, |x, y| [photo(x, y).0 * alpha.get(x, y) + 1.0 - alpha.get(x, y); 3]));
+            let info = SourceInfo { alpha: Some(Arc::new(alpha)), ..Default::default() };
             let frame = crate::frame_for(&src, &info, &s, true);
             let light = frame_range(Src::Shared(&src), &info, &s, Measured { size: (384, 288), ..whole(&frame) }).unwrap().light.unwrap();
             let image = crate::render(&src, &info, &s, &crate::RenderRequest::fit(512, 384)).image;
             ([light.dark, light.light, light.top], image.get(256, 192)[1])
         };
         let apart = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let subject = |x: usize, y: usize| (224..288).contains(&x) && (160..224).contains(&y);
         for bands in [[0.002, 0.02], [0.6, 0.9]] {
-            let [(below, dim), (above, same), (seen, _)] = [63, 64, 257].map(|alpha| render(bands, alpha));
+            let [(below, dim), (above, same), (seen, _)] =
+                [63, 64, 257].map(|alpha| render(&|x, y| if subject(x, y) { (0.01, u16::MAX) } else { (bands[x / 64 % 2], alpha) }));
             assert!(apart(below, above) < 0.02 && apart(below, seen) > 0.3, "{bands:?}: {below:?}, {above:?} and {seen:?}");
             assert!(dim.abs_diff(same) <= 1, "{bands:?}: the subject jumps from {dim} to {same}");
         }
+        // a bright half that counts in part, beside a dark one that comes to count in full
+        let [(part, _), (full, _)] = [254, 257].map(|alpha| render(&|x, _| if x < 256 { (0.5, 127) } else { (0.005, alpha) }));
+        assert!(apart(part, full) < 0.05, "{part:?} and {full:?}");
     }
 
     /// The renders of a drag measure their source once. Another buffer is measured even with the same pixels, and a

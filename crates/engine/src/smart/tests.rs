@@ -771,8 +771,15 @@ fn the_picture_of_the_light_keeps_its_stops() {
     let alpha = Image::from_fn(PROXY_EDGE, 24, |x, _| [1.0, 0.25, 0.002, 0.0][x * 4 / PROXY_EDGE]);
     let clear = Rgb32f::from_fn(PROXY_EDGE, 24, |x, y| [bands.get(x, y)[1].min(1.0) * alpha.get(x, y) + 1.0 - alpha.get(x, y); 3]);
     let back = decode_metering(&of(&clear, Some(&alpha))).unwrap();
-    assert!(back.alpha.unwrap().data.iter().zip(&alpha.data).all(|(got, want)| (got - want).abs() < 1e-4));
-    assert!(back.image.data.iter().zip(&clear.data).all(|(got, want)| (got[1] / want[1] - 1.0).abs() < 0.01));
+    let kept = back.alpha.unwrap();
+    assert!(kept.data.iter().zip(&alpha.data).all(|(got, want)| (got - want).abs() < 1e-4));
+    // its own colours, where enough is seen of them
+    let own = |img: &Rgb32f, alpha: &Image<f32>| -> Vec<f32> {
+        img.data.iter().zip(&alpha.data).filter(|(_, a)| **a > 0.1).map(|(c, a)| (c[1] - (1.0 - a)) / a).collect()
+    };
+    for (got, want) in own(&back.image, &kept).iter().zip(own(&clear, &alpha)) {
+        assert!((got / want).log2().abs() < 0.05, "{got} for {want}");
+    }
     let large = Rgba8::new(PROXY_EDGE + 1, PROXY_EDGE);
     let large = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&large), &Default::default()).unwrap();
     let large = craft_mime::transfer::base64(&large);

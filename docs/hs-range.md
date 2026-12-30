@@ -131,10 +131,10 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    A transparent photo reaches the pipeline flattened onto white. Its light and its ends are measured on its own colours,
    each by its alpha, and not on that white. Every output does so, whether it keeps the transparency or not. Where alpha
    is under 1/1024 there is no colour to recover, and the pixel does not count. From there on it counts little by little,
-   while its colour goes over from that of its neighbours to its own, and in full from four times that alpha, just under
-   the least an 8-bit file holds (`geometry::counted`). So a large faint background never comes in all at once. Highlights
-   still takes its range, and Dehaze its haze map, from the flattened pixels, as on V41. With one of the two set, how
-   transparent a part is can reach Shadows in the rest through them.
+   while its colour goes over from the mean of its surroundings to its own, and in full from four times that alpha, just
+   under the least an 8-bit file holds (`geometry::counted`). So a large faint background never comes in all at once.
+   Highlights still takes its range, and Dehaze its haze map, from the flattened pixels, as on V41. With one of the two
+   set, how transparent a part is can reach Shadows in the rest through them.
 
    A raw decoded for a [measured camera look](camera-preview-colour.md#measured-camera-looks-fujifilm-x-t4-film-simulations)
    keeps channels below 0 and leaves the hue and saturation table of its starting colour to the finishing stage. Until
@@ -168,8 +168,8 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    little for the light of a transparent or a very dark photo. So it keeps such a picture too (`smart::encode_metering`):
    that of a raw, or one made from the photo's own colours and alpha. It is stored in stops, and Shadows follows the same
    light as online. At the dark end of a very dark photo the lift can still differ, because the pixels that it lifts have
-   only those 8 bits. Smart previews from before are rebuilt for the picture once their originals are online. Those of
-   JPEGs stay, as such a file holds hardly more than they do.
+   only those 8 bits. Smart previews from before are rebuilt for the picture when the library is first opened, those whose
+   originals are offline then by Build Smart Previews. Those of JPEGs stay, as such a file holds hardly more than they do.
 
    Two kinds of thumbnails only come close to their exports, because they are not developed from the same samples in the
    same way: those of a DNG that keeps smaller copies of its raw image (Lightroom's merges) in the grid, and those of a
