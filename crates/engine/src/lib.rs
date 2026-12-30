@@ -223,13 +223,15 @@ impl Supplied {
     /// up and from the photo's import state below it, so they are supplied at every amount. So is a Lens Blur area
     /// below half amount when the preset clears it (the import state's is taken whole) or the import state has one
     /// (`import_has_area`, a custom area in the photo's import look: the numbers blend from it); when the import state
-    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it.
+    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it. The
+    /// photo's vignette center stays below half amount whatever the import state has.
     pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64, import_has_area: impl FnOnce() -> bool) -> Self {
         let named = Self::of_partial(&preset.settings);
         let applies = amount >= 0.5;
         let clears_area = preset.settings.pointer("/lens_blur/area").is_some_and(Value::is_null);
         let area = named.area && (applies || clears_area || import_has_area());
-        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, ..named }
+        let vignette_center = named.vignette_center && applies;
+        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, vignette_center, ..named }
     }
 }
 

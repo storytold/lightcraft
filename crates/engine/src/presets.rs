@@ -269,7 +269,7 @@ impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
     /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]), also when the preset's Auto comes from
-    /// another photo. A vignette center the preset doesn't name turns with the photo, as in the commit
+    /// another photo. A vignette center the preset doesn't bring turns with the photo, as in the commit
     /// ([`Session::turn_kept_center`]). The UI's hover previews and
     /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
     /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
@@ -277,7 +277,8 @@ impl Session {
         const MEMO: usize = 64;
         let current = self.develop_of(id)?;
         let mut d = self.preset_composed(id, preset, amount)?;
-        self.turn_kept_center(id, &mut d, crate::Supplied::of_partial(&preset.settings));
+        // (only the center is turned here, so whether the import state has a Lens Blur area doesn't matter)
+        self.turn_kept_center(id, &mut d, crate::Supplied::of_preset(preset, amount, || false));
         // a preset that names only the balance choice measures the scan again, as `preset.apply` does
         let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
         let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);

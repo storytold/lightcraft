@@ -756,6 +756,10 @@ fn the_vignettes_center_is_chosen_on_the_photo_and_put_back() {
         arm(&mut h, "vignetteCenter");
         assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
     }
+    // a click on the canvas beside the photo chooses nothing, and the picker waits for one on it
+    let beside = h.app.image_rect.expect("the photo on screen").left_center() - egui::vec2(12.0, 0.0);
+    click_at(&mut h, beside);
+    assert_eq!((h.app.ui.tool.as_str(), develop(&h).vignette.center), ("vignetteCenter", None));
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.5 + BIG, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

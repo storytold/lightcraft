@@ -302,7 +302,7 @@ const REPAIR_KEYS: [&str; 3] = ["masks", "spots", "red_eye"];
 /// named setting is computed from `original` (the photo's import state) and the preset's value,
 /// and replaces the photo's value (issue #2159). Every setting the preset does not name keeps the
 /// photo's current value, edits included. Pixel repairs compose on the photo's own values, as they
-/// always have.
+/// always have, and so does the vignette's center, a point chosen on this photo.
 /// When the settings do not merge, `current` is kept as it is, and the second value is `true`.
 fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings: &Value, amount: f64) -> (DevelopSettings, bool) {
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
@@ -319,6 +319,9 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
                 b.insert(k.to_string(), v.clone());
             }
         }
+    }
+    if let Some(vignette) = base.get_mut("vignette").and_then(Value::as_object_mut) {
+        vignette.insert("center".to_string(), cur.pointer("/vignette/center").cloned().unwrap_or(Value::Null));
     }
     let composed = match settings.as_object() {
         Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "")),
@@ -560,9 +563,10 @@ impl Preset {
     /// photo's current settings when that is not known): each setting the preset names is computed
     /// from `original` and the preset's value, `amount` moving it between the two, and replaces the
     /// photo's value. Every setting the preset does not name keeps `current`'s value, and so do
-    /// the photo's pixel repairs (masks, spots, red eye), which the preset patches; masks in the
-    /// preset are added to the photo's own (ones it already has are skipped), their effect scaled
-    /// by the amount. A second preset therefore restores what the first one changed in the
+    /// the vignette's center (below half amount, also when the preset names one) and the photo's
+    /// pixel repairs (masks, spots, red eye), which the preset patches; masks in the preset are
+    /// added to the photo's own (ones it already has are skipped), their effect scaled by the
+    /// amount. A second preset therefore restores what the first one changed in the
     /// settings it names (issue #2159), and nothing it leaves out. At 0 % (or less) the settings it
     /// names take `original`'s values, so with `current` as the original nothing changes, and its
     /// masks are not added (a mask at no strength would only block applying the preset later); a

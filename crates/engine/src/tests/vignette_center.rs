@@ -40,6 +40,48 @@ fn a_preset_preview_has_the_vignette_center_that_applying_gives() {
     }
 }
 
+/// Below half amount a preset that names a center leaves the photo's own, not the import look's, and it turns with the
+/// photo when the amount brings the import look's orientation back. From half amount up the preset's center applies.
+#[test]
+fn a_preset_below_half_amount_keeps_the_photos_vignette_center() {
+    let (own, named) = (Point::new(0.2, 0.9), Point::new(0.7, 0.3));
+    let (x, y) = Orientation::Normal.rotated(false).map(own.x, own.y, 1.0, 1.0);
+    for import_center in [None, Some(Point::new(0.6, 0.6))] {
+        let mut s = Session::with_demo();
+        let id = s.visible()[0];
+        let mut photo = (**s.catalog.photo(id).unwrap()).clone();
+        let mut import = (*photo.develop).clone();
+        import.orientation = Orientation::Normal;
+        import.vignette.center = import_center;
+        let mut now = import.clone();
+        now.orientation = Orientation::Normal.rotated(true);
+        now.vignette.center = Some(own);
+        photo.develop = std::sync::Arc::new(now);
+        photo.import_look = Some(std::sync::Arc::new(import));
+        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let preset = lightcraft_develop::Preset {
+            id: "user.center".into(),
+            name: "Center".into(),
+            group: "User Presets".into(),
+            settings: json!({"orientation": "Rotate180", "vignette": {"center": named}}),
+            favorite: false,
+            builtin: false,
+        };
+        s.presets.push(preset.clone());
+        for (amount, orientation, expected) in [(25.0, Orientation::Normal, Point::new(x, y)), (75.0, Orientation::Rotate180, named)] {
+            let preview = s.preset_applied(id, &preset, amount / 100.0).unwrap().vignette.center;
+            s.execute("preset.apply", &json!({"id": "user.center", "ids": [id.0], "amount": amount})).unwrap();
+            assert_eq!(s.develop_of(id).unwrap().orientation, orientation, "{amount} %");
+            let applied = center(&s, id);
+            assert_eq!(preview, applied, "{amount} %, import look {import_center:?}: hover and apply");
+            assert!(applied.is_some_and(|c| c.dist(expected) < 1e-9), "{amount} %, import look {import_center:?}: {applied:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(center(&s, id), Some(own));
+        }
+    }
+}
+
 /// The point stays on its content when the photo turns, and goes along with a copy; a copy without one brings the
 /// crop's centre back.
 #[test]

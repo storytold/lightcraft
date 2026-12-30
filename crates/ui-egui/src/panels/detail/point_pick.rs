@@ -192,6 +192,9 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
         "vignetteCenter" => {
+            if !map.rect.contains(q) {
+                return;
+            }
             let n = map.photo_point(q);
             // (a point of a lens-corrected picture's edge can lie a little outside the photo)
             if let Err(e) = app.run("develop.vignetteCenter", json!({"x": n.x.clamp(0.0, 1.0), "y": n.y.clamp(0.0, 1.0)})) {
