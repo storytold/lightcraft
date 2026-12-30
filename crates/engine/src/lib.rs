@@ -3120,6 +3120,18 @@ impl Session {
         }
     }
 
+    /// The vignette center that `settings`, about to go on photo `id`, keep turns with the photo: from the orientation
+    /// shown, or from that of the drag's start when previews turned the photo and left the center for the end
+    /// ([`Self::turn_center_named_in_drag`]), as when a rotation is committed during the drag.
+    fn turn_kept_center(&self, id: PhotoId, settings: &mut DevelopSettings) {
+        let Some(now) = self.develop_of(id).filter(|now| now.vignette.center == settings.vignette.center) else { return };
+        let waiting = self.interaction.as_ref().filter(|i| i.photo == id && !i.names_center);
+        let from = waiting.map_or(now.orientation, |i| i.base().orientation);
+        if let Some(turn) = orientation_change(from, settings.orientation) {
+            settings.vignette.center = settings.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(turn, c));
+        }
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
@@ -3633,6 +3645,9 @@ impl Session {
                 }
             }
         }
+        if !supplied.vignette_center {
+            self.turn_kept_center(id, &mut settings);
+        }
         // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
         // settings, not `before`: an open interaction's original is stale once an edit is
         // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
@@ -3640,9 +3655,6 @@ impl Session {
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
-            if !supplied.vignette_center && settings.vignette.center == now.vignette.center {
-                settings.vignette.center = settings.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(t, c));
-            }
             let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
             // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval

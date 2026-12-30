@@ -58,6 +58,15 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     assert!(center(&s, a).unwrap().dist(Point::new(x, y)) < 1e-9, "{:?}", center(&s, a));
     s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
     s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
+    // one the photo had before the drag makes every turn of it, that of a rotation committed meanwhile too
+    s.begin_interaction("Merge").unwrap();
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90"}})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let half = Point::new(0.8, 0.1);
+    assert!(center(&s, a).unwrap().dist(half) < 1e-9, "{:?}", center(&s, a));
+    s.end_interaction().unwrap();
+    assert!(center(&s, a).unwrap().dist(half) < 1e-9, "{:?}", center(&s, a));
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Normal", "vignette": {"center": {"x": 0.2, "y": 0.9}}}})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
     s.execute("develop.paste", &json!({})).unwrap();
