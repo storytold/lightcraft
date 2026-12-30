@@ -90,8 +90,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut cancel = None;
     let mut toggle = false;
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.field_border)).corner_radius(6).inner_margin(Margin::same(MARGIN));
+    // The dialog of a folder's scan is about the scan's row: its ✕ stays within reach above the dialog's dimmed
+    // backdrop (the layers under a dialog take no clicks).
+    let over_dialog = matches!(app.ui.dialog, Some(crate::state::Dialog::ImportScan { .. }));
+    let order = if over_dialog { egui::Order::Tooltip } else { egui::Order::Middle };
     let area_resp = egui::Area::new(egui::Id::unique("activity-stack"))
-        .order(egui::Order::Middle)
+        .order(order)
         .default_pos(pos2(8.0, t.top_bar_h + 8.0))
         .movable(true)
         .constrain(true)

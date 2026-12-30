@@ -377,6 +377,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        Dialog::ImportScan { .. } => crate::import::import_now(app),
         // OK on the Immich dialog starts the import (the dialog stays open showing progress)
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::start_import(app, opts),

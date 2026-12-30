@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Import from Folder without waiting for the scan
+- **Import from Folder…** now opens a dialog while it scans the folder. It says how far the scan is, and its
+  **Import** adds every new photo in the folder where it is, without the review: photos arrive while the rest of the
+  folder is listed and read. Photos in Recently Deleted are restored, as the review does unless you choose otherwise.
+  On a network share the scan of a large folder can take many minutes, and nothing could be confirmed before it
+  ended. Wait, and the review opens as before. **Cancel**, or ✕ on the scan's row, ends both the dialog and the scan.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

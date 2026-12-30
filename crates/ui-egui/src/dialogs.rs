@@ -925,6 +925,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::RenameAlbum { .. } => "Rename Album",
         Dialog::Rename { .. } => "Rename Photos",
         Dialog::Import { .. } => "Import Photos",
+        Dialog::ImportScan { .. } => "Import from Folder",
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { .. } => "Import from Photo Server",
         Dialog::LightroomResult { .. } => "Lightroom Catalog Import",
@@ -1069,6 +1070,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
     match dlg {
         // worded with a count or by the SAM state: `ok_label` builds them
         Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } => "",
+        Dialog::ImportScan { .. } => "Import",
         // the Immich dialog's confirm label is its own Import button (`ok_label` says "")
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { .. } => "",
@@ -1201,6 +1203,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             if matches!(
                 dlg,
                 Dialog::Import { .. }
+                    | Dialog::ImportScan { .. }
                     | Dialog::Export { .. }
                     | Dialog::ContactSheet { .. }
                     | Dialog::SlideshowExport { .. }
@@ -2689,6 +2692,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
         Dialog::MergeResult { summary, omitted } => crate::merge::result_body(ui, summary, omitted),
         Dialog::Import { opts } => crate::import::body(app, ui, opts),
+        Dialog::ImportScan { path } => crate::import::scan_body(app, ui, path),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::body(app, ui, opts),
         // (Settings is never taller than `body_max`, so the scroll area round it never

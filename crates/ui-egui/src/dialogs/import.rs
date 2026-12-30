@@ -12,7 +12,7 @@
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lightcraft_engine::import::{
-    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
+    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_or_import,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,9 +45,10 @@ use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scan::cards_seen;
+pub(crate) use scan::follow_scan_dialog;
 #[cfg(test)]
-pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
-pub use scan::{ScanTask, browse, open, open_staged, poll_scan, running};
+pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of, worker_ended};
+pub use scan::{ScanTask, browse, import_now, open, open_folder, open_staged, poll_scan, running, scan_body};
 pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing, importing};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
