@@ -31,6 +31,12 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     assert_eq!(center(&s, a), Some(at));
     s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
     assert_ne!(center(&s, a), Some(at), "it turns when they don't name it");
+    let at = center(&s, a).unwrap();
+    s.begin_interaction("Merge").unwrap();
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90", "vignette": {"center": at}}})).unwrap();
+    s.end_interaction().unwrap();
+    assert_eq!(center(&s, a), Some(at), "also as one step of a drag");
+    s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
     s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();

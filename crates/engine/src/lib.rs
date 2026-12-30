@@ -639,6 +639,8 @@ pub struct Interaction {
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
     pub crop_edited: bool,
+    /// An edit of it named the vignette's center ([`Session::names_center`]).
+    names_center: bool,
     /// What an edit committed to this photo during the interaction left (its settings and its
     /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
     /// untouched — the interaction is still told apart by it — so ending or cancelling the
@@ -3194,6 +3196,7 @@ impl Session {
                     *previous = None;
                 }
                 i.crop_edited |= crop_edited;
+                i.names_center |= vignette_center;
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
@@ -3733,6 +3736,7 @@ impl Session {
             original_edited,
             deferred_sidecar: false,
             crop_edited: false,
+            names_center: false,
             superseded: None,
             replaced_masks: Vec::new(),
             component_slots: Vec::new(),
@@ -3804,6 +3808,7 @@ impl Session {
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag; the step
         // edits masks in place when every edit of the drag did, whatever ended it
+        self.names_center = i.names_center;
         let committed = self.marking_masks(i.masks_in_place.then_some(i.photo), |s| {
             if i.numbers_wb && cmd::converts_alike(&start, &last) {
                 s.set_develop_with_wb_numbers(i.photo, last, &i.label)
