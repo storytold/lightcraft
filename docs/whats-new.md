@@ -603,6 +603,10 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Reading a folder's metadata keeps edits made meanwhile to virtual copies
+- While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
+  no longer disappears when the read ends (issue #7445).
+
 ### Find Missing Photos can be stopped
 - The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
   at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
