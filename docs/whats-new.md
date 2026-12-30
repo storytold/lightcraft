@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A key pressed right after a click in the grid acts on the photo clicked
+- Clicking a photo in the grid and pressing Enter, Space or a rating key right after, while the app is slow, now acts
+  on the photo clicked. Before, the click could be lost and the photos selected earlier stayed selected, so a rating
+  changed all of them (#7446).
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

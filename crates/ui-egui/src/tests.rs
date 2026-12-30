@@ -60,6 +60,7 @@ mod gpu_warm_up;
 mod grading;
 mod grid;
 mod grid_badges;
+mod grid_click_then_key;
 mod grid_drag;
 mod grid_return;
 mod guided_guides;
