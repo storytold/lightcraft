@@ -1220,7 +1220,9 @@ fn the_full_fixture_sets_every_field() {
 /// Given a photo with everything set, when the library is saved and reopened, nothing is lost.
 #[test]
 fn a_photo_with_everything_set_reads_back_exactly() {
-    let c = catalog_of([everything(), plain(8)]);
+    // Include photo 3 so photo 7's `copy_of: Some(PhotoId(3))` and `copy_name` round-trip without
+    // being promoted as an orphan on reopen (#6868).
+    let c = catalog_of([plain(3), everything(), plain(8)]);
     assert_eq!(reopened(&c), c);
 }
 
