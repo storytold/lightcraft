@@ -2249,6 +2249,9 @@ impl Session {
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        if let (Some(written), Some(original)) = (&self.on_sidecar_write, self.catalog.photo(id).and_then(|p| file_path(p))) {
+            written(Path::new(original), &path);
+        }
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());

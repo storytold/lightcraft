@@ -44,6 +44,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("denoise-core", Class::Layer(1)),
     ("denoise", Class::Layer(1)),
     ("immich", Class::Layer(0)),
+    ("storage", Class::Layer(0)),
     ("raw", Class::Layer(1)),
     ("codecs", Class::Layer(1)),
     ("meta", Class::Layer(1)),

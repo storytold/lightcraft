@@ -452,6 +452,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         }
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StorageCraft { .. } => Ok(serde_json::Value::Null),
         Dialog::About
         | Dialog::Shortcuts
         | Dialog::Settings { .. }

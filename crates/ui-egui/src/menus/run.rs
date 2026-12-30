@@ -2464,6 +2464,10 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         // the Immich browser (native only — the client crate does not exist in the web build)
         #[cfg(not(target_arch = "wasm32"))]
         "file.importImmich" => crate::immich::open(app, p),
+        #[cfg(not(target_arch = "wasm32"))]
+        "file.storageCraft" => crate::storage_craft::open(app, ctx),
+        #[cfg(target_arch = "wasm32")]
+        "file.storageCraft" => Err("Storage Craft is not available in the browser build".into()),
         #[cfg(target_arch = "wasm32")]
         "file.importImmich" => Err("Import from Photo Server is not available in the browser build".into()),
         _ => return None,

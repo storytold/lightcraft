@@ -1005,6 +1005,9 @@ pub struct Session {
     last_cancel_component_slots: Vec<(u32, Vec<Option<usize>>)>,
     /// The photo of the last cancelled interaction (`None`: there was none).
     last_cancel_photo: Option<PhotoId>,
+    /// Called after each XMP sidecar the library writes, with the original and the sidecar: the app sends linked ones
+    /// to Storage Craft.
+    pub on_sidecar_write: Option<std::sync::Arc<dyn Fn(&std::path::Path, &std::path::Path) + Send + Sync>>,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -1393,6 +1396,7 @@ impl Session {
             last_cancel_replaced_masks: Vec::new(),
             last_cancel_component_slots: Vec::new(),
             last_cancel_photo: None,
+            on_sidecar_write: None,
             skip_auto_write: false,
             not_saved_in_result: false,
             boundary_to_save: false,

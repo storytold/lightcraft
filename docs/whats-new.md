@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Storage Craft: open photos and keep saved edits as versions
+- In the desktop app, File ▸ Storage Craft… connects with your Craft ID, opens photos stored in Storage Craft and adds
+  the photo you are on. Edits you save to its XMP file are sent back as versions; the photo itself is never changed. When
+  someone else saved edits first, both are kept and you choose which one is current. If the photo changed after the edits
+  were made, LightCraft says so. Edits saved while you are offline or signed out are sent as one version after you connect
+  again. **About Storage Craft in LightCraft** in the window opens the guide.
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the

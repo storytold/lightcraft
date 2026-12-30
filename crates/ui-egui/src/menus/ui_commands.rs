@@ -311,6 +311,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.importImmich", "Import from Photo Server…", None, "File"),
+    ("file.storageCraft", "Storage Craft…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
     ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),

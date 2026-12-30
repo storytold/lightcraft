@@ -5754,6 +5754,7 @@ dependencies = [
  "lightcraft-codecs",
  "lightcraft-engine",
  "lightcraft-raster",
+ "lightcraft-storage",
  "lightcraft-sysmem",
  "lightcraft-testkit",
  "lightcraft-ui-egui",
@@ -6255,6 +6256,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-storage"
+version = "0.24.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "lightcraft-sysmem"
 version = "0.24.0"
 dependencies = [
@@ -6292,6 +6308,7 @@ dependencies = [
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-slideshow",
+ "lightcraft-storage",
  "lightcraft-testkit",
  "log",
  "objc2 0.6.5",
@@ -6301,6 +6318,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "url",
  "web-time",
 ]
 
@@ -10035,6 +10053,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
