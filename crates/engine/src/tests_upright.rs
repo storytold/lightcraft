@@ -1657,8 +1657,8 @@ fn a_virtual_copy_edited_while_its_folder_is_read_keeps_its_edit() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// A folder's read keeps the text of a packet to its end only for a file that has changed, which has it parsed again: the
-/// padded packets of a large folder would fill the memory.
+/// A folder's read keeps the text of a packet to its end only for a file that has changed, which has it parsed again, and
+/// none of the XMP a full probe found in a file: the padded packets of a large folder would fill the memory.
 #[test]
 fn a_folder_read_keeps_only_the_packets_it_parses_again() {
     let src = temp_dir("upright-folder-read-padding");
@@ -1677,18 +1677,21 @@ fn a_folder_read_keeps_only_the_packets_it_parses_again() {
         std::fs::write(src.join(format!("{name}.xmp")), &crop).unwrap();
     }
     write_jpeg_seeded(&src.join("changed.jpg"), 90, 60, 6, 7);
+    // a raw whose crop is in its embedded XMP: its full probe finds that text in the file
+    let raw = src.join("embedded.NEF");
+    write_embedded_raw(&raw, &format!("{crop}{}", " ".repeat(64 * 1024)));
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let embedded = s.catalog.photos().find(|p| p.file_name == "embedded.NEF").unwrap().id;
     // (as in a library just opened: a crop has its file read in full, changed or not)
     s.decoded_orientations.lock().unwrap().clear();
     let folder = src.to_string_lossy().to_string();
     let mut job = crate::cmd::folder_metadata::FolderMetadataJob::plan(&s, crate::cmd::folder_metadata::Direction::Read, &folder).unwrap();
-    for _ in ids {
-        job.step(&mut s);
-    }
+    while job.step(&mut s) {}
     assert_eq!(job.texts_kept(), [ids[3]]);
     let r = s.execute_fn("test.finish", |s| job.finish(s)).unwrap();
-    assert_eq!(r["read"].as_array().map(Vec::len), Some(4), "{r}");
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(5), "{r}");
     assert!(ids[..2].iter().all(|id| s.catalog.photo(*id).unwrap().rating == 4), "{r}");
-    assert!(ids[2..].iter().all(|id| !dev(&s, *id).crop.geometry.is_identity()), "{r}");
+    assert!([ids[2], ids[3], embedded].iter().all(|id| !dev(&s, *id).crop.geometry.is_identity()), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 

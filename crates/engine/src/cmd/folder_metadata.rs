@@ -288,10 +288,10 @@ impl FolderMetadataJob {
         }
     }
 
-    /// The photos read so far whose packet's text is kept for [`Self::finish`].
+    /// The photos read so far that keep XMP text (their packet's, or their probe's) for [`Self::finish`].
     #[cfg(test)]
     pub(crate) fn texts_kept(&self) -> Vec<PhotoId> {
-        self.reads.iter().filter(|r| r.packet.has_text()).map(|r| r.id).collect()
+        self.reads.iter().filter(|r| r.packet.has_text() || r.probe.has_text()).map(|r| r.id).collect()
     }
 
     /// The photos the folder held when the job was planned.
@@ -372,8 +372,8 @@ impl FolderMetadataJob {
                     let photo = s.catalog.photo(id).cloned();
                     let Poll::Ready(read) = self.read_sidecar(s, id, lookup, paced) else { return Step::Waiting };
                     match (read, photo) {
-                        (Ok(Some((mut packet, probe))), Some(photo)) => {
-                            packet.drop_spent_text(&photo, &probe);
+                        (Ok(Some((mut packet, mut probe))), Some(photo)) => {
+                            packet.drop_spent_text(&photo, &mut probe);
                             self.reads.push(Read { id, photo, lookup, packet, probe });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),

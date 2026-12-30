@@ -186,9 +186,14 @@ impl PacketRead {
         self.first.needs_frame()
     }
 
-    /// Let go of the packet's text unless `probe` found another file than `photo` has, which reloads it
-    /// ([`Session::sidecar_op_reloading`]). For a caller that keeps many reads: a padded packet can take a megabyte.
-    pub(crate) fn drop_spent_text(&mut self, photo: &Photo, probe: &OriginalProbe) {
+    /// Let go of the XMP text the read no longer needs: the file's embedded packet in `probe`, which
+    /// [`Session::sidecar_packet_op`] never reads, and the packet's own unless `probe` found another file than `photo`
+    /// has, which reloads it ([`Session::sidecar_op_reloading`]). For a caller that keeps many reads: a padded packet
+    /// can take a megabyte.
+    pub(crate) fn drop_spent_text(&mut self, photo: &Photo, probe: &mut OriginalProbe) {
+        for info in [&mut probe.full, &mut probe.frame].into_iter().flatten() {
+            info.xmp = None;
+        }
         if probe.full.as_ref().is_none_or(|info| !content_changed(photo, info)) {
             self.packet = None;
         }
@@ -212,6 +217,12 @@ pub(crate) struct OriginalProbe {
 }
 
 impl OriginalProbe {
+    /// Whether it still has the file's embedded XMP text.
+    #[cfg(test)]
+    pub(crate) fn has_text(&self) -> bool {
+        [&self.full, &self.frame].into_iter().flatten().any(|info| info.xmp.is_some())
+    }
+
     /// The whole file at `path`, read and hashed through `full` (nothing without one, or when it can't be read): what an
     /// explicit reread looks at, whether or not the packet has a crop, since the file may have changed.
     pub(crate) fn whole(path: &str, full: Option<&crate::media::FileProbe>) -> Self {
