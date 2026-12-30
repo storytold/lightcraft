@@ -111,8 +111,11 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 
   For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
   Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
-  those originals without a storage backend. The originals cache evicts older entries to meet a 768 MiB budget. A single larger
-  original stays in memory after the others are evicted. An evicted original cannot be reloaded from browser storage. Keep the source files.
+  those originals without a storage backend. In a memory-only session the app keeps every
+  imported original in memory. If a new file would put the originals over 768 MiB, the app
+  skips it and keeps the earlier photos available. The notice lists up to three skipped
+  filenames and shows an ellipsis after the first 48 characters of longer names. Files with
+  identical contents count once. Keep the source files.
   Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
   Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
   The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
@@ -190,9 +193,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 - **Embedding (`?host=parent`).** A same-origin page framing LightCraft in an `<iframe>` speaks
   to it over `postMessage`, the protocol PdfCraft, GridCraft and DeckCraft share
   (`apps/lightcraft-web/src/host.rs`, issue #2270). LightCraft posts `lightcraft:ready`
-  `{version}` once it listens (`lightcraft:failed` `{error}` if it couldn't start); the page sends
-  `lightcraft:open` `{name, bytes}` to add a photo (as one dropped on the window; `name` gives the
-  format) and `lightcraft:cmd` `{id, params}` to run a command, answered by `lightcraft:response`
+  `{version}` once it listens. LightCraft sends `lightcraft:failed` `{error}` if startup fails or it
+  refuses a `lightcraft:open`. The page sends `lightcraft:open` `{name, bytes}` to add a photo (as
+  one dropped on the window; `name` gives the format) and `lightcraft:cmd` `{id, params}` to run a
+  command, answered by `lightcraft:response`
   `{ok, value}` (no request id, as in the sibling bridges: responses come back in the order the
   commands were sent, one per `cmd` that had an id). Everything that would be downloaded (exports and the library backup; the
   preset, keyword and curve file dialogs have no web implementation yet) reaches the page as
@@ -213,6 +217,12 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   and LightCraft share one document, so any script on the page can drive the app and receive what it saves: use it
   only on a page you control. A photo handed in is held to the same size limit as in the iframe mode and refused
   before its bytes are copied.
+- **Handling a refused photo in either bridge.** After `lightcraft:ready`, LightCraft can also
+  send `lightcraft:failed` `{error}` when it refuses a `lightcraft:open`. This happens when the
+  file exceeds the library backup size cap, browser storage fails to save it, or adding it would
+  exceed the originals budget in a memory-only session. The `error` names the file. Show the
+  error and keep the editor open. Earlier photos remain available. The error carries
+  no request ID, so concurrent opens can be hard to tell apart.
 - **The page title names the open photo**: `<file name> — LightCraft`, with ` •` after the name while
   changes are not yet written to browser storage (`LightcraftApp::page_title`). eframe's web runner
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to

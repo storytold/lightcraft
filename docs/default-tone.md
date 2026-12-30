@@ -84,7 +84,7 @@ Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness 
 
 A new offset changes how photos already edited through such a profile render, so it needs a process of its own. The
 loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from V18's, and `default_tone::for_source` adds it from
-V49 on. V18 to V41 render as before. A smart preview is built without the imported profile, so it shows neither this
+V49 on. V18 to V48 render as before. A smart preview is built without the imported profile, so it shows neither this
 curve nor the offset; its stored facts have a field for the offset all the same.
 
 ## How it was measured
@@ -126,7 +126,7 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
 - The α7CR's offset was measured on ARW files, and only raws in the camera's own format get it. A DNG states its exposure
   itself (`BaselineExposure`), and a converter may already have put the camera's offset there; no converted file was
-  checked. So an α7CR DNG renders as on V41, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
+  checked. So an α7CR DNG renders as on V48, including one LightCraft wrote (Copy as DNG, DNG export, a merge): through
   a profile without a tone curve it misses the offset its ARW gets from V49. LightCraft's own DNGs are no safe exception:
   for a raw without colour matrices they state the brightness of the starting look there. So the
   commands that write a raw as a DNG don't drop the offset silently (merges do):
@@ -148,4 +148,4 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
-| 2026-12-27 | minor | V49: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V41 keep theirs |
+| 2026-12-30 | minor | V49: exposure offset for the Sony α7CR's own raws (ILCE-7CR). V18 to V48 keep theirs |

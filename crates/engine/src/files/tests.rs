@@ -2824,11 +2824,11 @@ fn the_a7cr_offset_waits_for_process_v49() {
     for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
         let before = SourceInfo { default_tone_later: 0.0, ..info.clone() };
         for exposure in [0.0, 0.5] {
-            // 42 to 48 name no process and render as V41
+            // 42 to 47 name no process and render as V41
             for process in [18, 37, 41, 48] {
                 assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
             }
-            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 49));
+            let (old, new) = (render(src, info, exposure, 48), render(src, info, exposure, 49));
             let mid = old.len() / 2;
             assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
         }

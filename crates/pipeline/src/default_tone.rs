@@ -176,12 +176,12 @@ mod tests {
     }
 
     /// An offset measured after V18 leaves every earlier process as it was, saved numbers without a process of their
-    /// own (42 to 48) included, and shifts the curve from V49.
+    /// own (42 to 47) included, and shifts the curve from V49.
     #[test]
     fn a_later_offset_applies_from_v49_only() {
         let ev = camera_ev_later("SONY ", "ilce-7cr");
         assert!(ev > 0.0);
-        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V41 have none");
+        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V48 have none");
         assert_eq!(camera_ev_later("Panasonic", "DC-S9"), 0.0);
         let info = SourceInfo { default_tone_later: ev, ..raw(Some(0.0)) };
         let mid = |v: u32, info: &SourceInfo| {
