@@ -3,7 +3,13 @@
 //! process says why it can't run.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
 
@@ -64,28 +70,112 @@ fn says_why(result: &Value) -> bool {
     result["isError"] == true && result["content"][0]["text"].as_str().is_some_and(|t| t.contains("worker threads could not start"))
 }
 
-/// A stand-in for the app: it answers every request, and `ui.render` writes the file asked for.
-fn app() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut out = stream.unwrap();
-            for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let result = match request["method"].as_str() {
-                    Some("engine.commands") => json!([]),
-                    Some("ui.render") => {
-                        std::fs::write(request["params"]["path"].as_str().unwrap(), b"the app's PNG").unwrap();
-                        json!({"width": 8, "height": 8})
-                    }
-                    _ => json!({"from": "the app"}),
-                };
-                writeln!(out, "{}", json!({"id": request["id"], "ok": true, "result": result})).unwrap();
+/// A stand-in for the app: it answers every request, and `ui.render` writes the picture a CLI run with
+/// [`App::temp`] as its temporary folder asks for, and no other file. Dropped, it stops listening
+/// and its folder is removed; the CLIs it serves end first, so declare them after it.
+struct App {
+    addr: String,
+    /// A folder of this app's own, holding `temp`.
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl App {
+    fn start() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("lightcraft-cli-app-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        // never recursive: a folder someone else made isn't used
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700).create(&dir).unwrap();
+        private.create(dir.join("tmp")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, temp) = (stop.clone(), dir.join("tmp"));
+        let listener = std::thread::spawn(move || {
+            for stream in listener.incoming().take_while(|_| !stopped.load(Ordering::SeqCst)) {
+                serve(stream.unwrap(), &temp);
             }
+        });
+        App { addr, dir, stop, listener: Some(listener) }
+    }
+
+    /// The temporary folder for the CLIs that render through this app.
+    fn temp(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // a connection wakes the listener, which then sees that it is to stop
+        if TcpStream::connect(&self.addr).is_ok()
+            && let Some(listener) = self.listener.take()
+        {
+            let _ = listener.join();
         }
-    });
-    addr
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Answers the requests of one connection until it is closed.
+fn serve(mut out: TcpStream, temp: &Path) {
+    for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
+        let request: Value = serde_json::from_str(&line).unwrap();
+        let result = match request["method"].as_str() {
+            Some("engine.commands") => Ok(json!([])),
+            Some("ui.render") => {
+                write_render(Path::new(request["params"]["path"].as_str().unwrap()), temp).map(|()| json!({"width": 8, "height": 8}))
+            }
+            _ => Ok(json!({"from": "the app"})),
+        };
+        let answer = match result {
+            Ok(result) => json!({"id": request["id"], "ok": true, "result": result}),
+            Err(error) => json!({"id": request["id"], "ok": false, "error": error}),
+        };
+        if writeln!(out, "{answer}").is_err() {
+            return;
+        }
+    }
+}
+
+/// Writes the picture to `path` when that is a new `render.png` in a folder the CLI made in `temp`.
+fn write_render(path: &Path, temp: &Path) -> Result<(), String> {
+    let folder = path.parent().unwrap_or(path);
+    let made_by_the_cli = folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lightcraft-mcp-"));
+    if !(path.ends_with("render.png") && made_by_the_cli && folder.parent() == Some(temp)) {
+        return Err(format!("not a render of this test: {}", path.display()));
+    }
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path);
+    file.and_then(|mut f| f.write_all(b"the app's PNG")).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The stand-in writes only the pictures its own CLIs ask for: a file elsewhere, or one that is
+/// already there, keeps what it holds.
+#[test]
+fn the_stand_in_app_leaves_existing_files_alone() {
+    let app = App::start();
+    let made = app.temp().join("lightcraft-mcp-1");
+    std::fs::create_dir(&made).unwrap();
+    let mut stream = TcpStream::connect(&app.addr).unwrap();
+    let mut answers = BufReader::new(stream.try_clone().unwrap()).lines();
+    let mut render = |path: &Path| -> Value {
+        writeln!(stream, "{}", json!({"id": 1, "method": "ui.render", "params": {"path": path}})).unwrap();
+        serde_json::from_str(&answers.next().unwrap().unwrap()).unwrap()
+    };
+    for path in [app.dir.join("render.png"), app.temp().join("render.png"), made.join("other.png"), made.join("render.png")] {
+        std::fs::write(&path, b"sentinel").unwrap();
+        let answer = render(&path);
+        assert_eq!(answer["ok"], false, "{}: {answer}", path.display());
+        assert_eq!(std::fs::read(&path).unwrap(), b"sentinel", "{}", path.display());
+    }
+    let elsewhere = app.dir.join("new.png");
+    assert_eq!(render(&elsewhere)["ok"], false);
+    assert!(!elsewhere.exists(), "nor does it make a file elsewhere");
+    std::fs::remove_file(made.join("render.png")).unwrap();
+    assert_eq!(render(&made.join("render.png"))["ok"], true);
 }
 
 #[test]
@@ -99,11 +189,11 @@ fn a_running_app_is_reached_without_a_thread_pool() {
     let stderr = String::from_utf8_lossy(&local.stderr);
     assert!(!local.status.success() && stderr.contains("worker threads could not start"), "{stderr}");
 
-    let addr = app();
-    let run = cli(&["run", "--connect", &addr, "library.info"]).output().unwrap();
+    let app = App::start();
+    let run = cli(&["run", "--connect", &app.addr, "library.info"]).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 
-    let mut mcp = Mcp::start(&mut cli(&["mcp", "--connect", &addr]));
+    let mut mcp = Mcp::start(cli(&["mcp", "--connect", &app.addr]).env("TMPDIR", app.temp()));
     let r = mcp.tool("command_run", json!({"id": "library.info"}));
     assert!(r["isError"] == false && r.to_string().contains("the app"), "{r}");
     let r = mcp.tool("render_photo", json!({"id": 1}));
