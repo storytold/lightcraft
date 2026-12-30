@@ -283,32 +283,53 @@ fn a_packet_that_a_repair_brings_back_is_still_the_one_that_was_read() {
 }
 
 /// The same for a sidecar that only Find Missing Photos knows to be the one that was read, when the repair brings it to the
-/// photo under another ending, as `Trip.xmp` would be `Trip.dng`'s (review of #6787).
+/// photo under another ending, as `Trip.xmp` would be `Trip.dng`'s. Also when it is copied there, because `a.png` keeps
+/// `a.xmp`, by the repair or by the rename itself; not when another file is in its place by then (review of #6787).
 #[test]
-fn a_repair_brings_along_what_the_search_saw_of_a_packet() {
-    let root = crate::tests_xmp::temp_dir("repair-keeps-found");
+fn a_move_brings_along_what_the_search_saw_of_a_packet() {
+    for (sibling, stuck, replaced) in [(false, true, false), (true, true, false), (true, false, false), (true, false, true)] {
+        a_found_packet_moves(sibling, stuck, replaced);
+    }
+}
+
+fn a_found_packet_moves(sibling: bool, stuck: bool, replaced: bool) {
+    let case = format!("sibling {sibling}, stuck {stuck}, replaced {replaced}");
+    let root = crate::tests_xmp::temp_dir("move-keeps-found");
     let (a, b) = (root.join("a.jpg"), root.join("Trip.jpg"));
     let sidecar = a.with_extension("xmp");
     let titled = lightcraft_meta::Metadata { title: Some("Read".into()), ..Default::default() };
     crate::tests_xmp::write_jpeg_xmp(&a, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
     std::fs::write(&sidecar, lightcraft_meta::write_xmp(&titled, None)).unwrap();
     std::fs::write(b.with_extension("dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    if sibling {
+        png(&a.with_extension("png"));
+    }
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [a, b.with_extension("dng")]})).unwrap();
     let id = s.catalog.photos().find(|p| p.file_name == "a.jpg").unwrap().id;
     let ending = SidecarEnding::of(&sidecar, &a.to_string_lossy()).unwrap();
     let seen = sidecar_stamp(&sidecar).unwrap();
     s.apply_system(Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) }).unwrap();
-    s.found_sidecars.lock().unwrap().insert(id, crate::cmd::missing::FoundSidecar { endings: vec![ending], seen });
-    let fs = PartialRename { sidecar, photo: b.clone() };
-    let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
-    assert!(s.apply_rename_with(&fs, &plans).is_err());
-    assert_eq!(queued(&s).len(), 1);
+    s.found_sidecars.lock().unwrap().insert(id, crate::cmd::missing::FoundSidecar { endings: vec![ending], seen: vec![seen] });
+    if replaced {
+        let other = lightcraft_meta::Metadata { title: Some("Never read".into()), ..Default::default() };
+        std::fs::write(&sidecar, lightcraft_meta::write_xmp(&other, None)).unwrap();
+    }
+    if stuck {
+        let fs = PartialRename { sidecar, photo: b.clone() };
+        let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
+        assert!(s.apply_rename_with(&fs, &plans).is_err());
+        assert_eq!(queued(&s).len(), 1, "{case}");
+    } else {
+        s.execute("photo.rename", &json!({"ids": [id.0], "template": "Trip"})).unwrap();
+    }
     s.xmp.auto_write = true;
     s.execute("photo.setMeta", &json!({"ids": [id.0], "title": ""})).unwrap();
-    assert!(queued(&s).is_empty());
+    assert!(queued(&s).is_empty(), "{case}");
+    assert_eq!(a.with_extension("xmp").exists(), sibling, "{case}");
     let saved = std::fs::read_to_string(root.join("Trip.jpg.xmp")).unwrap();
-    assert_eq!(lightcraft_meta::parse_xmp(&saved).unwrap().metadata.title, None, "cleared by the user");
+    let title = lightcraft_meta::parse_xmp(&saved).unwrap().metadata.title;
+    assert_eq!(title.as_deref(), replaced.then_some("Never read"), "{case}");
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -608,7 +608,8 @@ pub(crate) struct FoundSidecar {
     /// (`IMG_1.xmp` and `IMG_1.CR3.xmp`), and this says nothing of the other. More than one once a rename gave it
     /// another ending ([`Session::found_sidecar_renamed`]).
     pub endings: Vec<SidecarEnding>,
-    pub seen: RestoreStamp,
+    /// Which file it was, and each copy that a move made of that very one.
+    pub seen: Vec<RestoreStamp>,
 }
 
 impl ComparedSidecars {
@@ -1418,7 +1419,7 @@ fn note_found_sidecars(s: &mut Session, found: &[FoundFile], compared: &HashMap<
             && ending == same.ending
         {
             ops.push(Op::SetSidecarReadProfile { id: f.id, profile: Some(profile.to_string()) });
-            seen.push((f.id, FoundSidecar { endings: vec![ending], seen: same.seen }));
+            seen.push((f.id, FoundSidecar { endings: vec![ending], seen: vec![same.seen] }));
         }
     }
     if !ops.is_empty() {

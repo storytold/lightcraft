@@ -1564,7 +1564,7 @@ pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarEnding>)> {
 /// The other sidecar beside the file of `p` that this library saved since the one of [`sidecar_read`] was read, as after a
 /// change of how sidecars are named: `.xmp/.CR3.xmp/lc.color`, or `/.CR3.xmp/lc.color` when the record names none that was
 /// read. Any other sidecar with LightCraft's settings can be another library's.
-fn sidecar_saved(p: &Photo) -> Option<SidecarEnding> {
+pub(crate) fn sidecar_saved(p: &Photo) -> Option<SidecarEnding> {
     record_parts(p.sidecar_read_profile.as_deref()?).1.map(|ending| SidecarEnding(ending.to_string()))
 }
 
@@ -1607,18 +1607,15 @@ fn sidecar_saved_to(p: &Photo, path: &Path) -> Option<Op> {
     Some(Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, read.as_ref(), Some(&saved))) })
 }
 
-/// The op for `p` when LightCraft moves its file and `goes_along` tells what becomes of the sidecar that was read: its
-/// ending beside the file's new name, or `None` when it stays behind and one found there has not been read. No op when
-/// the record stays as it is.
-pub(crate) fn sidecar_moved(
-    p: &Photo,
-    planned: Option<&Option<String>>,
-    goes_along: impl FnOnce(&SidecarEnding) -> Option<SidecarEnding>,
-) -> Option<Op> {
+/// The op for `p` when LightCraft moves its file: `read` and `saved` are the endings that the sidecars its record names have
+/// beside the file's new name, or `None` for one that stays behind, as one found there has been neither read nor saved. No
+/// op when the record names none, or stays as it is.
+pub(crate) fn sidecar_moved(p: &Photo, planned: Option<&Option<String>>, read: Option<&SidecarEnding>, saved: Option<&SidecarEnding>) -> Option<Op> {
     let (profile, ending) = sidecar_read(p)?;
-    let ending = ending?;
-    let there = goes_along(&ending);
-    let profile = if there.as_ref() == Some(&ending) { p.sidecar_read_profile.clone() } else { Some(record(profile, there.as_ref(), None)) };
+    if ending.is_none() && sidecar_saved(p).is_none() {
+        return None;
+    }
+    let profile = Some(record(profile, read, saved.filter(|saved| read != Some(*saved))));
     (&profile != planned.unwrap_or(&p.sidecar_read_profile)).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
@@ -1717,9 +1714,9 @@ pub(crate) struct ProfileAtSave<'a> {
     /// Develop settings of LightCraft's in that sidecar are this library's, as far as the photo's record tells: it says
     /// that this library saved there ([`sidecar_saved`]), or the photo has no record ([`sidecar_read`]).
     pub ours: bool,
-    /// Which file that sidecar was when it was found to be the one that was read, where only that is known: another one in
-    /// its place was not read.
-    pub seen: Option<crate::import::RestoreStamp>,
+    /// Which file that sidecar was when it was found to be the one that was read (or a copy of that one), where only that is
+    /// known: another one in its place was not read.
+    pub seen: Vec<crate::import::RestoreStamp>,
     /// The imported profiles, which the other app's reference is resolved against
     /// ([`crate::profile_refs::resolve`]).
     pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
@@ -1831,7 +1828,8 @@ fn sidecar_contents(
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
     // (looked at after its content was read: one put there in between counts as another)
-    let read = profile.read && profile.seen.is_none_or(|seen| sidecar_stamp(path).is_some_and(|now| now.same_after_rename(seen)));
+    let read = profile.read
+        && (profile.seen.is_empty() || sidecar_stamp(path).is_some_and(|now| profile.seen.iter().any(|seen| now.same_after_rename(*seen))));
     let unread = text.map(|old| unread_properties(old, &fresh, read, profile.ours)).unwrap_or_default();
     owned.retain(|p| !unread.contains(p));
     if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
@@ -2485,10 +2483,10 @@ impl Session {
         let unnamed = matches!(read, Some((_, None)));
         let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let is_found = found.contains_key(&id);
-        let seen = found.get(&id).filter(|found| found.endings.iter().any(read_here)).map(|found| found.seen);
+        let seen = found.get(&id).filter(|found| found.endings.iter().any(read_here)).map(|found| found.seen.clone()).unwrap_or_default();
         drop(found);
         // (where the record names no sidecar, Find Missing Photos may have seen the one that was read)
-        let here = if unnamed { seen.is_some() } else { read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here)) };
+        let here = if unnamed { !seen.is_empty() } else { read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here)) };
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || (unnamed && !is_found);
         let profile = ProfileAtSave {
@@ -2535,12 +2533,24 @@ impl Session {
         }
     }
 
-    /// LightCraft moves photo `id`, and its sidecar goes along from `was` to `now`: what Find Missing Photos saw of it holds
-    /// under both names, as the move can still fail or be undone.
-    pub(crate) fn found_sidecar_renamed(&self, id: PhotoId, was: &SidecarEnding, now: &SidecarEnding) {
+    /// LightCraft moved photo `id`, and its sidecar with the ending `was` went along `from` its old place `to` the one where
+    /// its ending is `now`: what Find Missing Photos saw of it holds under both names, as the move can still fail or be
+    /// undone. It holds of a copy too, where the copied file is still there and the one that was seen.
+    pub(crate) fn found_sidecar_moved(&self, id: PhotoId, was: &SidecarEnding, now: &SidecarEnding, from: &Path, to: &Path) {
+        use crate::rename::{MoveFs, RealFs};
         let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(found) = found.get_mut(&id).filter(|found| found.endings.contains(was) && !found.endings.contains(now)) {
+        let Some(found) = found.get_mut(&id).filter(|found| found.endings.contains(was)) else { return };
+        if !found.endings.contains(now) {
             found.endings.push(now.clone());
+        }
+        if from != to
+            && let (Some(source), Some(copy)) = (sidecar_stamp(from), sidecar_stamp(to))
+            && found.seen.iter().any(|seen| source.same_after_rename(*seen))
+            && !found.seen.contains(&copy)
+            && let (Ok(source), Ok(content)) = (RealFs.packet_version(from), RealFs.packet_version(to))
+            && source == content
+        {
+            found.seen.push(copy);
         }
     }
 
@@ -3231,7 +3241,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] }
             )
             .is_err()
         );
@@ -3255,7 +3265,7 @@ mod tests {
             "t",
             false,
             false,
-            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] },
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] },
         )
         .unwrap();
         assert!(!merged && data == fresh);
@@ -3284,7 +3294,7 @@ mod tests {
                 "t",
                 false,
                 false,
-                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: None, luts: &[] }
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), read: true, ours: false, seen: Vec::new(), luts: &[] }
             )
             .is_err()
         );

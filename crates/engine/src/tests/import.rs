@@ -2662,6 +2662,37 @@ fn another_librarys_sidecar_under_the_other_name_is_unread_until_it_is_saved() {
     assert_eq!(title(), None, "cleared in the one this library saved");
 }
 
+/// `photo.jpg.xmp` was read and `photo.xmp` saved, then `photo.dng` turns up, whose sidecar `photo.xmp` is from then on. It
+/// stays there when the JPEG is renamed, so the `trip.xmp` of another library beside the new name was never saved here.
+#[test]
+fn a_saved_sidecar_that_stays_behind_is_not_the_one_at_the_new_name() {
+    let dir = super::TestDir::new("saved-sidecar-stays");
+    let file = dir.join("photo.jpg");
+    let packet = |meta: lightcraft_meta::Metadata| lightcraft_meta::write_xmp(&meta, None);
+    super::xmp::write_jpeg_xmp(&file, &packet(Default::default()));
+    std::fs::write(dir.join("photo.jpg.xmp"), packet(lightcraft_meta::Metadata { rating: Some(2), ..Default::default() })).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    std::fs::write(dir.join("photo.xmp"), packet(Default::default())).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "stem"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Teton dawn"})).unwrap();
+    // (what this library saved, as another one's)
+    let foreign = std::fs::read(dir.join("photo.xmp")).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false, "naming": "full"})).unwrap();
+    let raw = dir.join("photo.dng");
+    std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    s.execute("photo.rename", &json!({"ids": ids, "template": "trip"})).unwrap();
+    assert!(dir.join("photo.xmp").is_file() && dir.join("trip.jpg.xmp").is_file() && !dir.join("trip.xmp").exists());
+    std::fs::remove_file(dir.join("trip.jpg.xmp")).unwrap();
+    std::fs::write(dir.join("trip.xmp"), foreign).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "stem"})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(dir.join("trip.xmp")).unwrap()).unwrap().metadata;
+    assert_eq!((saved.rating, saved.title.as_deref()), (Some(4), Some("Teton dawn")));
+}
+
 /// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
 /// it there.
 #[test]
