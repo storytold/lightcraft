@@ -338,17 +338,23 @@ fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, 
             ui,
             |ui, viewport| {
                 let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + NAME_ROW)), Sense::hover());
+                let overscan = viewport.expand(cell);
+                let cell_local = |i: usize| {
+                    let (c, r) = (i % cols, i / cols);
+                    Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0))
+                };
                 if let Some(target) = want_focus
                     && target < n
                 {
-                    let (c, r) = (target % cols, target / cols);
-                    let target_local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
-                    ui.scroll_to_rect(target_local.translate(area.min.to_vec2()), None);
+                    ui.scroll_to_rect(cell_local(target).translate(area.min.to_vec2()), None);
                 }
+                // Keep one keyboard entry point when duplicates or unreadable files fill the
+                // viewport and overscan, so Tab still enters the grid and scrolls to it (#7470).
+                let has_visible_importable = (0..n).any(|i| cell_local(i).intersects(overscan) && d.importable(i));
+                let fallback_entry = (!has_visible_importable).then(|| (0..n).find(|&i| d.importable(i))).flatten();
                 for i in 0..n {
-                    let (c, r) = (i % cols, i / cols);
-                    let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + NAME_ROW)), vec2(cell, cell + 20.0));
-                    if !local.intersects(viewport.expand(cell)) {
+                    let local = cell_local(i);
+                    if !local.intersects(overscan) && fallback_entry != Some(i) {
                         continue;
                     }
                     let Ok(slot) = u32::try_from(i) else { continue };
@@ -357,8 +363,9 @@ fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, 
                     if want_focus == Some(i) {
                         focused = true;
                     }
-                    if let Some(mv) = candidate_cell(app, ui, d, i, rect, want_focus == Some(i))
-                        && let Some(next) = next_importable(d, i, cols, mv)
+                    let moves = candidate_cell(app, ui, d, i, rect, want_focus == Some(i));
+                    if !moves.is_empty()
+                        && let Some(next) = next_importable_after(d, i, cols, &moves)
                     {
                         move_to = Some(next);
                     }
@@ -864,6 +871,18 @@ fn next_importable(d: &ImportDialog, i: usize, cols: usize, mv: craft::behavior:
     }
 }
 
+fn next_importable_after(d: &ImportDialog, start: usize, cols: usize, moves: &[craft::behavior::NavMove]) -> Option<usize> {
+    let mut cur = start;
+    let mut moved = false;
+    for &mv in moves {
+        if let Some(next) = next_importable(d, cur, cols, mv) {
+            cur = next;
+            moved = true;
+        }
+    }
+    moved.then_some(cur)
+}
+
 /// Draw one import-dialog candidate cell: register `import:{i}`, request the cell's thumbnail,
 /// paint the selection checkbox, and label duplicates, unreadable or trashed files. A click or
 /// Space/Enter on an importable cell toggles it (Shift extends the range); arrow keys move focus
@@ -875,10 +894,10 @@ fn candidate_cell(
     i: usize,
     rect: Rect,
     want_focus: bool,
-) -> Option<craft::behavior::NavMove> {
+) -> Vec<craft::behavior::NavMove> {
     let t = Tokens::get(ui.ctx());
-    let c = d.candidates.get(i).cloned()?;
-    let Ok(slot_index) = u32::try_from(i) else { return None };
+    let Some(c) = d.candidates.get(i).cloned() else { return Vec::new() };
+    let Ok(slot_index) = u32::try_from(i) else { return Vec::new() };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let refused = d.restore_refused(i).map(str::to_owned);
@@ -892,7 +911,7 @@ fn candidate_cell(
     // The cell is host-painted; importable cells are focusable controls with arrow navigation and
     // badge text in their accessible name. Non-importable cells stay hover-only labels so they
     // aren't Tab stops while keeping their error tooltips (#3342, #7470).
-    let (mut clicked, mut focused_now, mut arrow) = (false, false, None);
+    let (mut clicked, mut focused_now, mut arrows) = (false, false, Vec::new());
     if !controls::measuring(ui) {
         let spec = if ok {
             crate::panels::detail::host::Target::new(accessible).tooltip(tip).selected(on).arrows()
@@ -903,8 +922,11 @@ fn candidate_cell(
         if want_focus && ok {
             out.response.request_focus();
         }
+        if ok && out.response.gained_focus() {
+            ui.scroll_to_rect(img, None);
+        }
         focused_now = ok && out.response.has_focus();
-        arrow = out.arrows().first().map(|(mv, _)| *mv);
+        arrows = out.arrows().iter().map(|(mv, _)| *mv).collect();
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
         clicked = out.clicked();
     }
@@ -956,7 +978,7 @@ fn candidate_cell(
         let shift = ui.input(|input| input.modifiers.shift);
         d.click(i, shift);
     }
-    arrow
+    arrows
 }
 
 /// Where a cell's badge goes: top right, or under the checkbox when the text is too wide to sit
@@ -1122,5 +1144,8 @@ mod a11y_tests {
         assert_eq!(next_importable(&d, 2, 2, NavMove::Up), Some(0));
         assert_eq!(next_importable(&d, 0, 2, NavMove::Back), None);
         assert_eq!(next_importable(&d, 4, 2, NavMove::Forward), None);
+        assert_eq!(next_importable_after(&d, 0, 2, &[NavMove::Forward, NavMove::Forward]), Some(4));
+        assert_eq!(next_importable_after(&d, 0, 2, &[NavMove::Forward, NavMove::Back]), Some(0));
+        assert_eq!(next_importable_after(&d, 2, 2, &[NavMove::Forward, NavMove::Forward]), Some(4));
     }
 }
