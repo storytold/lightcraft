@@ -24,9 +24,10 @@ pub fn write_file_durable(path: &str, bytes: &[u8]) -> Result<(), String> {
 pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     let p = std::path::Path::new(path);
     crate::file_access::check_write(p)?;
-    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    // the atomic writer publishes beside the lexical parent, so that folder is checked too
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    crate::file_access::check_write(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
 }
 

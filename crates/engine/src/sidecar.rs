@@ -2233,6 +2233,9 @@ impl Session {
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         crate::file_access::check_write_process(&path).map_err(EngineError::Other)?;
+        // the atomic write publishes beside the lexical path, so the folder it names is judged too
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::file_access::check_write_process(folder).map_err(EngineError::Other)?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = p.sidecar_read_profile.is_some();

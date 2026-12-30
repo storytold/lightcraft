@@ -389,6 +389,9 @@ struct PartFile {
 impl PartFile {
     /// Create a staging file beside the requested slideshow output.
     fn new(target: &Path) -> Result<(PartFile, std::fs::File), String> {
+        // the staging file lies beside the lexical target: its folder is judged with the target's own link
+        let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        crate::file_access::check_write(parent)?;
         crate::file_access::check_write(target)?;
         if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

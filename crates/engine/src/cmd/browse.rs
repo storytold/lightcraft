@@ -368,6 +368,11 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
     crate::file_access::check_movable(from)?;
     crate::file_access::check_write(to)?;
     let (src, dst) = (Path::new(from), Path::new(to));
+    // the entry is removed from its parent folder, so that folder is judged too (absolute: a bare name has an empty parent)
+    let absolute_src = std::path::absolute(src).map_err(|e| format!("{from}: {e}"))?;
+    if let Some(parent) = absolute_src.parent() {
+        crate::file_access::check_write(parent)?;
+    }
     if !src.is_dir() {
         return Err(format!("{from} is not a folder (moved or deleted?)"));
     }

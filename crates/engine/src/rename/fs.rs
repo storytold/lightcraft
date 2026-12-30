@@ -161,6 +161,9 @@ impl MoveFs for RealFs {
     /// Rename a file without replacing an existing destination.
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         crate::file_access::check_write(a).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        // the folder that holds `a` is changed too: a link to an outside folder must not pass on its target's name
+        let dir = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::file_access::check_write(dir).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         crate::file_access::check_write(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
         if self.exists(b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", b.display())));
