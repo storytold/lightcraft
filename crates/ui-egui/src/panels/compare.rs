@@ -215,10 +215,11 @@ pub(crate) fn deselect_hidden(app: &mut LightcraftApp) {
     if !culling(app) || !selection.ids.iter().chain(&selection.active).any(|id| app.session.is_hidden(*id)) {
         return;
     }
-    let active = app.session.active();
+    let (active, mask) = (app.session.active(), app.session.active_mask);
     select_shown(app, active);
-    // (a brush stroke held on the hidden photo must not go on with the one now active)
-    if app.session.active() != active {
+    // (a brush stroke held on the hidden photo must not go on with the one now active, nor one on a mask that selecting
+    // puts down with a new mask)
+    if (app.session.active(), app.session.active_mask) != (active, mask) {
         app.cancel_brush_gesture();
     }
 }
