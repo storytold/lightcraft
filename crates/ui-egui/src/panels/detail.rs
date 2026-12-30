@@ -26,6 +26,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod pins;
 mod point_pick;
 pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
@@ -94,10 +95,11 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
         spot: usize,
         source: bool,
+        last: Point,
         /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
         /// of the drag moves nothing.
         held: Option<retouch::HeldSpot>,
@@ -455,6 +457,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !selecting_area && (!own_cursor || (right == RightPanel::Masking && app.ui.tool == "maskPointColor")) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
+    let busy = navigating || selecting_area || !app.ui.tool.is_empty() || app.space_hand.is_some();
+    pins::show(app, ui, id, img_rect, busy);
     if !navigating && !selecting_area {
         let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
@@ -567,7 +571,12 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     let key = egui::Id::unique("loupe-menu-background");
     if resp.secondary_clicked() {
         let around = resp.interact_pointer_pos().is_some_and(|p| !on_photo(photos, p));
-        resp.ctx.data_mut(|d| d.insert_temp(key, around));
+        // (the pointer is on the menu by the time a row runs)
+        let place = super::scopes::hovered_point(app, &resp.ctx);
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(key, around);
+            d.insert_temp(key.with("place"), place);
+        });
     }
     let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let mut open = false;
@@ -584,11 +593,35 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
                 }
             }
         });
+        if let Some(place) = resp.ctx.data(|d| d.get_temp::<Option<[f32; 2]>>(key.with("place"))).flatten() {
+            pin_here(app, ui, id, place);
+        }
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
     if !open && !resp.secondary_clicked() {
-        resp.ctx.data_mut(|d| d.remove::<bool>(key));
+        resp.ctx.data_mut(|d| {
+            d.remove::<bool>(key);
+            d.remove::<Option<[f32; 2]>>(key.with("place"));
+        });
+    }
+}
+
+/// The photo menu's row that pins the pixel values of the point right-clicked, while the values have a place to show.
+fn pin_here(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, place: [f32; 2]) {
+    use craft::ui::contract::{Props as _, Show as _};
+    if !crate::pixel_pins::on_photo(app) {
+        return;
+    }
+    let room = crate::pixel_pins::of(app, id).len() < crate::pixel_pins::MAX;
+    let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Pin Pixel Values Here")).enabled(room).show(ui);
+    if host::live(ui) {
+        crate::widgets::register_response("loupeMenu:pinPixelValues", row.response.rect, &row.response);
+    }
+    if row.ran
+        && let Err(e) = app.run("view.pixelPins", json!({"add": place}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
 }
 

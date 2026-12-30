@@ -367,6 +367,7 @@ impl TitleCompose {
             frame: None,
             slide_photo: None,
             decoded: None,
+            solved_upright: None,
         }
     }
 }

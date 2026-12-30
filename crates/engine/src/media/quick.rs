@@ -76,6 +76,7 @@ impl QuickJob {
             frame: None,
             slide_photo: None,
             decoded: None,
+            solved_upright: None,
         })
     }
 
@@ -97,6 +98,7 @@ impl QuickJob {
             frame: None,
             slide_photo: None,
             decoded: None,
+            solved_upright: None,
         };
         let rendered = |image: Rgba8| {
             let histogram = Histogram::of_srgb8(&image);

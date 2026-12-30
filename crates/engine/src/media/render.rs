@@ -171,6 +171,8 @@ pub struct RenderResult {
     /// A slide job's result: the size in pixels of the photo's render the slide was composed
     /// from, which sets where the slide's layout put the photo ([`RenderJob::with_slide`]).
     pub slide_photo: Option<[usize; 2]>,
+    /// The automatic perspective correction the photo was rendered with, when the settings only name it.
+    pub solved_upright: Option<lightcraft_pipeline::upright::Solved>,
 }
 
 impl RenderJob {
@@ -443,6 +445,7 @@ impl RenderJob {
             frame: None,
             slide_photo: None,
             decoded: None,
+            solved_upright: None,
         }
     }
 
@@ -534,6 +537,7 @@ impl RenderJob {
                 frame: None,
                 slide_photo: None,
                 decoded: None,
+                solved_upright: None,
             };
         }
         let kept = self.cache_reads().find_map(|(cache, key)| {
@@ -573,6 +577,7 @@ impl RenderJob {
                 frame: None,
                 slide_photo: None,
                 decoded: None,
+                solved_upright: None,
             };
         }
         if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
@@ -609,6 +614,7 @@ impl RenderJob {
                 frame: None,
                 slide_photo: None,
                 decoded: None,
+                solved_upright: None,
             };
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
@@ -658,6 +664,7 @@ impl RenderJob {
                         frame: None,
                         slide_photo: None,
                         decoded: None,
+                        solved_upright: None,
                     };
                 }
                 let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
@@ -682,6 +689,7 @@ impl RenderJob {
                         frame: None,
                         slide_photo: None,
                         decoded: None,
+                        solved_upright: None,
                     };
                 }
                 // Views and exports use the GPU when there is one (waiting for the device if it is
@@ -715,8 +723,11 @@ impl RenderJob {
                         frame: None,
                         slide_photo: None,
                         decoded: None,
+                        solved_upright: None,
                     };
                 }
+                // (from the analysis the render uses too, which is kept)
+                let solved_upright = lightcraft_pipeline::upright::Solved::of(src, &info, &self.settings);
                 let pixels_needed = self.cache.is_some()
                     || (self.view_cache.is_some() && self.request.quality == Quality::Full)
                     || (self.display.is_some() && self.slide.is_some());
@@ -746,6 +757,7 @@ impl RenderJob {
                                 frame: None,
                                 slide_photo: None,
                                 decoded: None,
+                                solved_upright: None,
                             };
                         }
                     }
@@ -772,6 +784,7 @@ impl RenderJob {
                             frame: Some(frame),
                             slide_photo: None,
                             decoded: None,
+                            solved_upright,
                         };
                     }
                     Some(OnScreen::Pixels(r, fallback)) => (r, fallback),
@@ -865,6 +878,7 @@ impl RenderJob {
                     frame: None,
                     slide_photo: None,
                     decoded: None,
+                    solved_upright,
                 }
             }
             Err(e) => self.failed(e),
