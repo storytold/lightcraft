@@ -3192,7 +3192,7 @@ impl Session {
             // (an automatic Upright this step brings without its correction is worked out now, not only once the drag ends:
             // a spot moved in between is placed by it. Pixels that don't load are not asked for again on every step)
             let first = self.interaction.as_ref().is_some_and(|i| i.history_control.is_none());
-            if spots_need_upright(&shown) && (first || !spots_need_upright(&shown_now)) {
+            if spots_need_upright(&shown_now, &shown) && (first || !spots_need_upright(&shown_now, &shown_now)) {
                 let mut op = Op::SetDevelop { id, settings: Arc::new(shown.clone()), label: label.into(), edited: None };
                 self.solve_upright_in(&mut op);
                 if let Op::SetDevelop { settings, .. } = op {
@@ -3330,14 +3330,15 @@ impl Session {
     }
 
     /// Work out the automatic Upright of the photos `op` gives one without its correction (Sync, a preset), when they have
-    /// heal spots on the photo before the warp: else the render alone would know where the corrected picture shows those, not
-    /// their outlines and the commands that edit them. A photo whose pixels don't load keeps the mode alone.
+    /// heal spots: else the render alone would know where the corrected picture shows those, not their outlines and the
+    /// commands that edit them. The spots still on the corrected frame then go on the photo, as in [`Self::place_spots`],
+    /// which couldn't tell their place. A photo whose pixels don't load keeps the mode alone.
     fn solve_upright_in(&mut self, op: &mut Op) {
         let mut asked: Vec<(usize, PhotoId, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
-                if spots_need_upright(settings) {
+                if spots_need_upright(&self.develop_of(*id).unwrap_or_default(), settings) {
                     asked.push((at, *id, settings.clone()));
                 }
                 at += 1;
@@ -3350,7 +3351,20 @@ impl Session {
             for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with(&photos, crate::media::SourceLevel::Preview)) {
                 match src {
                     Ok((src, info)) => {
-                        changed.insert(*at, Arc::new(lightcraft_pipeline::upright::resolve(&src, &info, d).into_owned()));
+                        let solved = |d: &DevelopSettings| lightcraft_pipeline::upright::resolve(&src, &info, d).into_owned();
+                        let mut new = solved(d);
+                        if new.spots.iter().any(|s| !s.on_photo)
+                            && let Some(frame) = self.mask_frame(*id, &new)
+                        {
+                            // (one the photo had is where the picture showed it before this edit)
+                            let now = self.develop_of(*id).filter(|now| now.orientation == new.orientation);
+                            let old = now.and_then(|now| Some((self.mask_frame(*id, &solved(&now))?, now)));
+                            for spot in &mut new.spots {
+                                let had = old.as_ref().filter(|(_, now)| now.spots.contains(spot));
+                                lightcraft_pipeline::mask_space::attach_spot(spot, had.map_or(&frame, |(old, _)| old));
+                            }
+                        }
+                        changed.insert(*at, Arc::new(new));
                     }
                     Err(e) => log::warn!("Upright on photo {}: {e}", id.0),
                 }
@@ -4526,10 +4540,12 @@ use tests::face_recognize as tests_face_recognize;
 #[cfg(test)]
 use tests::xmp as tests_xmp;
 
-/// Whether `d` has heal spots on the photo before the warp and an automatic Upright without its correction, so that only a
-/// render would know where the corrected picture shows them.
-fn spots_need_upright(d: &DevelopSettings) -> bool {
-    d.spots.iter().any(|s| s.on_photo) && lightcraft_pipeline::upright::needs_resolution(d)
+/// Whether settings `d`, about to replace `now`, have heal spots whose place only a render would know: `d` names an automatic
+/// Upright without its correction, or `now` did and they are still on the frame it corrects.
+fn spots_need_upright(now: &DevelopSettings, d: &DevelopSettings) -> bool {
+    use lightcraft_pipeline::upright::needs_resolution;
+    let left = || needs_resolution(now) && d.spots.iter().any(|s| !s.on_photo && now.spots.contains(s));
+    !d.spots.is_empty() && (needs_resolution(d) || left())
 }
 
 /// `settings` with `spots` for its own, if there are any.

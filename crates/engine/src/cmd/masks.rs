@@ -1589,7 +1589,8 @@ fn spot_edit(s: &mut Session, id: PhotoId, i: usize, label: &str, f: impl FnOnce
     } else if own.on_photo
         && let Some(frame) = s.mask_frame(id, &d)
     {
-        spot = lightcraft_pipeline::mask_space::attach_edited(&own, &spot, &frame);
+        spot = lightcraft_pipeline::mask_space::attach_edited(&own, &spot, &frame)
+            .ok_or_else(|| bad("spot.update", "that is too far out of the picture for a spot the lens correction shows only in part"))?;
     }
     d.spots[i] = spot;
     s.set_develop(id, d, label)

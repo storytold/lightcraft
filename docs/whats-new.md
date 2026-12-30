@@ -573,8 +573,9 @@
   change Perspective Correction, the Transform sliders or a lens correction. Before, the photo moved under the spots:
   dust that was gone came back beside the healed place (#7431).
 - Photos healed before look the same. Their spots follow too, from the next edit on.
-- The library is upgraded for this (format 42). Older versions of LightCraft can't open it afterwards; the files it was
-  are kept beside it.
+- The library is upgraded for this (format 42), and older versions of LightCraft can't open it then. Copies of its catalog
+  from before (snapshot and log) are kept beside it, but not of its preferences: to be able to go back, see
+  [Going back to an older version](catalog-persistence.md#going-back-to-an-older-version) first.
 
 ### LUT profiles look the same in every colour space
 - With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its

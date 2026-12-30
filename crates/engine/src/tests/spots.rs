@@ -524,11 +524,8 @@ fn an_upright_mode_alone_is_worked_out_for_a_photo_with_spots() {
     assert!(set(&mut s));
 }
 
-/// The same in a drag, where a spot is moved before the drag is stored: it ends up where the drag showed it.
-#[test]
-fn a_spot_moved_in_a_drag_that_brings_an_upright_mode_stays_where_it_was_put() {
-    // straight lines, photographed with a camera held askew
-    let dir = super::TestDir::new("spot-upright-drag");
+/// A library with one photo: straight lines, photographed with a camera held askew.
+fn askew(dir: &super::TestDir) -> Session {
     let (sin, cos) = 3.5_f64.to_radians().sin_cos();
     let img = lightcraft_raster::Rgba8::from_fn(720, 480, |x, y| {
         let (x, y) = (x as f64 - 360.0, y as f64 - 240.0);
@@ -541,6 +538,56 @@ fn a_spot_moved_in_a_drag_that_brings_an_upright_mode_stays_where_it_was_put() {
     std::fs::write(&file, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    s
+}
+
+/// A spot of a photo whose automatic Upright has no correction yet, just added or from before, goes on the photo where the
+/// corrected picture shows it, whatever the edit that puts it there changes besides.
+#[test]
+fn a_spot_under_an_upright_mode_alone_keeps_its_place_on_the_photo() {
+    use lightcraft_develop::{DevelopSettings, Upright};
+    let dir = super::TestDir::new("spot-upright-alone");
+    let mut s = askew(&dir);
+    let id = s.active().unwrap();
+    let mut start = (*s.develop_of(id).unwrap()).clone();
+    (start.geometry.upright, start.geometry.upright_transform) = (Upright::Level, None);
+    let exposure = |d: &mut DevelopSettings| d.light.exposure = 0.5;
+    let vertical = |d: &mut DevelopSettings| d.geometry.vertical = 40.0;
+    let off = |d: &mut DevelopSettings| d.geometry.upright = Upright::Off;
+    let mut places = Vec::new();
+    for drag in [false, true] {
+        for (added, edit) in
+            [(true, &exposure as &dyn Fn(&mut DevelopSettings)), (true, &vertical), (false, &exposure), (false, &vertical), (false, &off)]
+        {
+            let mut d = start.clone();
+            d.spots = if added { Vec::new() } else { vec![old_spot()] };
+            let op = lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Old".into(), edited: None };
+            s.catalog.apply(op).unwrap();
+            if drag {
+                s.begin_interaction("Edit").unwrap();
+            }
+            if added {
+                s.execute("spot.add", &json!({"points": [[0.3, 0.35]], "source": [0.1, 0.05]})).unwrap();
+            }
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            edit(&mut d);
+            s.set_develop(id, d, "Edit").unwrap();
+            if drag {
+                s.end_interaction().unwrap();
+            }
+            assert!(spots(&s)[0].on_photo, "drag: {drag}, added: {added}");
+            places.push(spots(&s)[0].points[0]);
+        }
+    }
+    assert!(places[0].dist(old_spot().points[0]) > 1e-3, "the photo gets a correction: {places:?}");
+    assert!(places.iter().all(|p| p.dist(places[0]) < 1e-6), "{places:?}");
+}
+
+/// The same in a drag, where a spot is moved before the drag is stored: it ends up where the drag showed it.
+#[test]
+fn a_spot_moved_in_a_drag_that_brings_an_upright_mode_stays_where_it_was_put() {
+    let dir = super::TestDir::new("spot-upright-drag");
+    let mut s = askew(&dir);
     let id = s.active().unwrap();
     s.execute("spot.add", &json!({"points": [[0.1, 0.15]], "source": [0.1, 0.05]})).unwrap();
     let shown = |s: &Session| s.spots_on_frame(id, &s.develop_of(id).unwrap())[0].points[0];

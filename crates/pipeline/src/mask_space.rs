@@ -169,12 +169,16 @@ fn shown_at(f: &Frame, p: Point) -> Option<Point> {
 
 /// Spot `own`, which is on the photo, with its places edited on the corrected image of `frame`: `edited` is what
 /// [`spot_on_frame`] made of it, changed. Points of a stroke that the image shows nowhere are not in `edited`; they stay part
-/// of the stroke and move along with the first one it does show.
-pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Spot {
+/// of the stroke and move along with the first one it does show. `None` for a stroke with such points that can't go back on
+/// the photo ([`attach_spot`]): on the corrected image it would lose them.
+pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Option<Spot> {
     let mut on = edited.clone();
     attach_spot(&mut on, frame);
-    if !own.on_photo || !on.on_photo || on.points.len() == own.points.len() {
-        return on;
+    if !own.on_photo || on.points.len() == own.points.len() {
+        return Some(on);
+    }
+    if !on.on_photo {
+        return None;
     }
     let f = frame.for_mask(true);
     let shown: Vec<bool> = own.points.iter().map(|p| shown_at(&f, *p).is_some()).collect();
@@ -183,7 +187,7 @@ pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Spot {
         let mut placed = std::mem::take(&mut on.points).into_iter();
         on.points = own.points.iter().zip(&shown).map(|(p, shown)| shown.then(|| placed.next()).flatten().unwrap_or(*p + by)).collect();
     }
-    on
+    Some(on)
 }
 
 /// How much longer a short distance at `p` on the corrected image of `f` is on the photo before the warp.
@@ -567,11 +571,15 @@ mod tests {
         let mut edited = spot_on_frame(&own, &frame).into_owned();
         assert!((1..3).contains(&edited.points.len()), "{edited:?}");
         edited.points.iter_mut().for_each(|p| p.x += 0.02);
-        let moved = attach_edited(&own, &edited, &frame);
+        let moved = attach_edited(&own, &edited, &frame).expect("it stays in the picture");
         assert_eq!(moved.points.len(), 3);
         assert!(moved.points.iter().zip(&own.points).all(|(a, b)| a.x > b.x + 0.005 && (a.y - b.y).abs() < 0.01), "{moved:?}");
         let back = spot_on_frame(&moved, &frame);
         assert!(back.points.iter().zip(&edited.points).all(|(a, b)| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6), "{back:?}");
+        // with its source far out of the picture it can't go back on the photo, and off it the hidden part would be lost
+        let first = edited.points[0];
+        edited.source_offset = Some(Point::new(1.5 - first.x, -0.5 - first.y));
+        assert_eq!(attach_edited(&own, &edited, &frame), None);
     }
 
     /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where
