@@ -219,6 +219,12 @@ impl Desktop {
         self.versioning
     }
 
+    /// The links as they are on disk now, or as last read if that fails.
+    pub(crate) fn current_links(&mut self) -> Vec<Link> {
+        let _ = self.links.reload();
+        self.links.all.clone()
+    }
+
     pub fn links(&self) -> &[Link] {
         &self.links.all
     }
@@ -666,8 +672,13 @@ impl Desktop {
 
     /// Stores what a transfer changed in the link that led to `file`, unless it was unlinked meanwhile.
     fn keep(&mut self, file: &str, link: &Link) -> Result<()> {
-        self.links.update(&link.path, file, |old| {
-            *old = Link { photo: old.photo.take(), edits_for: old.edits_for.take(), ..link.clone() };
+        self.keep_sent(file, link, None)
+    }
+
+    /// [`Self::keep`] after the upload `key`.
+    fn keep_sent(&mut self, file: &str, link: &Link, key: Option<&str>) -> Result<()> {
+        self.links.update_sent(&link.path, file, key, |old| {
+            *old = Link { path: old.path.clone(), photo: old.photo.take(), edits_for: old.edits_for.take(), ..link.clone() };
         })?;
         Ok(())
     }
@@ -736,7 +747,14 @@ impl Desktop {
             Ok(())
         };
         // The app may have saved this copy while the download ran.
-        replace_unchanged(&link.path, receive, || has_unsent(&link))?;
+        let links = &mut self.links;
+        replace_unchanged(&link.path, receive, || {
+            links.reload()?;
+            if !new && links.find(&link.path).is_none_or(|known| known.file != link.file) {
+                return Err(Error::Disk("it was moved or unlinked while the new version was downloaded".into()));
+            }
+            has_unsent(&link)
+        })?;
         link.version = version;
         link.synced = URL_SAFE_NO_PAD.encode(hasher.finalize());
         (link.waiting, link.conflict, link.attempt) = (false, None, None);
@@ -959,9 +977,10 @@ impl Desktop {
             }
             self.call(Method::POST, &format!("/v1/uploads/{}/complete", upload.id), &[], None)?
         };
+        let key = link.attempt.as_ref().map(|attempt| attempt.key.clone());
         accept(&mut link, receipt, source.sha256);
         let saved = if link.conflict.is_some() { Saved::Conflict } else { Saved::Current };
-        self.keep(&file, &link)?;
+        self.keep_sent(&file, &link, key.as_deref())?;
         Ok(saved)
     }
 

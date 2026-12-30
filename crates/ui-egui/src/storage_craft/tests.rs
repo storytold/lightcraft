@@ -168,9 +168,13 @@ fn a_renamed_photo_keeps_its_link_and_takes_in_a_new_photo_and_its_edits_togethe
     mine.command("library.select", json!({"ids": [id]}));
     mine.edit("First");
     mine.connect(&server);
+    mine.click("link:storageGuide");
+    assert!(mine.pages.try_recv().unwrap().ends_with("docs/storage-craft.md"));
     mine.click("button:storageAdd");
     mine.until("added", sent);
 
+    // Renamed again before the first rename has settled.
+    mine.command("photo.rename", json!({"ids": [id], "template": "cove"}));
     mine.command("photo.rename", json!({"ids": [id], "template": "shore"}));
     mine.edit("Second");
     mine.until("sent again", |app| {

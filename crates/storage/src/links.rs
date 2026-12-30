@@ -119,9 +119,15 @@ impl Links {
 
     /// Changes the link for `path` if it still leads to `file`. Another window may have unlinked it, and it stays so.
     pub(crate) fn update(&mut self, path: &Path, file: &str, edit: impl FnOnce(&mut Link)) -> Result<bool> {
+        self.update_sent(path, file, None, edit)
+    }
+
+    /// [`Self::update`] after the upload `key`, which also finds the link when the file was moved while it was sent.
+    pub(crate) fn update_sent(&mut self, path: &Path, file: &str, key: Option<&str>, edit: impl FnOnce(&mut Link)) -> Result<bool> {
+        let sent = |link: &Link| key.is_some() && link.attempt.as_ref().map(|attempt| attempt.key.as_str()) == key;
         let mut found = false;
         self.change(|all| {
-            if let Some(link) = all.iter_mut().find(|link| link.file == file && same_file(&link.path, path)) {
+            if let Some(link) = all.iter_mut().find(|link| link.file == file && (sent(link) || same_file(&link.path, path))) {
                 edit(link);
                 found = true;
             }

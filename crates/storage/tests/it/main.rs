@@ -389,6 +389,31 @@ fn a_file_unlinked_while_it_is_sent_stays_unlinked() {
 }
 
 #[test]
+fn a_file_moved_while_it_is_sent_keeps_its_link() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = server.app("photocraft", folder.path());
+    server.connect(&mut app, &[]);
+    let mine = write(folder.path(), "e.psd", "base");
+    app.save_new(&mine, "e.psd").unwrap();
+    std::fs::write(&mine, large("f")).unwrap();
+    let moved = folder.path().join("moved.psd");
+    let options = server.options("photocraft", folder.path());
+    let links = folder.path().join("photocraft/links.json");
+    let (saved, ()) = while_sending(&mut app, &mine, &links, || {
+        let worker = Worker::start(options, || {}).unwrap();
+        std::fs::rename(&mine, &moved).unwrap();
+        worker.send(Request::Moved { files: vec![(mine.clone(), moved.clone())] });
+        assert_eq!(worker.snapshot().links[0].path, moved, "at once, not after the transfer");
+    });
+    assert_eq!(saved, Ok(Saved::Current));
+    assert_eq!(app.save(&moved, false), Ok(Saved::Unchanged));
+    let link = app.link(&moved).unwrap().clone();
+    assert!(app.links().len() == 1 && !link.waiting);
+    assert_eq!(server.versions(&link.file).len(), 2);
+}
+
+#[test]
 fn edits_made_offline_keep_their_photo_version_through_a_restart_and_a_rename() {
     let Some(server) = Server::start(true) else { return };
     let folder = tempfile::tempdir().unwrap();

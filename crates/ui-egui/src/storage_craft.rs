@@ -27,6 +27,9 @@ use crate::text_field::TextField;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+/// The guide to this window.
+const GUIDE: &str = "https://github.com/storytold/lightcraft/blob/main/docs/storage-craft.md";
+
 /// Automatic sidecar writes follow every edit. They are sent once the edits pause this long.
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -202,11 +205,19 @@ fn follow_moves(connection: &mut Connection, session: &lightcraft_engine::Sessio
         let to = |path: PathBuf| moves.iter().find(|(from, _)| *from == path).map_or(path, |(_, to)| to.clone());
         connection.pending =
             std::mem::take(&mut connection.pending).into_iter().map(|(sidecar, (photo, due))| (to(sidecar), (to(photo), due))).collect();
+        for link in &mut connection.snapshot.links {
+            link.path = to(std::mem::take(&mut link.path));
+        }
+        // A request that still names the old place finds nothing there, so what was not sent is asked for again.
+        let links = &connection.snapshot.links;
+        for sidecar in links.iter().filter(|link| link.is_unsent() && moves.iter().any(|(_, to)| *to == link.path)) {
+            if let Some(photo) = links.iter().find(|link| link.craft_id == sidecar.craft_id && sidecar.photo_id() == Some(&link.file)) {
+                connection.pending.entry(sidecar.path.clone()).or_insert_with(|| (photo.path.clone(), Instant::now() + QUIET));
+            }
+        }
         connection.worker.send(Request::Moved { files: moves });
-        // The links still name the old places until the client has followed.
-        return;
     }
-    let photos = || connection.snapshot.links.iter().filter(|link| link.photo_id().is_none() && !link.file.is_empty()).map(|link| &link.path);
+    let photos = || connection.snapshot.links.iter().filter(|link| link.photo_id().is_none()).map(|link| &link.path);
     let places = &connection.places;
     if places.library == library && places.count == session.catalog.len() && photos().eq(&places.linked) {
         return;
@@ -223,12 +234,8 @@ fn follow_moves(connection: &mut Connection, session: &lightcraft_engine::Sessio
 fn send_written(connection: &mut Connection, ctx: &egui::Context) {
     let written = std::mem::take(&mut *connection.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     for (photo, sidecar) in written {
-        let version = connection.link(&photo).map(|link| link.version.clone());
-        // One that was just renamed is linked under its old name until the client has followed.
-        if version.is_none() && !connection.places.photos.values().any(|path| *path == photo) {
-            continue;
-        }
-        connection.worker.send(Request::NoteSidecar { photo: photo.clone(), sidecar: sidecar.clone(), version });
+        let Some(version) = connection.link(&photo).map(|link| link.version.clone()) else { continue };
+        connection.worker.send(Request::NoteSidecar { photo: photo.clone(), sidecar: sidecar.clone(), version: Some(version) });
         connection.pending.insert(sidecar, (photo, Instant::now() + QUIET));
     }
     let now = Instant::now();
@@ -510,6 +517,13 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut StorageDialog) {
         live_label(ui, crate::i18n::tr("Working…"), t.text_dim);
     } else if !connection.status.is_empty() {
         live_label(ui, &connection.status, if connection.failed { t.caution } else { t.text_dim });
+    }
+    let guide = ui.link(crate::i18n::tr("About Storage Craft in LightCraft"));
+    register(ui, "link:storageGuide", guide.rect);
+    if guide.clicked()
+        && let Err(error) = crate::links::open(app, GUIDE)
+    {
+        app.toast(ui.ctx(), error);
     }
     if let Some(ask) = ask {
         run(app, d, ask);

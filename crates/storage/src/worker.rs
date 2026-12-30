@@ -121,15 +121,17 @@ impl Worker {
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, stopping) = (snapshot.clone(), stop.clone());
         std::thread::Builder::new().name("storage-craft".into()).spawn(move || {
-            let publish = |desktop: &Desktop, busy: bool, connecting: bool| {
-                let next = Snapshot {
+            let publish = |desktop: &mut Desktop, busy: bool, connecting: bool| {
+                // Held while the links are read, so that a move meanwhile is not taken back.
+                let mut shared = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *shared = Snapshot {
                     craft_id: desktop.craft_id().map(str::to_owned),
                     versioning: desktop.versioning(),
-                    links: desktop.links().to_vec(),
+                    links: desktop.current_links(),
                     busy,
                     connecting,
                 };
-                *shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+                drop(shared);
                 wake();
             };
             while let Ok(request) = inbox.recv() {
@@ -137,20 +139,29 @@ impl Worker {
                 if connecting {
                     stopping.store(false, Ordering::Relaxed);
                 }
-                publish(&desktop, true, connecting);
+                publish(&mut desktop, true, connecting);
                 run(&mut desktop, &mut query, request, &stopping, &|desktop| publish(desktop, true, false), &mut |event| {
                     let _ = outbox.send(event);
                     wake();
                 });
-                publish(&desktop, false, false);
+                publish(&mut desktop, false, false);
             }
         })?;
         Ok(Self { requests, events, snapshot, stop, folder })
     }
 
-    /// Queues `request`. That a file was saved is on disk before this returns, because the app may quit while the
-    /// request waits behind a transfer.
+    /// Queues `request`. That a file was saved or moved is on disk before this returns, because the app may quit while
+    /// the request waits behind a transfer.
     pub fn send(&self, request: Request) {
+        if let Request::Moved { files } = &request {
+            let mut snapshot = self.snapshot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Ok(mut links) = Links::open(&self.folder)
+                && links.follow(files).is_ok()
+            {
+                snapshot.links = links.all;
+                return;
+            }
+        }
         // The thread does the same when it gets there, and reports what fails.
         let _ = match &request {
             Request::Saved { path, .. } | Request::Noted { path } => Links::open(&self.folder).and_then(|mut links| links.note(path)),
@@ -182,7 +193,14 @@ impl Drop for Worker {
     }
 }
 
-fn run(desktop: &mut Desktop, query: &mut String, request: Request, stop: &AtomicBool, connected: &dyn Fn(&Desktop), emit: &mut dyn FnMut(Event)) {
+fn run(
+    desktop: &mut Desktop,
+    query: &mut String,
+    request: Request,
+    stop: &AtomicBool,
+    connected: &dyn Fn(&mut Desktop),
+    emit: &mut dyn FnMut(Event),
+) {
     let path = match &request {
         Request::Saved { path, .. }
         | Request::Noted { path }
@@ -204,7 +222,7 @@ fn perform(
     query: &mut String,
     request: Request,
     stop: &AtomicBool,
-    connected: &dyn Fn(&Desktop),
+    connected: &dyn Fn(&mut Desktop),
     emit: &mut dyn FnMut(Event),
 ) -> Result<()> {
     match request {
@@ -244,6 +262,10 @@ fn perform(
             let _ = list(desktop, query, emit);
         }
         Request::SaveSidecar { photo, sidecar } => {
+            // Moved or deleted since. A moved one is sent from its new place.
+            if !sidecar.try_exists()? {
+                return Ok(());
+            }
             let saved = desktop.save_sidecar(&photo, &sidecar)?;
             emit(Event::SidecarSaved { path: sidecar, saved });
         }
