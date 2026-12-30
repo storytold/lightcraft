@@ -186,7 +186,8 @@ fn auto_sync_reads_the_white_of_an_active_photo_outside_the_selection() {
 }
 
 /// Another raw at the photo's path now isn't the photo: its white isn't recorded, nor is it read at every edit. The same
-/// where the catalog or the read has no content hash: the path and the size don't tell that it is the photo's file.
+/// where the catalog or the read has no content hash: the path and the size don't tell that it is the photo's file. When
+/// the catalog has none, the file isn't read at all.
 #[test]
 fn only_the_white_of_the_photos_own_file_is_taken() {
     let cases = [
@@ -216,7 +217,8 @@ fn only_the_white_of_the_photos_own_file_is_taken() {
         for temp in [5500, 5600] {
             s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
         }
-        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(white), 1), "{stored:?}, {found:?}");
+        let read = usize::from(stored.is_some_and(|hash| !hash.is_empty()));
+        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(white), read), "{stored:?}, {found:?}");
         assert_eq!(wb(&s, ids[0]).0, 5600.0, "{stored:?}, {found:?}: the edit is made");
     }
 }

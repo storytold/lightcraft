@@ -1065,6 +1065,8 @@ impl crate::Session {
             if self.media.as_shot_unread.contains(&id) {
                 continue;
             }
+            // (without a hash to compare with, the read, which takes the whole file, could tell nothing)
+            let Some(known) = crate::cmd::missing::stored_hash(p) else { continue };
             if self.media.availability.is_offline(path) || (self.media.online_only)(std::path::Path::new(path)) {
                 self.media.as_shot_unread.insert(id);
                 continue;
@@ -1075,8 +1077,7 @@ impl crate::Session {
                 continue;
             };
             self.media.as_shot_rechecked.insert(id);
-            let same_file = crate::cmd::missing::stored_hash(p).is_some_and(|known| info.content_hash.as_deref() == Some(known));
-            if !same_file {
+            if info.content_hash.as_deref() != Some(known) {
                 continue;
             }
             // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
