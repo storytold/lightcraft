@@ -132,6 +132,10 @@ fn import_render_export_real_file() {
             call(2, "set_develop", json!({"values": {"light.exposure": 0.5}})),
             call(3, "render_photo", json!({"format": "jpeg", "size": 64})),
             call(4, "export", json!({"path": out.to_string_lossy(), "longEdge": 48})),
+            call(5, "set_develop", json!({"values": {"light.exposure": 1.0}})),
+            call(6, "set_develop", json!({"values": {"light.exposure": 1.5}})),
+            call(7, "command_run", json!({"id": "history.compress"})),
+            call(8, "command_run", json!({"id": "history.list"})),
         ],
     );
     for r in &replies {
@@ -139,6 +143,8 @@ fn import_render_export_real_file() {
     }
     assert_eq!(replies[0]["result"]["structuredContent"]["imported"].as_array().unwrap().len(), 1);
     assert_eq!(replies[2]["result"]["content"][0]["mimeType"], "image/jpeg");
+    assert_eq!(replies[6]["result"]["structuredContent"]["removed"], 1);
+    assert_eq!(replies[7]["result"]["structuredContent"]["history"], json!(["Import", "Exposure", "Exposure"]));
     let jpg = std::fs::read(&out).unwrap();
     assert_eq!(&jpg[..2], &[0xff, 0xd8]);
     let d = lightcraft_codecs::decode(&jpg, Default::default()).unwrap();

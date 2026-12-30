@@ -1287,6 +1287,63 @@ fn render_preview_returns_structured_size() {
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
 
+#[test]
+fn removing_originals_requires_a_server_grant_across_command_routes() {
+    let mut s = server();
+    let trash = json!({"id":"library.emptyRecentlyDeleted", "params":{"files":"trash"}});
+    for (name, args) in [
+        ("command_run", json!({"id":"photo.trashFiles"})),
+        ("run_command", json!({"command":"dialog.trashFiles"})),
+        ("cmd_photo_trashFiles", json!({})),
+        ("command_batch", json!({"steps":[trash]})),
+    ] {
+        let result = rpc(&mut s, 1, "tools/call", json!({"name":name,"arguments":args}));
+        assert!(result["result"]["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let run = |s: &mut Server, args: Value| rpc(s, 2, "tools/call", json!({"name":"command_run","arguments":args}));
+    assert_eq!(run(&mut s, json!({"id":"library.emptyRecentlyDeleted"}))["result"]["isError"], false);
+    assert_eq!(run(&mut s.with_trash_files(true), trash)["result"]["isError"], false);
+}
+
+#[test]
+fn trash_redo_requires_a_server_grant_across_command_routes() {
+    use lightcraft_engine::trash::{Bin, BinError};
+    use std::path::{Path, PathBuf};
+
+    // Demo photos have no files. A stand-in Trash lets them exercise history on every platform.
+    struct DemoBin;
+    impl Bin for DemoBin {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            panic!("demo photos have no files to trash: {}", path.display());
+        }
+    }
+
+    let mut session = lightcraft_engine::Session::with_demo();
+    session.trash = std::sync::Arc::new(DemoBin);
+    let id = session.active().unwrap().0;
+    session.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    assert_eq!(session.execute("photo.trashFiles", &json!({"ids": [id]})).unwrap()["removed"], 1);
+    session.execute("edit.undo", &json!({})).unwrap();
+    session.execute("edit.undo", &json!({})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let call = |s: &mut Server, name: &str, args: Value| rpc(s, 1, "tools/call", json!({"name": name, "arguments": args}))["result"].clone();
+    let spoof = json!({(lightcraft_engine::REDO_WITHOUT_TRASH): false});
+    let redo = json!({"id": "edit.redo", "params": spoof});
+
+    // Two steps in one request see different redo entries. Only the rating is applied.
+    let batch = call(&mut s, "command_batch", json!({"steps": [redo, redo]}));
+    assert_eq!(batch["structuredContent"]["completed"], 1, "{batch}");
+    assert_eq!(batch["structuredContent"]["failed"], 1, "{batch}");
+    assert!(batch["structuredContent"]["results"][1]["error"].as_str().unwrap().contains("--allow-trash-files"), "{batch}");
+
+    for (name, args) in [("command_run", redo), ("run_command", json!({"command": "edit.redo", "params": spoof})), ("cmd_edit_redo", spoof)] {
+        let result = call(&mut s, name, args);
+        assert!(result["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let result = call(&mut s.with_trash_files(true), "cmd_edit_redo", json!({(lightcraft_engine::REDO_WITHOUT_TRASH): true}));
+    assert_eq!(result["isError"], false, "{result}");
+}
+
 /// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116): a batch keeps the copies
 /// in the step's result, counts the step as failed and stops there, as for any other command's failed save.
 #[test]
@@ -1303,6 +1360,11 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
             "unsaved".into()
         }
     }
+    // (each command alone is an error too, and keeps the copies)
+    for (tool, args) in [("command_run", json!({"id": "photo.editExternal"})), ("cmd_photo_editExternal", json!({}))] {
+        let r = call_tool(&mut Unsaved, tool, &args);
+        assert!(r.is_error && r.structured.is_some_and(|v| v["copies"][0]["id"] == 1), "{tool}");
+    }
     let steps = json!([{"id": "photo.editExternal"}, {"id": "photo.editExternal"}]);
     let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
     assert!(r.is_error);
@@ -1310,6 +1372,17 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["failed"], 1, "{v}");
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}
+
+/// An import that added its rows but could not write them to disk (#7125) counts as failed for a runner of several
+/// commands; the same rows saved do not.
+#[test]
+fn an_import_that_could_not_be_saved_counts_as_failed() {
+    assert!(crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": [], "notSaved": "disk full"})));
+    assert!(!crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": []})));
+    // so does an export that wrote its files or sheet but could not save their History boundaries
+    assert!(crate::result_failed(&json!({"files": [{"path": "a.jpg"}], "notSaved": "disk full"})));
+    assert!(crate::result_failed(&json!({"path": "sheet.pdf", "pages": 1, "notSaved": "disk full"})));
 }
 
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
@@ -1329,7 +1402,7 @@ fn a_batch_stops_at_erased_files_that_could_not_be_saved() {
         }
     }
     let steps = json!([{"id": "photo.trashFiles"}, {"id": "photo.trashFiles"}]);
-    let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
+    let r = crate::tools::call_tool_with_access(&mut Unsaved, "command_batch", &json!({"steps": steps}), true);
     assert!(r.is_error);
     let v = r.structured.expect("counts");
     assert_eq!(v["failed"], 1, "{v}");

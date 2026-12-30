@@ -549,7 +549,7 @@ fn build_psd(rle: bool, with_alpha: bool, icc: &[u8]) -> Vec<u8> {
     } else {
         b.extend_from_slice(&0u32.to_be_bytes());
     }
-    let planes: Vec<[u8; 6]> = vec![[255, 0, 0, 10, 20, 30], [0, 255, 0, 40, 50, 60], [0, 0, 255, 70, 80, 90], [255, 255, 128, 0, 64, 255]];
+    let planes: Vec<[u8; 6]> = vec![[255, 0, 0, 10, 20, 30], [0, 255, 0, 40, 50, 60], [0, 0, 255, 70, 80, 90], [255, 255, 128, 0, 255, 255]];
     let planes = &planes[..channels as usize];
     if rle {
         b.extend_from_slice(&1u16.to_be_bytes());
@@ -589,8 +589,42 @@ fn psd_composite() {
             assert!((q[0] - Trc::Gamma(1.8).to_linear(20.0 / 255.0)).abs() < 1e-4);
             if alpha {
                 assert!((d.alpha.as_ref().unwrap().get(2, 1) - 1.0).abs() < 1e-6);
+                // a decode that gives it alpha is one `can_carry_alpha` counts (PSD and PSB alike)
+                assert!(Format::Psd.can_carry_alpha());
             }
         }
+    }
+}
+
+/// A transparent PSD's composite is stored blended with white: half-transparent red is stored as
+/// pink and decodes as red.
+#[test]
+fn psd_white_matte_is_removed() {
+    let mut b = build_psd(false, true, &write_named(NamedSpace::ProPhoto));
+    // the first pixel of the G, B and alpha planes (4 planes of 6 samples end the file)
+    let planes = b.len() - 24;
+    for plane in [1, 2, 3] {
+        b[planes + plane * 6] = 128;
+    }
+    let d = decode(&b, DecodeOptions::default()).unwrap();
+    let p = d.image.get(0, 0);
+    assert!(p[0] > 0.99 && p[1] < 0.01 && p[2] < 0.01, "{p:?}");
+    assert!((d.alpha.as_ref().unwrap().get(0, 0) - 128.0 / 255.0).abs() < 1e-3);
+}
+
+/// The formats whose decodes can carry transparency, by file name extension (the export memory
+/// estimate charges their alpha planes, issue #2976).
+#[test]
+fn formats_that_can_carry_alpha() {
+    for ext in ["png", "TIF", "tiff", "webp", "gif", "bmp", "jxl", "HEIC", "heif", "hif", "AVIF", "psd", "PSB"] {
+        let f = Format::from_extension(ext).unwrap_or_else(|| panic!("{ext} is an image format"));
+        assert!(f.can_carry_alpha(), "{ext}");
+    }
+    for ext in ["jpg", "JPEG"] {
+        assert!(!Format::from_extension(ext).unwrap().can_carry_alpha(), "{ext}");
+    }
+    for ext in ["nef", "dng", "cr3", "txt", ""] {
+        assert_eq!(Format::from_extension(ext), None, "{ext}");
     }
 }
 

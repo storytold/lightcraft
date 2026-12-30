@@ -71,8 +71,10 @@ impl Catalog {
     /// two photos would be in the stack.
     pub fn group_ops(&mut self, top: PhotoId, members: &[PhotoId], collapsed: bool) -> Option<Op> {
         let mut order: Vec<PhotoId> = Vec::new();
-        let push = |order: &mut Vec<PhotoId>, p: PhotoId| {
-            if !order.contains(&p) && self.photos.contains_key(&p) {
+        // sets, not a search of the lists: a selection can be the whole library (CWE-407)
+        let mut seen = crate::DedupSet::new();
+        let mut push = |order: &mut Vec<PhotoId>, p: PhotoId| {
+            if self.photos.contains_key(&p) && seen.insert(p) {
                 order.push(p);
             }
         };
@@ -81,9 +83,10 @@ impl Catalog {
             push(&mut order, *m);
         }
         let mut touched: Vec<StackId> = Vec::new();
-        for p in order.clone() {
-            if let Some(s) = self.stack_of(p)
-                && !touched.contains(&s.id)
+        let mut seen_stacks = crate::DedupSet::new();
+        for p in &order {
+            if let Some(s) = self.stack_of(*p)
+                && seen_stacks.insert(s.id)
             {
                 touched.push(s.id);
             }
@@ -270,6 +273,15 @@ impl Catalog {
         let mut seen = HashSet::new();
         let kept = |id: &PhotoId| self.file_of(*id).is_none_or(|path| best.get(path) == Some(id));
         ids.iter().copied().filter(|id| kept(id) && seen.insert(*id)).collect()
+    }
+
+    /// The photos of `asked` that a merge of `frames` (one photo per file, as [`Catalog::bracket_sets`] gives them) was
+    /// asked for in another form: those not in `frames` that are of the same file as one of them, such as a virtual
+    /// copy asked for where its photo is the frame. `frames` is left out of the result; `asked` keeps its order.
+    pub fn asked_as_frames(&self, frames: &[PhotoId], asked: &[PhotoId]) -> Vec<PhotoId> {
+        let files: HashSet<&str> = frames.iter().filter_map(|id| self.file_of(*id)).collect();
+        let mut seen: HashSet<PhotoId> = frames.iter().copied().collect();
+        asked.iter().copied().filter(|id| self.file_of(*id).is_some_and(|path| files.contains(path)) && seen.insert(*id)).collect()
     }
 
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
@@ -563,6 +575,37 @@ mod tests {
         assert_eq!(iso_seconds("garbage"), None);
     }
 
+    /// A large selection keeps photo and stack deduplication linear in the candidates visited.
+    #[test]
+    fn a_large_group_is_gathered_once_each_in_order() {
+        const N: usize = 200_000;
+        let mut c = Catalog::new();
+        let add = |i: usize| Op::AddPhoto {
+            photo: Box::new(Photo::new(PhotoId(i as u64 + 1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00")),
+        };
+        c.apply(Op::Batch { ops: (0..N).map(add).collect() }).unwrap();
+        let ids: Vec<PhotoId> = (1..=N as u64).map(PhotoId).collect();
+        // every pair is a stack, and only each pair's first photo is picked (twice)
+        let pairs = ids
+            .chunks(2)
+            .enumerate()
+            .map(|(i, pair)| Op::AddStack { stack: Stack { id: StackId(i as u64 + 1), photos: pair.to_vec(), collapsed: true } });
+        c.apply(Op::Batch { ops: pairs.collect() }).unwrap();
+        let picked: Vec<PhotoId> = ids.iter().copied().step_by(2).collect();
+        let members = [picked.clone(), picked.clone()].concat();
+        let photo_work = crate::tests::dedup::key_work::<PhotoId>();
+        let stack_work = crate::tests::dedup::key_work::<StackId>();
+        let op = c.group_ops(picked[0], &members, false).unwrap();
+        crate::tests::dedup::assert_work::<PhotoId>(photo_work, 1 + members.len() + ids.len());
+        crate::tests::dedup::assert_work::<StackId>(stack_work, picked.len());
+        c.apply(op).unwrap();
+        assert_eq!(c.stacks().count(), 1);
+        let photos = &c.stack_of(picked[0]).unwrap().photos;
+        assert_eq!(photos.len(), N);
+        assert_eq!(photos[..picked.len()], picked[..], "the picked photos first, in order");
+        assert!(photos[picked.len()..].iter().eq(ids.iter().skip(1).step_by(2)), "then the rest of their stacks, in order");
+    }
+
     #[test]
     fn group_merge_set_top_remove_and_arrange() {
         let (mut c, ids) = cat(6, &[]);
@@ -690,10 +733,10 @@ mod tests {
         assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[2], ids[1]]);
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
         // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
-        c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None }).unwrap();
         assert_eq!(c.one_per_file(&[ids[1], copy]), vec![copy]);
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
-        c.apply(Op::SetDeleted { id: ids[1], deleted: false }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None }).unwrap();
         // so does one whose capture time was changed, taking it out of the bracket its copy is still in
         let undo = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);

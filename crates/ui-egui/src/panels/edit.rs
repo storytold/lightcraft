@@ -34,6 +34,7 @@ mod lens_blur;
 mod lens_profile_picker;
 mod light_controls;
 mod mixer;
+mod point_color_field;
 mod sliders;
 mod value_keys;
 pub(crate) use value_keys::{slider_command, take_horizontal};
@@ -59,7 +60,8 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
     value_keys::guard(app, ctx);
 }
 
-use curve::curve_editor;
+pub use curve::MaskCurveDrag;
+pub(crate) use curve::{CurveTarget, curve_editor, frame_begin as curve_frame_begin};
 use grading::grading;
 pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
@@ -69,8 +71,10 @@ use histogram::soft_proofing;
 use lens_blur::lens_blur;
 use mixer::mixer;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool, mask_point_color};
+#[cfg(test)]
+pub(crate) use sliders::reload_preview_only;
 pub use sliders::{apply_slider_out, sub_title};
-pub(crate) use sliders::{control, control_override, end_hidden_drag, reload_preview_only};
+pub(crate) use sliders::{cancel_captured_slider, captured_slider_is_live, control, control_override, end_hidden_drag, preview_only_panel_notice};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};
 
 /// The White Balance Selector's options, under its row while it is armed (`tool.wbOptions`).
@@ -341,11 +345,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     if let Some(why) = &preview_only {
-        let reload =
-            egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| crate::widgets::preview_only_notice(ui, "edit", why)).inner;
-        if reload {
-            reload_preview_only(app, ui.ctx(), id);
-        }
+        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| preview_only_panel_notice(app, ui, "edit", id, why));
     }
     let n = app.session.selection.ids.len();
     if n > 1 && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
@@ -378,11 +378,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                super::profiles::applied_profile_label(app, &d.profile.id),
+                &super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
             );
+            if let Some(look) = lightcraft_engine::camera_looks::find(&d.profile.id) {
+                let _ = r.clone().on_hover_text(crate::i18n::tr(&look.description));
+            }
             // a speculative pass (egui sizing, an SDK measure) shows no menu: its rows would claim the real run's ids
             if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
                 use craft::ui::contract::ShowContainer as _;
@@ -412,6 +415,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     });
+    super::profiles::missing_look_notice(app, ui, id);
     let local_tone = app.session.source_info(id).local_tone.is_some();
     let infrared = app.session.catalog.photo(id).filter(|p| p.fitted_look() && !is_dcp_id(&p.develop.profile.id)).map(|p| p.develop.infrared);
     if super::profiles::shows_profile_amount(app, &d.profile.id) {
@@ -477,7 +481,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.toggle_flyout("curve");
         }
         if open {
-            curve_editor(app, ui, id, d);
+            curve_editor(app, ui, id, d, CurveTarget::Photo);
         }
         ui.add_space(gap.section);
     });
@@ -524,7 +528,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(gap.stack);
         let open = app.ui.flyout_open("mixer");
-        if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
+        if flyout_row(ui, "mixer", if bw { "B&W Mixer" } else { "Color Mixer" }, Icon::Palette, open).clicked() {
             app.ui.toggle_flyout("mixer");
         }
         if open {
@@ -546,7 +550,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         let open = app.ui.flyout_open("grading");
-        if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::Presets, open).clicked() {
+        if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::GradeAll, open).clicked() {
             app.ui.toggle_flyout("grading");
         }
         if open {
@@ -723,17 +727,21 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         return;
     }
     let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
-    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    // the list changes with the photo, its camera, the lens database in use and its order, and is asked for only then
+    let order = match app.ui.settings.lens_order {
+        lightcraft_engine::lens_profiles::LensOrder::Name => "name",
+        lightcraft_engine::lens_profiles::LensOrder::MakerFocal => "maker",
+    };
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation(), order).hash(&mut h);
         h.finish()
     };
     let picked = ui
         .vertical(|ui| {
             lens_profile_picker::show(ui, key, chosen, || {
-                app.run("lens.profiles", json!({"id": id.0}))
+                app.run("lens.profiles", json!({"id": id.0, "order": order}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
                     .unwrap_or_default()
