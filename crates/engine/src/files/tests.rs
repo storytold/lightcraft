@@ -2980,6 +2980,37 @@ fn convert_to_dng_judges_the_a7cr_by_the_bytes_it_converts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The file is read once to convert it, however many virtual copies could have the offset if its camera had one.
+#[test]
+fn convert_to_dng_reads_a_raw_once_for_all_its_copies() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = [0, 3].map(|copies| {
+        let (dir, mut s, id) = a7cr_library(&format!("reads-{copies}"));
+        for _ in 0..copies {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("photo.virtualCopy", &json!({})).unwrap();
+        }
+        // another camera's file: every photo passes the checks before the decoded raw clears them
+        std::fs::write(dir.join("a.arw"), sony_arw("ILCE-7M4")).unwrap();
+        for p in s.catalog.photos() {
+            assert!(crate::cmd::convert::offset_look(&s, p).is_some());
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        s.media.file_bytes = Some(Arc::new(move |path: &str| {
+            count.fetch_add(path.ends_with("a.arw") as usize, SeqCst);
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
+        let r = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(s.catalog.photos().filter(|p| p.format == "DNG").count(), copies + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        reads.load(SeqCst)
+    });
+    assert_eq!(reads, [1, 1], "reads without and with virtual copies");
+}
+
 /// Redo doesn't put a photo on its DNG when it has the offset by now: its profile was missing when it was converted and is
 /// back since.
 #[test]
