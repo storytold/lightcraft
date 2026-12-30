@@ -397,6 +397,7 @@ impl Session {
     /// [`Self::add_presets_each`] for presets whose profile references were resolved since their files were read, which
     /// may have given them a fingerprint: each with whether its file had one ([`crate::profile_refs::knows_file`]).
     pub(crate) fn add_presets_from_files(&mut self, presets: Vec<(bool, Preset)>) -> Vec<Option<String>> {
+        use crate::profile_refs::KeptFiles;
         use std::collections::{HashMap, HashSet};
         // indexed: a collection of 10 000+ presets was quadratic (minutes) to import
         let mut ids: HashSet<String> = self.presets.iter().map(|q| q.id.clone()).collect();
@@ -406,26 +407,28 @@ impl Session {
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
         type Key = (String, String, serde_json::Value);
         // For a preset that names a profile (`profile.look`), what its reference resolved to is not in the key, and the
-        // fingerprint it keeps of its profile's file is beside it. A preset repeats one with its key
+        // files it finds its profile by are beside it. A preset repeats one with its key
         // - if its file had no fingerprint, whatever it resolved to now (its profile may have been renamed since, and the
         //   stored preset still has it)
-        // - else if that one keeps the same fingerprint, as no other finds that file
-        let key_of = |p: &Preset| -> (Key, Option<u128>) {
+        // - else if that one keeps the same files, as any other can apply another profile, now or once one is imported.
+        //   One that applies no profile that fills in repeats one that does, too (here that profile was renamed since)
+        let key_of = |p: &Preset| -> (Key, Option<KeptFiles>) {
             let mut settings = canonical_numbers(&p.settings);
-            let fingerprint = crate::profile_refs::take_resolved(&mut settings);
-            ((p.name.clone(), p.group.clone(), settings), fingerprint)
+            let files = crate::profile_refs::take_resolved(&mut settings);
+            ((p.name.clone(), p.group.clone(), settings), files)
         };
-        // the fingerprints each key's presets keep (empty: none keeps one)
-        let mut present: HashMap<Key, HashSet<u128>> = HashMap::new();
-        for (key, fingerprint) in self.presets.iter().map(key_of) {
-            present.entry(key).or_default().extend(fingerprint);
+        // the files each key's presets keep (empty: none keeps one), each also without the profile that fills in
+        let mut present: HashMap<Key, HashSet<KeptFiles>> = HashMap::new();
+        let with_and_without = |files: Option<KeptFiles>| files.into_iter().flat_map(|f| [f, f.without_fill_in()]);
+        for (key, files) in self.presets.iter().map(key_of) {
+            present.entry(key).or_default().extend(with_and_without(files));
         }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
         for (knew_file, mut p) in presets {
-            let (key, fingerprint) = key_of(&p);
-            if present.get(&key).is_some_and(|kept| !knew_file || fingerprint.is_none_or(|f| kept.contains(&f))) {
+            let (key, files) = key_of(&p);
+            if present.get(&key).is_some_and(|kept| !knew_file || files.is_none_or(|f| kept.contains(&f))) {
                 added.push(None);
                 continue;
             }
@@ -441,7 +444,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.entry(key).or_default().extend(fingerprint);
+            present.entry(key).or_default().extend(with_and_without(files));
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }

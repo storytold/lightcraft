@@ -60,12 +60,35 @@ pub(crate) fn knows_file(settings: &Value) -> bool {
     settings.pointer("/profile/look").and_then(kept_fingerprint).is_some()
 }
 
+/// The files a reference finds its profile by, and how: two references with the same name, group and UUID find the
+/// same profiles only if these are the same too.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct KeptFiles {
+    /// [`FINGERPRINT`].
+    fingerprint: u128,
+    /// [`PROVISIONAL`].
+    provisional: bool,
+    /// [`FILLS_IN`].
+    fills_in: Option<u128>,
+}
+
+impl KeptFiles {
+    /// These without the profile that fills in: what a reference keeps while no profile fills in for it.
+    pub(crate) fn without_fill_in(self) -> Self {
+        Self { fills_in: None, ..self }
+    }
+}
+
 /// Take what [`apply`] sets in a preset that names a profile out of its `settings`, leaving what the reference itself
-/// says. Returns the fingerprint it kept.
-pub(crate) fn take_resolved(settings: &mut Value) -> Option<u128> {
+/// says. Returns the files it kept (`None`: no fingerprint).
+pub(crate) fn take_resolved(settings: &mut Value) -> Option<KeptFiles> {
     let profile = settings.get_mut("profile")?.as_object_mut()?;
     let look = profile.get_mut("look")?;
-    let kept = kept_fingerprint(look);
+    let kept = kept_fingerprint(look).map(|fingerprint| KeptFiles {
+        fingerprint,
+        provisional: is_provisional(look),
+        fills_in: fingerprint_at(look, FILLS_IN),
+    });
     if let Some(look) = look.as_object_mut() {
         for key in [FINGERPRINT, PROVISIONAL, FILLS_IN] {
             look.remove(key);

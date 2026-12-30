@@ -261,9 +261,9 @@ impl LutProfile {
     ///
     /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
     /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
-    /// its next save). One whose table is read gets the digest of the copy the table comes from, in case that was
-    /// changed outside LightCraft. Only a regular file in the library's profiles folder (`in_library`), not a link, is
-    /// read for it.
+    /// its next save). One whose table is read gets the digest of the copy the table comes from, and that copy's settings
+    /// too if it was changed outside LightCraft. Only a regular file in the library's profiles folder (`in_library`),
+    /// not a link, is read for it.
     fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
         let wants_digest = in_library && self.digest.is_none();
@@ -293,6 +293,18 @@ impl LutProfile {
         };
         let (state, error, assumed, table) = match read {
             Ok(Some(l)) => {
+                // a copy changed since the list was saved is a new version of the profile: its settings and Amount rule
+                // are the profile's too, as when it is imported (one without a digest to compare keeps the saved ones)
+                if let (Some(new), Some(old), Some(look)) = (digest, self.digest, self.look.as_mut())
+                    && new != old
+                {
+                    // (it keeps its UUID, for the presets that name it by it)
+                    let uuid = std::mem::take(&mut look.uuid);
+                    *look = l.info.clone();
+                    if !uuid.is_empty() {
+                        look.uuid = uuid;
+                    }
+                }
                 // (a damaged copy leaves the digest it had: presets find the profile by it)
                 self.digest = digest.or(self.digest);
                 (l.info.color_table, l.info.table_error, l.info.curve_assumed, l.table)
@@ -529,11 +541,8 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
-    // (a link could name a file elsewhere: only a regular file in a profiles folder of its own is fingerprinted)
-    let own_dir = profiles.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
     for p in &mut s.lut_profiles {
-        let in_library = own_dir.is_some_and(|d| Path::new(&p.file).parent() == Some(d))
-            && std::fs::symlink_metadata(&p.file).is_ok_and(|m| m.file_type().is_file());
+        let in_library = profiles.is_some_and(|d| is_own_copy(d, &p.file));
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
             let table = p.reload_table(in_library);
@@ -640,27 +649,39 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed, failed_zips)
 }
 
-/// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
-/// deleted copy is no match, so the file is imported again), else the session's catalogue.
-fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
+/// Whether `file` is a library's own copy: a regular file in `dir`, its profiles folder. (A link could name a file
+/// elsewhere, and so could a folder that is one.) Only such a file is fingerprinted.
+fn is_own_copy(dir: &Path, file: &str) -> bool {
+    let kind = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.file_type());
+    let file = Path::new(file);
+    file.parent() == Some(dir) && kind(dir).is_some_and(|t| t.is_dir()) && kind(file).is_some_and(|t| t.is_file())
+}
+
+/// Whether imported profile `p` holds the table `lut`: with a library on disk (`dir`, its profiles folder) its copy
+/// there (a deleted copy is no match, so the file is imported again), else the session's catalogue. `Some` if it does,
+/// with the digest of the file it holds it in ([`LutProfile::digest`]).
+fn same_copy(s: &Session, dir: Option<&Path>, p: &LutProfile, lut: &Lut3d) -> Option<Option<u128>> {
     let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
-    if on_disk {
-        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
-    } else {
-        s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
-    }
+    let Some(dir) = dir else {
+        return s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l)).then_some(p.digest);
+    };
+    let text = read_cube(Path::new(&p.file)).ok()?;
+    let same = Lut3d::parse_cube(&text).is_ok_and(|l| same_table(&l));
+    same.then(|| is_own_copy(dir, &p.file).then(|| file_digest(text.as_bytes())))
 }
 
 /// The library's profile a `.cube` file (its name, group and table) already is: the one that came with that name and
 /// group, else one the user has since given both (a second one would leave presets two to choose from). A LUT that only
 /// shares the table, or the table and the name, is a profile of its own, as presets name it by both. The name already
-/// stands for the title, so a file without a TITLE line, named like it, is the same LUT.
-fn already_imported<'a>(s: &'a Session, on_disk: bool, name: &str, group: &str, lut: &Lut3d) -> Option<&'a LutProfile> {
+/// stands for the title, so a file without a TITLE line, named like it, is the same LUT. It is returned with the digest
+/// its copy has now ([`same_copy`]).
+fn already_imported(s: &Session, dir: Option<&Path>, name: &str, group: &str, lut: &Lut3d) -> Option<LutProfile> {
     s.lut_profiles
         .iter()
         .filter(|p| p.look.is_none() && (p.came_as(name, group) || (p.name == name && p.group == group)))
-        .filter(|p| same_copy(s, on_disk, p, lut))
-        .min_by_key(|p| !p.came_as(name, group))
+        .filter_map(|p| Some((p, same_copy(s, dir, p, lut)?)))
+        .min_by_key(|(p, _)| !p.came_as(name, group))
+        .map(|(p, digest)| LutProfile { digest, ..p.clone() })
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -689,7 +710,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        if let Some(p) = already_imported(s, dir.is_some(), &display, &group, &lut).cloned() {
+        if let Some(p) = already_imported(s, dir.as_deref(), &display, &group, &lut) {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
@@ -697,6 +718,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // published again: its copy may have been restored or changed since the library opened, so what is
             // registered can be missing or another table
             p.publish(&mut s.media.imported_profiles, Some(lut), None);
+            // and its digest is of the file that table is in, which presets that applied the profile follow
+            let old = s.lut_profiles.iter_mut().find(|q| q.id == p.id).and_then(|q| std::mem::replace(&mut q.digest, p.digest));
+            if let (Some(old), Some(new)) = (old, p.digest) {
+                crate::profile_refs::follow_new_version(s, &p.id, old, new);
+            }
             continue;
         }
         let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
