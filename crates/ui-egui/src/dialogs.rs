@@ -536,6 +536,17 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // The dialog's title bar, padding and footer as measured last time it was shown (never less than the guess).
     let chrome_id = id.with("chrome");
     let chrome = ctx.data(|d| d.get_temp::<f32>(chrome_id)).unwrap_or(DIALOG_CHROME_GUESS).max(DIALOG_CHROME_GUESS);
+    // Settings' dialog keeps an explicit size (#7444), so its content does not fill the window and the chrome
+    // round it cannot be measured as the window less the content: it is the window less the room the body
+    // actually had, both read back from the last pass.
+    let chrome = if settings {
+        match (ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))), ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room")))) {
+            (Some(window), Some(body)) if window > body => window - body,
+            _ => chrome,
+        }
+    } else {
+        chrome
+    };
     let body_max =
         if settings { screen.height() - top - DIALOG_SCREEN_MARGIN - chrome } else { screen.height() - 2.0 * DIALOG_SCREEN_MARGIN - chrome }
             .max(DIALOG_MIN_BODY);
@@ -638,7 +649,21 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         dialog = dialog.resizable(true).overlay(|overlay| overlay.size(egui::vec2(crate::import::DIALOG_SIZE[0], crate::import::DIALOG_SIZE[1])));
     }
     if settings {
-        dialog = dialog.first_place(egui::pos2(screen.center().x, screen.top() + top), egui::Align2::CENTER_TOP);
+        // An explicit size on a resizable fit (#7444): the dialog no longer sizes itself from its measured
+        // content, so typing in the filter — what it finds is a different width and height every keystroke —
+        // cannot resize it. The size is `settings::dialog_size`: the chrome, the filter row and the tab bar
+        // as last measured, and the room the window leaves; none of these the filter changes. The grips
+        // stay as they were, and a size the user drags to is kept as before.
+        let rows = self::settings::rows(&ctx).unwrap_or(self::settings::ROWS_GUESS);
+        let size = self::settings::dialog_size(chrome, rows, body_max);
+        // Until the body has shown the room it actually has, the page is sized to the room this size leaves.
+        if ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room"))).is_none() {
+            ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), size.y - chrome));
+        }
+        dialog = dialog
+            .first_place(egui::pos2(screen.center().x, screen.top() + top), egui::Align2::CENTER_TOP)
+            .resizable(true)
+            .overlay(|overlay| overlay.size(size));
     }
     // A covered dialog takes no keys: its focused field must not read the Escape or the typing meant for what covers it.
     let withheld: Vec<egui::Event> = if raw_blocked {
@@ -659,6 +684,12 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 shown_layer.set(Some(ui.layer_id()));
                 // The body's visible part, between the title and the footer.
                 crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
+                if settings {
+                    // The room the body actually has (the dialog's explicit size less its chrome), read back
+                    // so the page is sized to it and never overflows into the dialog's own scroll, and so the
+                    // chrome is measured as the window less this room.
+                    ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), ui.clip_rect().height()));
+                }
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
@@ -673,7 +704,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             // (the import review and Print size their own lists to the dialog)
-            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
+            // Settings' page is sized to the room its dialog actually has (read back above), not only to what
+            // the window leaves: the dialog's own scroll must never take the tab bar with it.
+            let content_max =
+                if settings { body_max.min(ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room"))).unwrap_or(body_max)) } else { body_max };
+            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, content_max, &mut confirm, &mut close, &mut dlg));
             if real {
                 content_w = ui.min_rect().width();
                 content_h = ui.min_rect().height();
@@ -696,7 +731,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     window.rect = window_rect;
     window.interact_rect = window_rect;
     crate::widgets::register_response("dialog:window", window.rect, &window);
-    if import && ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).is_none_or(|h| (h - window_rect.height()).abs() > 0.5) {
+    if (import || settings) && ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).is_none_or(|h| (h - window_rect.height()).abs() > 0.5) {
         ctx.data_mut(|d| d.insert_temp(id.with("window-height"), window_rect.height()));
         ctx.request_repaint();
     }
@@ -704,8 +739,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         ctx.data_mut(|d| d.insert_temp(widest_id, content_w));
     }
     // The chrome round a body shown whole (not scrolled by the dialog): what the window takes beyond its body.
+    // Not for Settings: its dialog keeps an explicit size (#7444), so its content does not fill the window and
+    // this measure would read the empty room as chrome; its chrome is read back above as the window less the
+    // room the body actually had.
     let measured_chrome = window_rect.height() - content_h;
-    if content_h > 0.0 && content_h <= body_max && measured_chrome > chrome + 0.5 && measured_chrome < screen.height() / 2.0 {
+    if !settings && content_h > 0.0 && content_h <= body_max && measured_chrome > chrome + 0.5 && measured_chrome < screen.height() / 2.0 {
         ctx.data_mut(|d| d.insert_temp(chrome_id, measured_chrome));
         ctx.request_repaint();
     }

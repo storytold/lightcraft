@@ -10,6 +10,7 @@ mod grid_names;
 mod landmarks;
 mod local_places;
 mod photo_name;
+mod settings_size;
 mod sidebar_branch;
 mod sidebar_folders_import;
 mod sidebar_names;
