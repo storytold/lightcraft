@@ -823,3 +823,39 @@ fn wait_runs_the_negative_commands_in_place() {
     assert!(r.get("pending").is_none() && r["measured"].as_array().is_some_and(|p| p.len() == 3), "{r}");
     assert!(job_rows(&app).is_empty() && app.tasks.is_empty());
 }
+
+/// Only a converted photo has the line about Edit and, in Edit, the way back to the conversion.
+/// Activated by keyboard, that button moves the focus to the conversion's checkbox.
+#[test]
+fn a_converted_photo_leads_back_from_edit() {
+    let mut h = demo();
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    h.request("ui.menu.invoke", json!({"command": "view.detail"}), T);
+    h.settle(SETTLE);
+    assert!(!has(&h, "button:negative-settings"), "an ordinary photo's Edit panel is as before");
+
+    h.request("ui.menu.invoke", json!({"command": "photo.convertNegative"}), T);
+    h.settle(SETTLE);
+    assert!(has(&h, "negativeNote"));
+    click(&mut h, "button:negative-done");
+    let hit = h.app.widget_hits.iter().find(|(w, _)| w == "button:negative-settings").expect("the button").1.id;
+    let ctx = h.view.ctx.clone();
+    for _ in 0..200 {
+        if craft::ui::runtime::focus::focused_rec(&ctx).is_some_and(|rec| rec.stop.id == hit) {
+            break;
+        }
+        h.request("ui.key", json!({"key": "Tab"}), T);
+        h.settle(SETTLE);
+    }
+    h.request("ui.key", json!({"key": "Enter"}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.right, RightPanel::Negative);
+    let focus = ctx.memory(|m| m.focused()).expect("something has the focus");
+    let focus = ctx.read_response(focus).expect("it is drawn").rect.center();
+    assert!(h.app.widgets.iter().any(|(w, r)| w == "check:negativeOn" && r.contains(focus)), "the checkbox has it");
+
+    click(&mut h, "check:negativeOn");
+    assert!(!has(&h, "negativeNote"));
+    click(&mut h, "button:negative-done");
+    assert!(!has(&h, "button:negative-settings"));
+}
