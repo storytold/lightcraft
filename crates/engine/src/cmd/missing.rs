@@ -576,7 +576,8 @@ struct SameSidecar {
 
 /// The sidecar that a photo had read, beside the file it was relinked to, as the search saw it. One that was put in its
 /// place since was never read: the next save looks at that ([`crate::sidecar::ProfileAtSave::seen`]), as the relink, on the
-/// app's drawing thread, must not wait for the drive.
+/// app's drawing thread, must not wait for the drive. The photo's own record names no sidecar until then
+/// ([`note_found_sidecars`]).
 pub(crate) struct FoundSidecar {
     /// Which of the sidecars beside the photo's file it is, so that it goes along when that is renamed: a photo can have two
     /// (`IMG_1.xmp` and `IMG_1.CR3.xmp`), and this says nothing of the other. More than one once a rename gave it
@@ -1309,6 +1310,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
+        note_found_sidecars(s, &found, &compared)?;
         let mut ops: Vec<Op> = Vec::new();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
@@ -1333,13 +1335,32 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         for f in &found {
             s.media.forget(f.id);
         }
-        let seen = found.iter().filter_map(|f| {
-            let same = compared.get(&f.id).filter(|same| same.is_of(f))?;
-            Some((f.id, FoundSidecar { endings: vec![same.ending.clone()], seen: same.seen }))
-        });
-        s.found_sidecars.lock().unwrap_or_else(PoisonError::into_inner).extend(seen);
     }
     Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())
+}
+
+/// Keep what the search saw of the sidecars that the `found` photos had read, for the next save. Only the session knows it,
+/// so the photo's record stops saying which sidecar was read: after a restart, what that one holds counts as unread.
+/// Not part of the undo step: undone after a save, it would say again that a sidecar was read which that save found
+/// replaced.
+fn note_found_sidecars(s: &mut Session, found: &[FoundFile], compared: &HashMap<PhotoId, SameSidecar>) -> Result<()> {
+    let mut ops = Vec::new();
+    let mut seen = Vec::new();
+    for f in found {
+        let Some(same) = compared.get(&f.id).filter(|same| same.is_of(f)) else { continue };
+        // (a photo saved since the search, or that read its other sidecar, keeps its record)
+        if let Some((profile, Some(ending))) = s.catalog.photo(f.id).and_then(|p| crate::sidecar::sidecar_read(p))
+            && ending == same.ending
+        {
+            ops.push(Op::SetSidecarReadProfile { id: f.id, profile: Some(profile.to_string()) });
+            seen.push((f.id, FoundSidecar { endings: vec![ending], seen: same.seen }));
+        }
+    }
+    if !ops.is_empty() {
+        s.apply_system(Op::Batch { ops })?;
+        s.found_sidecars.lock().unwrap_or_else(PoisonError::into_inner).extend(seen);
+    }
+    Ok(())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and

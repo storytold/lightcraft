@@ -1970,9 +1970,16 @@ fn a_photo_pointed_at_its_file_through_a_linked_folder_has_read_its_sidecar() {
 /// worker that found both in `link`, a link to `real`. `one` was renamed in `real` and is found beside the sidecar it had
 /// read; `two` is found beside another one (`Teton dawn`).
 fn two_photos_found_through_a_link(name: &str) -> (super::TestDir, Session, crate::cmd::missing::FindPlan) {
+    let dir = super::TestDir::new(name);
+    let mut s = Session::new().with_fs();
+    let plan = find_two_photos_through_a_link(&dir, &mut s);
+    (dir, s, plan)
+}
+
+/// [`two_photos_found_through_a_link`] in the library that `s` has open.
+fn find_two_photos_through_a_link(dir: &Path, s: &mut Session) -> crate::cmd::missing::FindPlan {
     use crate::cmd::missing::{find_candidates, plan_find_missing};
 
-    let dir = super::TestDir::new(name);
     let (real, link, away) = (dir.join("real"), dir.join("link"), dir.join("away"));
     for d in [&real, &away] {
         std::fs::create_dir_all(d).unwrap();
@@ -1983,7 +1990,6 @@ fn two_photos_found_through_a_link(name: &str) -> (super::TestDir, Session, crat
         super::xmp::write_jpeg_xmp(photo, &titled(title));
         std::fs::write(photo.with_extension("xmp"), titled("Read")).unwrap();
     }
-    let mut s = Session::new().with_fs();
     let ids = s.execute("library.import", &json!({"paths": photos})).unwrap()["imported"].clone();
     assert!(s.catalog.photos().count() == 2 && s.catalog.photos().all(|p| p.meta.title == "Read"));
     s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
@@ -1991,9 +1997,8 @@ fn two_photos_found_through_a_link(name: &str) -> (super::TestDir, Session, crat
     std::fs::rename(&photos[1], real.join("two.jpg")).unwrap();
     std::fs::write(real.join("two.xmp"), titled("Teton dawn")).unwrap();
 
-    let (snapshot, folder) = (find_candidates(&s), link.to_string_lossy().into_owned());
-    let plan = std::thread::spawn(move || plan_find_missing(&snapshot, &folder)).join().unwrap().unwrap();
-    (dir, s, plan)
+    let (snapshot, folder) = (find_candidates(s), link.to_string_lossy().into_owned());
+    std::thread::spawn(move || plan_find_missing(&snapshot, &folder)).join().unwrap().unwrap()
 }
 
 fn titled(title: &str) -> String {
@@ -2066,6 +2071,36 @@ fn a_sidecar_replaced_after_the_relink_counts_as_unread_until_it_is_read() {
         }
         let title = (!read_again).then(|| "Teton dawn".to_string());
         assert_eq!(rated_sidecars(&mut s, &dir)[0], (Some(4), title), "read again: {read_again}");
+    }
+}
+
+/// What the search saw is gone once the library is closed: a sidecar that was replaced before the relink isn't taken for
+/// read after that either, nor when a save found it replaced and the relink was undone (review of #6787).
+#[test]
+fn a_sidecar_replaced_before_the_relink_stays_unread_after_a_restart() {
+    for undone in [false, true] {
+        let dir = super::TestDir::new(&format!("find-replaced-restart-{undone}"));
+        let (library, real) = (dir.join("library"), dir.join("real"));
+        let kept = (Some(4), Some("Teton dawn".to_string()));
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let plan = find_two_photos_through_a_link(&dir, &mut s);
+        std::fs::write(real.join("one.xmp"), titled("Teton dawn")).unwrap();
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        if undone {
+            assert_eq!(rated_sidecars(&mut s, &dir)[0], kept);
+            s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+            // the rating, then the relink
+            for _ in 0..2 {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            std::fs::rename(real.join("one.jpeg"), real.join("one.jpg")).unwrap();
+            std::fs::rename(real.join("two.jpg"), dir.join("away").join("two.jpg")).unwrap();
+        }
+        s.close_library().unwrap();
+        s.open_library(&library, false).unwrap();
+        assert!(s.catalog.photos().count() == 2 && s.catalog.photos().all(|p| p.meta.title.is_empty()));
+        assert_eq!(rated_sidecars(&mut s, &dir)[0], kept, "undone {undone}");
     }
 }
 

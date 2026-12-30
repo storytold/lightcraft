@@ -138,6 +138,8 @@ the only copy of those edits outside that application's catalog. Saving never dr
   the field clears it in the file (issue #6544). `lc:settings` in the file is no proof of a read, as another library can
   have written it. Only a photo added by an earlier version, whose record doesn't say whether its library saved the
   sidecar, still takes it for one, until the photo is relinked to a file in another folder or with another name.
+  After Find Missing Photos found the sidecar that was read under another path, it counts as read only while it is
+  unchanged and the library stays open.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown

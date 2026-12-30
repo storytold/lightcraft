@@ -11,6 +11,8 @@ use super::{
 
 pub(crate) struct MovingSidecarRead<'a> {
     photo: std::sync::Arc<Photo>,
+    /// Which sidecar it is: the one the photo's record names, else one that Find Missing Photos saw.
+    ending: crate::sidecar::SidecarEnding,
     source: PathBuf,
     destination: &'a str,
 }
@@ -171,7 +173,9 @@ impl Session {
     /// A stuck move takes the read record from a photo whose packet stayed behind ([`Self::follow_stuck`]): keep it with
     /// the queued repair of that very packet, for when it follows.
     pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
-        for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
+        // (a record that names no sidecar loses nothing, and must not be given one)
+        let named = |read: &MovingSidecarRead<'_>| crate::sidecar::sidecar_read(&read.photo).is_some_and(|(_, ending)| ending.is_some());
+        for read in reads.iter().filter(|read| named(read) && e.stuck.iter().any(|(_, to)| to == read.destination)) {
             for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
                 repair.reads.push(PacketRead { library: self.library_generation(), photo: read.photo.id, path: read.destination.to_owned() });
             }
@@ -321,16 +325,23 @@ impl Session {
         let to: HashMap<&str, &str> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         // (a folder that many of them leave is listed once, not for each)
         let listed = std::cell::LazyCell::new(|| ListedSources::new(fs, moves));
-        self.catalog
-            .photos()
-            .filter_map(|photo| {
-                let Source::File { path: from } = &photo.source else { return None };
-                let destination = *to.get(from.as_str())?;
-                let (_, read) = crate::sidecar::sidecar_read(photo)?;
-                let source = super::moves::sidecar_move_source(&*listed, from, read?.beside(from)?);
-                Some(MovingSidecarRead { photo: photo.clone(), source, destination })
-            })
-            .collect()
+        let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reads = Vec::new();
+        for photo in self.catalog.photos() {
+            let Source::File { path: from } = &photo.source else { continue };
+            let Some(&destination) = to.get(from.as_str()) else { continue };
+            let endings = match crate::sidecar::sidecar_read(photo) {
+                Some((_, Some(ending))) => vec![ending],
+                Some((_, None)) => found.get(&photo.id).map(|found| found.endings.clone()).unwrap_or_default(),
+                None => continue,
+            };
+            for ending in endings {
+                let Some(beside) = ending.beside(from) else { continue };
+                let source = super::moves::sidecar_move_source(&*listed, from, beside);
+                reads.push(MovingSidecarRead { photo: photo.clone(), ending, source, destination });
+            }
+        }
+        reads
     }
 
     /// Follow the packet the move actually delivered, including copies and renamed packets.
@@ -353,16 +364,16 @@ impl Session {
         reads
             .into_iter()
             .filter_map(|read| {
-                crate::sidecar::sidecar_moved(&read.photo, planned.get(&read.photo.id).copied(), |ending| {
-                    let there = match sidecars.get(&read.source) {
-                        Some(there) if there.parent() == Path::new(read.destination).parent() => there,
-                        None if ending.beside(read.destination).as_ref() == Some(&read.source) => &read.source,
-                        _ => return None,
-                    };
-                    let there = crate::sidecar::SidecarEnding::of(there, read.destination)?;
-                    self.found_sidecar_renamed(read.photo.id, ending, &there);
-                    Some(there)
-                })
+                let there = match sidecars.get(&read.source) {
+                    Some(there) if there.parent() == Path::new(read.destination).parent() => Some(there),
+                    None if read.ending.beside(read.destination).as_ref() == Some(&read.source) => Some(&read.source),
+                    _ => None,
+                };
+                let there = there.and_then(|there| crate::sidecar::SidecarEnding::of(there, read.destination));
+                if let Some(there) = &there {
+                    self.found_sidecar_renamed(read.photo.id, &read.ending, there);
+                }
+                crate::sidecar::sidecar_moved(&read.photo, planned.get(&read.photo.id).copied(), |_| there)
             })
             .collect()
     }

@@ -2445,12 +2445,15 @@ impl Session {
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = sidecar_read(p);
         let read_here = |ending: &SidecarEnding| is_sidecar_of(p, ending, &path);
-        let here = read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here));
-        // (a save to another sidecar of the photo changes nothing about the one that was read)
-        let settled = here || matches!(read, Some((_, None)));
+        let unnamed = matches!(read, Some((_, None)));
         let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_found = found.contains_key(&id);
         let seen = found.get(&id).filter(|found| found.endings.iter().any(read_here)).map(|found| found.seen);
         drop(found);
+        // (where the record names no sidecar, Find Missing Photos may have seen the one that was read)
+        let here = if unnamed { seen.is_some() } else { read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here)) };
+        // (a save to another sidecar of the photo changes nothing about the one that was read)
+        let settled = here || (unnamed && !is_found);
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
             at_read: read.map(|(profile, _)| profile).filter(|profile| *profile != NONE_READ),
