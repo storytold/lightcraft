@@ -216,31 +216,6 @@ impl PreviewPath {
         Ok(true)
     }
 
-    /// Header-only variant of [`Self::carry_to`] for path changes on the command thread (#7235):
-    /// checks framing, compatibility and declared facts without decoding either proxy's JPEG.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn carry_header_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
-        if self.raw != to.raw || self.infrared != to.infrared || to.has_candidate() {
-            return Ok(false);
-        }
-        let require_facts = self.raw.is_some();
-        let Some((from, _)) =
-            self.load_candidates().find(|(path, compatibility)| compatible_facts_with(path, *compatibility, require_facts).unwrap_or(false))
-        else {
-            return Ok(false);
-        };
-        let target = to.write_path();
-        if let Some(dir) = target.parent()
-            && !dir.is_dir()
-        {
-            std::fs::create_dir(dir)?;
-        }
-        if std::fs::hard_link(&from, target).is_err() {
-            copy_proxy(&from, target)?;
-        }
-        Ok(true)
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load(&self) -> Result<crate::media::DecodedSource, String> {
         self.load_with_path().map(|(_, source)| source)

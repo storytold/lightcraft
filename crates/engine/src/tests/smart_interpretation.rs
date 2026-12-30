@@ -1290,7 +1290,7 @@ fn status_job_names_its_invalid_command() {
 }
 
 #[test]
-fn unhashed_photo_carries_smart_preview_across_rename_relink_and_undo() {
+fn unhashed_photo_carries_smart_preview_across_rename_and_undo_only() {
     let mut x = Lib::new("carry-unhashed-path", true);
     let p = x.photo();
     // Simulate a header-probed photo with no content hash.
@@ -1324,34 +1324,81 @@ fn unhashed_photo_carries_smart_preview_across_rename_relink_and_undo() {
     assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw, "renamed header-probed photo keeps offline Smart Preview");
 
-    let moved = x.dir.join("moved.dng");
+    // Remove the previous key's proxy before undoing so undo genuinely exercises carrying back.
+    std::fs::remove_file(&old_preview).unwrap();
+    assert!(!old_preview.exists());
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), old_preview);
+    assert_eq!(std::fs::read(&old_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "undo carries offline Smart Preview back");
+
+    // Likewise remove the destination key's proxy before redoing to exercise redo-side carry.
+    std::fs::remove_file(&renamed_preview).unwrap();
+    assert!(!renamed_preview.exists());
+    x.s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), renamed_preview);
+    assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "redo carries offline Smart Preview forward");
+
+    // An unverified Op::Relink (e.g. Find Missing Photos matching a same-name/same-size file)
+    // must NOT carry the old photo's Smart Preview to the new path.
+    let relinked = x.dir.join("relinked.dng");
     let relink_op = Op::Relink {
         id: x.id,
-        file_name: "moved.dng".into(),
-        source: lightcraft_catalog::Source::File { path: moved.to_string_lossy().into_owned() },
+        file_name: "relinked.dng".into(),
+        source: lightcraft_catalog::Source::File { path: relinked.to_string_lossy().into_owned() },
         format: None,
         kind: None,
     };
     x.s.commit("Relink", relink_op).unwrap();
-    let after_relink = x.photo();
-    let moved_preview = crate::smart::sharded_file_path(&dir, &after_relink);
-    assert_ne!(moved_preview, renamed_preview);
-    assert_eq!(std::fs::read(&moved_preview).unwrap(), bytes);
-    assert!(x.offline_source().unwrap().info.unwrap().raw, "relinked header-probed photo keeps offline Smart Preview");
+    let relinked_preview = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert_ne!(relinked_preview, renamed_preview);
+    assert!(!relinked_preview.exists(), "unverified relink must not carry another photo's Smart Preview");
+}
 
-    // Remove the previous key's proxy before undoing so undo genuinely exercises carrying back.
-    std::fs::remove_file(&renamed_preview).unwrap();
-    assert!(!renamed_preview.exists());
+#[test]
+fn unhashed_rename_skips_corrupt_sharded_proxy_for_valid_flat_fallback() {
+    let mut x = Lib::new("carry-skip-corrupt-shard", true);
+    let p = x.photo();
+    x.s.apply_system(Op::SetContent {
+        id: x.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: None,
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.content_stamp().to_owned(),
+    })
+    .unwrap();
+    let before = x.photo();
+    let dir = x.smart_dir();
+    let old_shard = crate::smart::sharded_file_path(&dir, &before);
+    let flat_fallback = dir.join(crate::smart::file_name(&before));
+    let mut corrupt = write_proxy(&old_shard, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    let jpeg = corrupt.iter().enumerate().filter(|&(_, byte)| *byte == b'\n').nth(1).unwrap().0 + 1;
+    let end = corrupt.len() - 2;
+    corrupt[jpeg + 2..end].fill(0);
+    std::fs::write(&old_shard, &corrupt).unwrap();
+    let valid_bytes = write_proxy(&flat_fallback, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    std::fs::remove_file(&x.file).unwrap();
+
+    let renamed = x.dir.join("renamed.dng");
+    x.s.commit(
+        "Rename",
+        Op::SetFile {
+            id: x.id,
+            file_name: "renamed.dng".into(),
+            source: lightcraft_catalog::Source::File { path: renamed.to_string_lossy().into_owned() },
+        },
+    )
+    .unwrap();
+    let new_shard = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert_eq!(std::fs::read(&new_shard).unwrap(), valid_bytes, "carry must skip corrupt shard and take valid flat fallback");
+
+    // Removing the old files before undo proves undo carries the decodable proxy back.
+    std::fs::remove_file(&old_shard).unwrap();
+    std::fs::remove_file(&flat_fallback).unwrap();
     x.s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), renamed_preview);
-    assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
-    assert!(x.offline_source().unwrap().info.unwrap().raw, "undo carries offline Smart Preview back");
-
-    // Likewise remove the destination key's proxy before redoing to exercise redo-side carry.
-    std::fs::remove_file(&moved_preview).unwrap();
-    assert!(!moved_preview.exists());
-    x.s.execute("edit.redo", &json!({})).unwrap();
-    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), moved_preview);
-    assert_eq!(std::fs::read(&moved_preview).unwrap(), bytes);
-    assert!(x.offline_source().unwrap().info.unwrap().raw, "redo carries offline Smart Preview forward");
+    assert_eq!(std::fs::read(&old_shard).unwrap(), valid_bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw);
 }

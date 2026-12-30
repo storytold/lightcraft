@@ -1731,8 +1731,9 @@ impl Session {
         }
     }
 
-    /// Carry Smart Previews for header-probed photos whose file path changed without changing
-    /// content identity (rename, move, locate folder, path-only relink, or undo/redo).
+    /// Carry Smart Previews for header-probed photos whose file path changed via a verified move
+    /// (`Op::SetFile`: rename, move, or undo/redo). Never carries across unverified `Op::Relink`
+    /// matches so another photo with the same name and byte count never inherits this proxy (#7235).
     /// Leaves the old proxy in place for Undo and never overwrites an existing target proxy.
     #[cfg(not(target_arch = "wasm32"))]
     fn carry_unhashed_smart_previews(&mut self, before: &std::collections::HashMap<PhotoId, Arc<Photo>>) {
@@ -1752,7 +1753,7 @@ impl Session {
                 continue;
             }
             let target = smart::PreviewPath::new(dir, new);
-            match smart::PreviewPath::new(dir, old).carry_header_to(&target) {
+            match smart::PreviewPath::new(dir, old).carry_to(&target) {
                 Ok(true) => self.media.smart_availability.invalidate(&target.candidates()),
                 Ok(false) => {}
                 Err(error) => {
@@ -1835,8 +1836,6 @@ impl Session {
                     {
                         replaced.push(*id);
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.track_smart_carry(*id, &mut smart_carry);
                 }
                 Op::SetFile { id, .. } => {
                     invalidated.push((*id, true));
