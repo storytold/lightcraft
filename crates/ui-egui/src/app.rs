@@ -484,6 +484,10 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let r = self.run_command(id, params);
+        // (any other command that went on to another photo: hiding or deleting the one being painted on)
+        if self.session.active() != photo {
+            self.cancel_brush_gesture();
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -508,6 +512,7 @@ impl LightcraftApp {
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.ui.note_grid();
+        crate::panels::compare::deselect_hidden(self);
         self.selection_changes();
         self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.

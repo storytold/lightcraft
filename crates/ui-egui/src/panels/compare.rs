@@ -198,6 +198,28 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     photos
 }
 
+/// Automation can select a photo that is hidden (`photo.hide`). Compare and Survey don't show it, so there it leaves the
+/// selection, and a photo on screen is active in its place: what is rated, edited or deleted is one that shows.
+pub(crate) fn deselect_hidden(app: &mut LightcraftApp) {
+    let selection = &app.session.selection;
+    if !culling(app) || !selection.ids.iter().chain(&selection.active).any(|id| app.session.is_hidden(*id)) {
+        return;
+    }
+    let active = app.session.active();
+    if app.ui.view == ViewMode::Compare
+        && let Some((a, b)) = compare_pair(app)
+    {
+        let _ = select_pair(app, a, b, if active == Some(a) { a } else { b }, false);
+        return;
+    }
+    let shown = survey_photos(app);
+    let active = active.filter(|id| shown.contains(id)).or(shown.first().copied());
+    let session = &app.session;
+    let stays = session.selection.ids.iter().filter(|id| session.catalog.photo(**id).is_some() && !session.is_hidden(**id));
+    let ids: Vec<u64> = stays.map(|id| id.0).collect();
+    let _ = app.session.execute("library.select", &json!({"ids": ids, "active": active.map(|id| id.0)}));
+}
+
 /// Move the active photo `d` steps within the survey.
 pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     let v = survey_photos(app);

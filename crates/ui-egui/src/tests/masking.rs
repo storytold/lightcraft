@@ -4984,10 +4984,10 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
     assert!(!asks(&mut h, None, None), "nowhere near");
 }
 
-/// Picking another mask or another photo (also with the arrow keys), Undo, or a Brush request that makes a new mask
-/// while a live Brush stroke is held ends the stroke first: its next live update or its release can't replace the
-/// picked mask's strokes, the stroke before the undone one, or start a mask on the new photo, and the pointer
-/// still held paints nothing more until it is let go (CodeRabbit on #2920).
+/// Picking another mask or another photo (also with the arrow keys, or by hiding or deleting the one painted on), Undo,
+/// or a Brush request that makes a new mask while a live Brush stroke is held ends the stroke: its next live update or
+/// its release can't replace the picked mask's strokes, the stroke before the undone one, or start a mask on the new
+/// photo, and the pointer still held paints nothing more until it is let go (CodeRabbit on #2920).
 #[test]
 fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
     let stroke_count = |h: &Headless, id: u32| -> usize {
@@ -4998,7 +4998,7 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             .map(|m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
             .unwrap_or(0)
     };
-    for pick in ["mask", "photo", "next", "undo", "new"] {
+    for pick in ["mask", "photo", "next", "hide", "delete", "undo", "new"] {
         let mut h = detail("panel.masking");
         h.settle(SETTLE);
         exec(&mut h, "tool.brush", json!({"new": true}));
@@ -5029,6 +5029,10 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             "next" => {
                 exec(&mut h, "library.next", json!({}));
                 assert_ne!(h.app.session.active(), Some(photo), "stepped to the next photo");
+            }
+            "hide" | "delete" => {
+                exec(&mut h, &format!("photo.{pick}"), json!({}));
+                assert!(h.app.session.active().is_some_and(|now| now != photo), "{pick}: the next photo is active");
             }
             "undo" => {
                 exec(&mut h, "edit.undo", json!({}));

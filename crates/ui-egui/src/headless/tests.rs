@@ -779,6 +779,52 @@ fn a_hidden_photo_leaves_the_comparisons_and_the_locked_second_window() {
     assert_eq!(crate::panels::second::photos_in_use(&mut h.app).len(), 1, "it comes back where it was locked");
 }
 
+/// A hidden photo that automation selects and makes active in Compare or Survey isn't on screen there, so the rating keys
+/// leave it alone and act on a photo that is.
+#[test]
+fn a_hidden_active_photo_is_not_rated_in_the_comparisons() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().rating;
+    run(&mut h, "photo.rate", json!({"ids": ids, "rating": 1}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    for view in ["compare", "survey"] {
+        for selected in [&ids[..], &ids[1..]] {
+            let select = json!({"ids": selected, "active": ids[1]});
+            let rated = |h: &mut Headless, stars: u8| {
+                h.settle(SETTLE);
+                assert_eq!(rating(h, ids[1]), 1, "{view} {selected:?}: the hidden photo was rated");
+                let active = h.app.session.active().map(|id| id.0);
+                // (a survey of nothing but the hidden photo has no photo to rate)
+                assert_eq!(active.is_none(), view == "survey" && selected.len() == 1, "{view} {selected:?}: {active:?}");
+                if let Some(active) = active {
+                    assert!(h.app.widgets.iter().any(|(id, _)| *id == format!("cull:{active}")), "{view} {selected:?}: {active} is on screen");
+                    assert_eq!(rating(h, active), stars, "{view} {selected:?}: and is the one rated");
+                }
+            };
+            // selected before the view is set
+            run(&mut h, "view.detail", json!({}));
+            run(&mut h, "library.select", select.clone());
+            let r = h.request("ui.set", json!({"view": view}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            h.request("ui.key", json!({"key": "3"}), t);
+            rated(&mut h, 3);
+            // selected in the view, and rated before another frame is drawn
+            h.app.run("library.select", select).unwrap();
+            let _ = crate::menubar::run_item(&mut h.app, "photo.rate", json!({"rating": 4}));
+            rated(&mut h, 4);
+        }
+    }
+}
+
 /// Esc in the search field gives back the search from before the edit, and the filter with it.
 #[test]
 fn escape_in_the_search_field_gives_back_the_search() {
