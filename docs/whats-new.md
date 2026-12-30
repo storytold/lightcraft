@@ -20,6 +20,10 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Set as Before uses the version you picked
+- With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
+  the older one on the Before side. It now uses the version you right-clicked.
+
 ### Import: a reloaded Duplicate isn't taken for the original
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
