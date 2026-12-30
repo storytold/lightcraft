@@ -317,11 +317,11 @@ fn load_bytes_now(
         // Apple ProRAW's own profile curve renders in Lightroom's chain from process V17, whose
         // Contrast adapts to the image as decoded (at its own exposure, before any edit).
         // An eligible DNG with a skipped tone fit has no such curve.
+        let local_tone = local_tone(&raw);
         let proraw = (dcp.is_none() && camera_look.is_none() && !edited_dng_preview)
             .then(|| proraw_tone(&raw, t.baseline_exposure as f32, &img.data))
             .flatten()
-            .map(Arc::new);
-        let local_tone = local_tone(&raw);
+            .map(|tone| Arc::new(tone.with_highlight_reference(&img.data, img.width, local_tone.as_deref())));
         // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
         // fit uses the default curve, shifted by the camera's measured exposure offset.
         let default_tone = dcp.map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none()).then(|| {

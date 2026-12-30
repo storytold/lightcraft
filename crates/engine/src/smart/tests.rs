@@ -703,6 +703,7 @@ fn proraw_tone_travels_with_the_proxy() {
     });
     let tone = ProRawTone::new(knots.collect(), -0.3, Some(-4.0)).unwrap();
     let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let tone = tone.with_highlight_reference(&img.data, img.width, None);
     let camera_tone = CameraTone::new(std::array::from_fn(|i| {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
         [x, 0.98 * x.sqrt()]

@@ -337,6 +337,7 @@ impl GrainModel {
             | Process::V37
             | Process::V41
             | Process::V48
+            | Process::V51
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -360,7 +361,8 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V41
-            | Process::V48 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V48
+            | Process::V51 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -649,8 +651,14 @@ impl FinishParams {
         let expo_knee = if s.process.process() >= Process::V22 && !info.raw && peak <= 1.0 { EXPOSURE_KNEE } else { 0.0 };
         let l = &s.light;
         let lr = crate::proraw::active(s, info);
-        let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
+        let mut lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        if s.process.process() >= Process::V51
+            && l.highlights < 0.0
+            && let (Some(tone), Some(map), Some(hs)) = (lr, &proraw, &mut lr_hs)
+        {
+            tone.protect_midtones(map, gain, hs, crate::local_tone::enabled(info, s));
+        }
         let look = if s.process.process() >= Process::V18 && proraw.is_none() && l.whites != 0.0 && crate::looks::is_look_profile(&s.profile.id) {
             // V18's curve stage applies Whites to both sides of the profile amount blend.
             let mut look_settings = s.clone();
@@ -1024,7 +1032,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V31
         | Process::V37
         | Process::V41
-        | Process::V48 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V48
+        | Process::V51 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
