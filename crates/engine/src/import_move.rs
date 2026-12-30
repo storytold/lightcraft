@@ -685,11 +685,8 @@ fn remove_orphan(w: &Written) -> bool {
     removed
 }
 
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
-pub(crate) fn finish(p: &Placed) -> Result<(), String> {
-    // compare the bytes now: either file may have changed since the copy was verified
+/// Verify that a placed photo's destination is still a regular file matching its source bytes.
+pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
     let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
         (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
         _ => false,
@@ -697,6 +694,15 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
     if !same {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
+    Ok(())
+}
+
+/// Remove a placed photo's source (its catalog record is committed and saved): only when the
+/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
+/// go afterwards ([`finish_sidecars`]).
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    // compare the bytes now: either file may have changed since the copy was verified
+    destination_intact(p)?;
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
     }

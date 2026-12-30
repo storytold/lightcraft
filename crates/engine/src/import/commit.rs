@@ -1595,17 +1595,6 @@ fn finish_moves(
     let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
-        let is_purged_source = !purged_paths.is_empty()
-            && (purged_normalized.contains(&normalize_import_path(&from))
-                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
-        if is_purged_source {
-            let reason = format!(
-                "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
-                p.dst.display()
-            );
-            report.kept.push(Kept { path: from, reason });
-            continue;
-        }
         // a card is never wiped while the photo has one copy only: the backup is looked at again now,
         // as the destination is (a backup drive can be unplugged while the library is saved)
         let no_backup = match &backup {
@@ -1613,6 +1602,23 @@ fn finish_moves(
             Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
             None => None,
         };
+        let is_purged_source = !purged_paths.is_empty()
+            && (purged_normalized.contains(&normalize_import_path(&from))
+                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
+        if is_purged_source {
+            let mut reason = match crate::import_move::destination_intact(&p) {
+                Ok(()) => format!(
+                    "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
+                    p.dst.display()
+                ),
+                Err(why) => format!("a deleted photo still points here if this import is undone; {why}"),
+            };
+            if let Some(why) = no_backup {
+                reason.push_str(&format!("; it has no backup copy ({why})"));
+            }
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
