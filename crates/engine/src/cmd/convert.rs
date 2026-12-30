@@ -1398,19 +1398,46 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copy `src` to a new file in `dir` named `<stem>-copy<ext>`, then `<stem>-copy-2<ext>`, …
-/// without ever replacing an existing file. Returns the destination path and its open handle;
-/// removes the created file if copying fails.
+/// without ever replacing an existing file. Creates the destination with owner-only permissions
+/// on Unix before streaming bytes, then applies the source permissions on the open handle.
+/// Returns the destination path and its open handle; removes the created file if copying fails.
 fn copy_to_unique_new(src: &Path, dir: &Path, stem: &str, ext: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    copy_to_unique_new_with(src, dir, stem, ext, |_, _| {})
+}
+
+fn copy_to_unique_new_with(
+    src: &Path,
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    on_created: impl FnOnce(&Path, &std::fs::File),
+) -> std::io::Result<(PathBuf, std::fs::File)> {
     let mut input = std::fs::File::open(src)?;
-    if !input.metadata()?.is_file() {
+    let src_meta = input.metadata()?;
+    if !src_meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
+    let src_perms = src_meta.permissions();
     let mut n = 1u64;
     loop {
         let dst = if n == 1 { dir.join(format!("{stem}-copy{ext}")) } else { dir.join(format!("{stem}-copy-{n}{ext}")) };
-        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Create private before any bytes are written so a 0600 original is never exposed (#7162).
+            opts.mode(0o600);
+        }
+        match opts.open(&dst) {
             Ok(mut out) => {
-                if let Err(e) = std::io::copy(&mut input, &mut out) {
+                on_created(&dst, &out);
+                let finished = (|| -> std::io::Result<()> {
+                    std::io::copy(&mut input, &mut out)?;
+                    out.set_permissions(src_perms)?;
+                    Ok(())
+                })();
+                if let Err(e) = finished {
                     if let Some(left) = remove_if_ours(&dst, out) {
                         return Err(std::io::Error::new(e.kind(), format!("{e} ({left})")));
                     }
@@ -1427,12 +1454,104 @@ fn copy_to_unique_new(src: &Path, dir: &Path, stem: &str, ext: &str) -> std::io:
 }
 
 fn remove_if_ours(path: &Path, file: std::fs::File) -> Option<String> {
-    let ours = lightcraft_catalog::safe_file::names_handle(path, &file);
-    drop(file);
-    if !ours {
-        return None;
+    #[cfg(windows)]
+    {
+        let err = lightcraft_catalog::safe_file::discard_open_output(&file).err();
+        drop(file);
+        err.map(|e| format!("could not remove {}: {e}", path.display()))
     }
-    std::fs::remove_file(path).err().map(|e| format!("could not remove {}: {e}", path.display()))
+    #[cfg(not(windows))]
+    {
+        remove_if_ours_checked(path, file, handle_matches_path)
+    }
+}
+
+#[cfg(not(windows))]
+fn handle_matches_path(path: &Path, file: &std::fs::File) -> Option<bool> {
+    let file_meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file_meta.ino() == 0 {
+            return None;
+        }
+        let path_meta = std::fs::symlink_metadata(path).ok()?;
+        if !path_meta.is_file() || path_meta.ino() == 0 {
+            return Some(false);
+        }
+        Some((file_meta.dev(), file_meta.ino()) == (path_meta.dev(), path_meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file_meta;
+        Some(lightcraft_catalog::safe_file::names_handle(path, file))
+    }
+}
+
+#[cfg(not(windows))]
+fn create_quarantine_dir(parent: &Path) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..1000 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = parent.join(format!(".lc-dup-discard-{pid}-{n}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free cleanup directory"))
+}
+
+/// Isolate `path` inside a private directory before unlinking so a concurrent replacement between
+/// verification and unlink can never be deleted; report uncertain cleanup when identity is missing
+/// or the entry was replaced.
+#[cfg(not(windows))]
+fn remove_if_ours_checked(path: &Path, file: std::fs::File, same_handle: impl Fn(&Path, &std::fs::File) -> Option<bool>) -> Option<String> {
+    match same_handle(path, &file) {
+        None => return Some(format!("could not verify identity of {}; cleanup uncertain", path.display())),
+        Some(false) => return Some(format!("{} changed before cleanup; left in place", path.display())),
+        Some(true) => {}
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let quarantine = match create_quarantine_dir(parent) {
+        Ok(dir) => dir,
+        Err(e) => return Some(format!("could not remove {}: {e}", path.display())),
+    };
+    let isolated = quarantine.join("file");
+    if let Err(e) = std::fs::rename(path, &isolated) {
+        let _ = std::fs::remove_dir(&quarantine);
+        return Some(format!("could not remove {}: {e}", path.display()));
+    }
+    let note = match same_handle(&isolated, &file) {
+        Some(true) => {
+            let err = std::fs::remove_file(&isolated).err();
+            if err.is_none() {
+                let _ = std::fs::remove_dir(&quarantine);
+            }
+            err.map(|e| format!("could not remove {}: {e}", path.display()))
+        }
+        Some(false) | None => match std::fs::hard_link(&isolated, path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&isolated);
+                let _ = std::fs::remove_dir(&quarantine);
+                Some(format!("{} changed before cleanup; left replacement in place", path.display()))
+            }
+            Err(e) => Some(format!("{} changed before cleanup; entry kept at {} ({e})", path.display(), isolated.display())),
+        },
+    };
+    drop(file);
+    note
 }
 
 fn append_error_note(err: crate::EngineError, note: &str) -> crate::EngineError {
@@ -2399,6 +2518,72 @@ mod tests {
         assert!(s.catalog.photo(PhotoId(3)).is_some());
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.catalog.photo(PhotoId(3)).is_none(), "already duplicated photo can be undone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_creates_private_file_and_preserves_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lc-duplicate-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in [0o600, 0o644] {
+            let src = dir.join(format!("src-{mode:o}.png"));
+            std::fs::write(&src, b"secret-photo").unwrap();
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut during_mode = None;
+            let (dst, out) = copy_to_unique_new_with(&src, &dir, &format!("src-{mode:o}"), ".png", |_, f| {
+                during_mode = Some(f.metadata().unwrap().permissions().mode() & 0o777);
+            })
+            .unwrap();
+            drop(out);
+            assert_eq!(during_mode, Some(0o600), "destination must start 0600 before streaming bytes");
+            assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, mode, "destination must preserve source mode");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn duplicate_cleanup_preserves_swapped_destination_and_reports_missing_id() {
+        let dir = std::env::temp_dir().join(format!("lc-duplicate-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Swapped before cleanup: replacement must stay untouched and cleanup must report it.
+        let dst = dir.join("a-copy.png");
+        let ours = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst).unwrap();
+        let moved_ours = dir.join("moved-ours.png");
+        std::fs::rename(&dst, &moved_ours).unwrap();
+        std::fs::write(&dst, b"replacement").unwrap();
+        let note = remove_if_ours(&dst, ours).expect("swapped destination must be reported");
+        assert!(note.contains("changed before cleanup"), "{note}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"replacement");
+        assert!(moved_ours.exists());
+
+        // Unavailable file ID: file is left in place and uncertain cleanup is reported.
+        let dst2 = dir.join("b-copy.png");
+        let file2 = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst2).unwrap();
+        std::fs::write(&dst2, b"ours").unwrap();
+        let note2 = remove_if_ours_checked(&dst2, file2, |_, _| None).expect("unavailable file ID must be reported");
+        assert!(note2.contains("cleanup uncertain"), "{note2}");
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"ours");
+
+        // Swapped between initial check and post-isolation check: replacement is restored untouched.
+        let dst3 = dir.join("c-copy.png");
+        let file3 = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst3).unwrap();
+        std::fs::write(&dst3, b"replacement-3").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let note3 = remove_if_ours_checked(&dst3, file3, |_, _| {
+            let n = checks.get();
+            checks.set(n + 1);
+            Some(n == 0)
+        })
+        .expect("mid-cleanup swap must be reported");
+        assert!(note3.contains("changed before cleanup"), "{note3}");
+        assert_eq!(std::fs::read(&dst3).unwrap(), b"replacement-3");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
