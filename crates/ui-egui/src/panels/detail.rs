@@ -28,6 +28,7 @@ mod look_ahead;
 mod masks;
 mod pins;
 mod point_pick;
+pub(super) use masks::release_event;
 pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod wb_loupe;

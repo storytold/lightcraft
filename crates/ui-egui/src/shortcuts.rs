@@ -838,20 +838,30 @@ fn alt_digits_down_id() -> egui::Id {
 
 /// Puts the Alt+digit presses the runtime held back for the app (see [`hold_alt_digits`]) into the input as key events.
 /// A claimed chord says nothing of repeats and egui never saw its key go down, so a press of a digit that was still down
-/// after the last pass, with no release before it in this one, is marked a repeat.
+/// after the last pass, with no release before it in this one, is marked a repeat. Each press goes before the pointer
+/// button event that followed it, or last: whether it came before or after a click decides what it acts on (see
+/// [`take_keys_after_grid_click`]).
 fn take_alt_digits(ctx: &egui::Context) {
     use craft::ui::runtime::keys::{key_down, pass_events, take_first_claimed_placed};
     let down_before = ctx.data(|data| data.get_temp::<Vec<Key>>(alt_digits_down_id())).unwrap_or_default();
     for (key, text) in ALT_DIGITS {
         let Ok(chord) = craft::keymap::Chord::parse(text) else { continue };
         let Some((_, place)) = take_first_claimed_placed(ctx, alt_digit_owner(), &[chord]) else { continue };
-        let released = pass_events(ctx).iter().any(|(at, event)| {
+        let events = pass_events(ctx);
+        let released = events.iter().any(|(at, event)| {
             place.is_some_and(|place| *at < place)
                 && matches!(event, egui::Event::Key { key: up, physical_key, pressed: false, .. } if physical_key.unwrap_or(*up) == key)
         });
         let repeat = down_before.contains(&key) && !released;
         let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
-        ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }));
+        let press = egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers };
+        // the pointer button events that came before the press
+        let before = place.map(|place| events.iter().filter(|(at, event)| *at < place && matches!(event, egui::Event::PointerButton { .. })).count());
+        ctx.input_mut(|i| {
+            let next = before.and_then(|n| i.events.iter().enumerate().filter(|(_, e)| matches!(e, egui::Event::PointerButton { .. })).nth(n));
+            let at = next.map_or(i.events.len(), |(at, _)| at);
+            i.events.insert(at, press);
+        });
     }
     let down: Vec<Key> =
         ALT_DIGITS.into_iter().map(|(key, _)| key).filter(|key| craft::keymap::Key::from_egui(*key).is_some_and(|key| key_down(ctx, key))).collect();
@@ -1080,14 +1090,48 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
     }
-    // The horizontal arrows held back from the sliders go to the shortcuts. With a slider edit
-    // in the same batch they run after the panels drew, so the edit lands on the photo that is on screen first.
+    // The keys that wait until the panels drew: those after a click in the grid, and the horizontal arrows held back
+    // from the sliders when a slider edit is in the same batch, so the click or the edit lands first.
+    let mut later = take_keys_after_grid_click(app, ctx);
     if nudged {
-        ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(held)));
+        later.extend(held);
     } else {
         ctx.input_mut(|i| i.events.extend(held));
     }
-    let (mut fire, aliased, h_press) = pressed_commands(app, ctx, clips);
+    if nudged || !later.is_empty() {
+        ctx.data_mut(|data| data.insert_temp(deferred_key(), Deferred(later)));
+    }
+    let (fire, aliased, h_press) = pressed_commands(app, ctx, clips);
+    dispatch(app, ctx, fire, aliased, h_press);
+}
+
+/// Takes from the input the key presses that follow a click's release on the grid's photos in the same batch. The grid
+/// acts on the click as it draws, so a key run before that would leave the grid, or act on the photos selected earlier
+/// (#7446). A pass has at most one primary press, so at most one click. Escape stays: the runtime already routed it to
+/// the window as Cancel, and held here it would run twice.
+fn take_keys_after_grid_click(app: &LightcraftApp, ctx: &egui::Context) -> Vec<egui::Event> {
+    if !library_grid(app) || app.ui.fullscreen || popup_open(app, ctx) {
+        return Vec::new();
+    }
+    // (where the last pass drew the photos)
+    let Some(photos) = app.canvas_rect else { return Vec::new() };
+    let release = ctx.input(|i| {
+        i.events.iter().position(
+            |e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } if photos.contains(*pos)),
+        )
+    });
+    let Some(release) = release else { return Vec::new() };
+    ctx.input_mut(|i| {
+        let after = i.events.split_off(release + 1);
+        let (keys, rest): (Vec<_>, Vec<_>) =
+            after.into_iter().partition(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key != Key::Escape));
+        i.events.extend(rest);
+        keys
+    })
+}
+
+/// Runs what [`pressed_in`] read from the keys.
+fn dispatch(app: &mut LightcraftApp, ctx: &egui::Context, mut fire: Vec<String>, aliased: Vec<(&'static str, serde_json::Value)>, h_press: bool) {
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         // `+` sizes the grid's thumbnails; in the Map view it zooms the map, as `=` does there
@@ -1108,8 +1152,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Left/Right presses held until the panels have applied a slider edit from the same input batch
-/// (see [`finish_deferred`]).
+/// Key presses held until the panels drew (see [`finish_deferred`]): those after a click in the grid, and Left/Right
+/// with a slider edit in the same input batch.
 #[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
 
@@ -1121,9 +1165,9 @@ fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
 
-/// Runs the arrows [`handle`] held back for a slider edit, now that the panels drew and the edit landed on the photo
-/// on screen. A discarded pass gets another chance to draw the row. After the final pass,
-/// a nudge that no row took is dropped before the deferred arrows run.
+/// Runs the keys [`handle`] held back, now that the panels drew: the grid selected the photo clicked, or a slider edit
+/// landed on the photo on screen. A discarded pass gets another chance to draw. After the final pass,
+/// a nudge that no row took is dropped before the held keys run.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     if ctx.will_discard() {
         return;
@@ -1146,21 +1190,13 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    // Only the held arrows are read: the pass's Escape, clipboard and window intents were handled by `handle`.
+    // Only the held keys are read: the pass's Escape, clipboard and window intents were handled by `handle`.
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
     let scope = KeyScope { box_focus: None, side_buttons_ignored: side_buttons_ignored(app, ctx) };
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, scope);
-    let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
-    for (id, params) in aliased {
-        let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
-        fire_alias(app, ctx, id, params);
-    }
-    let rotate_fires = fire.iter().any(|f| f == "crop.rotateAspect");
-    for f in fire {
-        fire_command(app, ctx, &f, rotate_fires);
-    }
+    let (fire, aliased, h_press) = pressed_in(app, &input, &[], false, popup_open, false, scope);
+    dispatch(app, ctx, fire, aliased, h_press);
     ctx.request_repaint();
 }
 
