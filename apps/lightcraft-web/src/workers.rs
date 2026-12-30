@@ -12,7 +12,6 @@
 //! ([`ThumbIndex`]) kept and pruned here. If no worker comes up, jobs run inline.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,7 +27,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use crate::backend::Backend;
-use crate::wire::{CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, thumb_storage_key};
+use crate::wire::{Affinity, CacheWatch, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, WorkerState, thumb_storage_key};
 
 /// Storage key of the thumbnail index.
 pub const THUMB_INDEX: &str = "thumbs/index.json";
@@ -197,14 +196,23 @@ struct W {
     profiles: ProfileSlots<()>,
 }
 
+impl W {
+    fn state(&self) -> WorkerState {
+        match self {
+            W { dead: true, .. } => WorkerState::Dead,
+            W { ready: true, busy: None, .. } => WorkerState::Free,
+            _ => WorkerState::Busy,
+        }
+    }
+}
+
 struct Inner {
     /// The rendered-thumbnail cache the stored thumbnails belong to.
     preview_generation: CacheWatch,
     workers: Vec<W>,
     done: Vec<(Slot, RenderResult, f64)>,
     next_id: u32,
-    /// (photo, level) → worker that last decoded it.
-    affinity: HashMap<(PhotoId, SourceLevel), usize>,
+    affinity: Affinity,
     index: ThumbIndex,
     /// The session's thumbnail cache budget in bytes. Kept here because the prune happens on a
     /// worker message, where the session is out of reach; the app refreshes it every frame.
@@ -263,7 +271,7 @@ impl Workers {
             workers: Vec::new(),
             done: Vec::new(),
             next_id: 0,
-            affinity: HashMap::new(),
+            affinity: Affinity::default(),
             index,
             budget,
             backend,
@@ -411,7 +419,7 @@ impl Workers {
         {
             crate::wire::keep_view(cache, b.cache_generation, *key, &r.image);
         }
-        g.affinity.insert((b.photo, b.level), i);
+        g.affinity.finished(b.photo, b.level, i, rendered.is_ok());
         // A cleared worker may finish writing after the initial deletion. Its old namespace
         // is never reused, so removing this file cannot delete a replacement's cache entry.
         if let Some((cache, _)) = &b.cache
@@ -521,17 +529,8 @@ impl RenderOffload for Workers {
             g.done.push((slot, r, now() - t0));
             return None;
         }
-        let free = |w: &W| w.ready && !w.dead && w.busy.is_none();
-        let pick = match g.affinity.get(&(job.photo, job.level)) {
-            // a decoded preview-level source, or the loupe's stage cache, is worth waiting for; a
-            // thumbnail isn't
-            Some(&i) if g.workers.get(i).is_some_and(free) => Some(i),
-            Some(&i) if (job.level == SourceLevel::Preview || job.stages.is_some()) && g.workers.get(i).is_some_and(|w| !w.dead) => None,
-            _ => g.workers.iter().position(free),
-        };
-        let Some(i) = pick else { return Some(job) };
-        // decided here, so the next job for this photo follows even before this one finishes
-        g.affinity.insert((job.photo, job.level), i);
+        let states: Vec<_> = g.workers.iter().map(W::state).collect();
+        let Some(i) = g.affinity.pick(job.photo, job.level, job.stages.is_some(), &states) else { return Some(job) };
         let disk_key = job.cache.as_ref().map(|(_, key)| g.index.cache_key(*key));
         let thumb_cached = disk_key.as_ref().is_some_and(|key| g.index.touch(key));
         let mut wire = WireJob::from_job(&job, thumb_cached, &format!("{slot:?}"));

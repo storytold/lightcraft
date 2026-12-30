@@ -91,6 +91,7 @@ fn a_cached_view_below_an_explicit_source_edge_is_not_used() {
     assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(2560, 1707, |_, _| [128, 128, 128, 255]))));
     assert!(job.cached_view().is_some(), "without an explicit edge, covering the display fit is enough");
     let explicit = job.clone().with_source_edge(3840);
+    assert!(job.has_cached_view() && !explicit.has_cached_view(), "the same, told from its size");
     assert!(explicit.cached_view().is_none(), "a 2560 px view must not satisfy an explicit 3840 px edge through the display fit");
     assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(3840, 2560, |_, _| [128, 128, 128, 255]))));
     assert!(explicit.cached_view().is_some(), "a view that reaches the explicit edge is reused");

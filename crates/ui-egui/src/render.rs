@@ -1754,6 +1754,13 @@ impl Renderer {
             return;
         }
         self.prefetched.insert(slot, (job.key, job.photo));
+        // (an offload doesn't look for a kept view: it would render the photo again, only smaller)
+        if self.offload.is_some() && job.has_cached_view() {
+            if self.drop_queued(slot) {
+                self.ahead_cost.remove(&slot);
+            }
+            return;
+        }
         self.note_request(slot, job.key, priority, "prefetch requested", || render_subject(slot, job.photo, Some(&job.origin)));
         let superseded = self.supersede_ahead(slot);
         self.pending.insert(slot, (job.key, priority));

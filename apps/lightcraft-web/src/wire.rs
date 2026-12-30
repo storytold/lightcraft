@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
-use lightcraft_engine::catalog::Source;
+use lightcraft_engine::catalog::{PhotoId, Source};
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
@@ -302,6 +302,45 @@ const WORKER_SOURCE_BYTES: usize = 192 << 20;
 pub fn keep_view(cache: &PreviewCache, generation: u64, key: Hash128, image: &Rgba8) {
     if cache.dims(key).is_none_or(|(w, h)| w < image.width || h < image.height) {
         cache.put_at(generation, key, Arc::new(image.clone()));
+    }
+}
+
+/// What a render worker can take now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    Free,
+    /// Running a job, or still starting.
+    Busy,
+    Dead,
+}
+
+/// (photo, level) → the worker its jobs go back to: the one that decodes it now, or did last.
+#[derive(Default)]
+pub struct Affinity(HashMap<(PhotoId, SourceLevel), usize>);
+
+impl Affinity {
+    /// The worker for a job, or `None` while it should wait. `stages`: the job uses the loupe's stage cache.
+    pub fn pick(&mut self, photo: PhotoId, level: SourceLevel, stages: bool, workers: &[WorkerState]) -> Option<usize> {
+        let last = self.0.get(&(photo, level)).and_then(|&i| Some((i, *workers.get(i)?)));
+        let i = match last {
+            Some((i, WorkerState::Free)) => i,
+            // a decoded preview-level source, or the loupe's stage cache, is worth waiting for; a
+            // thumbnail isn't
+            Some((_, WorkerState::Busy)) if level == SourceLevel::Preview || stages => return None,
+            _ => workers.iter().position(|w| *w == WorkerState::Free)?,
+        };
+        // decided here, so the next job for this photo follows even before this one finishes
+        self.0.insert((photo, level), i);
+        Some(i)
+    }
+
+    /// Worker `i` finished a job. One that failed may not have the source, so the photo isn't tied to it.
+    pub fn finished(&mut self, photo: PhotoId, level: SourceLevel, i: usize, ok: bool) {
+        if ok {
+            self.0.insert((photo, level), i);
+        } else if self.0.get(&(photo, level)) == Some(&i) {
+            self.0.remove(&(photo, level));
+        }
     }
 }
 
@@ -815,6 +854,22 @@ mod tests {
         assert_eq!(keep(128, 96), Some((128, 96)));
         cache.clear();
         assert_eq!(keep(128, 96), None, "a job from before the clear keeps nothing");
+    }
+
+    /// Review of #7428: a prefetch that failed on one worker doesn't send the photo's next render there.
+    #[test]
+    fn a_failed_job_does_not_tie_the_photo_to_its_worker() {
+        use WorkerState::{Busy, Free};
+        let (photo, level) = (PhotoId(1), SourceLevel::Preview);
+        let mut a = Affinity::default();
+        assert_eq!(a.pick(photo, level, false, &[Busy, Free]), Some(1));
+        assert_eq!(a.pick(photo, level, true, &[Free, Busy]), None, "worth waiting for while it decodes");
+        a.finished(photo, level, 1, false);
+        assert_eq!(a.pick(photo, level, true, &[Free, Free]), Some(0));
+        a.finished(photo, level, 1, false);
+        assert_eq!(a.pick(photo, level, true, &[Busy, Free]), None, "a late failure elsewhere changes nothing");
+        a.finished(photo, level, 0, true);
+        assert_eq!(a.pick(photo, level, true, &[Free, Free]), Some(0));
     }
 
     #[test]

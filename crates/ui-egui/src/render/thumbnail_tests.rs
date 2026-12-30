@@ -220,6 +220,23 @@ fn a_prefetch_goes_to_the_offload() {
     assert!(renderer.retain_prefetches(&[]), "a queued one can still be dropped");
     assert_eq!((renderer.queue.len(), renderer.in_flight()), (0, 0));
 }
+/// Review of #7428: after the view shrinks, a neighbour whose larger view is kept isn't rendered again by the offload.
+#[test]
+fn a_prefetch_with_a_larger_view_kept_starts_no_job() {
+    let mut session = Session::with_demo();
+    let id = session.visible_cloned()[0];
+    session.neighbour_job(id, 256, 256, true, false).unwrap().run().rendered.unwrap();
+    let mut renderer = Renderer { pool: JobPool::new(0), offload: Some(Box::new(Blocked)), ..Default::default() };
+    let mut jobs = |edge, develop| {
+        renderer.prefetch(Slot::Prefetch(0), session.neighbour_job(id, edge, edge, true, develop).unwrap(), 1);
+        let jobs = (renderer.queue.len(), renderer.in_flight());
+        renderer.drop_queued(Slot::Prefetch(0));
+        jobs
+    };
+    assert_eq!(jobs(128, false), (0, 0));
+    assert_eq!(jobs(512, false), (1, 1), "the kept view is too small");
+    assert_eq!(jobs(128, true), (1, 1), "editing needs the decoded source");
+}
 #[test]
 fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
     let mut catalog = Catalog::default();
