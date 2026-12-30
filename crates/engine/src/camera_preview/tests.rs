@@ -3288,6 +3288,26 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// A refused look with too few unclipped pixels to fit another: the photo keeps a look, in the typical camera's colour
+/// or the model's measured one, even when the partial look in that colour misses its gates.
+#[test]
+fn a_refused_look_with_few_unclipped_pixels_still_gives_a_look() {
+    use super::look_fit::TYPICAL_COLOUR;
+    let (sensor, reference, _) = clipped_sky_scene(4);
+    let mut clipped = vec![true; sensor.data.len()];
+    clipped[..100].iter_mut().for_each(|c| *c = false);
+    let first = fit_pairs(&sensor, &reference).expect("the look on all pixels");
+    assert!(!FitPolicy::StandardPhoto.keeps_colours(&first.matrix), "which is refused");
+    let look = fit_look(&sensor, &reference, &clipped, None).expect("a look in the typical colour");
+    assert_eq!(look.matrix, TYPICAL_COLOUR);
+    assert!(look.hue_sat.is_none());
+    // a grey that is red minus blue: no partial look in it passes the gates
+    let wrong = Mat3([[1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, -1.0]]);
+    let check = FitContext::new(&sensor, &reference, &clipped, None, false, FitPolicy::StandardPhoto);
+    let look = fit_look_with(&sensor, &reference, &clipped, None, &check, Some(wrong)).expect("the refused look's tone curve");
+    assert_eq!((look.matrix, look.tone.knots()), (wrong, first.tone.knots()));
+}
+
 /// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
 /// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
 fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {

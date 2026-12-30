@@ -162,7 +162,10 @@ pub(super) const TYPICAL_COLOUR: Mat3 = Mat3([[1.938, -0.942, 0.004], [-0.236, 1
 /// the attempts are searched again for one that doesn't, without the clipped pixels. This looks at the result, not at the
 /// first search: clipped pixels alone can make a colour seem lost there, which the refit puts right. When no attempt is
 /// left, the partial look takes the [`TYPICAL_COLOUR`] unless the model has a measured one: the generic colour is much
-/// paler than any camera's.
+/// paler than any camera's. A refused photo of a model without a profile (`colour`) never ends up with no look: when the
+/// unclipped pixels give no partial look, the one on all pixels is used if it is in that colour (never in a matrix of the
+/// photo's own, which the clipped pixels would teach), and else the refused look's tone curve in that colour. With a
+/// profile and no partial look, the caller has the profile's colour to go on with ([`with_profile_colour`]).
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -172,7 +175,9 @@ pub(super) fn fit_look_with(
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
-    let refused = std::cell::Cell::new(false);
+    let profiled = colour.is_some();
+    // the tone curve of a refused look
+    let refused = std::cell::Cell::new(None::<CameraTone>);
     let first = |colour: Option<(Mat3, Option<HsvTable>)>| {
         let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, context) else {
             return unclipped.as_ref().and_then(|u| search_ordered(u, reference, colour, TONE_FITS, context)).map(|(look, _)| look);
@@ -191,13 +196,20 @@ pub(super) fn fit_look_with(
         if keeps(&look) {
             return Some(look);
         }
-        refused.set(true);
+        refused.set(Some(look.tone));
         let sensor = unclipped.as_ref().unwrap_or(sensor);
         search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
     };
     let partial = || {
-        let colour = measured.or_else(|| refused.get().then_some(TYPICAL_COLOUR));
-        fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, colour)
+        let tone = refused.get();
+        let colour = measured.or_else(|| tone.map(|_| TYPICAL_COLOUR));
+        let fit = |pixels: &Rgb32f| fit_partial(pixels, reference, context, colour);
+        let look = fit(unclipped.as_ref().unwrap_or(sensor));
+        let (Some(tone), Some(colour), false) = (tone, colour, profiled) else { return look };
+        look.or_else(|| unclipped.as_ref().and_then(|_| fit(sensor)).filter(|look| look.matrix == colour)).or_else(|| {
+            // without its chroma curve, which was fitted to the refused matrix
+            Some(CameraLook { matrix: colour, tone: CameraTone::new(*tone.knots())?, hue_sat: None })
+        })
     };
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
         full(None).or_else(partial).or_else(|| full(colour))
