@@ -348,7 +348,8 @@ pub fn prepare_export(
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
-    prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
+    let known = session.known_exports();
+    prepare_guarded(session, id, o, seq, (guard, known), None, album_name.as_deref())
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
@@ -359,8 +360,10 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     let now = super::place::local_now();
     let album_name = export_album_name(session);
     session.open_export_record();
+    // (one for the batch, so that its record is read once)
+    let shared = (guard, session.known_exports());
     session.prepare_settled(ids, |session| {
-        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+        ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, shared.clone(), now, album_name.as_deref())).collect()
     })
 }
 
@@ -369,7 +372,7 @@ fn prepare_guarded(
     id: lightcraft_catalog::PhotoId,
     o: &ExportOptions,
     seq: usize,
-    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    (guard, known): (std::sync::Arc<crate::originals::OriginalGuard>, KnownExports),
     now: Option<chrono::NaiveDateTime>,
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
@@ -488,7 +491,6 @@ fn prepare_guarded(
     };
     let history = session.prepare_history_export(id);
     let recipe = recipe(session, id, o, &work);
-    let known = session.known_exports();
     Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight, recipe, known, found: None })
 }
 
@@ -650,6 +652,13 @@ impl PreparedExport {
                 // (one made again since the export has other pixels)
                 for preview in if proxy { w.smart_previews() } else { Vec::new() } {
                     read(&preview.to_string_lossy());
+                }
+                // (an original that can't be reached doesn't say which version of it the pixels in memory are of)
+                if original.is_none() {
+                    let jobs = std::iter::once(&w.job).chain(&w.hdr_job);
+                    for stamp in jobs.filter_map(|job| job.source.in_memory()?.read_from.as_ref()) {
+                        k.str(&format!("{stamp:?}"));
+                    }
                 }
                 proxy
             }

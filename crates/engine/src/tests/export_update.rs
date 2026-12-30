@@ -290,6 +290,35 @@ fn an_export_does_not_use_pixels_of_an_older_file() {
     assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
 }
 
+/// The original is offline for both exports, and was replaced and shown in between: the pixels in memory are of another
+/// version of it.
+#[test]
+fn an_export_of_an_offline_original_is_out_of_date_once_newer_pixels_are_in_memory() {
+    let dir = TestDir::new("export-update-offline");
+    let (mut s, ids, source) = one_photo(&dir);
+    let out = dir.join("out");
+    let photo = s.catalog.photo(ids[0]).unwrap().clone();
+    let show_and_go = |s: &mut Session, original: &[u8]| {
+        std::fs::write(&source, original).unwrap();
+        s.media.clear_sources();
+        for level in [SourceLevel::Preview, SourceLevel::Full] {
+            let shown = s.media.source_ref_uncached(&photo, level).load_source().unwrap();
+            s.media.insert_source(ids[0], level, shown);
+        }
+        std::fs::remove_file(&source).unwrap();
+    };
+    show_and_go(&mut s, &picture(90, "jpeg"));
+    let (first, _) = export(&mut s, &ids, &out, json!({}));
+    let path = first[0]["path"].as_str().unwrap().to_owned();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
+
+    show_and_go(&mut s, &[picture(200, "jpeg"), vec![0]].concat());
+    let (files, _) = export(&mut s, &ids, &out, json!({}));
+    assert!(files[0]["path"].is_string(), "{files:?}");
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+}
+
 /// An original that comes back between the start of an export and its turn: the export may be of the Smart Preview then,
 /// and the next Update makes it from the original.
 #[test]
