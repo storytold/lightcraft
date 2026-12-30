@@ -105,7 +105,7 @@ again with our own profile it comes out the same, so every score stands as it wa
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
 With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V50 → V51: Whites
-+100 at Exposure +1 8.29 → 1.43 and at Exposure −1 19.54 → 2.81 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
++100 at Exposure +1 8.29 → 1.68 and at Exposure −1 19.54 → 2.65 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
 three of five closer and the others worse by up to 1.0.
 
 ## Limits
