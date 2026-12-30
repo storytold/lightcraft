@@ -862,6 +862,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
                     u.mask_create_open = app.ui.mask_create_open;
+                    u.mask_overlay_all = app.ui.mask_overlay_all;
                     // (an eyedropper armed by this request samples the mask's first Color Range, not an earlier pick's; one
                     // that another panel has put away keeps its target through a request that doesn't arm it)
                     u.color_range_target = app.ui.color_range_target.clone().filter(|_| app.ui.tool == "colorRange" || u.tool != "colorRange");
@@ -1565,6 +1566,19 @@ fn ui_set_marks_the_views_demand_for_originals_stale() {
     let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(app.full_demand_stale, "only a UI pass can tell what the new view still needs");
+}
+
+#[test]
+fn ui_set_preserves_all_mask_overlay_mode() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    app.run("view.maskOverlayAll", json!({})).unwrap();
+    assert!(app.ui.mask_overlay_all);
+
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.mask_overlay_all, "unrelated ui.set must not turn off Show all overlays");
 }
 
 #[cfg(test)]
