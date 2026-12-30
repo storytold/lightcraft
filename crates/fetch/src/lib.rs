@@ -191,8 +191,11 @@ fn download_source(
     std::fs::create_dir_all(dir).map_err(|e| DownloadError::Disk(format!("can't create {}: {e}", dir.display())))?;
     // what's left to fetch
     let mut todo = Vec::new();
+    // (this check replaces nothing, so it runs to the end: a caller cancelled meanwhile learns that the file is
+    // there, and discards its own staged copy)
+    let never = AtomicBool::new(false);
     for f in files {
-        if !verified(f, &dir.join(f.name), cancel)? {
+        if !verified(f, &dir.join(f.name), &never)? {
             todo.push(f);
         }
     }
