@@ -704,7 +704,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
         p.publish(&mut s.media.imported_profiles, None, l.table);
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
-        let new_version = before.as_ref().and_then(|b| b.digest).zip(p.digest).map(|(old, new)| (p.id.clone(), old, new));
+        let new_version = before.as_ref().zip(p.digest).map(|(b, new)| (p.id.clone(), b.digest, new));
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
             Some(slot) => *slot = p,
             None => s.lut_profiles.push(p),

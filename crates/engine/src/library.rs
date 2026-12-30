@@ -1185,12 +1185,13 @@ impl Session {
     /// profile's digest differs from `saved`, the digests the library was saved with (in the order of `lut_profiles`).
     fn refresh_profile_refs(&mut self, saved: Vec<Option<u128>>) -> bool {
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it
-        let changed: Vec<(String, u128, u128)> = self
+        // (so is one that couldn't be read when the list was saved, for the presets that stayed with the profile)
+        let changed: Vec<(String, Option<u128>, u128)> = self
             .lut_profiles
             .iter()
             .zip(saved)
-            .filter_map(|(p, old)| Some((p.id.clone(), old?, p.digest?)))
-            .filter(|(_, old, new)| old != new)
+            .filter_map(|(p, old)| Some((p.id.clone(), old, p.digest?)))
+            .filter(|(_, old, new)| *old != Some(*new))
             .collect();
         for (id, old, new) in &changed {
             crate::profile_refs::follow_new_version(self, id, *old, *new);
@@ -1198,7 +1199,7 @@ impl Session {
         // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
         // still find the profile
         crate::profile_refs::refresh(self);
-        !changed.is_empty()
+        changed.iter().any(|(_, old, _)| old.is_some())
     }
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the

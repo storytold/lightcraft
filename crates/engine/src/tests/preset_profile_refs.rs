@@ -844,3 +844,69 @@ fn a_lut_imported_again_has_the_fingerprint_of_its_copy() {
         check(&s, "reopened");
     }
 }
+
+/// A profile whose copy was missing when the library was opened, and is back with other contents, keeps the presets
+/// that applied it, also a renamed one with a namesake beside it: found on opening or by importing the LUT again.
+#[test]
+fn a_copy_that_is_back_changed_keeps_the_presets_of_its_profile() {
+    let src = TestDir::new("refs-back-src");
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let old = write(&src.join("old"), "Pack B", "Portra.cube", &cube(0.8));
+    let new = write(&src.join("new"), "Pack B", "Portra.cube", &cube(0.4));
+    let namesake = write(&src.join("namesake"), "Pack B", "Portra.cube", &cube(0.6));
+    for (reimport, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("imported again: {reimport}, a namesake: {beside}");
+        let lib = TestDir::new("refs-back-lib");
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [folder(&old)]})).unwrap();
+        s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+        let id = id_of(&s, "Portra", "Pack B");
+        s.execute("profile.renameImported", &json!({"id": id, "name": "Mine"})).unwrap();
+        if beside {
+            s.execute("profile.import", &json!({"paths": [folder(&namesake)]})).unwrap();
+        }
+        let copy = s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        let mut s = reopen(s, &lib);
+        assert_eq!((digest_of(&s, &id), applied(&s)), (None, Some(json!(id))), "{case}: missing");
+        std::fs::write(&copy, cube(0.4)).unwrap();
+        if reimport {
+            s.execute("profile.import", &json!({"paths": [folder(&new)]})).unwrap();
+        } else {
+            s = reopen(s, &lib);
+        }
+        let digest = Some(crate::cmd::lut_profiles::file_digest(cube(0.4).as_bytes()));
+        assert_eq!((digest_of(&s, &id), applied(&s)), (digest, Some(json!(id))), "{case}: back");
+        let s = reopen(s, &lib);
+        assert_eq!(applied(&s), Some(json!(id)), "{case}: and after a restart");
+    }
+}
+
+/// A profile that started to fill in while its file couldn't be read is kept through a rename once the file is back,
+/// and the preset still goes back to the profile it filled in for.
+#[test]
+fn a_profile_that_filled_in_unread_does_not_replace_the_presets_own() {
+    let src = TestDir::new("refs-unread-fill-in-src");
+    let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+    let c = write(&src, "Pack C", "Portra.cube", &cube(0.7));
+    let again = write(&src, "Pack D", "Found.cube", &cube(0.9));
+    let lib = TestDir::new("refs-unread-fill-in-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&b), folder(&c)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    let (own, other) = (id_of(&s, "Portra", "Pack B"), id_of(&s, "Portra", "Pack C"));
+    assert_eq!(applied(&s), Some(json!(own)));
+    let copy = s.lut_profiles.iter().find(|p| p.id == other).map(|p| p.file.clone()).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    let mut s = reopen(s, &lib);
+    s.execute("profile.deleteImported", &json!({"id": own})).unwrap();
+    assert_eq!((digest_of(&s, &other), applied(&s)), (None, Some(json!(other))), "it fills in, its file not read");
+    s.execute("profile.renameImported", &json!({"id": other, "name": "Portra Cold"})).unwrap();
+    std::fs::write(&copy, cube(0.7)).unwrap();
+    let mut s = reopen(s, &lib);
+    assert_eq!(applied(&s), Some(json!(other)), "its file is back");
+    s.execute("profile.import", &json!({"paths": [folder(&again)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Found", "Pack D"))), "the preset's own file is back");
+}

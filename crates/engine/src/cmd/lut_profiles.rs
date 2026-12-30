@@ -720,7 +720,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             p.publish(&mut s.media.imported_profiles, Some(lut), None);
             // and its digest is of the file that table is in, which presets that applied the profile follow
             let old = s.lut_profiles.iter_mut().find(|q| q.id == p.id).and_then(|q| std::mem::replace(&mut q.digest, p.digest));
-            if let (Some(old), Some(new)) = (old, p.digest) {
+            if let Some(new) = p.digest {
                 crate::profile_refs::follow_new_version(s, &p.id, old, new);
             }
             continue;
