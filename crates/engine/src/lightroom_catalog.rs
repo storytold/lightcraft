@@ -162,8 +162,7 @@ impl Reader {
             let mut settings = None;
             for (column, value) in columns.iter().zip(r.values) {
                 let value = match value {
-                    // a NULL (also what a record shorter than the schema is padded with) is the same as no entry
-                    // for every reader here, and costs nothing, however many columns the table has
+                    // NULLs are left out just like absent trailing columns.
                     SqlValue::Null => continue,
                     SqlValue::Integer(n) => json!(n),
                     SqlValue::Real(n) => json!(n),
@@ -264,7 +263,7 @@ impl Reader {
             let mut errors = Vec::new();
             for (column, value) in columns.iter().zip(row.values) {
                 let value = match value {
-                    // as in `table_within`: a NULL (or padding) is no entry
+                    // As in `table_within`, NULLs are left out.
                     SqlValue::Null => None,
                     SqlValue::Integer(n) => Some(json!(n)),
                     SqlValue::Real(n) => Some(json!(n)),
@@ -723,7 +722,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         })
         .collect();
     let develop_rows = optional_table("Adobe_imageDevelopSettings", &mut warnings)?;
-    let develops: HashMap<_, _> = by_image("Adobe_imageDevelopSettings", develop_rows, &mut warnings)
+    let mut develops: HashMap<_, _> = by_image("Adobe_imageDevelopSettings", develop_rows, &mut warnings)
         .into_iter()
         .map(|(image, r)| (image, (text(&r, "text").to_string(), number(&r, "hasDevelopAdjustmentsEx") == -1)))
         .collect();
@@ -837,9 +836,13 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     // these behind and ignores them); they and their virtual copies are skipped and reported
     // instead of failing the import
     let mut orphans = HashSet::new();
+    let mut image_ids = HashSet::new();
     for image in table("Adobe_images", true, &mut out.warnings)? {
         ensure_read_active(cancel)?;
         let id = number(&image, "id_local");
+        if !image_ids.insert(id) {
+            return Err(format!("Adobe_images: duplicate source photo id {id}"));
+        }
         // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
         // path would merge this image into another photo
         let record = id_of(&image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
@@ -877,13 +880,14 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
                 String::new()
             }
         };
+        let (settings, untouched) = develops.remove(&id).unwrap_or_default();
         out.photos.push(CatalogPhoto {
             source_id: id,
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).map(|d| d.0.clone()).unwrap_or_default(),
-            untouched: develops.get(&id).is_some_and(|d| d.1),
+            settings,
+            untouched,
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),

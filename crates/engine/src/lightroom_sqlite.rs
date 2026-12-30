@@ -83,8 +83,7 @@ fn same_metadata(a: &Metadata, b: &Metadata) -> bool {
 const MAX_PAGE_ID: u32 = 16_777_216;
 const MAX_COLUMNS: usize = 16_384;
 const MAX_ROWS: usize = 1_000_000;
-/// Values one table read may hold (every record is padded to its schema's width, so compact
-/// records of a wide table would otherwise expand far past the encoded-byte limits).
+/// Decoded values one table read may hold, including explicitly encoded NULLs.
 const MAX_TABLE_VALUES: usize = 64_000_000;
 const MAX_CELLS: usize = 4_000_000;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -105,6 +104,7 @@ pub enum Value {
 /// A row returned by [`Database::read_table`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
+    /// Columns omitted at the end of a short record are logically NULL.
     pub values: Vec<Value>,
 }
 
@@ -297,31 +297,26 @@ impl Database {
         if cells > MAX_CELLS || state.out.len().saturating_add(cells) > MAX_ROWS.saturating_add(MAX_CELLS) {
             return Err("SQLite B-tree contains too many cells".into());
         }
+        validate_cell_extents(content, &hdr)?;
         match hdr.kind {
             0x0d => {
                 for i in 0..cells {
-                    let cell = craft_sqlite::btree_cell_offset(content, &hdr, i).map_err(|_| "invalid B-tree cell pointer")?;
-                    let mut at = cell;
-                    let payload_len = usize_from_u64(read_varint(content, &mut at)?, "payload length")?;
-                    if payload_len > MAX_PAYLOAD {
-                        return Err("SQLite record payload is too large".into());
-                    }
-                    let rowid = i64::from_be_bytes(read_varint(content, &mut at)?.to_be_bytes());
+                    let cell = cell_offset(content, &hdr, i)?;
+                    let (at, payload_len, rowid) = leaf_cell_header(content, cell)?;
                     state.payload_total = state.payload_total.checked_add(payload_len).ok_or("SQLite table payload total overflow")?;
                     if state.payload_total > MAX_TABLE_PAYLOAD {
                         return Err("SQLite table payload exceeds bounded import size".into());
                     }
-                    state.values_total = state.values_total.saturating_add(ncols);
+                    let payload = self.payload(&page, at, payload_len)?;
+                    let mut values = decode_record(&payload, ncols, self.encoding)?;
+                    state.values_total = state.values_total.saturating_add(values.len());
                     if state.values_total > MAX_TABLE_VALUES {
                         return Err("SQLite table exceeds the bounded import size (values)".into());
                     }
-                    let payload = self.payload(&page, at, payload_len)?;
-                    let mut values = decode_record(&payload, ncols, self.encoding)?;
                     if let Some(index) = alias {
-                        if index >= values.len() {
-                            return Err("INTEGER PRIMARY KEY column is missing from record".into());
-                        }
-                        if let Some(value @ Value::Null) = values.get_mut(index) {
+                        // A rowid alias has a stored slot. Only later columns can be omitted from a short row.
+                        let value = values.get_mut(index).ok_or("INTEGER PRIMARY KEY column is missing from record")?;
+                        if *value == Value::Null {
                             *value = Value::Integer(rowid);
                         }
                     }
@@ -334,13 +329,11 @@ impl Database {
             }
             0x05 => {
                 for i in 0..cells {
-                    let cell = craft_sqlite::btree_cell_offset(content, &hdr, i).map_err(|_| "invalid interior B-tree cell pointer")?;
+                    let cell = cell_offset(content, &hdr, i)?;
                     let child = be_u32_at(content, cell)?;
                     if child == 0 {
                         return Err("interior B-tree cell has null child".into());
                     }
-                    let mut key_at = cell.checked_add(4).ok_or("interior cell overflow")?;
-                    let _ = read_varint(content, &mut key_at)?;
                     self.visit_table(child, ncols, alias, depth + 1, state)?;
                 }
                 let right = be_u32_at(content, hdr.header_offset + 8)?;
@@ -355,17 +348,8 @@ impl Database {
 
     fn payload(&self, page: &[u8], cell_at: usize, payload_len: usize) -> Result<Vec<u8>, String> {
         let usable = self.page_size.checked_sub(self.reserved).ok_or("invalid usable page size")?;
-        if usable < 8 {
-            return Err("SQLite usable page size is too small".into());
-        }
-        let usable_u32 = u32::try_from(usable).map_err(|_| "SQLite usable page size is too small")?;
-        let local = craft_sqlite::local_payload_len(usable_u32, payload_len as u64, craft_sqlite::PayloadKind::TableLeaf)
-            .map(|len| len as usize)
-            .ok_or("SQLite usable page size is too small")?;
-        let local_end = cell_at.checked_add(local).ok_or("SQLite cell payload overflow")?;
-        if local_end > usable {
-            return Err("truncated SQLite cell payload".into());
-        }
+        let local_end = local_payload_end(usable, cell_at, payload_len)?;
+        let local = local_end - cell_at;
         let overflow_bytes = self
             .page_count
             .saturating_sub(1)
@@ -412,9 +396,6 @@ impl Database {
         let mut state = WalkState { seen: HashSet::new(), out: Vec::new(), payload_total: 0, values_total: 0 };
         self.visit_table(1, 5, None, 0, &mut state)?;
         for record in state.out {
-            if record.values.len() < 5 {
-                return Err("sqlite_schema row has too few columns".into());
-            }
             let kind = match record.values.first() {
                 Some(Value::Text(s)) => s.as_str(),
                 _ => return Err("sqlite_schema row has invalid type".into()),
@@ -451,6 +432,57 @@ impl Database {
         }
         Ok(SchemaInfo { tables, aliases })
     }
+}
+
+fn cell_offset(content: &[u8], header: &craft_sqlite::BtreePageHeader, index: usize) -> Result<usize, String> {
+    craft_sqlite::btree_cell_offset(content, header, index).map_err(|_| "invalid B-tree cell pointer".into())
+}
+
+fn validate_cell_extents(content: &[u8], header: &craft_sqlite::BtreePageHeader) -> Result<(), String> {
+    // Pointer order determines row order. Check extents in byte order before following any payload or child pointers.
+    let mut offsets = (0..header.cells).map(|index| cell_offset(content, header, index)).collect::<Result<Vec<_>, _>>()?;
+    offsets.sort_unstable();
+    let mut end = header.pointers_end;
+    for start in offsets {
+        if start < end {
+            return Err("SQLite B-tree contains overlapping cells".into());
+        }
+        end = if header.kind == 0x0d {
+            let (at, payload_len, _) = leaf_cell_header(content, start)?;
+            let local_end = local_payload_end(content.len(), at, payload_len)?;
+            if local_end - at < payload_len {
+                local_end.checked_add(4).filter(|&end| end <= content.len()).ok_or("SQLite overflow pointer is in reserved page bytes")?
+            } else {
+                local_end
+            }
+        } else {
+            let mut key_end = start.checked_add(4).ok_or("interior cell overflow")?;
+            read_varint(content, &mut key_end)?;
+            key_end
+        };
+    }
+    Ok(())
+}
+
+fn leaf_cell_header(content: &[u8], mut at: usize) -> Result<(usize, usize, i64), String> {
+    let payload_len = usize_from_u64(read_varint(content, &mut at)?, "payload length")?;
+    if payload_len > MAX_PAYLOAD {
+        return Err("SQLite record payload is too large".into());
+    }
+    let rowid = i64::from_be_bytes(read_varint(content, &mut at)?.to_be_bytes());
+    Ok((at, payload_len, rowid))
+}
+
+fn local_payload_end(usable: usize, at: usize, payload_len: usize) -> Result<usize, String> {
+    let usable_u32 = u32::try_from(usable).map_err(|_| "SQLite usable page size is too small")?;
+    let local = craft_sqlite::local_payload_len(usable_u32, payload_len as u64, craft_sqlite::PayloadKind::TableLeaf)
+        .map(|len| len as usize)
+        .ok_or("SQLite usable page size is too small")?;
+    let end = at.checked_add(local).ok_or("SQLite cell payload overflow")?;
+    if end > usable {
+        return Err("truncated SQLite cell payload".into());
+    }
+    Ok(end)
 }
 
 fn validate_header_fields(header: &[u8], page_size: usize) -> Result<usize, String> {
@@ -537,7 +569,7 @@ fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding) -> Result
         serials.push(read_varint(header, &mut at).map_err(|_| "SQLite record header is malformed")?);
     }
     let mut body = 0;
-    let mut values = Vec::with_capacity(ncols);
+    let mut values = Vec::with_capacity(serials.len());
     for serial in serials {
         let (value, _) = serial_value(data, &mut body, serial, encoding)?;
         values.push(value);
@@ -545,7 +577,6 @@ fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding) -> Result
             return Err("SQLite record has too many columns".into());
         }
     }
-    values.resize(ncols, Value::Null);
     Ok(values)
 }
 

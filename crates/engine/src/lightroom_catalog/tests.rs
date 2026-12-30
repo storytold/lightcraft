@@ -3342,6 +3342,29 @@ fn images_with_incomplete_records_are_skipped_not_fatal() {
     }
 }
 
+#[test]
+fn read_and_inspect_reject_duplicate_image_ids_even_if_a_row_would_be_skipped() {
+    use SqlValue::Integer as I;
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let (_, columns, images) = &mut tables[3];
+    // Store id_local separately from the unique SQLite rowids, so two records can share it.
+    *columns = "id_local INTEGER, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick";
+    images[0][0] = I(1);
+    let mut duplicate = images[0].clone();
+    duplicate[2] = I(2); // The second image's file is missing.
+    images.push(duplicate);
+
+    let path = std::env::temp_dir().join(format!("lightcraft-duplicate-image-{}.lrcat", std::process::id()));
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let read_result = read(&path);
+    let inspect_result = crate::Session::new().execute("library.inspectLightroom", &json!({"path": path, "typesOnly": true}));
+    std::fs::remove_file(path).unwrap();
+
+    let error = read_result.unwrap_err();
+    assert!(error.contains("Adobe_images") && error.contains("duplicate"), "{error}");
+    assert!(matches!(inspect_result, Err(crate::EngineError::BadParams { msg, .. }) if msg == error));
+}
+
 /// [`native_catalog_rows`] with each table's rows stored as SQLite stores a rowid alias: a row whose first value is a
 /// whole number `n` (in an `id_local INTEGER PRIMARY KEY` table) gets rowid `n` and NULL in its place in the record,
 /// so a record with id 0 has rowid 0. Rows must come in rowid order, ids in `0..2^56` (the test `varint`'s range).
@@ -3650,7 +3673,7 @@ fn an_xmp_packet_past_the_per_image_cap_is_left_out_without_dropping_later_ones(
 }
 
 /// The row maps of a table are charged for each entry's column name, so a huge name (cloned into every row) or
-/// thousands of columns can't turn compact records into gigabytes; padded NULLs are no entries at all.
+/// thousands of columns can't turn compact records into gigabytes. Missing trailing columns add no entries.
 #[test]
 fn row_entries_are_charged_against_a_per_table_budget() {
     let mut used = 0;
@@ -3665,7 +3688,7 @@ fn row_entries_are_charged_against_a_per_table_budget() {
     use SqlValue::{Integer as I, Null as N};
     let columns = (0..200).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
     let bytes = native_catalog_rows(&[("AgLibraryRootFolder", &format!("id_local INTEGER PRIMARY KEY, {columns}"), vec![vec![N, I(7)]])], None);
-    let path = std::env::temp_dir().join(format!("lightcraft-padded-{}.lrcat", std::process::id()));
+    let path = std::env::temp_dir().join(format!("lightcraft-short-record-{}.lrcat", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     let db = Database::open_file_with_wal(FileSource::open(&path).unwrap(), &[]).unwrap();
     std::fs::remove_file(&path).unwrap();

@@ -119,6 +119,20 @@ fn leaf_rows(page: &mut [u8], base: usize, rows: &[(u64, &[u8])]) {
     page[base + 5..base + 7].copy_from_slice(&u16::try_from(end).unwrap_or(0).to_be_bytes());
 }
 
+fn table_pages(main: Vec<u8>) -> Database {
+    Database {
+        file: None,
+        page_count: u32::try_from(main.len() / 512).unwrap(),
+        main,
+        overlay: HashMap::new(),
+        page_size: 512,
+        reserved: 0,
+        encoding: TextEncoding::Utf8,
+        tables: Vec::new(),
+        rowid_aliases: HashMap::new(),
+    }
+}
+
 fn schema_record(name: &str, root: u8, sql: &str) -> Vec<u8> {
     let mut header = vec![23];
     let text_serial = |text: &str| 13 + 2 * text.len() as u64;
@@ -290,18 +304,39 @@ fn interior_table_pointer_array_uses_cell_offsets() {
     main[512..1024].copy_from_slice(&interior);
     leaf(&mut main[1024..1536], 0, 1, &[2, 0]);
     leaf(&mut main[1536..], 0, 2, &[2, 0]);
-    let db = Database {
-        file: None,
-        main,
-        overlay: HashMap::new(),
-        page_size: 512,
-        reserved: 0,
-        encoding: TextEncoding::Utf8,
-        page_count: 4,
-        tables: Vec::new(),
-        rowid_aliases: HashMap::new(),
-    };
+    let mut db = table_pages(main);
     assert_eq!(db.read_table(2, 1).unwrap().len(), 2);
+
+    let interior = &mut db.main[512..1024];
+    interior[3..5].copy_from_slice(&2u16.to_be_bytes());
+    interior[14..16].copy_from_slice(&504u16.to_be_bytes());
+    assert_eq!(db.read_table(2, 1).unwrap_err(), "SQLite B-tree contains overlapping cells");
+}
+
+#[test]
+fn leaf_cells_cannot_share_or_overlap_bytes() {
+    let mut page = vec![0; 512];
+    let outer = [2, 20, 2, 2, 2, 8]; // one BLOB containing a second valid cell
+    leaf_rows(&mut page, 100, &[(1, &outer), (2, &[2, 8])]);
+    let first = be_u16(&page, 108).unwrap();
+    let mut db = table_pages(page);
+    for second in [first, first + 4] {
+        db.main[110..112].copy_from_slice(&second.to_be_bytes());
+        assert_eq!(db.read_table(1, 1).unwrap_err(), "SQLite B-tree contains overlapping cells");
+    }
+}
+
+#[test]
+fn short_records_in_wide_tables_use_only_encoded_values() {
+    let mut page = vec![0; 512];
+    leaf_rows(&mut page, 100, &[(5, &[3, 0, 0]), (6, &[3, 0, 9])]);
+    let db = table_pages(page);
+    let mut state = WalkState { seen: HashSet::new(), out: Vec::new(), payload_total: 0, values_total: MAX_TABLE_VALUES - 4 };
+    db.visit_table(1, MAX_COLUMNS, Some(0), 0, &mut state).unwrap();
+    assert_eq!(state.out[0].values, [Value::Integer(5), Value::Null]);
+    assert_eq!(state.out[1].values, [Value::Integer(6), Value::Integer(1)]);
+    assert!(state.out.iter().all(|record| record.values.capacity() < MAX_COLUMNS));
+    assert_eq!(state.values_total, MAX_TABLE_VALUES);
 }
 
 #[test]
@@ -438,7 +473,7 @@ fn malformed_varint_and_wal_cycle_fail_cleanly() {
 
 #[test]
 fn record_serial_types_must_end_in_the_header() {
-    assert_eq!(decode_record(&[2, 1, 7], 2, TextEncoding::Utf8).unwrap(), [Value::Integer(7), Value::Null]);
+    assert_eq!(decode_record(&[2, 1, 7], 2, TextEncoding::Utf8).unwrap(), [Value::Integer(7)]);
     for payload in [&[2, 0x80][..], &[2, 0x80, 9][..]] {
         assert_eq!(decode_record(payload, 2, TextEncoding::Utf8).unwrap_err(), "SQLite record header is malformed");
     }
@@ -476,7 +511,6 @@ fn record_values_decode_all_serial_types_and_reject_reserved() {
             Value::Integer(1),
             Value::Blob(vec![0xaa, 0xbb]),
             Value::Text("hi".into()),
-            Value::Null,
         ]
     );
 
@@ -772,6 +806,14 @@ fn cross_app_parity_text_blob_null_overflow_and_ordering() {
             },
         ]
     );
+
+    // The four-byte overflow pointer is part of the cell's extent.
+    let mut overlapping = main.clone();
+    let leaf = &mut overlapping[2 * 512..3 * 512];
+    leaf[3..5].copy_from_slice(&2u16.to_be_bytes());
+    leaf[10..12].copy_from_slice(&508u16.to_be_bytes());
+    let overlap = Database::open_with_wal(overlapping, &[]).unwrap();
+    assert_eq!(overlap.read_table(2, 7).unwrap_err(), "SQLite B-tree contains overlapping cells");
 
     // Cyclic overflow chain is rejected in both memory and file readers.
     let mut cyclic = main.clone();
