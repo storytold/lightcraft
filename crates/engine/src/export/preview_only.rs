@@ -225,7 +225,9 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
 
 /// [`super::prepare_export`] for a photo copied from the window, on the window's thread. A raw the library has no hash of can
 /// be on a slow drive: which file it has now is only noted here, and the worker reads it if its embedded JPEG is needed.
-/// That JPEG is refused when it can't be told which file it is ([`identity`]).
+/// That JPEG is refused when it can't be told which file it is ([`identity`]). A drive without a time of any change (FAT,
+/// exFAT) can't tell a file written into since, with the same size and its modification time put back: only reading the
+/// whole raw here would, and the window must not wait for that.
 pub fn prepare_copy(session: &mut crate::Session, id: PhotoId, o: &ExportOptions) -> Result<super::PreparedExport, String> {
     let mut o = o.clone();
     if o.allows_preview_of(id)
