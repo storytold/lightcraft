@@ -83,13 +83,13 @@ fn stretch(img: &Rgb32f, alpha: &Plane, amount: f64, vertical: bool) -> (Rgb32f,
     (out, oa)
 }
 
-/// Boundary warp by `amount` (0..1).
-pub fn boundary_warp(img: &Rgb32f, alpha: &Plane, amount: f64) -> (Rgb32f, Plane) {
+/// Boundary warp by `amount` (0..1); at 0 the image and its alpha come back as they are.
+pub fn boundary_warp(img: Rgb32f, alpha: Plane, amount: f64) -> (Rgb32f, Plane) {
     if amount <= 0.0 {
-        return (img.clone(), alpha.clone());
+        return (img, alpha);
     }
     let amount = amount.min(1.0);
-    let (i1, a1) = stretch(img, alpha, amount, true);
+    let (i1, a1) = stretch(&img, &alpha, amount, true);
     stretch(&i1, &a1, amount, false)
 }
 
@@ -199,10 +199,10 @@ mod tests {
             }
         }
         let before = a.data.iter().filter(|v| **v >= 0.5).count();
-        let (_, a2) = boundary_warp(&img, &a, 1.0);
+        let (_, a2) = boundary_warp(img.clone(), a.clone(), 1.0);
         let after = a2.data.iter().filter(|v| **v >= 0.5).count();
         assert!(after as f64 > 0.97 * (w * h) as f64 && after > before, "{before} → {after}");
-        let (_, a0) = boundary_warp(&img, &a, 0.0);
+        let (_, a0) = boundary_warp(img.clone(), a.clone(), 0.0);
         assert_eq!(a0, a);
         let filled = fill_edges(&img, &a);
         assert!(filled.data.iter().all(|p| p[0] > 0.0));

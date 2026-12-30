@@ -7,8 +7,8 @@
 //! not browsed for [`Session::forget_local_days`] are forgotten (when the library opens, or with
 //! `library.forgetLocal`); see [`lightcraft_catalog::local`] for what "untouched" means. Files
 //! and sidecars on disk are never touched, and browsing the folder again brings them back. A
-//! browse also forgets at once the untouched records of the folder's files that are gone from
-//! the disk (deleted or moved by another app), so the folder shows what is on disk.
+//! complete browse also forgets at once the untouched records of the folder's files that are gone
+//! from the disk (deleted or moved by another app), so the folder shows what is on disk.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,7 @@ use lightcraft_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::import::{ImportMode, ImportOptions, import_with, is_supported};
+use crate::import::{ImportMode, ImportOptions, import_with};
 use crate::{Browse, LibrarySource, Result, Session};
 
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -27,39 +27,47 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     if !dir.is_dir() {
         return Err(bad(C, format!("{path}: not a folder")));
     }
+    // the folder as the listing below names its files (`.` and `..` taken out as the disk resolves them)
+    let dir = crate::import::browse_path(&dir).map_err(|e| bad(C, format!("{path}: {e}")))?;
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_some_and(|b| b.subfolders));
-    let files: Vec<String> = if subfolders {
-        crate::import::expand(std::slice::from_ref(&dir_s), None)
-    } else {
-        let mut v: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| bad(C, format!("{path}: {e}")))?
-            .flatten()
-            .filter(|e| !crate::walk::is_hidden_entry(e))
-            .map(|e| e.path())
-            .filter(|f| f.is_file() && is_supported(f))
-            .map(|f| f.to_string_lossy().to_string())
-            .collect();
-        v.sort();
-        v
-    };
+    let (mut input, _) = crate::import::ScanInput::new(s, &[]);
+    let listing = crate::import::browse_report(&input, &dir.to_string_lossy(), subfolders);
+    s.import_probes = input.take_probes();
+    let listing = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let mut deferred = Vec::new();
+    if let Some(probe) = super::recheck::file_probe(s) {
+        let stale = super::recheck::browsed_orfs(s, &listing.files);
+        if !stale.is_empty() {
+            let checked = super::recheck::probe_job(s, probe, stale)();
+            super::recheck::apply(s, checked.results)?;
+            deferred = checked.deferred;
+        }
+    }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
-    let report = import_with(s, &files, &opts)?;
-    let forgotten = forget_gone(s, &dir_s, subfolders, &files);
-    stamp_browsed(s, &dir_s, &files);
+    let report = import_with(s, &listing.files, &opts)?;
+    let forgotten =
+        if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
+    stamp_browsed(s, &dir_s, &listing.files);
     s.browse = Some(Browse { path: dir_s.clone(), subfolders });
     s.source = LibrarySource::Folder;
     s.keep_active_in_view();
     let shown = s.visible().len();
-    Ok(json!({
+    let mut result = json!({
         "path": dir_s,
         "subfolders": subfolders,
         "photos": shown,
         "new": report.imported.len(),
         "failed": report.failed.len(),
         "forgotten": forgotten,
-    }))
+        "scanLimited": listing.truncated,
+        "skipped": {"unreadable": listing.unreadable, "inaccessible": listing.inaccessible},
+    });
+    if !deferred.is_empty() {
+        result["deferred"] = json!(deferred);
+    }
+    Ok(result)
 }
 
 impl Session {
@@ -88,9 +96,10 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
         // a smart preview may be all that is left of the picture
         .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
-            // a file left out of the listing is checked on disk: another spelling of its path, or
-            // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            // Remove a record only when the file is confirmed missing on disk.
+            Source::File { path } => {
+                in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && matches!(Path::new(path).try_exists(), Ok(false))
+            }
             Source::Demo { .. } => false,
         })
         .map(|p| p.id)
@@ -243,6 +252,11 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Ok(json!({"added": 0}));
     }
+    // joining the library where it is, is adding in place
+    let staged = |id: &PhotoId| matches!(s.catalog.photo(*id).map(|p| &p.source), Some(Source::File { path }) if crate::camera_import::holds_staged(Path::new(path)));
+    if ids.iter().any(staged) {
+        return Err(bad("photo.addToLibrary", crate::camera_import::ADD_REFUSED));
+    }
     let n = ids.len();
     let ops = ids.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
     s.commit("Add to My Photos", Op::Batch { ops })?;
@@ -256,9 +270,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Folder",
             [],
             None,
-            "{path, name} — rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, name} — rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
+                s.refuse_while_trashing("folder.rename")?;
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.rename", &from)?;
                 let from = rewrite_case_only_library_path(s, &from);
@@ -268,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .ok_or_else(|| bad("folder.rename", "give a folder name (no slashes)"))?;
                 let to = Path::new(&from).with_file_name(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.rename", e))?;
-                Ok(json!({"path": to, "relinked": n}))
+                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
             }
         ),
         cmd!(
@@ -276,9 +291,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder",
             [],
             None,
-            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; to another drive it is copied, checked file by file and only then removed (a link inside it refuses the move); one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
+                s.refuse_while_trashing("folder.move")?;
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
                 refuse_protected_place("folder.move", &from)?;
                 let from = rewrite_case_only_library_path(s, &from);
@@ -287,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = Path::new(&from).file_name().ok_or_else(|| bad("folder.move", "bad path"))?;
                 let to = Path::new(&into).join(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.move", e))?;
-                Ok(json!({"path": to, "relinked": n}))
+                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
             }
         ),
         cmd!(
@@ -295,7 +311,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Folder on Disk",
             [],
             None,
-            "{parent, name} — create a folder on disk inside `parent` (refused if the name is taken); one undo step (undo removes it again while it is empty) → {path}",
+            "{parent, name} — create a folder on disk inside `parent` (refused if the name is taken); it has a row in library.folders at once, with count 0, and keeps it as photos come and go; one undo step (undo removes the folder and its row again while it is empty) → {path}",
             always,
             create_folder
         ),
@@ -313,7 +329,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new}",
+            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars). Incomplete listings keep existing Local records → {path, subfolders, photos, new, failed, forgotten, deferred?: [[id, reason]], scanLimited, skipped: {unreadable (folders), inaccessible (links whose targets could not be read, excluding missing targets)}}",
             always,
             browse
         ),
@@ -362,7 +378,10 @@ fn rename_or_copy_folder(from: &str, to: &str) -> std::result::Result<Option<cra
         }
         std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
         return std::fs::rename(&tmp, dst).map(|()| None).map_err(|e| {
-            let _ = std::fs::rename(&tmp, src);
+            if let Err(undo) = std::fs::rename(&tmp, src) {
+                log::warn!("could not move {} back to {}: {undo}", tmp.display(), src.display());
+                return format!("{from} → {to}: {e} (the folder is left at {}: {undo})", tmp.display());
+            }
             format!("{from} → {to}: {e}")
         });
     }
@@ -410,8 +429,8 @@ impl FolderChange {
 
     /// The change stays unsettled, with the originals and the copies both on disk: what was copied, for the step
     /// that settles it later (`None` for a change that copied nothing).
-    pub(crate) fn into_copies(self) -> Option<std::sync::Arc<crate::rename::Copied>> {
-        self.copied.map(std::sync::Arc::new)
+    pub(crate) fn into_copies(self) -> Option<crate::rename::KeptCopies> {
+        self.copied.map(crate::rename::KeptCopies::new)
     }
 
     /// Undo the change on disk: a renamed folder gets its old name back, a copy to another drive
@@ -459,7 +478,8 @@ fn folder_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     str_param(p, key).map(|x| x.trim_end_matches(['/', '\\'])).filter(|x| !x.is_empty())
 }
 
-/// `folder.create`: a new folder on disk inside `parent`; undo removes it while it is empty.
+/// `folder.create`: a new folder on disk inside `parent`, listed in the library's folders at once
+/// (empty, see [`lightcraft_catalog::FolderRecord::made`]); undo removes it while it is empty.
 fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "folder.create";
     let parent = folder_param(p, "parent").ok_or_else(|| bad(C, "missing parent"))?;
@@ -470,17 +490,88 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if !Path::new(parent).is_dir() {
         return Err(bad(C, format!("{parent} is not a folder (offline, moved or deleted?)")));
     }
-    let path = Path::new(parent).join(name).to_string_lossy().to_string();
+    // (the library keeps absolute paths only: a relative `parent` is taken from the working folder, and
+    // `..` is read as the system reads it, so what is recorded is the folder that is made)
+    let parent = crate::import::browse_path(Path::new(parent)).map_err(|e| bad(C, format!("{parent}: {e}")))?;
+    // inside the open library, the library's own spelling, as a rename or move looks the folder up
+    let parent = rewrite_case_only_library_path(s, &parent.to_string_lossy());
+    let path = Path::new(&parent).join(name).to_string_lossy().to_string();
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
     folder_on_disk("", &path).map_err(|e| bad(C, e))?.finish();
     let undo = crate::FolderMove { from: path.clone(), to: String::new(), on_disk: true };
-    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
-        let _ = remove_empty_folder(&path);
+    let record = s.catalog.folder_made_op(&path);
+    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), record, undo) {
+        if let Err(cleanup) = remove_empty_folder(&path) {
+            log::warn!("could not remove the new folder {path}: {cleanup}");
+        }
         return Err(e);
     }
+    // the folder is on disk already: its record is written before this reports success, so a stop
+    // right after leaves neither a folder without its row nor a row without its folder. A failure
+    // is reported as not saved; the change stays applied and queued, as for any command.
+    s.persist_and_flush()?;
     Ok(json!({"path": path}))
+}
+
+/// File names that stop a move, each once (case aside, as file systems compare them), for its
+/// message: a library-wide move can clash on thousands, and the message names the first few of
+/// them, whichever way they clash.
+#[derive(Default)]
+struct Clashes {
+    /// Each name as first seen, and whether `folder` already has it (else two or more of the
+    /// photos would take it there).
+    names: Vec<(String, bool)>,
+    index: std::collections::HashMap<String, usize>,
+    /// How many photos were refused, counting a shared name once per photo that can't take it.
+    photos: usize,
+}
+
+impl Clashes {
+    /// How many names the whole message lists before it counts the rest.
+    const LISTED: usize = 5;
+
+    fn add(&mut self, name: &str, in_folder: bool) {
+        self.photos += 1;
+        match self.index.get(&name.to_lowercase()) {
+            // Already in the folder wins: that's the name to rename, whatever else shares it.
+            Some(&i) => self.names[i].1 |= in_folder,
+            None => {
+                self.index.insert(name.to_lowercase(), self.names.len());
+                self.names.push((name.to_string(), in_folder));
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Why the move was refused: the names already in `folder`, then those the photos share,
+    /// [`Self::LISTED`] names in all, then how many more there are.
+    fn reason(&self, folder: &str) -> String {
+        let mut room = Self::LISTED;
+        let mut first = |in_folder: bool| {
+            let names: Vec<&str> = self.names.iter().filter(|n| n.1 == in_folder).map(|n| n.0.as_str()).take(room).collect();
+            room -= names.len();
+            names
+        };
+        let (taken, shared) = (first(true), first(false));
+        let mut why = Vec::new();
+        if !taken.is_empty() {
+            why.push(format!("{} already in {folder}", taken.join(", ")));
+        }
+        if !shared.is_empty() {
+            why.push(format!("{} would be moved there by more than one photo", shared.join(", ")));
+        }
+        match self.len() - taken.len() - shared.len() {
+            0 => {}
+            1 => why.push("1 more name clashes".into()),
+            more => why.push(format!("{more} more names clash")),
+        }
+        why.join("; ")
+    }
 }
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
@@ -488,6 +579,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
 /// already taken in `folder` refuses the whole move.
 fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.moveToFolder";
+    s.refuse_while_trashing(C)?;
     let folder = folder_param(p, "folder").ok_or_else(|| bad(C, "missing folder"))?;
     let dir = Path::new(folder);
     if !dir.is_dir() {
@@ -500,7 +592,8 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut clashes: Vec<String> = Vec::new();
+    // Names already in `folder`, and names two or more of the photos would take there, each once.
+    let mut clashes = Clashes::default();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
         if ph.local {
@@ -522,19 +615,21 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let to = dir.join(file);
         let to_s = to.to_string_lossy().to_string();
-        if to.exists() || !taken.insert(to_s.to_lowercase()) {
-            clashes.push(file.to_string_lossy().to_string());
+        let file = file.to_string_lossy();
+        if to.exists() {
+            clashes.add(&file, true);
+            continue;
+        }
+        if !taken.insert(to_s.to_lowercase()) {
+            clashes.add(&file, false);
             continue;
         }
         let name = ph.file_name.clone();
         plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
     }
-    if !clashes.is_empty() {
-        let s_ = if clashes.len() == 1 { "" } else { "s" };
-        return Err(bad(
-            C,
-            format!("{} already in {folder}: nothing was moved. Rename the photo{s_} first or choose another folder", clashes.join(", ")),
-        ));
+    if clashes.len() > 0 {
+        let s_ = if clashes.photos == 1 { "" } else { "s" };
+        return Err(bad(C, format!("{}: nothing was moved. Rename the photo{s_} first or choose another folder", clashes.reason(folder))));
     }
     let n = plans.len();
     if n == 0 {
@@ -554,8 +649,13 @@ fn rest_under(path: &Path, from: &Path, fold_case: bool) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rel| rel.to_path_buf()).or_else(|| fold_case.then(|| strip_prefix_ignore_case(path, from)).flatten())
 }
 
-/// After a folder moved from `from` to `to`: a browsed folder at or below it follows.
+/// After a folder moved from `from` to `to`: a browsed folder at or below it follows. An empty
+/// `to` is a folder removed (its creation undone): what showed it is forgotten. An empty `from` is
+/// one made again (redo): nothing was showing it.
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
+    if from.is_empty() {
+        return;
+    }
     // a library folder chosen at or below it follows too, as a source or as a filter
     // letter case in a library prefix may differ; a folder outside the library is matched as written
     let fold_case = s.library.as_ref().is_some_and(|l| Path::new(from).starts_with(&l.dir));
@@ -566,9 +666,20 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
         follow_library_folder(&mut f.library_folder, from, to, fold_case);
         follow_library_folder(&mut f.folder, from, to, fold_case);
     }
+    // a filter put aside that only chose the removed folder has nothing left to bring back
+    if to.is_empty() && s.shelved_filter.as_ref() == Some(&lightcraft_catalog::Filter::default()) {
+        s.shelved_filter = None;
+    }
     if let Some(b) = &mut s.browse
         && let Some(rel) = rest_under(Path::new(&b.path), Path::new(from), fold_case)
     {
+        if to.is_empty() {
+            s.browse = None;
+            if s.source == LibrarySource::Folder {
+                s.source = LibrarySource::All;
+            }
+            return;
+        }
         b.path = if rel.as_os_str().is_empty() { to.to_string() } else { Path::new(to).join(rel).to_string_lossy().to_string() };
         // with filters off the filter stays empty: Cmd+L brings back the one put aside
         if s.shelved_filter.is_none() {
@@ -578,9 +689,9 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
     }
 }
 
-/// A chosen library folder at or below `from` becomes the same place below `to`. Compared the
-/// way the filter does, by folder identity, so a differently spelled choice is not widened to
-/// the folder itself.
+/// A chosen library folder at or below `from` becomes the same place below `to`, or no choice
+/// when `to` is empty (the folder was removed, not moved). Compared the way the filter does, by
+/// folder identity, so a differently spelled choice is not widened to the folder itself.
 fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold_case: bool) {
     let Some(c) = chosen.as_deref() else { return };
     let rest = lightcraft_catalog::query::folder_rest(c, from).or_else(|| {
@@ -590,8 +701,16 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold
     });
     if let Some(rest) = rest {
         // joined by the platform, so the result is spelled like `to` and like a path read from disk
-        *chosen = Some(rest.iter().fold(PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
+        *chosen = (!to.is_empty()).then(|| rest.iter().fold(PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
     }
+}
+
+/// What [`move_folder`] moved.
+pub(crate) struct Moved {
+    /// Every catalog photo whose file was in the folder, relinked (Local-only, deleted and virtual copies too).
+    pub relinked: usize,
+    /// Of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy not counted again when it shares its original's file.
+    pub in_library: usize,
 }
 
 /// The library's own spelling of `path` when it differs only in letter case. A path that only reaches the library
@@ -745,7 +864,7 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
-pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<usize, String> {
+pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
     let src = Path::new(from);
     if !src.is_dir() {
         return Err(format!("{from} is not a folder"));
@@ -775,14 +894,22 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
     let change = rename_folder_on_disk(&from, &to)?;
+    let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
+    // `in_library` counts the files of the library's photos that went along, out of the same ones the relink walks:
+    // not browsed-only ones in Local, not the ones in Recently Deleted. A virtual copy that shares its original's
+    // file is not another photo, so files are counted, not photos; a copy whose original is not a library photo, or
+    // that was relinked to a file of its own, still counts
+    let mut library_files = std::collections::HashSet::new();
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
         .filter_map(|p| match &p.source {
-            lightcraft_catalog::Source::File { path } => {
-                let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
-                rest_under(Path::new(path), src, fold_case).map(|rel| (p.id, p.file_name.clone(), dst.join(rel)))
-            }
+            lightcraft_catalog::Source::File { path } => rest_under(Path::new(path), src, fold_case).map(|rel| {
+                if p.in_library() {
+                    library_files.insert(path.as_str());
+                }
+                (p.id, p.file_name.clone(), dst.join(rel))
+            }),
             _ => None,
         })
         .map(|(id, file_name, np)| Op::Relink {
@@ -790,9 +917,11 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
             file_name,
             source: lightcraft_catalog::Source::File { path: np.to_string_lossy().to_string() },
             format: None,
+            kind: None,
         })
         .collect();
     let n = ops.len();
+    let in_library = library_files.len();
     // what the library knows about the folder (and those inside it) goes along, in the same step
     ops.extend(s.catalog.folder_records_follow(&from, &to));
     let name = Path::new(&to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -811,7 +940,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     }
     change.finish();
     follow_folder(s, &from, &to);
-    Ok(n)
+    Ok(Moved { relinked: n, in_library })
 }
 
 /// A folder change whose step the catalog took only in part. A rename stays, for the step's undo to rename it back.
@@ -1047,5 +1176,19 @@ mod tests {
         std::os::unix::fs::symlink(home.join("Pictures"), &shortcut).expect("link");
         assert!(refuse_protected_place_in("folder.rename", &shortcut.to_string_lossy(), Some(&home)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name the folder has, and the same name in another case that two photos share (as a
+    /// case-sensitive file system sees them): one name, listed once, as already in the folder.
+    #[test]
+    fn a_name_in_two_cases_is_one_clash() {
+        let mut c = super::Clashes::default();
+        c.add("A.jpg", true);
+        c.add("a.jpg", false);
+        c.add("a.jpg", false);
+        c.add("b.jpg", false);
+        c.add("B.JPG", true);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.reason("out"), "A.jpg, b.jpg already in out");
     }
 }

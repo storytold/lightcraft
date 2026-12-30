@@ -29,7 +29,7 @@ fn a_low_drive_is_told_once_with_a_way_to_the_performance_settings() {
     h.step();
     h.step();
     assert_eq!(h.app.notices.len(), 1, "{:?}", h.app.notices);
-    let text = h.app.notices[0].clone();
+    let text = h.app.notices[0].text.clone();
     assert!(text.contains("12.0 GB free of 500 GB") && text.contains("Settings → Performance"), "{text}");
     let inspect = h.request("ui.inspect", json!({}), T);
     assert_eq!(inspect["result"]["notices"][0], text.as_str(), "{inspect}");
@@ -71,7 +71,7 @@ fn a_queued_notice_goes_when_another_library_opens() {
     h.app.session.open_library(&dir, false).unwrap();
     h.step();
     h.step();
-    assert!(h.app.notices.iter().all(|n| !n.contains("1.0 GB free of 500 GB")), "the previous library's notice is gone: {:?}", h.app.notices);
+    assert!(h.app.notices.iter().all(|n| !n.text.contains("1.0 GB free of 500 GB")), "the previous library's notice is gone: {:?}", h.app.notices);
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -107,7 +107,7 @@ fn a_drive_that_runs_low_without_a_preview_build_is_told() {
     h.app.session.forget_disk_space_check();
     assert!(h.app.session.preview_build.as_ref().is_none_or(|b| !b.running()));
     assert!(h.step_until(T, |h| !h.app.notices.is_empty()), "the low drive is told");
-    assert!(h.app.notices[0].contains("1.0 GB free of 500 GB"), "{:?}", h.app.notices);
+    assert!(h.app.notices[0].text.contains("1.0 GB free of 500 GB"), "{:?}", h.app.notices);
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }

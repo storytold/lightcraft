@@ -238,9 +238,11 @@ fn other_device(here: &std::path::Path) -> Option<std::path::PathBuf> {
     {
         use std::os::unix::fs::MetadataExt;
         let dev = std::fs::metadata(here).ok()?.dev();
-        ["/dev/shm", "/run/shm"]
-            .iter()
-            .map(std::path::PathBuf::from)
+        // (macOS has no second file system at hand: name a mounted disk image there)
+        let named = std::env::var_os("LIGHTCRAFT_TEST_OTHER_VOLUME").map(std::path::PathBuf::from);
+        named
+            .into_iter()
+            .chain(["/dev/shm", "/run/shm"].map(std::path::PathBuf::from))
             .find(|p| {
                 std::fs::metadata(p).is_ok_and(|m| m.dev() != dev)
                     && std::fs::write(p.join(format!(".lc-probe-{}", std::process::id())), b"x").is_ok()
@@ -467,6 +469,13 @@ fn a_partly_applied_undo_across_devices_keeps_the_copy_until_taken_back() {
         retry_inverse: Vec::new(),
         retry_sidecars: Vec::new(),
         copies: None,
+        stem_shares: Default::default(),
+        album_selection: None,
+        trash: None,
+        sort: None,
+        preserve_faces: None,
+        leave_sidecars: false,
+        masks_in_place: None,
     });
     let e = s.execute("edit.undo", &json!({}));
     let kept = tree(&share.join("trip"));
@@ -478,4 +487,18 @@ fn a_partly_applied_undo_across_devices_keeps_the_copy_until_taken_back() {
     assert!(taken_back.is_ok(), "{taken_back:?}");
     assert!(after == before, "the catalog and the folder are as they were");
     assert!(!copy_left, "the copy is removed once the photos point at the originals");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_case_distinct_links_are_not_a_respelling() {
+    let dir = Scratch::new("two-links");
+    let a = dir.path("local/a.jpg");
+    let b = dir.path("local/A.jpg");
+    std::fs::write(&a, "A").unwrap();
+    std::fs::hard_link(&a, &b).unwrap();
+    assert!(crate::rename::move_file(&a, &b).is_err());
+    for path in [a, b] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+    }
 }
