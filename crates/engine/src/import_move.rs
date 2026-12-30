@@ -599,7 +599,7 @@ fn open_to_hold(path: &Path) -> io::Result<File> {
 }
 
 /// `copy`, held open, when it has the bytes `original` has now. Look at it again ([`HeldFile::still_there_or_alike`])
-/// right before `original` is removed.
+/// right before `original` is removed, and keep it until then: on Windows it can be written to as soon as it is dropped.
 fn held_copy(original: &Path, copy: &Path) -> Option<HeldFile> {
     let mut held = HeldFile::open(copy, original)?;
     let (mut file, len) = open_input(original).ok()?;
@@ -614,6 +614,8 @@ thread_local! {
     /// Called once two files were compared, before one is removed, with the path of the one that stays; with the file's own
     /// path when its original is gone (tests only).
     pub(crate) static COMPARED: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> = const { std::cell::RefCell::new(None) };
+    /// Called after the last look at a Move's copy, right before its original is removed (tests only).
+    pub(crate) static REMOVING: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     /// The file that stays has no ID, as on some Windows shares (tests only).
     pub(crate) static NO_FILE_IDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many paths this thread asked the disk to resolve (tests only).
@@ -770,11 +772,18 @@ pub(crate) fn finish(p: &Placed) -> Result<(), String> {
         return Err("could not remove the original (injected): it stays where it was".into());
     }
     // (looked at again after the comparison: a large file leaves time to remove or replace the copy)
-    if !copy.is_some_and(|copy| copy.still_there_or_alike()) {
+    if !copy.as_ref().is_some_and(HeldFile::still_there_or_alike) {
         return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
     }
-    fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
+    remove_original(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
     Ok(())
+}
+
+/// Removes `src`, whose copy is held ([`held_copy`]) and was just looked at.
+fn remove_original(src: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    REMOVING.with_borrow_mut(|f| f.iter_mut().for_each(|f| f()));
+    fs::remove_file(src)
 }
 
 /// Remove the source sidecars of a photo whose own source [`finish`] removed: each only when its
@@ -806,7 +815,7 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
             kept.push((path, changed()));
             continue;
         }
-        if let Err(e) = fs::remove_file(&sc.src) {
+        if let Err(e) = remove_original(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
     }

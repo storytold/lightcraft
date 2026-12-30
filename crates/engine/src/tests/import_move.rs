@@ -913,6 +913,39 @@ fn a_move_keeps_an_original_whose_copy_went_away_while_they_were_compared() {
     }
 }
 
+/// The copy is still held when the original is removed, for a photo and a sidecar. Only Windows can tell: it refuses a write
+/// to the copy until then, so the copy keeps the bytes that were compared (CodeRabbit on #7499).
+#[test]
+fn a_moves_copy_is_held_until_its_original_is_removed() {
+    use crate::import_move::{REMOVING, finish, finish_sidecars, place};
+    let base = temp_dir("finish-held");
+    let card = base.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+    std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+    inject(Fault::NoLink);
+    let placed = place(&card.join("x.jpg"), &base.join("dest"), "x.jpg", true).unwrap();
+    inject(Fault::None);
+    for (original, copy) in [("x.jpg", &placed.dst), ("x.xmp", &placed.sidecars[0].dst)] {
+        let before = std::fs::read(copy).unwrap();
+        let tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (to, wrote) = (copy.clone(), tried.clone());
+        REMOVING.set(Some(Box::new(move || {
+            write_while_held(&to);
+            wrote.set(true);
+        })));
+        if original == "x.jpg" {
+            finish(&placed).unwrap();
+        } else {
+            assert!(finish_sidecars(&placed, None).is_empty());
+        }
+        REMOVING.set(None);
+        assert!(tried.get() && !card.join(original).exists(), "{original}");
+        assert_eq!(std::fs::read(copy).unwrap() == before, cfg!(windows), "{original}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// On a disk that gives no file IDs, a program can put other bytes with the same size and times in the original's place
 /// unseen. The copy a refused Move takes back may then be the last good one, so it stays. A Move itself still removes its
 /// original there, unless the copy looks changed.
