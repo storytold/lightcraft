@@ -85,9 +85,8 @@ impl ReviewFilter {
             let wrong = || format!("`filter.{key}` must be a list of names");
             v.as_array().ok_or_else(wrong)?.iter().map(|t| t.as_str().map(str::to_owned).ok_or_else(wrong)).collect()
         };
-        let label = |t: &String| match t.as_str() {
-            "none" => Ok(None),
-            t => ColorLabel::parse(t).map(Some).ok_or_else(|| format!("unknown label `{t}`")),
+        let label = |t: &String| {
+            if t.eq_ignore_ascii_case("none") { Ok(None) } else { ColorLabel::parse(t).map(Some).ok_or_else(|| format!("unknown label `{t}`")) }
         };
         let mut out = Self::default();
         for (key, v) in map {
@@ -170,6 +169,7 @@ mod tests {
         assert_eq!(shown(json!({"types": [".jpeg"]})), "cd");
         assert_eq!(shown(json!({"labels": ["red"]})), "bc");
         assert_eq!(shown(json!({"labels": ["none", "blue"]})), "ad");
+        assert_eq!(shown(json!({"labels": ["None", "RED"]})), "abcd");
         assert_eq!(shown(json!({"locked": true})), "ac");
         assert_eq!(shown(json!({"locked": false, "types": ["JPG"]})), "d");
         assert_eq!(shown(json!({"locked": true, "labels": ["red"], "types": ["NEF"]})), "");

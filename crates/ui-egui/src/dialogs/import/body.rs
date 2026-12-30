@@ -352,8 +352,10 @@ fn filter_row(app: &LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     use crate::i18n::{tr, tr_format};
     let t = Tokens::get(ui.ctx());
     let types = d.found_types();
-    let labelled = d.candidates.iter().any(|c| c.label.is_some());
-    let locked = d.candidates.iter().any(|c| c.locked);
+    // (a menu appears only when its choices tell some files apart: two labels, no label counting as one; some locked
+    // and some not)
+    let labelled = d.candidates.first().is_some_and(|first| d.candidates.iter().any(|c| c.label != first.label));
+    let locked = d.candidates.iter().any(|c| c.locked) && d.candidates.iter().any(|c| !c.locked);
     if types.len() < 2 && !labelled && !locked && d.filter.is_empty() {
         return;
     }

@@ -223,7 +223,8 @@ pub struct ImportCandidate {
     /// The file's colour label: its photo's for one the library has at this path, else what its XMP says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<lightcraft_catalog::ColorLabel>,
-    /// The file is locked (read-only), as a camera's protect button marks it. Not looked at for a file the library has.
+    /// The file is locked (read-only), as a camera's protect button marks it. Not looked at for a photo the library has at this path (also a deleted
+    /// one that can be restored); looked at for a browsed file and for a file whose restore is refused.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
 }
