@@ -168,13 +168,22 @@ pub enum Process {
     /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
     /// Processes 32 to 36 are taken by open work and render as V31 in this build.
     V37,
+    /// V37, with Vibrance on a raw acting on the scene's light right before the tone curve, by a rule measured
+    /// against Lightroom (`lightcraft_pipeline::vibrance_stage`, `docs/vibrance-stage.md`, issue #521); V1 to V37
+    /// scale OkLCh chroma after the tone map.
+    /// Processes 38 to 40 are taken by open work and render as V37 in this build.
+    V41,
+    /// V41 with overlapping mask colours blended in OkLab (#4522).
+    /// Processes 42 to 47 are taken by open work and render as V41 in this build.
+    V48,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31).
-    pub const ALL: [Process; 24] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
+    /// name none and render as V37; 42 to 47 name none and render as V41).
+    pub const ALL: [Process; 26] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -199,8 +208,10 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V37,
+        Process::V41,
+        Process::V48,
     ];
-    pub const LATEST: Process = Process::V37;
+    pub const LATEST: Process = Process::V48;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -228,6 +239,8 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
+            Process::V41 => ProcessVersion(41),
+            Process::V48 => ProcessVersion(48),
         }
     }
 }
@@ -803,6 +816,74 @@ impl ToneCurve {
         }
         let (lo, hi) = (p[0].x, p[p.len() - 1].x);
         p.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
+    }
+
+    /// The four point curves (the parametric curve and Refine Saturation left out).
+    pub fn points(&self) -> PointCurves {
+        PointCurves { master: self.master.clone(), red: self.red.clone(), green: self.green.clone(), blue: self.blue.clone() }
+    }
+
+    /// Replace the four point curves (the parametric curve and Refine Saturation stay).
+    pub fn set_points(&mut self, p: PointCurves) {
+        self.master = p.master;
+        self.red = p.red;
+        self.green = p.green;
+        self.blue = p.blue;
+    }
+}
+
+/// Point curves without a parametric part: a mask's local Curve. Points in 0..1 (in, out); a
+/// channel is linear when it is empty or its points draw the diagonal from corner to corner
+/// ([`ToneCurve::point_curve_is_identity`]: ends moved in along it are not, the curve holds flat past
+/// them). The RGB (`master`) curve applies to all three channels and each colour channel's curve
+/// after it, as in the Tone Curve.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointCurves {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub master: Vec<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub red: Vec<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blue: Vec<Point>,
+}
+
+impl PointCurves {
+    /// The channels, in the order the curve editor shows them.
+    pub const CHANNELS: [&str; 4] = ["master", "red", "green", "blue"];
+
+    /// No points in any channel (the default).
+    pub fn is_empty(&self) -> bool {
+        self.master.is_empty() && self.red.is_empty() && self.green.is_empty() && self.blue.is_empty()
+    }
+
+    /// Every channel linear.
+    pub fn is_identity(&self) -> bool {
+        [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| ToneCurve::point_curve_is_identity(c))
+    }
+
+    /// Channel `ch`: `master` (also `rgb`), `red`, `green` or `blue`.
+    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+        match ch {
+            "master" | "rgb" => Some(&self.master),
+            "red" => Some(&self.red),
+            "green" => Some(&self.green),
+            "blue" => Some(&self.blue),
+            _ => None,
+        }
+    }
+
+    /// Channel `ch` to change (see [`PointCurves::channel`]).
+    pub fn channel_mut(&mut self, ch: &str) -> Option<&mut Vec<Point>> {
+        match ch {
+            "master" | "rgb" => Some(&mut self.master),
+            "red" => Some(&mut self.red),
+            "green" => Some(&mut self.green),
+            "blue" => Some(&mut self.blue),
+            _ => None,
+        }
     }
 }
 
@@ -1766,11 +1847,15 @@ pub struct Mask {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_colors: Vec<PointColor>,
+    /// The local Curve: point curves applied inside the mask, after the photo's Tone Curve. Not written while it has
+    /// no points, so masks without one keep their JSON (and every cached preview its `hash64`).
+    #[serde(skip_serializing_if = "PointCurves::is_empty")]
+    pub curve: PointCurves,
 }
 
 impl Mask {
     /// The section names a mask's eyes can switch off.
-    pub const SECTIONS: [&'static str; 5] = ["tone", "color", "pointColor", "effects", "detail"];
+    pub const SECTIONS: [&'static str; 6] = ["tone", "curve", "color", "pointColor", "effects", "detail"];
 
     /// True when the section's eye is on (every section is, by default).
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -1788,7 +1873,7 @@ impl Mask {
     /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
     /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
     /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
-    /// grain; detail = sharpness, noise, moire, defringe; pointColor = `point_colors`. `amount` (the
+    /// grain; detail = sharpness, noise, moire, defringe; curve = `curve`; pointColor = `point_colors`. `amount` (the
     /// mask's strength) belongs to no section.
     pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
         if self.disabled_sections.is_empty() {
@@ -1812,6 +1897,9 @@ impl Mask {
         }
         if !self.section_enabled("pointColor") {
             m.point_colors.clear();
+        }
+        if !self.section_enabled("curve") {
+            m.curve = PointCurves::default();
         }
         std::borrow::Cow::Owned(m)
     }
@@ -1846,6 +1934,7 @@ impl Default for Mask {
             on_photo: true,
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
+            curve: PointCurves::default(),
         }
     }
 }

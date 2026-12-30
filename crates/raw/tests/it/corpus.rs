@@ -67,11 +67,12 @@ fn corpus_raw_decodes() {
         let t1 = Instant::now();
         let decoded = decode(&bytes);
         let dt = t1.elapsed().as_secs_f64() * 1e3;
-        // the header-only probe agrees with the full decode, faster
+        // the header-only probe agrees with the full decode (bar a CR3's white headroom), faster
         let t2 = Instant::now();
         let info = probe_info(&bytes);
         let di = t2.elapsed().as_secs_f64() * 1e3;
         match (&decoded, &info) {
+            (Ok(img), Ok(info)) if fmt == RawFormat::Cr3 => crate::cr3_corpus::assert_probe_matches_decode(&name, info.clone(), img.info()),
             (Ok(img), Ok(info)) => assert_eq!(&img.info(), info, "{name}: probe_info differs from decode"),
             (Err(RawError::Unsupported(_)), Err(RawError::Unsupported(_))) => {}
             (d, i) => panic!("{name}: decode {:?} but probe_info {:?}", d.as_ref().err(), i.as_ref().err()),
@@ -207,6 +208,26 @@ fn corpus_cr2_as_shot_white_balance() {
         seen += 1;
     }
     eprintln!("CR2 as-shot WB checked on {seen} files");
+}
+
+/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`), which
+/// the decoder gives as its negative, the baseline exposure: the fitted X-T5 looks are scaled by it.
+#[test]
+fn corpus_raf_exposure_bias() {
+    let dir = corpus_root().join("raw");
+    let mut seen = 0;
+    for (name, bias) in
+        [("raf-fujifilm-x-t3.raf", -0.72), ("raf-fuji-xh2-6001.raf", -0.72), ("raf-fuji-xe5-8509.raf", -1.72), ("raf-fuji-xt5-6122.raf", -0.72)]
+    {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            lightcraft_testkit::skip!(Corpus, "{name} absent");
+            continue;
+        };
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert!((raw.color.baseline_exposure + bias).abs() < 1e-9, "{name}: {}", raw.color.baseline_exposure);
+        seen += 1;
+    }
+    eprintln!("RAF raw exposure biases checked on {seen} files");
 }
 
 /// raw.pixls.us has the same D5100 scene as 14-bit lossless compressed and uncompressed NEF: the Huffman decode must
