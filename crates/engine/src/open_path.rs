@@ -31,19 +31,22 @@ pub fn openable(path: &str, label: &str) -> Result<String, String> {
     if !is_media(p) {
         return Err(format!("{name} isn't one of the file types LightCraft reads, so it isn't handed to another application"));
     }
-    match std::fs::metadata(p) {
+    // Resolve first and check what was resolved: a link at `path` can be retargeted between two looks through
+    // it, so every check below is made on the one target that is handed over.
+    let target = p.canonicalize().map_err(|e| format!("the original is missing: {path} ({e})"))?;
+    match std::fs::metadata(&target) {
         Ok(m) if m.is_file() => {}
         Ok(_) => return Err(format!("{name} isn't a file, so it isn't handed to another application")),
         Err(e) => return Err(format!("the original is missing: {path} ({e})")),
     }
-    let target = p.canonicalize().map_err(|e| format!("{name}: {e}"))?;
     // a link may name a photo and point at a program; what runs is what it points at
     if !is_media(&target) {
         return Err(format!("{name} points at {}, which isn't a file type LightCraft reads", target.display()));
     }
     // What is handed over is the file that was just checked, not the name it was reached by: a link at that name
-    // that someone retargets after this check can no longer send the opener somewhere else. (Windows keeps the
-    // absolute path: its resolved form is a `\\?\` path that other programs often can't open.)
+    // that someone retargets after this check can no longer send the opener somewhere else. Replacing the resolved
+    // file itself (or a folder above it) after the check stays open: the openers take a path, not a handle. (Windows
+    // keeps the absolute path: its resolved form is a `\\?\` path that other programs often can't open.)
     #[cfg(not(windows))]
     let absolute = target;
     #[cfg(windows)]
