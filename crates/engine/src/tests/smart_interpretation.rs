@@ -1309,6 +1309,7 @@ fn unhashed_photo_carries_smart_preview_across_rename_and_undo_only() {
     let dir = x.smart_dir();
     let old_preview = crate::smart::sharded_file_path(&dir, &before);
     let bytes = write_proxy(&old_preview, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    let original = std::fs::read(&x.file).unwrap();
     std::fs::remove_file(&x.file).unwrap();
 
     let renamed = x.dir.join("renamed.dng");
@@ -1325,9 +1326,12 @@ fn unhashed_photo_carries_smart_preview_across_rename_and_undo_only() {
     assert!(x.offline_source().unwrap().info.unwrap().raw, "renamed header-probed photo keeps offline Smart Preview");
 
     // Remove the previous key's proxy before undoing so undo genuinely exercises carrying back.
+    // Restore the file at the renamed path so Op::SetFile undo can rename it back to x.file.
     std::fs::remove_file(&old_preview).unwrap();
     assert!(!old_preview.exists());
+    std::fs::write(&renamed, &original).unwrap();
     x.s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::remove_file(&x.file).unwrap();
     assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), old_preview);
     assert_eq!(std::fs::read(&old_preview).unwrap(), bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw, "undo carries offline Smart Preview back");
@@ -1335,7 +1339,9 @@ fn unhashed_photo_carries_smart_preview_across_rename_and_undo_only() {
     // Likewise remove the destination key's proxy before redoing to exercise redo-side carry.
     std::fs::remove_file(&renamed_preview).unwrap();
     assert!(!renamed_preview.exists());
+    std::fs::write(&x.file, &original).unwrap();
     x.s.execute("edit.redo", &json!({})).unwrap();
+    std::fs::remove_file(&renamed).unwrap();
     assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), renamed_preview);
     assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw, "redo carries offline Smart Preview forward");
@@ -1375,11 +1381,16 @@ fn unhashed_rename_skips_corrupt_sharded_proxy_for_valid_flat_fallback() {
     let old_shard = crate::smart::sharded_file_path(&dir, &before);
     let flat_fallback = dir.join(crate::smart::file_name(&before));
     let mut corrupt = write_proxy(&old_shard, Some(&SourceInfo { raw: true, ..Default::default() }), false);
-    let jpeg = corrupt.iter().enumerate().filter(|&(_, byte)| *byte == b'\n').nth(1).unwrap().0 + 1;
-    let end = corrupt.len() - 2;
+    let nl1 = corrupt.iter().position(|&b| b == b'\n').unwrap();
+    let nl2 = nl1 + 1 + corrupt[nl1 + 1..].iter().position(|&b| b == b'\n').unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&corrupt[nl1 + 1..nl2]).unwrap();
+    let tail = header.get("tail").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+    let jpeg = nl2 + 1;
+    let end = corrupt.len() - tail - 2;
     corrupt[jpeg + 2..end].fill(0);
     std::fs::write(&old_shard, &corrupt).unwrap();
     let valid_bytes = write_proxy(&flat_fallback, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    let original = std::fs::read(&x.file).unwrap();
     std::fs::remove_file(&x.file).unwrap();
 
     let renamed = x.dir.join("renamed.dng");
@@ -1396,9 +1407,12 @@ fn unhashed_rename_skips_corrupt_sharded_proxy_for_valid_flat_fallback() {
     assert_eq!(std::fs::read(&new_shard).unwrap(), valid_bytes, "carry must skip corrupt shard and take valid flat fallback");
 
     // Removing the old files before undo proves undo carries the decodable proxy back.
+    // Restore the file at the renamed path so Op::SetFile undo can rename it back to x.file.
     std::fs::remove_file(&old_shard).unwrap();
     std::fs::remove_file(&flat_fallback).unwrap();
+    std::fs::write(&renamed, &original).unwrap();
     x.s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::remove_file(&x.file).unwrap();
     assert_eq!(std::fs::read(&old_shard).unwrap(), valid_bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw);
 }
