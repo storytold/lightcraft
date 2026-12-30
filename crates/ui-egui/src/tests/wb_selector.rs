@@ -244,7 +244,8 @@ fn with_the_loupe_off_there_is_none() {
 }
 
 /// The tools that read a colour from the photo do nothing on the empty canvas beside it, and stay armed: such a point was
-/// taken for one on the photo's edge. The same gesture just inside the edge does its work.
+/// taken for one on the photo's edge. The same gesture just inside the edge does its work. A targeted drag counts by where it
+/// began, also when it crosses the edge at once.
 #[test]
 fn a_pick_beside_the_photo_changes_nothing() {
     let lib = crate::tests::fixtures::SyntheticLibrary::with_image("pick-beside", |_, _| [150, 128, 110, 255]);
@@ -258,7 +259,8 @@ fn a_pick_beside_the_photo_changes_nothing() {
             h.step();
             let before = h.app.session.develop_of(photo);
             let y = image.center().y;
-            let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": if tool.starts_with("tat:") { y - 60.0 } else { y }}), T);
+            let to = if tool.starts_with("tat:") { (x + (image.left() - x) * 4.0, y - 60.0) } else { (x, y) };
+            let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": to.0, "toY": to.1, "steps": 2}), T);
             assert_eq!(r["ok"], true, "{r}");
             h.settle(SETTLE);
             let changed = h.app.session.develop_of(photo) != before;
