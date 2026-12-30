@@ -330,7 +330,9 @@ fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, 
     let rows = n.div_ceil(cols);
     let mut visible = std::collections::HashSet::new();
     let focus_id = egui::Id::unique("import-cell-focus");
+    let roving_id = egui::Id::unique("import-cell-roving");
     let want_focus = (!controls::measuring(ui)).then(|| ui.data_mut(|m| m.remove_temp::<usize>(focus_id))).flatten();
+    let stored_roving = (!controls::measuring(ui)).then(|| ui.data(|m| m.get_temp::<usize>(roving_id))).flatten();
     let mut focused = false;
     let mut move_to = None;
     let grid =
@@ -346,24 +348,32 @@ fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, 
                 if let Some(target) = want_focus
                     && target < n
                 {
-                    ui.scroll_to_rect(cell_local(target).translate(area.min.to_vec2()), None);
+                    ui.scroll_to_rect_animation(cell_local(target).translate(area.min.to_vec2()), None, egui::style::ScrollAnimation::none());
                 }
-                // Keep one keyboard entry point when duplicates or unreadable files fill the
-                // viewport and overscan, so Tab still enters the grid and scrolls to it (#7470).
-                let has_visible_importable = (0..n).any(|i| cell_local(i).intersects(overscan) && d.importable(i));
-                let fallback_entry = (!has_visible_importable).then(|| (0..n).find(|&i| d.importable(i))).flatten();
+                // Roving Tab stop: keep a single keyboard entry point for the whole grid so Tab
+                // moves into the grid (even when duplicates or unreadable files fill the viewport
+                // and overscan) and the next Tab exits cleanly into the options pane (#7203, #7470).
+                let visible_roving = stored_roving.filter(|&i| i < n && d.importable(i) && cell_local(i).intersects(overscan));
+                let first_visible_importable = (0..n).find(|&i| cell_local(i).intersects(overscan) && d.importable(i));
+                let fallback_entry = first_visible_importable.is_none().then(|| (0..n).find(|&i| d.importable(i))).flatten();
+                let tab_entry = want_focus.filter(|&i| i < n && d.importable(i)).or(visible_roving).or(first_visible_importable).or(fallback_entry);
                 for i in 0..n {
                     let local = cell_local(i);
-                    if !local.intersects(overscan) && fallback_entry != Some(i) {
+                    if !local.intersects(overscan) && fallback_entry != Some(i) && want_focus != Some(i) {
                         continue;
                     }
                     let Ok(slot) = u32::try_from(i) else { continue };
                     visible.insert(slot);
                     let rect = local.translate(area.min.to_vec2());
-                    if want_focus == Some(i) {
+                    let cell_focus = if want_focus == Some(i) {
                         focused = true;
-                    }
-                    let moves = candidate_cell(app, ui, d, i, rect, want_focus == Some(i));
+                        CellFocus::Request
+                    } else if tab_entry == Some(i) {
+                        CellFocus::TabStop
+                    } else {
+                        CellFocus::None
+                    };
+                    let moves = candidate_cell(app, ui, d, i, rect, cell_focus);
                     if !moves.is_empty()
                         && let Some(next) = next_importable_after(d, i, cols, &moves)
                     {
@@ -374,7 +384,10 @@ fn photo_grid(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, 
         );
     if !controls::measuring(ui) {
         if let Some(next) = move_to.or(want_focus.filter(|&target| !focused && target < n)) {
-            ui.data_mut(|m| m.insert_temp(focus_id, next));
+            ui.data_mut(|m| {
+                m.insert_temp(focus_id, next);
+                m.insert_temp(roving_id, next);
+            });
             ui.ctx().request_repaint();
         }
         app.renderer.retain_imports(&visible);
@@ -883,6 +896,13 @@ fn next_importable_after(d: &ImportDialog, start: usize, cols: usize, moves: &[c
     moved.then_some(cur)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellFocus {
+    None,
+    TabStop,
+    Request,
+}
+
 /// Draw one import-dialog candidate cell: register `import:{i}`, request the cell's thumbnail,
 /// paint the selection checkbox, and label duplicates, unreadable or trashed files. A click or
 /// Space/Enter on an importable cell toggles it (Shift extends the range); arrow keys move focus
@@ -893,7 +913,7 @@ fn candidate_cell(
     d: &mut ImportDialog,
     i: usize,
     rect: Rect,
-    want_focus: bool,
+    focus: CellFocus,
 ) -> Vec<craft::behavior::NavMove> {
     let t = Tokens::get(ui.ctx());
     let Some(c) = d.candidates.get(i).cloned() else { return Vec::new() };
@@ -908,27 +928,37 @@ fn candidate_cell(
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     let badge = candidate_badge(app, d, i, &c, on, refused.as_deref());
     let accessible = candidate_label(&c.name, badge);
-    // The cell is host-painted; importable cells are focusable controls with arrow navigation and
-    // badge text in their accessible name. Non-importable cells stay hover-only labels so they
-    // aren't Tab stops while keeping their error tooltips (#3342, #7470).
+    // The cell is host-painted; only the roving importable cell is a Tab stop with arrow
+    // navigation so Tab moves past a large grid in one step while arrow keys traverse every
+    // importable cell. Non-importable cells stay hover-only labels (#3342, #7470).
     let (mut clicked, mut focused_now, mut arrows) = (false, false, Vec::new());
     if !controls::measuring(ui) {
-        let spec = if ok {
+        let spec = if !ok {
+            crate::panels::detail::host::Target::new(accessible).tooltip(tip).hover_only()
+        } else if focus != CellFocus::None {
             crate::panels::detail::host::Target::new(accessible).tooltip(tip).selected(on).arrows()
         } else {
-            crate::panels::detail::host::Target::new(accessible).tooltip(tip).hover_only()
+            crate::panels::detail::host::Target::new(accessible).tooltip(tip).selected(on).pointer_only()
         };
         let out = crate::panels::detail::host::target(ui, ("import-cell", i), img, spec);
-        if want_focus && ok {
+        if focus == CellFocus::Request && ok {
             out.response.request_focus();
         }
         if ok && out.response.gained_focus() {
-            ui.scroll_to_rect(img, None);
+            let clip = ui.clip_rect();
+            let in_view = if img.height() <= clip.height() && img.width() <= clip.width() { clip.contains_rect(img) } else { clip.intersects(img) };
+            if !in_view {
+                ui.scroll_to_rect_animation(img, None, egui::style::ScrollAnimation::none());
+                ui.ctx().request_discard("import cell focused outside the visible grid");
+            }
         }
         focused_now = ok && out.response.has_focus();
+        clicked = out.clicked();
+        if ok && (focused_now || clicked) {
+            ui.data_mut(|m| m.insert_temp(egui::Id::unique("import-cell-roving"), i));
+        }
         arrows = out.arrows().iter().map(|(mv, _)| *mv).collect();
         crate::widgets::register_response(format!("import:{i}"), img, &out.response);
-        clicked = out.clicked();
     }
     let p = ui.painter();
     p.rect_filled(img, 3.0, t.skeleton);
