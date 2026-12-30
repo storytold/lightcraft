@@ -400,10 +400,13 @@ pub fn refresh(s: &mut Session) {
     // a preset that applies the profile whose file has the fingerprint its reference keeps resolves to it again (and
     // the same file has the same Amount rule): not resolved again, so opening a library with thousands of them stays
     // fast. (This must stay a case in which `apply` changes nothing. A preset with a stand-in isn't one:
-    // it is resolved each time, to find the profile it names once that is imported.)
+    // it is resolved each time, to find the profile it names once that is imported. Nor is one that keeps what filled in
+    // for that profile, which goes once it is back.)
     let current = |settings: &Value| {
         let id = settings.pointer("/profile/id").and_then(Value::as_str);
-        let Some(look) = settings.pointer("/profile/look").filter(|look| !is_provisional(look)) else { return false };
+        let Some(look) = settings.pointer("/profile/look").filter(|look| !is_provisional(look) && look.get(FILLS_IN).is_none()) else {
+            return false;
+        };
         kept_fingerprint(look)
             .zip(id)
             .is_some_and(|(fp, id)| luts.iter().any(|p| p.id == id && p.digest == Some(fp) && !uuid_rules_out(look, luts, p)))

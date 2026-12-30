@@ -870,6 +870,8 @@ fn a_copy_that_is_back_changed_keeps_the_presets_of_its_profile() {
         std::fs::remove_file(&copy).unwrap();
         let mut s = reopen(s, &lib);
         assert_eq!((digest_of(&s, &id), applied(&s)), (None, Some(json!(id))), "{case}: missing");
+        // (the list is saved without the digest the profile had)
+        s.save_prefs().unwrap();
         std::fs::write(&copy, cube(0.4)).unwrap();
         if reimport {
             s.execute("profile.import", &json!({"paths": [folder(&new)]})).unwrap();
@@ -909,4 +911,41 @@ fn a_profile_that_filled_in_unread_does_not_replace_the_presets_own() {
     assert_eq!(applied(&s), Some(json!(other)), "its file is back");
     s.execute("profile.import", &json!({"paths": [folder(&again)]})).unwrap();
     assert_eq!(applied(&s), Some(json!(id_of(&s, "Found", "Pack D"))), "the preset's own file is back");
+}
+
+/// An exported preset imported while its own profile's file is missing is that profile's once the file is back, not
+/// one it only fills in for: also when the file goes and comes back changed, beside a namesake.
+#[test]
+fn a_preset_imported_while_its_profiles_file_is_missing_is_that_profiles() {
+    let src = TestDir::new("refs-import-unread-src");
+    let own = write(&src, "Pack B", "Portra.cube", &cube(0.8));
+    let namesake = write(&src.join("namesake"), "Pack B", "Portra.cube", &cube(0.6));
+    let exported = src.join("portra.lcpreset").to_string_lossy().to_string();
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [folder(&own)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+    s.execute("preset.export", &json!({"path": exported})).unwrap();
+
+    let lib = TestDir::new("refs-import-unread-lib");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&own)]})).unwrap();
+    let id = id_of(&s, "Portra", "Pack B");
+    let copy = s.lut_profiles[0].file.clone();
+    std::fs::remove_file(&copy).unwrap();
+    let mut s = reopen(s, &lib);
+    s.execute("preset.import", &json!({"paths": [exported]})).unwrap();
+    assert_eq!((digest_of(&s, &id), applied(&s)), (None, Some(json!(id))), "missing");
+    std::fs::write(&copy, cube(0.8)).unwrap();
+    let mut s = reopen(s, &lib);
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Mine"})).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&namesake)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id)), "back");
+    std::fs::remove_file(&copy).unwrap();
+    let mut s = reopen(s, &lib);
+    // (the list is saved without the digest the profile had)
+    s.save_prefs().unwrap();
+    std::fs::write(&copy, cube(0.4)).unwrap();
+    let s = reopen(s, &lib);
+    assert_eq!(applied(&s), Some(json!(id)), "back changed");
 }

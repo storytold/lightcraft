@@ -1185,13 +1185,21 @@ impl Session {
     /// profile's digest differs from `saved`, the digests the library was saved with (in the order of `lut_profiles`).
     fn refresh_profile_refs(&mut self, saved: Vec<Option<u128>>) -> bool {
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it
-        // (so is one that couldn't be read when the list was saved, for the presets that stayed with the profile)
+        // (so is one that couldn't be read when the list was saved, for the presets that stayed with the profile. Each
+        // one followed looks through all presets, so only those that a preset keeping a fingerprint applies: in a
+        // library saved before profiles had digests, none has one)
+        let applied: std::collections::HashSet<&str> = self
+            .presets
+            .iter()
+            .filter(|p| crate::profile_refs::knows_file(&p.settings))
+            .filter_map(|p| p.settings.pointer("/profile/id").and_then(serde_json::Value::as_str))
+            .collect();
         let changed: Vec<(String, Option<u128>, u128)> = self
             .lut_profiles
             .iter()
             .zip(saved)
             .filter_map(|(p, old)| Some((p.id.clone(), old, p.digest?)))
-            .filter(|(_, old, new)| *old != Some(*new))
+            .filter(|(id, old, new)| *old != Some(*new) && (old.is_some() || applied.contains(id.as_str())))
             .collect();
         for (id, old, new) in &changed {
             crate::profile_refs::follow_new_version(self, id, *old, *new);
