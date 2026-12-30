@@ -14,6 +14,9 @@ use super::{
 impl Session {
     /// Where the active model's tiles run (see [`Model::device`]); `{kind: "none"}` while no model is loaded.
     pub(crate) fn denoise_device(&self) -> Value {
+        if self.denoise.running.as_ref().is_some_and(|r| r.progress.linear_rgb.load(Ordering::Relaxed)) {
+            return json!({"kind": "cpu", "reason": "linear RGB raw"});
+        }
         let loaded = self.denoise.active.as_ref().and_then(|a| a.model.lock().unwrap_or_else(PoisonError::into_inner).clone());
         match loaded {
             Some(m) => m.device(self.denoise.settings.run_on()),
@@ -114,6 +117,10 @@ impl Session {
 
     pub(crate) fn denoise_manifests(&self) -> Vec<DenoiserManifest> {
         self.denoise.registry.values().map(|a| a.manifest.clone()).collect()
+    }
+
+    pub(crate) fn denoise_known_linear(&self, id: PhotoId) -> bool {
+        self.catalog.photo(id).is_some_and(|p| self.denoise.linear_rgb.contains(&crate::media::content_key(p)))
     }
 
     pub(crate) fn denoise_pin(&self, id: &str) -> Result<DenoiseModelPin, String> {
@@ -444,7 +451,7 @@ impl Session {
                 let o = match result {
                     Ok(Ok(_)) => Outcome::Done,
                     Ok(Err(MakeError::Cancelled)) => Outcome::Cancelled,
-                    Ok(Err(MakeError::Unsupported(why))) => Outcome::Failed(why, true),
+                    Ok(Err(MakeError::Unsupported(why) | MakeError::Incompatible(why))) => Outcome::Failed(why, true),
                     Ok(Err(MakeError::Failed(why))) => Outcome::Failed(why, false),
                     Err(_) => Outcome::Failed("the denoiser stopped unexpectedly".into(), false),
                 };
@@ -478,6 +485,11 @@ impl Session {
             self.denoise_check_photo(r.photo);
             self.denoise.generation += 1;
             return;
+        }
+        if r.progress.linear_rgb.load(Ordering::Relaxed)
+            && let Some(p) = self.catalog.photo(r.photo)
+        {
+            self.denoise.linear_rgb.insert(crate::media::content_key(p));
         }
         match outcome {
             Outcome::Done => {
@@ -684,7 +696,7 @@ impl Session {
     }
 
     /// What an export of photo `id` with `settings` needs for its Denoise amount: its denoised picture, made now when the
-    /// queue has not got to it. `Ok(None)` when denoise does not apply (amount 0, not a Bayer raw), `Err` when it should
+    /// queue has not got to it. `Ok(None)` when denoise does not apply (amount 0, not a raw), `Err` when it should
     /// have and cannot (no model chosen, nowhere to keep the picture, the model failing).
     pub(crate) fn denoise_for_export(&mut self, id: PhotoId, settings: &DevelopSettings) -> Result<Option<(DenoiseSpec, PairLoader)>, String> {
         if settings.denoise_amount() <= 0.0 {
@@ -723,7 +735,7 @@ impl Session {
         let make: MakeProduct = Arc::new(move || match make_product(&spec, None) {
             Ok(_) => Ok(true),
             Err(MakeError::Unsupported(_)) => Ok(false),
-            Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
+            Err(MakeError::Failed(why) | MakeError::Incompatible(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
         Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))

@@ -125,8 +125,10 @@ pub(crate) struct JobSpec {
 /// Why a product was not made.
 #[derive(Debug, PartialEq)]
 pub(crate) enum MakeError {
-    /// Denoise does not apply to this file (not a Bayer raw): nothing is wrong.
+    /// Denoise does not apply to this file, regardless of the model.
     Unsupported(String),
+    /// This raw can be denoised, but only with another method. An export must say so.
+    Incompatible(String),
     Failed(String),
     Cancelled,
 }
@@ -145,6 +147,7 @@ impl From<RunError> for MakeError {
 pub(crate) struct Progress {
     pub(super) done: AtomicUsize,
     pub(super) total: AtomicUsize,
+    pub(super) linear_rgb: AtomicBool,
     cancel: AtomicBool,
 }
 
@@ -180,7 +183,42 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
-/// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
+/// The built-in filter also takes camera RGB already reconstructed by the camera or the DNG writer.
+/// Only a real Bayer mosaic may go to a model expecting packed Bayer cells.
+fn prepare_input(raw: &lightcraft_raw::RawImage, builtin: bool) -> Result<(lightcraft_raw::Normalized, Option<Layout>), MakeError> {
+    let linear = raw.cpp == 3 && raw.cfa.is_none();
+    if linear && !builtin {
+        return Err(MakeError::Incompatible("Installed models require a Bayer raw. Choose Built-in for this linear RGB raw.".into()));
+    }
+    let bayer = raw.cpp == 1 && raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer);
+    if !linear && !bayer {
+        return Err(MakeError::Unsupported(
+            "AI Denoise supports Bayer raws and three-channel linear raws. Other sensor layouts can use manual noise reduction.".into(),
+        ));
+    }
+    if raw.active_area.width.saturating_mul(raw.active_area.height) > lightcraft_denoise::run::MAX_PIXELS {
+        return Err(MakeError::Failed("the picture is too large for denoise".into()));
+    }
+    let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
+    if linear {
+        return Ok((n, None));
+    }
+    let layout =
+        n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
+    Ok((n, Some(layout)))
+}
+
+/// Keep denoise work off the window's render pool.
+fn workers(parallel: usize) -> Result<rayon::ThreadPool, MakeError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(parallel)
+        .stack_size(STACK)
+        .thread_name(|i| format!("denoise-{i}"))
+        .build()
+        .map_err(|e| MakeError::Failed(format!("could not start the worker threads: {e}")))
+}
+
+/// Make the product of `spec` unless it is there: decode the photo, clean its camera data, write the result.
 /// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
 pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
     let _slot = Slot::enter(&spec.product);
@@ -202,8 +240,8 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
             lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
         }
     };
-    // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
-    let (mosaic, layout) = {
+    // The decode and normalisation wait their turn at the process-wide memory gate, as every decode does.
+    let (input, layout) = {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
         if lightcraft_raw::probe(&bytes).is_none() {
             return Err(MakeError::Unsupported("not a raw file".into()));
@@ -218,42 +256,15 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         if let Some(share) = spec.hot_pixels {
             raw.suppress_hot_pixels_with(share);
         }
-        if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
-            return Err(MakeError::Unsupported(
-                "only Bayer raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
-            ));
+        if let Some(p) = progress {
+            p.linear_rgb.store(raw.cpp == 3 && raw.cfa.is_none(), Ordering::Relaxed);
         }
-        let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-        drop(raw);
-        let layout =
-            n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
-        (n, layout)
+        prepare_input(&raw, spec.manifest.id == lightcraft_denoise::builtin::ID)?
     };
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
     let decoded = began.elapsed();
-    let model = loaded(spec)?;
-    // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
-    let scratch =
-        model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
-    let (_, budget) = crate::memory::work_gate().usage();
-    let parallel = spec.parallel.clamp(1, 4).min((budget / scratch.max(1)).max(1));
-    let _held = crate::memory::work_gate().acquire(mosaic.data.len().saturating_mul(20).saturating_add(scratch.saturating_mul(parallel)));
-    model.prepare(&mosaic.data, mosaic.width, mosaic.height);
-    if cancelled() {
-        return Err(MakeError::Cancelled);
-    }
-    let (runner, parallel) = model.runner(spec.run_on, parallel);
-    let params = Params {
-        tile: spec.manifest.tile as usize,
-        overlap: spec.manifest.overlap as usize,
-        gain: spec.manifest.gain,
-        clip: Some(CLIP),
-        // the models draw a checkerboard on saturated near-white areas (#4845); the built-in denoiser does not
-        protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
-        parallel: parallel.max(1),
-    };
     let report = |done: usize, total: usize| {
         if let Some(p) = progress {
             p.total.store(total, Ordering::Relaxed);
@@ -261,20 +272,44 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         }
     };
     let ctl = Control { cancel: progress.map(|p| &p.cancel), progress: Some(&report) };
-    // the tiles run on threads of their own, so a busy window's renders keep theirs
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(params.parallel)
-        .stack_size(STACK)
-        .thread_name(|i| format!("denoise-{i}"))
-        .build()
-        .map_err(|e| MakeError::Failed(format!("could not start the worker threads: {e}")))?;
-    let rgb = pool.install(|| denoise_bayer(&mosaic.data, mosaic.width, mosaic.height, layout, runner, &params, &ctl))?;
-    drop(mosaic);
+    let gate = crate::memory::work_gate();
+    let held;
+    let rgb = if let Some(layout) = layout {
+        let model = loaded(spec)?;
+        // Packed input, returned RGB and the preceding group's RGB overlap while tiles run.
+        let scratch =
+            model.bytes_per_tile().saturating_add(128usize.saturating_mul(spec.manifest.tile as usize).saturating_mul(spec.manifest.tile as usize));
+        let (_, budget) = gate.usage();
+        let parallel = spec.parallel.clamp(1, 4).min((budget / scratch.max(1)).max(1));
+        held = gate.acquire(input.data.len().saturating_mul(20).saturating_add(scratch.saturating_mul(parallel)));
+        model.prepare(&input.data, input.width, input.height);
+        if cancelled() {
+            return Err(MakeError::Cancelled);
+        }
+        let (runner, parallel) = model.runner(spec.run_on, parallel);
+        let params = Params {
+            tile: spec.manifest.tile as usize,
+            overlap: spec.manifest.overlap as usize,
+            gain: spec.manifest.gain,
+            clip: Some(CLIP),
+            // the models draw a checkerboard on saturated near-white areas (#4845); the built-in denoiser does not
+            protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
+            parallel: parallel.max(1),
+        };
+        workers(params.parallel)?.install(|| denoise_bayer(&input.data, input.width, input.height, layout, runner, &params, &ctl))?
+    } else {
+        // Interleaved input and output, plus the small block sample used to measure the noise.
+        held = gate.acquire_until(input.data.len().saturating_mul(8).saturating_add(1 << 20), cancelled).ok_or(MakeError::Cancelled)?;
+        workers(spec.parallel.clamp(1, 4))?
+            .install(|| lightcraft_denoise::builtin::linear_rgb::denoise(&input.data, input.width, input.height, CLIP, &ctl))?
+    };
+    drop(input);
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
     let ran = began.elapsed();
     product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
+    drop(held);
     if std::env::var_os("LIGHTCRAFT_PROFILE").is_some() {
         eprintln!(
             "[denoise] read + decode {:.0} ms, model (set-up, tiles, blend) {:.0} ms, write {:.0} ms",

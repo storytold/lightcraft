@@ -677,10 +677,14 @@ fn photo_info(s: &mut Session, p: &Value) -> Result<Value> {
     let pin = saved.cloned().unwrap_or_else(|| s.denoise_assignment_pin());
     let manifests = s.denoise_manifests();
     let name = manifests.iter().find(|m| m.id == pin.id).map_or(pin.id.as_str(), |m| m.name.as_str());
-    let models: Vec<_> = manifests.iter().map(|m| json!({"id": m.id, "name": m.name, "version": m.version, "available": true})).collect();
+    let linear = s.denoise_known_linear(id);
+    let compatible = |method: &str| !linear || method == lightcraft_denoise::builtin::ID;
+    let models: Vec<_> =
+        manifests.iter().map(|m| json!({"id": m.id, "name": m.name, "version": m.version, "available": compatible(&m.id)})).collect();
     Ok(json!({
         "id": id.0, "assigned": saved.is_some(), "models": models,
-        "model": {"id": pin.id, "name": name, "version": pin.version, "sha256": pin.sha256, "available": s.denoise_validate_pin(&pin)}
+        "model": {"id": pin.id, "name": name, "version": pin.version, "sha256": pin.sha256, "compatible": linear.then(|| compatible(&pin.id)),
+                  "available": compatible(&pin.id) && s.denoise_validate_pin(&pin)}
     }))
 }
 
@@ -690,6 +694,9 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
     let model = str_param(p, "model").ok_or_else(|| bad(C, "missing `model`"))?;
     s.denoise_refresh_active(true);
     let pin = s.denoise_pin(model).map_err(EngineError::Other)?;
+    if model != lightcraft_denoise::builtin::ID && s.denoise_known_linear(id) {
+        return Err(bad(C, "Installed models require a Bayer raw. Choose Built-in for this linear RGB raw."));
+    }
     let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
     if !crate::denoise::eligible(photo) {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));

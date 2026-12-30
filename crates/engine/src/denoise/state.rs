@@ -112,6 +112,8 @@ pub(crate) struct State {
     pub(super) registry: std::collections::BTreeMap<String, Active>,
     /// Product names in this library, including those used only by a saved version.
     pub(super) products: super::HashSet<String>,
+    /// Originals identified as linear RGB by a worker. The method picker never opens a raw on the UI thread.
+    pub(super) linear_rgb: super::HashSet<String>,
     /// Advances when cached products are deleted, so a late plain fallback cannot stand in
     /// for a denoised texture after its product is made again.
     pub(super) eviction_epoch: u64,
@@ -147,6 +149,7 @@ impl Default for State {
             active: None,
             registry: Default::default(),
             products: Default::default(),
+            linear_rgb: Default::default(),
             eviction_epoch: 0,
             active_seen: None,
             settings: Settings::default(),

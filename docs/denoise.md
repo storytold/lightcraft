@@ -12,8 +12,10 @@ preserves Amount and mixes none of the cleaned picture. It affects only the requ
 photo, independently of Auto Sync, and is undoable. Manual luminance and colour noise
 reduction remain separate controls.
 
-You can start with the built-in denoiser without downloading anything. To use your
-own ONNX model, see [Installing your own model](#installing-your-own-model).
+You can start with the built-in denoiser without downloading anything. It works on
+Bayer raws and [three-channel linear raws](#three-channel-linear-raws). Installed
+ONNX models require a Bayer raw. X-Trans mosaics, monochrome raws and ordinary
+rendered files such as JPEGs can still use manual noise reduction.
 
 **Denoise Method** chooses the built-in denoiser or an installed model for the active photo.
 You can choose a method with AI Denoise switched off. The first time you use AI
@@ -29,7 +31,7 @@ the manifest version or processing parameters.
 ## The built-in denoiser
 
 AI Denoise needs no set-up. Unless you choose a model of your own (below), it runs the
-**built-in denoiser** (`crates/denoise-core/src/builtin.rs`, id `builtin`): it measures
+**built-in denoiser** (`crates/denoise-core/src/builtin.rs`, id `builtin`). For a Bayer raw, it measures
 the photo's noise level once, from blocks of all four colour planes spread over the whole mosaic (variance =
 a · signal + b; see [How the noise is measured](#how-the-noise-is-measured)), turns the noise into unit variance with a variance-stabilising transform,
 and cleans the four Bayer planes together with block-matching collaborative filtering
@@ -80,6 +82,31 @@ non-local means +3.70 / 0.62, +7.22 / 0.42, +9.69 / 0.22, +10.37 / 0.09; block m
 RTX 4080 SUPER. The tests `lightcraft-gpu` `bm3d::tests` (the card against `bm3d::filter` on synthetic tiles, shared between
 threads) and the engine's `gpu_tests` (set-up check, fallback after wrong tiles, the processor chosen, a marker left behind)
 need a graphics card and record a skip without one.
+
+### Three-channel linear raws
+
+For a LinearRaw DNG (including a three-channel HDR merge) or a downsized raw that the decoder supplies as three linear
+samples per pixel with no colour filter array, choose **Built-in** under **Denoise
+Method**. The app checks the layout when it decodes the original. If the photo uses
+an installed Bayer model, the queue explains how to switch methods and export
+reports the mismatch. Once a background job has identified the original as linear
+RGB, the method picker offers only **Built-in** for that original in this session.
+The saved method never changes automatically.
+
+The CPU filter in `crates/denoise-core/src/builtin/linear_rgb.rs` works directly on
+the normalised camera RGB before white balance and the colour matrix. It samples
+up to 64 × 64 blocks per channel, fitting the noise of each channel separately.
+Where the frame is large enough, the samples are two pixels apart to reduce the
+effect of correlations introduced by demosaicing. A 5 × 5 bilateral filter averages
+nearby colours according to their distance in units of measured noise. The three
+channels share weights so a colour edge can stop smoothing even at constant
+brightness. Signed shadow values are retained. Pixels reaching 99% of white in
+any channel stay untouched and do not enter neighbouring averages.
+
+This path uses the same queue, cancellation, cached camera RGB, Amount control
+and export as Bayer denoise. It runs on the processor even when a graphics card
+is preferred. Its tests use synthetic RGB and a generated LinearRaw DNG. The Bayer
+benchmark does not measure this filter.
 
 ### Why block matching
 
@@ -391,7 +418,10 @@ Native apps enable inference through their `denoise` feature. A build without it
 the web build report inference unavailable. Manifest/cache primitives still compile
 for WASM. Settings and models remain opt-in; nothing is downloaded on launch.
 
-This implementation supports **Bayer RAW only**. X-Trans, Foveon, demosaiced DNG and
-non-RAW images remain unsupported by this model contract. No measured quality parity
-with Lightroom is claimed. Apple/Metal and wider hardware verification, model policy,
-a linear-RGB contract and a side-by-side fidelity suite remain future work.
+The external model contract supports **Bayer RAW only**. The built-in CPU filter
+also supports [three-channel linear raws](#three-channel-linear-raws). After the
+background worker identifies such a file, `denoise.photo.info` marks external
+models unavailable for it and `denoise.photo.model` rejects those choices.
+No measured quality parity with Lightroom is claimed. Apple/Metal and wider
+hardware verification, model policy, a linear-RGB model contract and a side-by-side
+fidelity suite remain future work.

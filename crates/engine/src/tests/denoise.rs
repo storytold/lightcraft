@@ -851,6 +851,53 @@ fn a_hovered_preset_that_switches_remove_hot_pixels_does_not_run_the_model() {
 }
 
 #[test]
+fn linear_rgb_dng_uses_the_builtin_filter_for_preview_and_export_and_refuses_a_bayer_model() {
+    // A three-channel, odd-sized DNG written here from an evenly lit field with independent noise.
+    let (w, h) = (97, 73);
+    let mut state = 23u32;
+    let samples: Vec<_> = (0..3 * w * h)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            0.17 + 0.06 * (state >> 8) as f32 / 16777216.0
+        })
+        .collect();
+    let bytes = lightcraft_raw::write_rendered_dng(w, h, &samples, &lightcraft_color::REC2020, &Default::default(), None).unwrap();
+    let mut x = setup_with("linear-rgb-denoise", true, bytes);
+    let id = photo(&x.s);
+    let options = ExportOptions::from_json(&json!({"format": "png", "width": w, "height": h}));
+    let export = |s: &mut Session| {
+        let png = export_photo(s, id, &options, 1).unwrap();
+        lightcraft_codecs::decode(&png.bytes, lightcraft_codecs::DecodeOptions::fit(w as u32, h as u32)).unwrap().to_working()
+    };
+    let initial = x.s.execute("denoise.photo.info", &json!({})).unwrap();
+    assert!(initial["model"]["compatible"].is_null());
+    let plain = export(&mut x.s);
+    let preview = x.s.render_now(id, w, h).unwrap().image;
+    set_amount(&mut x.s, 100.0);
+    let why = export_photo(&mut x.s, id, &options, 1).err().unwrap();
+    assert!(why.contains("Bayer") && why.contains("Built-in"), "{why}");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    let methods = x.s.execute("denoise.photo.info", &json!({})).unwrap();
+    assert_eq!(methods["model"]["compatible"], true);
+    assert!(methods["models"].as_array().unwrap().iter().any(|m| m["id"] == "stand-in" && m["available"] == false));
+    assert!(x.s.execute("denoise.photo.model", &json!({"model": "stand-in"})).is_err());
+    let spec = x.s.media.denoise.spec(id).unwrap();
+    let product = lightcraft_denoise::product::read(&spec.product, &spec.key, 1).unwrap();
+    assert_eq!((product.width, product.height), (w, h));
+    let error = |v: &[f32]| v.iter().map(|&s| (s - 0.2).powi(2)).sum::<f32>();
+    assert!(error(product.data.as_flattened()) < error(&samples) / 3.0);
+    assert_ne!(preview.data, x.s.render_now(id, w, h).unwrap().image.data);
+    assert_ne!(plain.data, export(&mut x.s).data);
+    set_amount(&mut x.s, 0.0);
+    assert_eq!(plain.data, export(&mut x.s).data);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_without_it() {
     let mut x = setup("export", true);
     let id = photo(&x.s);

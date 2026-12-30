@@ -33,7 +33,7 @@ pub enum Error {
     Cancelled,
 }
 
-fn allocate<T: Clone>(n: usize, value: T) -> Result<Vec<T>, Error> {
+pub(crate) fn allocate<T: Clone>(n: usize, value: T) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Error::Input("not enough memory for denoise".into()))?;
     v.resize(n, value);

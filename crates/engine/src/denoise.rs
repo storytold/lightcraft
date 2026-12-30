@@ -9,10 +9,10 @@
 //!
 //! What runs where: the session thread only decides (which photos, which model) and keeps an index of what is ready
 //! ([`crate::media::DenoiseIndex`], memory only). One background thread at a time decodes a photo, runs the model on
-//! its mosaic tile by tile and writes the product ([`make_product`]); an export that finds its photo's product missing
+//! its mosaic or cleans its linear RGB and writes the product ([`make_product`]); an export that finds its photo's product missing
 //! makes it itself, on its own thread, so it never comes out without the denoise it was asked for.
 //!
-//! Failure is a message, never a panic: a file that is not a Bayer raw, a model that does not load, a full disk, a
+//! Failure is a message, never a panic: a file with an unsupported layout, a model that does not load, a full disk, a
 //! panic inside the runtime and a cancelled job all end as an [`Outcome`] the pump records.
 
 use std::collections::{HashMap, HashSet, VecDeque};
