@@ -198,6 +198,18 @@ const KELVIN_CENTRE: f64 = 7000.0;
 /// just past the centre (76 K against 100 K per 1 % of the track), so the thumb moves evenly across it.
 const KELVIN_KNEE: f64 = 1000.0;
 
+/// Convert Negative's Dynamic Range, whose default is no number but "automatic" ([`crate::Negative::stated_range`]).
+pub const RANGE: &str = "negative.range";
+
+/// Put a control back to its default (Dynamic Range: to automatic). Returns false for unknown ids.
+pub fn reset(s: &mut DevelopSettings, id: &str) -> bool {
+    if id == RANGE {
+        s.negative.range = crate::AUTOMATIC_RANGE;
+        return true;
+    }
+    find(id).is_some_and(|spec| set(s, id, spec.default))
+}
+
 macro_rules! controls {
     ($( $id:literal => $($field:ident).+ , $label:literal, $section:ident, $min:expr, $max:expr, $def:expr, $step:expr, $dec:expr, $track:expr; )*) => {
         /// All numeric develop controls, in panel order.
@@ -208,6 +220,7 @@ macro_rules! controls {
         /// Read a control value by id.
         pub fn get(s: &DevelopSettings, id: &str) -> Option<f64> {
             match id {
+                RANGE if s.negative.range == crate::STATED_THREE_STOPS => Some(3.0),
                 $( $id => Some(s.$($field).+ as f64), )*
                 _ => indexed_get(s, id),
             }
@@ -223,6 +236,8 @@ macro_rules! controls {
                 v
             };
             let v = spec.clamp(v);
+            // (a range set to the number that means "automatic" is still one that was set: [`reset`] makes it automatic)
+            let v = if id == RANGE && v == crate::AUTOMATIC_RANGE { crate::STATED_THREE_STOPS } else { v };
             match id {
                 $( $id => { s.$($field).+ = v as _; true } )*
                 _ => indexed_set(s, id, v),

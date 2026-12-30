@@ -390,7 +390,9 @@ pub struct Negative {
     /// −100..100.
     pub fade: f64,
     pub glow: f64,
-    /// Stops of scene brightness between black and white (1..10).
+    /// Stops of scene brightness between black and white (1..10). At [`AUTOMATIC_RANGE`] nobody stated one
+    /// ([`Negative::stated_range`]): from process V53 the conversion works it out from the measurement, and before it
+    /// uses this number.
     pub range: f64,
     /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
     /// measured base; the measured white point still applies.
@@ -459,6 +461,13 @@ pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
 /// model's own default.
 pub const DEFAULT_TONING_REACH: f64 = 30.0;
 
+/// The [`Negative::range`] of a conversion whose Dynamic Range nobody set.
+pub const AUTOMATIC_RANGE: f64 = 3.0;
+
+/// What a Dynamic Range set to 3 stops is stored as, so that it is not [`AUTOMATIC_RANGE`]
+/// ([`crate::controls::set`]). The renderer reads it as 3.
+pub const STATED_THREE_STOPS: f64 = 3.000_001;
+
 /// What [`Negative::measure_neutral`] is in a stored conversion that leaves it out: on, the only choice there was
 /// before the field and the default until Scene Color became it. A photo with no stored conversion at all has the
 /// default of [`Negative`].
@@ -522,7 +531,7 @@ impl Default for Negative {
             blacks: 0.0,
             fade: 0.0,
             glow: 0.0,
-            range: 3.0,
+            range: AUTOMATIC_RANGE,
             base: None,
             gray: None,
             measured: None,
@@ -567,6 +576,12 @@ impl Negative {
         *self == Negative::default()
     }
 
+    /// The Dynamic Range that was set, in stops; `None`: automatic. Simple has no Dynamic Range, so it leaves a stored
+    /// one alone.
+    pub fn stated_range(&self) -> Option<f64> {
+        (self.advanced && self.range != AUTOMATIC_RANGE).then_some(if self.range == STATED_THREE_STOPS { 3.0 } else { self.range })
+    }
+
     /// `self` with every number finite and inside its control's range, and every scan colour in
     /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
     /// does). Settings read from a file or a client are untrusted until they pass here.
@@ -590,7 +605,7 @@ impl Negative {
         }
         n.fade = fit(n.fade, -100.0, 100.0, 0.0);
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
-        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.range = fit(n.range, 1.0, 10.0, AUTOMATIC_RANGE);
         n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
         n.separation = fit(n.separation, -50.0, 50.0, 0.0);
         n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);

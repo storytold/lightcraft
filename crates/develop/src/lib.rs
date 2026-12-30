@@ -175,7 +175,8 @@ impl DevelopSettings {
     /// kept within ±45° (not finite: 0). Unrotated, the crop is clipped to the photo first; a turned crop may reach past
     /// 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
-        for c in controls::CONTROLS {
+        // (`sanitized` keeps the negative's in range: setting its Dynamic Range here would state an automatic one)
+        for c in controls::CONTROLS.iter().filter(|c| c.section != Section::Negative) {
             if let Some(v) = controls::get(self, c.id) {
                 controls::set(self, c.id, v);
             }

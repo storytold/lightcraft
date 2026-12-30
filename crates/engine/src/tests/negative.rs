@@ -1553,6 +1553,27 @@ fn cast_scan() -> Session {
     s
 }
 
+/// Dynamic Range starts at the automatic number, a nudge moves on from it, a value set is that value, also 3, and a
+/// reset makes it automatic again.
+#[test]
+fn dynamic_range_is_automatic_until_set() {
+    let mut s = cast_scan();
+    let r = s.execute("develop.negative", &json!({"advanced": true})).unwrap();
+    let automatic = r["dynamicRange"].as_f64().unwrap();
+    let shown = |s: &mut Session| {
+        let all = s.execute("develop.controls", &json!({})).unwrap();
+        all.as_array().unwrap().iter().find(|c| c["id"] == "negative.range").unwrap()["value"].as_f64().unwrap()
+    };
+    assert_ne!(automatic, 3.0);
+    assert_eq!(shown(&mut s), automatic);
+    s.execute("develop.adjust", &json!({"control": "negative.range", "delta": -0.5})).unwrap();
+    assert!((shown(&mut s) - (automatic - 0.5)).abs() < 1e-9);
+    s.execute("develop.set", &json!({"control": "negative.range", "value": 3})).unwrap();
+    assert_eq!(shown(&mut s), 3.0);
+    s.execute("develop.resetControl", &json!({"control": "negative.range"})).unwrap();
+    assert_eq!(shown(&mut s), automatic);
+}
+
 /// A photo converted for the first time keeps the scene's color, whichever way the conversion starts: the command, the
 /// picker, a preset, or a paste that brings no measurement. A preset does not measure: its photo has the choice and no
 /// measurement until the scan is measured.

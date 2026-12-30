@@ -12,7 +12,7 @@
 use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{ControlSpec, DevelopSettings, controls};
 use lightcraft_pipeline::negative::film::PRESETS;
 use serde_json::{Value, json};
 
@@ -26,9 +26,8 @@ use crate::widgets::{divider, register, text_button, text_button_quiet};
 /// The Simple panel's sliders.
 const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative.contrast", "negative.temp", "negative.tint", "negative.saturation"];
 
-/// The tone sliders Advanced adds.
-const ADVANCED: [&str; 7] =
-    ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow", "negative.range"];
+/// The tone sliders Advanced adds, above Dynamic Range ([`range_slider`]).
+const ADVANCED: [&str; 6] = ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow"];
 
 /// The toning controls under the tone sliders: colour separation, then each tint under its small
 /// heading, then the roll-offs.
@@ -446,6 +445,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ADVANCED {
             control(app, ui, &d, c, true);
         }
+        range_slider(app, ui, &d);
         for (title, ids) in TONING {
             if let Some(title) = title {
                 crate::panels::edit::sub_title(ui, title);
@@ -482,6 +482,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             .font(Tokens::role(ui, TypeRole::Label))
             .color(t.text_dim),
         );
+    });
+}
+
+/// The Dynamic Range slider: at the automatic range until one is set, and back to it on a reset.
+fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    let Some(spec) = controls::find(controls::RANGE) else { return };
+    let mut automatic = d.clone();
+    controls::reset(&mut automatic, controls::RANGE);
+    let shown = lightcraft_pipeline::negative::dynamic_range;
+    let spec = ControlSpec { default: shown(&automatic), ..*spec };
+    let out = crate::widgets::slider_salted(ui, &spec, shown(d), true, None, egui::Id::unique(app.session.active()));
+    crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
+        if v == spec.default {
+            app.run("develop.resetControl", json!({"control": spec.id}))
+        } else {
+            app.run("develop.set", json!({"control": spec.id, "value": v}))
+        }
     });
 }
 

@@ -40,12 +40,16 @@ pub fn enabled(s: &DevelopSettings) -> bool {
 }
 
 /// The first process that converts for the edits that follow: the positive keeps its tones above white as linear
-/// values above 1.
+/// values above 1, and the Dynamic Range is automatic until one is set.
 const CARRIED_FROM: Process = Process::V53;
 
 /// Whether the conversion of `s` keeps the tones above white for the later stages ([`CARRIED_FROM`]).
 pub fn carried(s: &DevelopSettings) -> bool {
-    enabled(s) && s.process.process() >= CARRIED_FROM
+    enabled(s) && carries(s)
+}
+
+fn carries(s: &DevelopSettings) -> bool {
+    s.process.process() >= CARRIED_FROM
 }
 
 /// What the positive of a scan depends on in `s`, for cache keys: `None` while it converts no negative.
@@ -92,7 +96,7 @@ pub fn params(n: &Negative) -> (Params, Analysis) {
         p.blacks = f(n.blacks);
         p.fade = f(n.fade);
         p.glow = f(n.glow);
-        p.range = f(n.range);
+        p.range = f(n.stated_range().unwrap_or(n.range));
         p.presat += f(n.separation) * SEPARATION_PER_STEP;
         let add = |base: [f32; 3], hue: f64, amount: f64| {
             let t = tint_offsets(f(hue), f(amount));
@@ -163,18 +167,42 @@ fn measurement_of(m: &NegativeMeasurement) -> Measurement {
     Measurement { base: f32x3(m.base), black: f32x3(m.black), white: f32x3(m.white), balance: f32x3(m.balance) }
 }
 
+/// The Dynamic Range the settings of a photo converted with `s` stand for, in stops: the one that was set, else the
+/// automatic one of its process (from the measurement since [`CARRIED_FROM`], to a hundredth of a stop as the panel
+/// shows it; 3 before).
+pub fn dynamic_range(s: &DevelopSettings) -> f64 {
+    let n = &s.negative.sanitized();
+    n.stated_range().unwrap_or_else(|| if carries(s) { automatic_range(n, &params(n).1) } else { f64::from(film::DISPLAY_STOPS) })
+}
+
+/// The automatic Dynamic Range of `n` with the levels `a`, to a hundredth of a stop, so that the number a user reads
+/// off the slider and sets again renders the same.
+fn automatic_range(n: &Negative, a: &Analysis) -> f64 {
+    (f64::from(a.automatic_range(preset_of(n).gamma[film::GREEN])) * 100.0).round() / 100.0
+}
+
 /// The converter of `n`, for linear sRGB samples, as the processes before [`CARRIED_FROM`] convert.
 pub fn converter(n: &Negative) -> Converter {
     let n = &n.sanitized();
-    let (p, a) = params(n);
+    converter_with(n, params(n))
+}
+
+fn converter_with(n: &Negative, (p, a): (Params, Analysis)) -> Converter {
     let neutral = if n.advanced { n.gray.map(f32x3) } else { None };
     Converter::new(&a, &p, Encoding::Linear, neutral)
 }
 
 /// The converter `s` renders with.
 fn rendering_converter(s: &DevelopSettings) -> Converter {
-    let c = converter(&s.negative);
-    if carried(s) { c.with_headroom() } else { c }
+    let n = &s.negative.sanitized();
+    let (mut p, a) = params(n);
+    if !carries(s) {
+        return converter_with(n, (p, a));
+    }
+    if n.stated_range().is_none() {
+        p.range = automatic_range(n, &a) as f32;
+    }
+    converter_with(n, (p, a)).with_headroom()
 }
 
 /// The conversion of `s` one pixel at a time, for stages that read only some of the source's
@@ -585,6 +613,38 @@ mod tests {
             assert!(gap(Process::V48, edit) <= 1, "{name}: V48 clips both to one tone");
             assert!(gap(CARRIED_FROM, edit) > 1, "{name}: {}", gap(CARRIED_FROM, edit));
         }
+    }
+
+    /// The range is worked out from the measurement until one is set, and the number the panel then shows renders the
+    /// same when it is set. Before [`CARRIED_FROM`] it is 3 whatever was measured.
+    #[test]
+    fn the_dynamic_range_is_automatic_until_one_is_set() {
+        let scan = scan(200, 100);
+        let negative = Negative { measured: Some(measure(&scan, 0.15, false).unwrap()), ..advanced() };
+        let mut s = DevelopSettings { negative, ..Default::default() };
+        let render = |s: &DevelopSettings| {
+            let mut img = scan.clone();
+            apply(&mut img, s);
+            img
+        };
+        let automatic = dynamic_range(&s);
+        assert!(automatic > 3.5 && automatic < 7.0, "{automatic}");
+        let image = render(&s);
+        lightcraft_develop::controls::set(&mut s, lightcraft_develop::controls::RANGE, automatic);
+        assert_eq!(render(&s), image);
+        lightcraft_develop::controls::set(&mut s, lightcraft_develop::controls::RANGE, 3.0);
+        assert_eq!(dynamic_range(&s), 3.0);
+        let three = render(&s);
+        assert!(three.data[100 * 50 + 100][1] > image.data[100 * 50 + 100][1], "fewer stops: brighter mid-tones");
+        // Simple leaves it alone
+        s.negative.advanced = false;
+        assert_eq!((dynamic_range(&s), render(&s)), (automatic, image));
+        // an older process
+        s.process = Process::V48.version();
+        assert_eq!(dynamic_range(&s), 3.0);
+        let old = render(&s);
+        s.negative.advanced = true;
+        assert_eq!(render(&s), old, "3 set and 3 by default are one number there");
     }
 
     /// Update to Current Process changes the positive, so nothing cached of the old one is reused.

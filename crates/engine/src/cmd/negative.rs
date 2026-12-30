@@ -13,11 +13,14 @@ use crate::media::{FailedScan, FlatScan, LearnedFacts, NegativeFrame, SourceLeve
 use crate::{PhotoId, Result, Session};
 
 /// The photo's conversion as the panel and the control channel see it.
-fn state(n: &Negative, c: &str) -> Result<Value> {
+fn state(d: &DevelopSettings, c: &str) -> Result<Value> {
+    let n = &d.negative;
     let mut v = serde_json::to_value(n).map_err(|e| bad(c, format!("the conversion could not be described: {e}")))?;
     if let Some(o) = v.as_object_mut() {
         o.insert("presetName".into(), json!(lightcraft_pipeline::negative::preset_of(n).name));
         o.insert("balance".into(), json!(if n.measure_neutral { "neutral" } else { "scene" }));
+        // (`range` is the stored number, which can mean automatic)
+        o.insert("dynamicRange".into(), json!(lightcraft_pipeline::negative::dynamic_range(d)));
     }
     Ok(v)
 }
@@ -89,7 +92,7 @@ impl Reading {
         if let Self::Measured(m) = self {
             d.negative.measured = Some(m);
         }
-        let mut out = state(&d.negative, c)?;
+        let mut out = state(&d, c)?;
         s.set_develop(id, d, label)?;
         if let Self::Unmeasurable { image, frame, reason } = self {
             s.media.remember_unmeasurable(id, &image, frame);
@@ -842,7 +845,7 @@ impl ConvertRun {
             let mut next = (**d).clone();
             let measured_now = measured.is_some();
             edit.apply(&mut next, plan, measured);
-            let mut out = state(&next.negative, c)?;
+            let mut out = state(&next, c)?;
             out["id"] = json!(id.0);
             if measured_now {
                 out["border"] = json!(plan.percent);

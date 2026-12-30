@@ -41,7 +41,10 @@ saved in a preset and undone, and previews and exports convert with the same num
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
      Film) starts at As Shot: presets carry their warmth in Temp and Tint instead.
    - Highlights, Shadows, Whites, Blacks, Fade, Glow and **Dynamic Range** (stops of scene brightness
-     between black and white; fewer render mid-tones brighter, as lab scans do).
+     between black and white; fewer render mid-tones brighter, as lab scans do). It is automatic until you
+     move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
+     range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
+     to 7. Resetting the slider makes it automatic again. Up to process V48 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -142,12 +145,16 @@ profile the decoder can't use is read as sRGB as well. A floating-point file wit
 | `negative.brightness`, `.contrast`, `.temp`, `.tint`, `.saturation` | −50 … 50 | 0 | Simple |
 | `negative.highlights`, `.shadows`, `.whites`, `.blacks` | −50 … 50 | 0 | Advanced |
 | `negative.fade`, `.glow` | −100 … 100 | 0 | Advanced |
-| `negative.range` (Dynamic Range) | 1 … 10 stops | 3 | Advanced |
+| `negative.range` (Dynamic Range) | 1 … 10 stops | automatic (3 up to process V48) | Advanced |
 | `negative.separation` (Color Separation) | −50 … 50 | 0 | Advanced |
 | `negative.highlightHue`, `.shadowHue`, `.midHue` | 0 … 360° | 0 | Advanced |
 | `negative.highlightAmount`, `.shadowAmount`, `.midAmount` | 0 … 100 | 0 | Advanced |
 | `negative.highlightReach`, `.shadowReach` | 0 … 100 | 30 | Advanced |
 | `negative.highlightRolloff`, `.shadowRolloff` | 0 … 100 | 0 | Advanced |
+
+`develop.controls` and the result of `develop.negative` (`dynamicRange`) give the automatic Dynamic Range while none
+is set, and `develop.adjust` moves on from it. In stored settings and in `develop.merge`, a `range` of exactly 3 means
+automatic; `develop.set` stores a 3 that is set as 3.000001. `develop.resetControl` makes it automatic.
 
 The Border has no `negative.*` control: it is the `border` of `develop.negative`. The Advanced sliders and choices apply only while the panel is in Advanced (the measurement, and so Measure's result, applies in both). Values from a file, a preset
 or a client are kept in these ranges.

@@ -33,6 +33,25 @@ impl Analysis {
         Self { base: base_linear, black: [1.0; 3], white }
     }
 
+    /// The black point of channel `ch` as a relative exposure, and the stops between it and the white point in the
+    /// [`film::exposure`] convention (a gamma of [`crate::NEGATIVE_GAMMA`]); the base-only default is [`RANGE_STOPS`].
+    pub(crate) fn relative_range(&self, ch: usize) -> (f32, f32) {
+        let black = if self.black[ch].is_finite() { self.black[ch].max(1.0) } else { 1.0 };
+        let white = if self.white[ch].is_finite() { self.white[ch] } else { 0.0 };
+        let range = libm::log2f(white) - libm::log2f(black);
+        (black, if range.is_finite() && range > 1e-3 { range } else { RANGE_STOPS })
+    }
+
+    /// The Dynamic Range ([`crate::Params::range`]) that keeps the film's own contrast: the stops of scene the
+    /// green channel's density range stands for on a film whose green layer has the given `gamma`, pulled halfway to
+    /// [`crate::SCENE_STOPS`] and kept within [`crate::AUTOMATIC_STOPS`].
+    pub fn automatic_range(&self, gamma: f32) -> f32 {
+        let gamma = if gamma.is_finite() && gamma > 0.05 { gamma } else { crate::NEGATIVE_GAMMA };
+        let recorded = self.relative_range(crate::GREEN).1 * crate::NEGATIVE_GAMMA / gamma;
+        let [lo, hi] = crate::AUTOMATIC_STOPS;
+        (0.5 * (crate::SCENE_STOPS + recorded)).clamp(lo, hi)
+    }
+
     /// Levels from three scan values per channel in the host encoding: the film base, the
     /// brightest value that still counts as exposed (black) and the darkest (white). `None`
     /// when a channel has no range between black and white.
@@ -145,6 +164,19 @@ mod tests {
     }
 
     const BASE: [f32; 3] = [0.6, 0.35, 0.15];
+
+    /// Longer density ranges and flatter films stand for more stops of scene, within the limits.
+    #[test]
+    fn the_automatic_range_grows_with_the_scene_and_stays_within_its_limits() {
+        let at = |stops: f32, gamma: f32| {
+            let white = BASE.map(|b| b * libm::exp2f(-stops * gamma));
+            Analysis::from_scan_values(BASE, BASE, white, Encoding::Linear).unwrap().automatic_range(gamma)
+        };
+        assert!(at(3.0, 0.6) < at(5.0, 0.6) && at(5.0, 0.6) < at(7.0, 0.6));
+        assert!((at(5.0, 0.6) - at(5.0, 0.8)).abs() < 1e-3, "the film's own gamma cancels out");
+        assert_eq!((at(0.5, 0.6), at(14.0, 0.6)), (crate::AUTOMATIC_STOPS[0], crate::AUTOMATIC_STOPS[1]));
+        assert!(at(5.0, 0.6) < Analysis::from_base(BASE, [0.6; 3]).automatic_range(f32::NAN), "the base alone: the film's whole range");
+    }
 
     #[test]
     fn histogram_finds_base_and_levels_of_a_synthetic_negative() {

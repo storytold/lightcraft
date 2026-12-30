@@ -66,6 +66,14 @@ pub const RANGE_STOPS: f32 = 6.0;
 /// the scene-linear rendition.
 pub const DISPLAY_STOPS: f32 = 3.0;
 
+/// The automatic Dynamic Range ([`Analysis::automatic_range`]) is half the stops of scene the film recorded and half
+/// this: an ordinary scene's brightness range on a print or a screen. The film's own number alone follows the
+/// measurement's errors and the film's gamma, which the preset only guesses.
+pub const SCENE_STOPS: f32 = 5.0;
+/// The automatic Dynamic Range stays within these stops: past them a flat or a very dense scan would come out with
+/// no mid-tones or with hardly any contrast.
+pub const AUTOMATIC_STOPS: [f32; 2] = [3.5, 7.0];
+
 /// Channel indices in the RGB triples.
 pub const RED: usize = 0;
 pub const GREEN: usize = 1;
@@ -234,11 +242,7 @@ impl Converter {
         let mut t_black = [0.0; 3];
         let mut exponent = [0.0; 3];
         for ch in 0..3 {
-            // Stops between the black and white points; the base-only default is RANGE_STOPS.
-            let black = if a.black[ch].is_finite() { a.black[ch].max(1.0) } else { 1.0 };
-            let white = if a.white[ch].is_finite() { a.white[ch] } else { 0.0 };
-            let range = libm::log2f(white) - libm::log2f(black);
-            let range = if range.is_finite() && range > 1e-3 { range } else { RANGE_STOPS };
+            let (black, range) = a.relative_range(ch);
             // 2^(u · S) = (E / black)^(S / range) = (t_black / t)^(S/(γ range)), with E = (base / t)^(1/γ)
             // and t_black = base / black^γ the scan value where E = black.
             let e = stops / (NEGATIVE_GAMMA * range);

@@ -89,6 +89,12 @@ pub(super) fn edit_if_changed(
     store_edit(s, id, d, label, names_wb, resolved)
 }
 
+/// The value of a control as its slider shows it: [`controls::get`], and for Convert Negative's Dynamic Range the
+/// automatic number while none is set.
+pub(super) fn shown_value(d: &DevelopSettings, id: &str) -> Option<f64> {
+    if id == controls::RANGE { Some(lightcraft_pipeline::negative::dynamic_range(d)) } else { controls::get(d, id) }
+}
+
 fn store_edit(s: &mut Session, id: PhotoId, d: DevelopSettings, label: &str, names_wb: bool, resolved: bool) -> Result<Value> {
     s.names_wb = names_wb;
     if resolved {
@@ -680,7 +686,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 d.wb.mode = WbMode::Custom;
             }
-            let v = controls::get(&d, &c).unwrap_or(spec.default);
+            let v = shown_value(&d, &c).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
             s.names_wb = c.starts_with("wb.");
@@ -820,7 +826,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let wb = c.starts_with("wb.");
             edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;
-                controls::set(d, &c, spec.default);
+                controls::reset(d, &c);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
                 Ok(())
             })
@@ -1945,7 +1951,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             }
                         }
                         let before = nd.crop.geometry;
-                        let v = controls::get(&nd, &ctl).unwrap_or(spec.default);
+                        let v = shown_value(&nd, &ctl).unwrap_or(spec.default);
                         controls::set(&mut nd, &ctl, v + delta);
                         refit_crop_angle(ctl == CROP_ANGLE, before, &mut nd, crop_dims(s, id));
                         if ctl == "wb.temp" || ctl == "wb.tint" {

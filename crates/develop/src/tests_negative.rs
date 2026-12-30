@@ -69,6 +69,28 @@ fn not_a_number_becomes_the_default() {
 }
 
 #[test]
+fn a_dynamic_range_is_automatic_until_one_is_set() {
+    let mut s = on();
+    s.negative.advanced = true;
+    assert_eq!(s.negative.stated_range(), None);
+    // reading settings from outside does not state it
+    let read = DevelopSettings::from_untrusted_json(&s.to_json()).unwrap().merged(&json!({"light": {"exposure": 1.0}})).unwrap();
+    assert_eq!(read.negative.stated_range(), None);
+    // 3 is the number that means automatic, and can be set all the same: also through JSON
+    for v in [3.0, 5.0] {
+        assert!(controls::set(&mut s, controls::RANGE, v));
+        assert_eq!(s.negative.stated_range(), Some(v));
+        assert_eq!(DevelopSettings::from_untrusted_json(&s.to_json()).unwrap().negative.stated_range(), Some(v));
+    }
+    assert!(controls::reset(&mut s, controls::RANGE));
+    assert_eq!(s.negative.stated_range(), None);
+    // Simple has none
+    controls::set(&mut s, controls::RANGE, 5.0);
+    s.negative.advanced = false;
+    assert_eq!(s.negative.stated_range(), None);
+}
+
+#[test]
 fn the_sanitized_ranges_are_the_controls_ranges() {
     for c in controls::CONTROLS.iter().filter(|c| c.id.starts_with("negative.")) {
         let mut s = DevelopSettings::default();
