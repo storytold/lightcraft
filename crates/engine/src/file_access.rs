@@ -183,6 +183,7 @@ impl AutomationRoots {
         let resolved = match self.resolve(path) {
             Ok(found) => found,
             Err(Unresolved::Named(e)) => return Err(e),
+            Err(Unresolved::HiddenNoProbe) => return Err(outside_error(access, path)),
             Err(Unresolved::Hidden(e)) if self.dangling_link_inside(path, &in_roots) => return Err(e),
             Err(Unresolved::Hidden(_)) => return Err(outside_error(access, path)),
         };
@@ -210,7 +211,7 @@ impl AutomationRoots {
         let resolved = match self.resolve(path) {
             Ok(found) => found,
             Err(Unresolved::Named(e)) => return Err(e),
-            Err(Unresolved::Hidden(_)) => return Err(outside_error(Access::Write, path)),
+            Err(Unresolved::Hidden(_) | Unresolved::HiddenNoProbe) => return Err(outside_error(Access::Write, path)),
         };
         if inside(&resolved, &root.resolved) {
             // The destination is a folder; its link count is not an extra file name.
@@ -235,6 +236,9 @@ enum Unresolved {
     /// A fault of the path as written (empty, a device name, another computer): the same whether
     /// or not anything is there, so it is told as it is.
     Named(String),
+    /// Refused before any link on the way was followed (a network link target, hop limit, or
+    /// failed `absolute`), so error reporting must not inspect `path` again.
+    HiddenNoProbe,
     /// A fault that depends on what exists below the path. A client is told only that the path is
     /// outside the roots, so it can't probe for folders with it.
     Hidden(String),
@@ -526,11 +530,10 @@ impl AutomationRoots {
             return Err(Unresolved::Named(format!("automation path rejected: reserved device names are not allowed: {}", path.display())));
         }
         self.reject_unsafe_prefix(path)?;
-        let absolute =
-            std::path::absolute(path).map_err(|e| Unresolved::Hidden(format!("automation path rejected: cannot resolve {}: {e}", path.display())))?;
+        let absolute = std::path::absolute(path).map_err(|_| Unresolved::HiddenNoProbe)?;
         // before any link on the way is followed: following one that leads to another computer contacts it
         if self.link_leads_to_network(&absolute, MAX_LINK_HOPS) {
-            return Err(Unresolved::Hidden(format!("automation path rejected: network and device paths are not allowed: {}", path.display())));
+            return Err(Unresolved::HiddenNoProbe);
         }
         // The names below the nearest existing folder, last first.
         let mut missing: Vec<OsString> = vec![];

@@ -37,8 +37,13 @@ fn png(path: &Path) {
 /// Every file and folder under `dir` with its contents; links are listed, not followed. A folder that is
 /// gone, because a command renamed it, lists nothing: that shows as a change, not a panic.
 fn snapshot(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("cannot read {}: {e}", dir.display()),
+    };
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("cannot list entry in {}: {e}", dir.display()));
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
