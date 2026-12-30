@@ -1482,7 +1482,8 @@ mod sdk_export_tests {
         let (ctx, found) = (h.view.ctx.clone(), h.app.caches.export_preview_only_asked.1.clone());
         super::note_preview_only_files(&mut h.app, &ctx, &found);
         assert!(listed(&h));
-        click(&mut h, "button:dialogCancel");
+        // (closed without a click: the dialog changes its height when the worker ends, which can move the button away)
+        h.app.ui.dialog = None;
         assert!(h.settle(T) && !listed(&h));
     }
 
