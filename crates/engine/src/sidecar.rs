@@ -17,7 +17,9 @@
 //! fsync, rename).
 //!
 //! **Older versions** read `lc:settings` without the fields they don't know and replace it on their next save. A
-//! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there.
+//! mask's local Curve is therefore also written where they keep it ([`mask_curves`]) and read back from there. A mask
+//! shape they don't know (Whole Photo, catalog format 41) makes them read none of `lc:settings`, and no copy covers
+//! that yet.
 //!
 //! **Shared names** (Stem naming): `IMG_0001.CR3` and `IMG_0001.JPG` would share `IMG_0001.xmp`.
 //! When two catalogued files map to one stem sidecar, it belongs to one of them (a raw first, then

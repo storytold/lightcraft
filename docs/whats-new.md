@@ -529,6 +529,8 @@
   own, so a preset can carry them without touching the sliders, and Subtract or Intersect takes parts out of it: all
   but the sky, for example. Agents and scripts use `mask.add {"kind": "wholePhoto"}`. An older version of LightCraft
   can't open a library this one wrote; the library as it was before is kept beside it (issue #7298).
+- XMP sidecars are not protected that way: an older version can't read the develop settings in a sidecar with a Whole
+  Photo mask, and saving that photo's metadata from it replaces them. Keep a copy of the `.xmp` file first.
 
 ## 0.24.0 (2026-12-24)
 
