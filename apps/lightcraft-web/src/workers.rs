@@ -20,6 +20,7 @@ use js_sys::{Array, Object, Reflect, Uint8Array, Uint32Array};
 use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::media::{RenderJob, RenderResult, SourceLevel};
 use lightcraft_engine::pipeline::Rendered;
+use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
 use lightcraft_ui_egui::render::{RenderOffload, Slot};
@@ -96,7 +97,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
     // sent (the order the main thread's mirror of this worker followed)
     let job = job.and_then(|job| CORE.with(|c| c.borrow_mut().receive_profile(&job)).map(|()| job));
     let mut transfer = Array::new();
-    let result: Result<(Rendered, u32), String> = async {
+    let result: Result<(Rendered, Option<Solved>, u32), String> = async {
         let job = job?;
         let mut cache_miss = false;
         // cached thumbnail?
@@ -113,7 +114,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
-                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, 0, None));
+                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, 0, None));
                 }
                 None => cache_miss = true,
             }
@@ -126,7 +127,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let (rendered, preview_only) = CORE.with(|c| c.borrow_mut().render_with_fallback(&job, original.as_deref()))?;
+        let (rendered, solved, preview_only) = CORE.with(|c| c.borrow_mut().render_with_fallback(&job, original.as_deref()))?;
         let mut stored = 0;
         if preview_only.is_none()
             && let (Some(b), Some(key)) = (&backend, job.thumb_key())
@@ -137,11 +138,11 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
                 Err(e) => log::warn!("thumbnail cache write: {e}"),
             }
         }
-        Ok((rendered, stored, preview_only))
+        Ok((rendered, solved, stored, preview_only))
     }
     .await;
     match result {
-        Ok((r, stored, preview_only)) => {
+        Ok((r, solved, stored, preview_only)) => {
             let rgba = Uint8Array::from(r.image.as_bytes().as_ref());
             let h = &r.histogram;
             let hist = Uint32Array::from(h.to_words().as_slice());
@@ -153,6 +154,9 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             set(&out, "stored", &stored.into());
             if let Some(why) = preview_only {
                 set(&out, "previewOnly", &why.into());
+            }
+            if let Some(solved) = solved.and_then(|solved| serde_json::to_string(&solved).ok()) {
+                set(&out, "upright", &solved.into());
             }
             transfer = Array::of2(&rgba.buffer(), &hist.buffer());
         }
@@ -342,6 +346,7 @@ impl Workers {
                     display: None,
                     frame: None,
                     slide_photo: None,
+                    solved_upright: None,
                 };
                 g.done.push((b.slot, r, 0.0));
             }
@@ -437,6 +442,7 @@ impl Workers {
                 display: None,
                 frame: None,
                 slide_photo,
+                solved_upright: get(&data, "upright").as_string().and_then(|solved| serde_json::from_str(&solved).ok()),
             },
             ms,
         ));
@@ -493,6 +499,7 @@ impl RenderOffload for Workers {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                solved_upright: None,
             };
             g.done.push((slot, r, 0.0));
             return None;

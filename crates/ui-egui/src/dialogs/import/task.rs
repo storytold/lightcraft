@@ -1,4 +1,4 @@
-use super::scan::{busy_importing, running};
+use super::scan::{busy_importing, importing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 use crate::{auto_import_undo_tag, strip_auto_import_undo_tag};
 
@@ -380,7 +380,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         return Err("another library was opened since the photos were scanned: nothing was imported".into());
     }
     // a browse scan that finishes starts its own import, replacing this one
-    if app.import.is_some() || app.scan.as_ref().is_some_and(|t| t.browse) {
+    if importing(app) || app.scan.as_ref().is_some_and(|t| t.browse) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
     let queue = d.selected_paths();
