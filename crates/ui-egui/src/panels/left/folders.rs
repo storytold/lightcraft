@@ -54,13 +54,8 @@ fn flatten<'a>(
             Some(l) => format!("{name}, {}", crate::i18n::color_label(&app.session.catalog, l)),
             None => name.clone(),
         };
-        let tip = if n.children.is_empty() { n.path.clone() } else { format!("{} ({})", n.path, crate::i18n::tr("includes the folders inside it")) };
-        let mut row = SideRow::new(id.clone(), "folder", name)
-            .spoken(spoken)
-            .count(Some(n.count))
-            .depth(depth)
-            .mark(n.label.map(crate::theme::label_color))
-            .tip(tip);
+        let mut row =
+            SideRow::new(id.clone(), "folder", name).spoken(spoken).count(Some(n.count)).depth(depth).mark(n.label.map(crate::theme::label_color));
         if !n.children.is_empty() {
             row = row.group(open, format!("libraryFolderToggle:{}", n.path));
         }
@@ -735,5 +730,47 @@ fn reveal_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
         && let Err(e) = crate::menus::reveal_path(app, path)
     {
         app.toast(ui.ctx(), e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #7476: library folder rows must not set a path/subfolder tooltip, so hovering only
+    /// shows a tooltip when the row's label is truncated (and then only its full folder name).
+    #[test]
+    fn folder_rows_omit_path_and_subfolder_tooltip() {
+        let child = FolderNode {
+            name: "Studio".into(),
+            path: "/PhotoDemo/Studio".into(),
+            count: 3,
+            own: 3,
+            volume: false,
+            selectable: true,
+            label: None,
+            children: Vec::new(),
+        };
+        let parent = FolderNode {
+            name: "PhotoDemo".into(),
+            path: "/PhotoDemo".into(),
+            count: 5,
+            own: 2,
+            volume: true,
+            selectable: true,
+            label: None,
+            children: vec![child],
+        };
+        let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let nodes = [parent];
+        let mut rows = Vec::new();
+        let mut meta = HashMap::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            flatten(&app, ui, &nodes, 0, &mut rows, &mut meta, None);
+        });
+        output.textures_delta.clear();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.tip.is_none()), "folder rows should not carry a path/subfolder tip");
     }
 }
