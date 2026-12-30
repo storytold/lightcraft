@@ -378,6 +378,11 @@
   desktop app acts on (use `lightcraft-cli run --connect`; the first reply says the export was accepted, not that it
   is finished).
 
+### Camera profiles from Panasonic, Olympus, Pentax, Samsung and other raws
+- `lightcraft-cli calibrate` found nothing in a folder of Panasonic RW2 files. It now reads every raw format whose colour
+  LightCraft fits to the camera's own JPEG: RW2, RWL and Panasonic's RAW, ORF, PEF, SRW, ERF, MRW and SR2 besides the
+  Sony, Nikon, Fujifilm and Canon ones (issue #4061).
+
 ### A new camera profile shows on photos you have open
 - When `lightcraft-cli calibrate` wrote a new profile for a camera while the app was running, raws already open kept
   their old colours, and editing one could keep the old colours for good, even after a restart. Now they are read
@@ -571,10 +576,24 @@
 ### Back and Forward
 The arrows at the top left go back to the album, folder or view you were in before, with the photo you had selected, and forward again. The keys are Alt+Left and Alt+Right.
 
+### A virtual copy relinked to another file keeps its own Upright correction
+- Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
+  original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode
+  and the other Geometry settings are still carried over (issue #7397).
+
 ### A photo with very many named faces no longer hangs the app
 - A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
+
+### Pin points to watch their pixel values
+- Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
+  and choose **Pin Pixel Values Here**, or choose **Pin a Point** from the menu on the strip. Each point has a numbered
+  ring on the photo and a row with its values, which change as you edit.
+- Drag a ring to move it, and use the × on its row to remove it. With the keyboard, Tab to a ring, move it with the arrow
+  keys (Shift for bigger steps) and remove it with Delete.
+- A point stays on its place in the photo when you crop, rotate or straighten. Points aren't part of the edit, and they
+  are gone when you close LightCraft.
 
 ### Cancelling a quit keeps an import that had not started
 - After Quit Anyway at the question about running tasks, LightCraft may still ask about changes it couldn't save. Cancel
@@ -586,6 +605,11 @@ The arrows at the top left go back to the album, folder or view you were in befo
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
+
+### Find Missing Photos can be stopped
+- The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
+  at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
+  started again (issue #7452).
 
 ### Import leaves a deleted photo alone when the library has the same picture in use
 - With two photos of the same content, one of them in Recently Deleted, importing another copy of the file could offer to

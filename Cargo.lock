@@ -5819,6 +5819,7 @@ name = "lightcraft-cli"
 version = "0.24.0"
 dependencies = [
  "dhat",
+ "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-denoise",
  "lightcraft-engine",

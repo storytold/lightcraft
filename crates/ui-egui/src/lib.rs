@@ -55,6 +55,7 @@ mod missing_sweep;
 pub mod motion;
 pub mod panels;
 pub mod pick;
+pub mod pixel_pins;
 pub mod recheck;
 pub mod region;
 pub mod reload;
