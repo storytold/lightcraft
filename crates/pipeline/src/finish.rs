@@ -336,6 +336,7 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V41
+            | Process::V48
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -358,7 +359,8 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V37
-            | Process::V41 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V41
+            | Process::V48 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -475,6 +477,8 @@ impl ChromaBound {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
+    /// Process V48 blends the colour overlays of masks that reach the same pixel.
+    pub blend_mask_colours: bool,
     /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
     /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake can give what it gives
     /// in sRGB, else the profile's colour table baked), so no reader can take this field for the whole answer.
@@ -681,6 +685,7 @@ impl FinishParams {
         };
         let (vig_aff, vig_size) = vig_frame(frame, s, (w, h), vig.as_ref());
         FinishParams {
+            blend_mask_colours: s.process.process() >= Process::V48,
             peak,
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
                 .then(|| ChromaBound::new(&tone)),
@@ -1018,7 +1023,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V30
         | Process::V31
         | Process::V37
-        | Process::V41 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V41
+        | Process::V48 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1241,7 +1247,11 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
-            let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
+            let local = if GLOBAL_ONLY {
+                PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None }
+            } else {
+                pixel_local_terms(p, &terms, i, fp.blend_mask_colours)
+            };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
             // the scene-linear edits of a pixel, up to the tone map (`signed`: channels may lie below 0)
@@ -1290,9 +1300,9 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             if !GLOBAL_ONLY {
                 d = fp.ops.apply(d, l_sat, l_hue);
             }
-            if let Some((dir, amt)) = local.tint {
+            if let Some(tint) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
-                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
+                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + tint[0], lab[2] + tint[1]]);
             }
 
             // the masks' own Point Color, in mask order, each weighted by its alpha
@@ -1666,12 +1676,13 @@ fn global_tone_deltas(
 
 struct PixelLocalTerms {
     values: [f32; MASK_SUMS],
-    tint: Option<([f32; 3], f32)>,
+    tint: Option<[f32; 2]>,
 }
 
-fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) -> PixelLocalTerms {
+fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize, blend_colours: bool) -> PixelLocalTerms {
     let mut values = [0.0; MASK_SUMS];
     let mut tint = None;
+    let mut longest = 0.0_f32;
     for (mask, terms) in p.masks.iter().zip(terms) {
         let alpha = mask.alpha.data[index];
         if alpha <= 0.0 {
@@ -1681,7 +1692,23 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
             *sum += alpha * term;
         }
         if terms[MASK_SUMS] > 0.0 {
-            tint = Some(([terms[MASK_SUMS + 1], terms[MASK_SUMS + 2], 0.0], alpha * terms[MASK_SUMS + 3]));
+            let amount = alpha * terms[MASK_SUMS + 3];
+            let shift = [terms[MASK_SUMS + 1] * 0.08 * amount, terms[MASK_SUMS + 2] * 0.08 * amount];
+            if blend_colours {
+                longest = longest.max(shift[0].hypot(shift[1]));
+                let sum = tint.get_or_insert([0.0; 2]);
+                sum[0] += shift[0];
+                sum[1] += shift[1];
+            } else {
+                tint = Some(shift);
+            }
+        }
+    }
+    if blend_colours && let Some(sum) = tint.as_mut() {
+        let length = sum[0].hypot(sum[1]);
+        if length > longest {
+            let scale = longest / length;
+            *sum = [sum[0] * scale, sum[1] * scale];
         }
     }
     PixelLocalTerms { values, tint }
