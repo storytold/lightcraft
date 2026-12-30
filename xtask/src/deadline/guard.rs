@@ -1,5 +1,5 @@
 //! Containing a run where its processes can't be held one by one (no pidfds: Unix other than Linux,
-//! Linux before 5.3 or with them blocked). There a **guard**, a small `/bin/sh` of its own, leads a
+//! Linux before 5.3 or with them blocked; or a `/proc` of another PID namespace). There a **guard**, a small `/bin/sh` of its own, leads a
 //! process group the run is started in ([`Guard::start`]), so what the run starts is in it too.
 //!
 //! - **The guard signals its own group** (`kill 0`), so no pid or group id is ever named that may be

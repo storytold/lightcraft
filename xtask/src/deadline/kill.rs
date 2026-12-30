@@ -15,8 +15,9 @@
 //! a parent that is one of the held processes and that its pidfd says hasn't exited (asked after
 //! the child's parent pid is read, so that pid can't have passed to another process meanwhile; when
 //! it can't be asked, the child isn't trusted). Where there are no pidfds (Unix other than Linux, a
-//! Linux kernel before 5.3 or one that blocks them; [`needs_guard`]) the run is started in a process
-//! group led by a guard process of xtask's, which signals its own group when told to
+//! Linux kernel before 5.3 or one that blocks them), or where `/proc` is another PID namespace's, so
+//! that its pids name other processes here, none is looked for ([`needs_guard`]): the run is started
+//! in a process group led by a guard process of xtask's, which signals its own group when told to
 //! ([`super::guard`]). If that guard couldn't start, or has died, only the direct child is killed (not
 //! even that one when its pid may not be its own, as above), and the report says so and that what it
 //! started may still run.
@@ -46,7 +47,30 @@ const ROUNDS: usize = 64;
 /// ([`super::guard`]).
 #[cfg(target_os = "linux")]
 pub(super) fn needs_guard() -> bool {
-    !std::path::Path::new("/proc/self/environ").exists() || pidfds().is_err()
+    proc_pids().is_err() || pidfds().is_err()
+}
+
+/// Whether the pids `/proc` lists are the ones xtask's own calls take; why not, when they aren't or
+/// can't be told. Under a PID namespace of its own whose `/proc` is still an outer one's (`unshare
+/// --pid` without `--mount-proc`), a pid read there names another process here, or none, and the
+/// marker read beside it proves nothing about that one.
+#[cfg(target_os = "linux")]
+fn proc_pids() -> Result<(), String> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| format!("no /proc to find them in: {e}"))?;
+    if lists_own_pids(&status, std::process::id()) {
+        return Ok(());
+    }
+    Err("the pids in /proc aren't known to be this PID namespace's, so one may name another process".to_owned())
+}
+
+/// Whether a `/proc/self/status` text comes from a `/proc` of the reader's own PID namespace: its
+/// `NSpid` line holds the reader's pid in each namespace from that `/proc`'s down to its own, so
+/// there is just the one, `own`.
+#[cfg(target_os = "linux")]
+fn lists_own_pids(status: &str, own: u32) -> bool {
+    let Some(pids) = status.lines().find_map(|l| l.strip_prefix("NSpid:")) else { return false };
+    let mut pids = pids.split_whitespace().map(str::parse::<u32>);
+    pids.next() == Some(Ok(own)) && pids.next().is_none()
 }
 
 /// Whether a process can be held by a pidfd and signalled through it here; why not, when it can't.
@@ -131,7 +155,7 @@ const NOT_OWN: &str = "it wasn't signalled by its pid, which may be another's by
 /// What still carries the run's marker after its group was killed, for the report: it left the group.
 #[cfg(target_os = "linux")]
 fn left_behind(marker: &Marker) -> String {
-    if !std::path::Path::new("/proc/self/environ").exists() {
+    if proc_pids().is_err() {
         return NOT_LOOKED_FOR.to_owned();
     }
     let mut problems = Vec::new();
@@ -308,6 +332,11 @@ pub(super) struct Scan {
 /// Where the kill looks for processes and how it signals them; tests replace a part.
 #[cfg(target_os = "linux")]
 pub(super) trait Os {
+    /// Whether the pids `/proc` lists can be used here at all; why not.
+    fn proc_pids(&mut self) -> Result<(), String> {
+        proc_pids()
+    }
+
     fn scan(&mut self, entry: &str) -> Result<Scan, String> {
         proc_scan(entry)
     }
@@ -347,8 +376,8 @@ impl Os for Real {}
 /// then killed with SIGKILL, the last found first. Then the failures are dealt with (module docs).
 #[cfg(target_os = "linux")]
 pub(super) fn kill_all(root: Option<u32>, own: bool, marker: &Marker, os: &mut dyn Os) -> String {
-    if !std::path::Path::new("/proc/self/environ").exists() {
-        return child_only(root, own, "no /proc to find them in");
+    if let Err(why) = os.proc_pids() {
+        return child_only(root, own, &why);
     }
     let entry = marker.entry();
     let mut end = Ending::default();
@@ -714,6 +743,41 @@ pub(super) mod tests {
         assert_eq!(parent_in_stat(b"garbage"), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_proc_of_the_same_pid_namespace_lists_its_own_pids() {
+        assert!(lists_own_pids("Name:\tx\nPid:\t42\nNSpid:\t42\nSigQ:\t0/1\n", 42));
+        assert!(!lists_own_pids("Pid:\t9001\nNSpid:\t9001\t42\n", 42), "an outer namespace's /proc");
+        assert!(!lists_own_pids("NSpid:\t42\t42\n", 42), "the same number in both");
+        assert!(!lists_own_pids("NSpid:\t9001\n", 42), "another process's");
+        assert!(!lists_own_pids("Pid:\t42\nNSpid:\n", 42) && !lists_own_pids("Pid:\t42\n", 42), "it can't be told");
+    }
+
+    /// The real OS, except that `/proc` is an outer PID namespace's.
+    #[cfg(target_os = "linux")]
+    struct OuterProc;
+
+    #[cfg(target_os = "linux")]
+    impl Os for OuterProc {
+        fn proc_pids(&mut self) -> Result<(), String> {
+            Err("refused by the test".to_owned())
+        }
+    }
+
+    /// The marker proves nothing about the process a pid names here when `/proc` is another PID
+    /// namespace's, so even a marked process isn't signalled, and the report says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_found_in_another_namespaces_proc_is_signalled() {
+        let Some(mut cleanup) = Cleanup::new() else { return };
+        let (root, marker, grandchild) = marked_sh(ENDS_ITSELF, "outer", &mut cleanup);
+        let note = kill_all(Some(root), true, &marker, &mut OuterProc);
+        for pid in [root, grandchild] {
+            assert!(state(pid).is_some_and(|s| s != 'T' && s != 'Z'), "pid {pid} runs on: {note}");
+        }
+        assert!(note.contains("weren't signalled (refused by the test)"), "{note}");
+    }
+
     /// The `SigIgn` mask read for `SIGCHLD`, from a real process that ignores it (an ignored
     /// signal stays ignored across exec) and one that doesn't.
     #[cfg(target_os = "linux")]
@@ -759,11 +823,15 @@ pub(super) mod tests {
 
     #[cfg(target_os = "linux")]
     impl Cleanup {
-        /// Before the test starts anything, for one that needs pidfds: `None`, and the skip recorded,
+        /// Before the test starts anything, for one that needs pidfds and `/proc`: `None`, and the skip recorded,
         /// where there are none (Linux before 5.3, or a sandbox that blocks them).
         fn new() -> Option<Self> {
             if let Err(e) = pidfds() {
                 lightcraft_testkit::skip!(System, "no pidfds here ({e})");
+                return None;
+            }
+            if let Err(e) = proc_pids() {
+                lightcraft_testkit::skip!(System, "{e}");
                 return None;
             }
             let mut cleanup = Self::without_pidfds();

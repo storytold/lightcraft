@@ -18,7 +18,8 @@
 //!   not be safe: that line comes on stderr and their header on stdout, and read in the other order
 //!   they would be left with no limit. A test that prints cargo's indented `Running` line itself
 //!   restarts the clock: nothing tells the two apart. Cargo runs loud for this
-//!   (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no `Running` lines.
+//!   (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no `Running` lines. Nor verbose
+//!   (`CARGO_TERM_VERBOSE=false`, no `-v`): that prints one for every compiler it runs.
 //!   `cargo nextest run` prints none, so xtask doesn't time it: nextest's own `slow-timeout` in `.config/nextest.toml` ends a hung test instead, whatever
 //!   [`TEST_BINARY_TIMEOUT_ENV`] says ([`nextest_note`]).
 //!
@@ -42,7 +43,8 @@
 //! stopped, and the report says how many were killed and names any that failed or are still alive.
 //! Only a process that clears its environment and leaves the tree escapes there. The child stays in
 //! xtask's process group, so Ctrl-C in the terminal still reaches the test binaries as before.
-//! Without pidfds (Unix other than Linux, Linux before 5.3 or with them blocked) the run gets a
+//! Without pidfds (Unix other than Linux, Linux before 5.3 or with them blocked), or under a `/proc`
+//! of another PID namespace (its pids name other processes here), the run gets a
 //! process group instead, led by a guard process that kills it on timeout, and when xtask dies
 //! (which covers Ctrl-C); a process that moves to another group escapes ([`guard`]). If the guard
 //! fails, at most xtask's own child is killed (the test binary, or under the full `ci` cargo) and the
@@ -994,9 +996,11 @@ fn test_binary(mut cmd: Command, label: &str, limit: Option<Duration>, shown: &m
     }
 }
 
-/// `cmd`, a cargo command, made to print the `Running` lines the per-binary clock starts from: no
-/// `-q` / `--quiet` among cargo's own arguments (those before `--`), and `CARGO_TERM_QUIET=false`
-/// over any quiet setting in the environment or cargo's config.
+/// `cmd`, a cargo command, made to print the `Running` lines the per-binary clock starts from, and
+/// for test binaries only: no `-q` / `--quiet` nor `-v` / `-vv` / `--verbose` (which prints a `Running`
+/// line for each compiler) among cargo's own arguments (those before `--`), and
+/// `CARGO_TERM_QUIET=false` and `CARGO_TERM_VERBOSE=false` over any such setting in the environment
+/// or cargo's config.
 fn loud(cmd: &Command) -> Command {
     let mut c = Command::new(cmd.get_program());
     let mut cargos = true;
@@ -1004,7 +1008,7 @@ fn loud(cmd: &Command) -> Command {
         if arg == "--" {
             cargos = false;
         }
-        if !(cargos && (arg == "-q" || arg == "--quiet")) {
+        if !(cargos && arg.to_str().is_some_and(|a| matches!(a, "-q" | "--quiet" | "-v" | "-vv" | "--verbose"))) {
             c.arg(arg);
         }
     }
@@ -1017,7 +1021,7 @@ fn loud(cmd: &Command) -> Command {
             None => c.env_remove(key),
         };
     }
-    c.env("CARGO_TERM_QUIET", "false");
+    c.env("CARGO_TERM_QUIET", "false").env("CARGO_TERM_VERBOSE", "false");
     c
 }
 
@@ -1522,7 +1526,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_quiet_cargo_configuration_still_starts_the_clock() {
+    fn a_quiet_or_verbose_cargo_configuration_still_starts_the_clock_at_the_binary() {
         // a "cargo" that prints no Running line when quiet (-q or CARGO_TERM_QUIET=true), then
         // starts a binary that hangs before it prints anything
         let script = "quiet=; for a in \"$@\"; do [ \"$a\" = -q ] && quiet=1; done; [ \"$CARGO_TERM_QUIET\" = true ] && quiet=1; \
@@ -1532,6 +1536,16 @@ mod tests {
         let t = Instant::now();
         let err = cargo_tests(c, Some(Duration::from_secs(1)), &mut Vec::new()).unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(10) && err.starts_with("timed out after 1 s"), "{err} after {:?}", t.elapsed());
+
+        // a "cargo" whose build outlasts the limit and that, when verbose, names each compiler it runs
+        let script = "verbose=; for a in \"$@\"; do case $a in -v|-vv|--verbose) verbose=1;; esac; done; \
+            [ \"$CARGO_TERM_VERBOSE\" = true ] && verbose=1; \
+            [ -n \"$verbose\" ] && echo '     Running `rustc --crate-name a`' >&2; sleep 1; echo 'running 0 tests'";
+        for (flag, env) in [("-v", "false"), ("-vv", "false"), ("--verbose", "false"), ("--workspace", "true")] {
+            let mut c = sh(script);
+            c.args(["cargo", "test", flag]).env("CARGO_TERM_VERBOSE", env);
+            assert_eq!(cargo_tests(c, Some(Duration::from_millis(500)), &mut Vec::new()), Ok(()), "{flag}, CARGO_TERM_VERBOSE={env}");
+        }
 
         // and without any Running line at all, the binary's own `running N tests` starts it
         let err = cargo_tests(sh("echo 'running 1 test'; sleep 300"), Some(Duration::from_secs(1)), &mut Vec::new()).unwrap_err();

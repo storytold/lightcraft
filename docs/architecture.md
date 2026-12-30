@@ -87,7 +87,8 @@ has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOU
 it gets the same limit but at most 5 minutes; `shard-map`'s runs have none), and from cargo's `Running` /
 `Doc-tests` line for it, and again from its own first `running N tests` line, when `cargo test` runs it (the
 full `ci`'s test and HEIF steps; the build before isn't bounded; cargo runs with
-`CARGO_TERM_QUIET=false` and without `-q` so it prints those lines). The output streams through and is
+`CARGO_TERM_QUIET=false` and `CARGO_TERM_VERBOSE=false`, without `-q` or `-v`, so it prints those lines and
+none for the compilers it runs). The output streams through and is
 read for libtest's lines, keeping a bounded amount. On timeout the binary and the processes it started
 that xtask can find are killed, and no process xtask didn't start. On Linux that is the binary, its process
 tree and every process whose `/proc/<pid>/environ` holds the run's exact marker entry
@@ -97,7 +98,7 @@ found and may keep running). Each is held by a pidfd and signalled only through 
 meanwhile is never signalled. They are frozen with SIGSTOP, then killed; one whose SIGKILL fails twice
 is continued with SIGCONT rather than left stopped, and the report names it. The child stays in
 xtask's process group, so Ctrl-C still reaches it. Without pidfds (other Unix, Linux before 5.3 or
-with them blocked) the run is started in a process group led by a guard, a small `/bin/sh` that xtask
+with them blocked), or where `/proc` is another PID namespace's and so its pids name other processes, the run is started in a process group led by a guard, a small `/bin/sh` that xtask
 talks to over a socket (`xtask/src/deadline/guard.rs`). On timeout, and when xtask itself dies (Ctrl-C
 included), the guard kills its own group, so no pid or group id is named that may be another's by
 then. A process that moves to another group isn't killed with it, Ctrl-C ends the tests with SIGKILL
