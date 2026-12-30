@@ -71,3 +71,9 @@ Notes
   [storytold/craft-fonts](https://github.com/storytold/craft-fonts), with their licences and attribution in its
   `ATTRIBUTION.md`, and are embedded only in builds made with the optional `CRAFT_FONTS_DIR` build input (all official
   releases). Never commit font files here; add new fonts to craft-fonts.
+
+### Polish import and clipboard messages (2026-12-30)
+
+15 previously absent LightCraft UI strings, original AI-assisted Polish wording (OpenAI ChatGPT)
+from `lightcraft@a6e37924dd4f13fae72a0b0d7b94e90ef517766c`. Reviewed by the contributor, a native Polish speaker.
+The active app-local catalog remains the source; these entries also need reconciliation with the central catalog migration.
