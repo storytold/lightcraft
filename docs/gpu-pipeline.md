@@ -349,8 +349,8 @@ walks the drive.
   [Limits](#limits-failures-and-the-cpu-fallback)).
 - wasm32: the calls above return the CPU fallback, since a browser can't block on the device. A caller that can wait
   uses `lightcraft_gpu::web` (`start`, then `try_render`): the same kernels and stages, with device creation, error
-  scopes and readbacks awaited. The render workers do so when the page is opened with `?gpu` (see
-  [web.md](web.md)); each worker has a device of its own, opened by `craft-gpu-device`.
+  scopes and readbacks awaited. The render workers do so once Settings ▸ Performance ▸ Use the GPU for
+  rendering is on (see [web.md](web.md)); each worker has a device of its own, opened by `craft-gpu-device`.
 
 ## Structure
 - Shared parameters, so the two implementations cannot drift apart: `pipeline::plan` (effective
@@ -883,7 +883,7 @@ candle on the CPU from then on (`Sam3::detr_fallback`, `Sam3::mask_fallback`, th
 on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of it off the GPU.
 
 ## Open items
-- WebGPU in the browser build is opt-in (`?gpu`), and its results are read back rather than drawn straight to the
+- WebGPU in the browser build is off by default (Settings ▸ Performance), and its results are read back rather than drawn straight to the
   canvas.
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
 - Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit

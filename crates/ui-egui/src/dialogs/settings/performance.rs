@@ -4,6 +4,7 @@ use super::widgets::{label_width, path_label};
 use super::{
     CACHE_SIZES, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, LABEL_W, LightcraftApp, PREVIEW_LIMITS, RichText, Tokens, Value, json, register,
 };
+use crate::render::OffloadGpu;
 use craft::theme::TypeRole;
 
 // --------------------------------------------------------------------------------- Performance
@@ -13,9 +14,18 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     heading(ui, t, "Rendering");
     #[cfg(target_os = "windows")]
     check(ui, "settings.composeWindow", &mut app.ui.settings.compose_window, "Prevent G-SYNC/FreeSync flicker (applies at next launch)");
-    check(ui, "settings.gpu", &mut app.ui.settings.gpu, "Use the GPU for rendering");
+    let offload = app.renderer.offload_gpu();
+    let on = if offload.is_some() { &mut app.ui.settings.web_gpu } else { &mut app.ui.settings.gpu };
+    check(ui, "settings.gpu", on, "Use the GPU for rendering");
     // `available` would wait for a device still being created (issue #136)
-    let status = if gpu::enabled() && !gpu::ready() {
+    let status = if let Some(state) = offload {
+        match state {
+            OffloadGpu::Off => "Rendering on the CPU".to_string(),
+            OffloadGpu::Starting => "GPU: starting…".to_string(),
+            OffloadGpu::On(name) => format!("GPU: {name}"),
+            OffloadGpu::Failed(why) => crate::i18n::tr_format!("Rendering on the CPU: {why}", why = why),
+        }
+    } else if gpu::enabled() && !gpu::ready() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         match gpu::creation_refused() {
             // another device's creation passed its time limit and is still in the driver: the GPU is

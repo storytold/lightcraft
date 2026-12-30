@@ -147,7 +147,7 @@ pub fn unavailable_reason() -> Option<String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Some("the page draws on the CPU; its render workers use the GPU when it is opened with ?gpu".into())
+        Some("the page itself draws on the CPU; only its render workers can use the GPU".into())
     }
 }
 

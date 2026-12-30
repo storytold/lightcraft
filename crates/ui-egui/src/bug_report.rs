@@ -364,13 +364,14 @@ pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
     } else {
         gpu_text()
     };
+    let gpu_on = if app.renderer.offload_gpu().is_some() { app.ui.settings.web_gpu } else { app.ui.settings.gpu };
     let mb = |b: u64| format!("{:.0} MB", b as f64 / (1u64 << 20) as f64);
     let mut rows = vec![
         ("Version".to_string(), crate::channel::display_version()),
         ("System".to_string(), format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
         ("CPU threads".to_string(), std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "?".into())),
         (GPU_ROW.to_string(), gpu),
-        ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }),
+        ("GPU rendering".to_string(), if gpu_on { "on".into() } else { "off".into() }),
         ("Memory budget".to_string(), mb(lightcraft_engine::memory::default_budget() as u64)),
         (
             "Preview size".to_string(),
