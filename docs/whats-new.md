@@ -586,14 +586,17 @@
 ### Export: overwrite only what changed
 
 **If file exists** in the Export dialog has a fourth choice, **Update** (#7309). Exporting a set again then renders
-and replaces only the photos whose original, edit, metadata or export options changed since. After an update of
-LightCraft that is all of them once, as it may render them differently. Files that are up to date are left alone, and
+only the photos whose original, edit, metadata or export options changed since, and replaces their files. After an update
+of LightCraft all of them are rendered once more, as it may render them differently, and a file is replaced only if it
+comes out different. Files that are up to date are left alone, and
 so is any file that another program had changed before the export got to it or that this library didn't export. The
 message at the end says how many were exported, up to date and kept. Don't save an export from another program while
 Update runs: a change made in the moment the file is replaced is lost. It works in export presets, as
 `conflict=update` in the CLI and as `"conflict": "update"` in automation, whose results now count written, up to date,
 skipped and failed photos. The library keeps the record this needs from the first export with this version: files
-exported earlier are kept as they are until you export them once more with **Overwrite**.
+exported earlier are kept as they are until you export them once more with **Overwrite**. It remembers the latest 50,000
+exported files, and leaves older ones alone in the same way. A session without a library on disk forgets them when it
+ends, so use a library for command-line exports you want to update later.
 
 ### Pin points to watch their pixel values
 - Pixel Values, under the histogram in Edit, can now show several places of a photo at once (#7301). Right-click the photo
