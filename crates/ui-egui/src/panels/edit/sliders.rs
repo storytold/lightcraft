@@ -824,12 +824,12 @@ pub(super) fn header_buttons(ui: &mut egui::Ui, bw: bool, hdr: bool, reset_tip: 
                 } else {
                     crate::widgets::text_button(ui, id, label, active)
                 };
-                let help = match id {
+                let help = crate::i18n::tr(match id {
                     "auto" => "Adjust light and color for each selected photo. White balance stays unchanged.",
                     "bw" => "Toggle black and white. The selected profile stays active.",
                     _ => "Edit in HDR: highlights above SDR white, for HDR exports and displays",
-                };
-                let clicked = resp.on_hover_text(crate::i18n::tr(help)).clicked();
+                });
+                let clicked = resp.on_hover_text(help).clicked();
                 match id {
                     "auto" => clicks.auto = clicked,
                     "bw" => clicks.bw = clicked,
