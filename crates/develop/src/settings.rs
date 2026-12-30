@@ -217,6 +217,9 @@ impl Process {
         Process::V53,
     ];
     pub const LATEST: Process = Process::V53;
+    /// The first process whose Convert Negative keeps the negative's range for the later edits, and works the Dynamic
+    /// Range out while none is set ([`Negative::stated_range`]).
+    pub const OPEN_NEGATIVE: Process = Process::V53;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -468,6 +471,20 @@ pub const AUTOMATIC_RANGE: f64 = 3.0;
 /// ([`crate::controls::set`]). The renderer reads it as 3.
 pub const STATED_THREE_STOPS: f64 = 3.000_001;
 
+/// The Dynamic Range a stored `range` states; `None`: automatic.
+pub(crate) fn stated_range(stored: f64) -> Option<f64> {
+    (stored != AUTOMATIC_RANGE).then_some(if stored == STATED_THREE_STOPS { 3.0 } else { stored })
+}
+
+/// How a Dynamic Range is stored: the reverse of [`stated_range`].
+pub(crate) fn stored_range(stated: Option<f64>) -> f64 {
+    match stated {
+        None => AUTOMATIC_RANGE,
+        Some(v) if v == AUTOMATIC_RANGE => STATED_THREE_STOPS,
+        Some(v) => v,
+    }
+}
+
 /// What [`Negative::measure_neutral`] is in a stored conversion that leaves it out: on, the only choice there was
 /// before the field and the default until Scene Color became it. A photo with no stored conversion at all has the
 /// default of [`Negative`].
@@ -579,7 +596,7 @@ impl Negative {
     /// The Dynamic Range that was set, in stops; `None`: automatic. Simple has no Dynamic Range, so it leaves a stored
     /// one alone.
     pub fn stated_range(&self) -> Option<f64> {
-        (self.advanced && self.range != AUTOMATIC_RANGE).then_some(if self.range == STATED_THREE_STOPS { 3.0 } else { self.range })
+        stated_range(self.range).filter(|_| self.advanced)
     }
 
     /// `self` with every number finite and inside its control's range, and every scan colour in

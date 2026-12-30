@@ -486,16 +486,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// The Dynamic Range slider: at the automatic range until one is set, and back to it on a reset.
+/// The slider's reset value: under its range, so no edit lands on it, and a reset is a change also where the range set
+/// is the automatic number.
+const RESET_RANGE: f64 = 0.0;
+
+/// The Dynamic Range slider: at the automatic range until one is set, and back to it on a reset. Any other edit sets the
+/// range, also to the automatic number.
 fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let Some(spec) = controls::find(controls::RANGE) else { return };
-    let mut automatic = d.clone();
-    controls::reset(&mut automatic, controls::RANGE);
-    let shown = lightcraft_pipeline::negative::dynamic_range;
-    let spec = ControlSpec { default: shown(&automatic), ..*spec };
-    let out = crate::widgets::slider_salted(ui, &spec, shown(d), true, None, egui::Id::unique(app.session.active()));
+    let spec = ControlSpec { default: RESET_RANGE, ..*spec };
+    let shown = lightcraft_pipeline::negative::dynamic_range(d);
+    let out = crate::widgets::slider_salted(ui, &spec, shown, true, None, egui::Id::unique(app.session.active()));
     crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
-        if v == spec.default {
+        if v == RESET_RANGE {
             app.run("develop.resetControl", json!({"control": spec.id}))
         } else {
             app.run("develop.set", json!({"control": spec.id, "value": v}))

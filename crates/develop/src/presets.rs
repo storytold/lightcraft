@@ -265,7 +265,7 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Borrowed(partial)
     } else {
         let base = blend_base(s);
-        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
+        Cow::Owned(interpolated(s, &base, partial, amount))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
     s.merged(&patch).unwrap_or_else(|_| s.clone())
@@ -320,10 +320,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
             }
         }
     }
-    let composed = match settings.as_object() {
-        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "")),
-        None => Value::Object(Map::new()),
-    };
+    let composed = interpolated(current, &base, settings, amount);
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
     merged_or_keep(current, &composed)
 }
@@ -359,6 +356,44 @@ pub(crate) fn with_measurement_choices(settings: &Value) -> std::borrow::Cow<'_,
         }
     }
     std::borrow::Cow::Owned(s)
+}
+
+/// The settings `patch` (a partial JSON object) names at `t` (below 100 %) for the photo `s`, from `base`.
+fn interpolated(s: &DevelopSettings, base: &Value, patch: &Value, t: f64) -> Value {
+    let Some(p) = patch.as_object() else { return Value::Object(Map::new()) };
+    let mut out = Value::Object(interpolate_object(base.as_object(), p, t, ""));
+    let range = |v: &Value| v.get("negative").and_then(|n| n.get("range")).and_then(Value::as_f64);
+    if let Some(to) = range(patch)
+        && let Some(n) = out.get_mut("negative").and_then(Value::as_object_mut)
+    {
+        let automatic = s.process.process() >= crate::Process::OPEN_NEGATIVE;
+        n.insert("range".to_string(), Value::from(blend_range(range(base).unwrap_or(crate::AUTOMATIC_RANGE), to, t, automatic)));
+    }
+    out
+}
+
+/// The stored Dynamic Range at `t` from `base` to `patch`. Two ranges that were set blend, and the result is one that
+/// was set, also where it passes 3. Automatic has no number here, as it depends on the scan: it is a choice, the base's
+/// below half amount and the preset's from there up. A photo on a process without it (not `automatic`) renders it as 3
+/// stops, and blends from that.
+fn blend_range(base: f64, patch: f64, t: f64, automatic: bool) -> f64 {
+    let (b, p) = (crate::settings::stated_range(base), crate::settings::stated_range(patch));
+    let stated = match (b, p) {
+        (None, None) => None,
+        (Some(_), Some(_)) => b.zip(p).map(|(b, p)| b + (p - b) * t),
+        _ if automatic => {
+            if t >= 0.5 {
+                p
+            } else {
+                b
+            }
+        }
+        _ => {
+            let (b, p) = (b.unwrap_or(crate::AUTOMATIC_RANGE), p.unwrap_or(crate::AUTOMATIC_RANGE));
+            Some(b + (p - b) * t)
+        }
+    };
+    crate::settings::stored_range(stated)
 }
 
 /// The leaves of `patch` that apply at `t` (below 100 %), each computed from the same place in
@@ -1325,6 +1360,39 @@ mod tests {
         let stated = Preset { settings: json!({"negative": {"measured": m, "measure_border": 0.30}}), ..p.clone() };
         let out = stated.apply_on(&current, &original, 0.25);
         assert_eq!(out.negative.measure_border, crate::DEFAULT_MEASURE_BORDER, "base measured at the default border");
+    }
+
+    /// Dynamic Range at an amount, for a preset and for a partial: two set ranges blend and stay set, also at exactly 3;
+    /// automatic is taken from one side or the other, never as a number. On an older process automatic is 3 stops.
+    #[test]
+    fn an_amount_blends_set_ranges_and_chooses_automatic() {
+        let photo = |range: Option<f64>, process: crate::Process| {
+            let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+            s.negative.advanced = true;
+            if let Some(v) = range {
+                crate::controls::set(&mut s, crate::controls::RANGE, v);
+            }
+            s
+        };
+        let at = |from: Option<f64>, to: Option<f64>, t: f64, process: crate::Process| {
+            let (s, to) = (photo(from, process), photo(to, process));
+            let settings = json!({"negative": {"range": to.negative.range}});
+            let p = Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings: settings.clone(), favorite: false, builtin: false };
+            let out = p.apply_on(&s, &s, t).negative.stated_range();
+            assert_eq!(apply_partial(&s, &settings, t).negative.stated_range(), out);
+            out
+        };
+        let new = crate::Process::OPEN_NEGATIVE;
+        assert_eq!(at(Some(2.0), Some(4.0), 0.5, new), Some(3.0));
+        assert_eq!(at(Some(3.0), Some(5.0), 0.5, new), Some(4.0));
+        assert_eq!(at(Some(3.0), Some(3.0), 0.3, new), Some(3.0));
+        for t in [0.25, 0.75] {
+            assert_eq!(at(None, None, t, new), None);
+            assert_eq!(at(None, Some(5.0), t, new), (t >= 0.5).then_some(5.0));
+            assert_eq!(at(Some(5.0), None, t, new), (t < 0.5).then_some(5.0));
+        }
+        assert_eq!(at(None, Some(5.0), 0.5, crate::Process::V48), Some(4.0));
+        assert_eq!(at(None, None, 0.5, crate::Process::V48), None);
     }
 
     /// The balance choice goes with the measurement as the border does, at every amount, whether the preset states it or
