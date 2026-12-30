@@ -47,7 +47,8 @@ guard.detail(&file_name);
   `Clone + Send`).
 - **`kind`** is a stable camelCase id that agents filter by (`export`, `import`, `scan`, `sync`, `previews`,
   `download`, `faces`, `cache`, `focus`, `saveMetadata`, `readMetadata`…). **`label`** is a short English name in sentence case ("Building previews"). The stack shows it
-  through `tr`, so add the English name only: its translations are added in storytold/craft-i18n.
+  through `tr`, so add the English name only: its translations are added in storytold/craft-i18n. Also add it to
+  `app_messages` in `crates/ui-egui/src/i18n/tests.rs`, or the translation gaps report misses it until a catalog has it.
 - **Progress:** `progress(done, total)`. A `total` of 0 means the amount of work isn't known yet, and the bar sweeps.
   `set_unit(Unit::Bytes)` makes the count read "12 of 340 MB"; `Unit::Percent` reads "40 %". The default `Unit::Count`
   reads "3 of 25".
@@ -93,7 +94,7 @@ and contact sheets are refused while an export runs or waits.
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
 | Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |
 | Face scan, AI Denoise | `crates/engine/src/cmd/face_recognize.rs`, `crates/engine/src/denoise.rs` | a continuous job with no ✕, kept in session state |
-| Find Missing Photos (also on Other Drives) | `crates/ui-egui/src/tasks.rs` | a generic background task with a row (`kind: Some(..)`) |
+| Find Missing Photos (also on Other Drives) | `crates/ui-egui/src/tasks.rs` | a generic background task whose ✕ ends it at once, also when its worker waits for a share that never answers (`tasks::spawn_stoppable`) |
 | Show in File Manager, Open Log Folder, a sidebar folder's Show in File Manager (Linux) | `crates/ui-egui/src/menus/files.rs` | a generic background task (`tasks::spawn`, kind `revealFiles`, `Cancel::No`) around a blocking D-Bus call and opener; the row ends when the reveal helper returns (D-Bus answered, or the opener exited or outlived a short grace); only failures the helper reports in that time are toasted, and so is a fallback that opened one folder while other photos are elsewhere |
 | Checking a picked denoise model | `crates/ui-egui/src/panels/denoise.rs`, `Session::denoise_inspect_job` | a generic background task (`tasks::spawn`, kind `modelCheck`, `Cancel::No`) whose result opens a dialog only where the user still waits for it, and is toasted anywhere else |
 | Reload from Disk | `crates/ui-egui/src/reload.rs`, `crates/engine/src/cmd/reload.rs` | a command split into plan / probe / apply so the app reads the files on a worker thread (`tasks::spawn_tracked`: progress and `Cancel::Flag`); the result is committed through `Session::execute_fn` (undo step, save, XMP auto-write), and dropped for a family and file a later-started reload has already updated (a superseded read still fills missing metadata on selected photos whose recorded content hash matches the bytes it read); `wait: true` runs it in place |

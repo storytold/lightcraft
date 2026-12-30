@@ -199,7 +199,7 @@ fn preview_tables_match_exact_operators_over_combined_amounts() {
     for contrast in [-100.0, -60.0, -30.0, 0.0, 30.0, 60.0, 100.0] {
         for blacks in [-100.0, -60.0, -30.0, 0.0, 30.0, 60.0, 100.0] {
             // (the last process whose Blacks above 0 is one of these operators)
-            let mut s = on(Process::V42, &DevelopSettings::default());
+            let mut s = on(Process::V50, &DevelopSettings::default());
             s.light.contrast = contrast;
             s.light.blacks = blacks;
             let Some(exact) = LightOps::new(&s, &info) else { continue };

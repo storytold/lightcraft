@@ -2773,6 +2773,97 @@ fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Auto import lists the watched folder's visible files: a dot name or (on Windows and macOS) the
+/// hidden attribute leaves a file out, as Local and import do (#3045), from the metadata it reads
+/// anyway.
+#[test]
+fn auto_import_lists_no_hidden_files() {
+    let dir = temp_dir("watch-hidden");
+    // shown.jpg's size is its own, so a link listed with the link's size (the length of the path it
+    // holds) rather than the file's shows
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    for name in [".dot.jpg", "hidden.jpg"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("attrib").arg("+h").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    #[cfg(target_os = "macos")]
+    assert!(std::process::Command::new("chflags").arg("hidden").arg(dir.join("hidden.jpg")).status().unwrap().success());
+    // a link to a file is listed as that file, with its size; a link to a folder is not a file; an entry whose
+    // metadata can't be read (a dangling link) is left out without failing the listing
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(dir.join("shown.jpg"), dir.join("link.jpg")).unwrap();
+        symlink(dir.join("folder"), dir.join("folder-link")).unwrap();
+        symlink(dir.join("missing.jpg"), dir.join("dangling.jpg")).unwrap();
+    }
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    let mut expected = vec![entry("shown.jpg", 5)];
+    if !cfg!(any(windows, target_os = "macos")) {
+        expected.push(entry("hidden.jpg", 1));
+    }
+    if cfg!(unix) {
+        expected.push(entry("link.jpg", 5));
+    }
+    expected.sort();
+    assert_eq!(listed, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Auto import judges a link by its own hidden attribute, as a folder walk does, not its target's
+/// (which `fs::metadata` reads through the link): a hidden link to a visible photo is left out, a
+/// visible link to a hidden photo is listed (with its target's size). Only Windows and macOS have
+/// the attribute; on Windows, making the links needs a privilege or Developer Mode.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn auto_import_judges_a_link_by_its_own_hidden_attribute() {
+    let dir = temp_dir("watch-hidden-links");
+    std::fs::write(dir.join("shown.jpg"), b"shown").unwrap();
+    std::fs::write(dir.join("hidden.jpg"), b"hidden!").unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::windows::fs::symlink_file(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    #[cfg(target_os = "macos")]
+    let made = std::os::unix::fs::symlink(dir.join("shown.jpg"), dir.join("hidden-link.jpg"))
+        .and_then(|()| std::os::unix::fs::symlink(dir.join("hidden.jpg"), dir.join("shown-link.jpg")));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&dir);
+        lightcraft_testkit::skip!(System, "can't make a file link here: {e}");
+        return;
+    }
+    // the hidden attribute on the link itself, not its target (`/L`, `-h`), and on hidden.jpg
+    #[cfg(windows)]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("attrib");
+        c.arg("+h");
+        if link {
+            c.arg("/L");
+        }
+        assert!(c.arg(path).status().unwrap().success());
+    };
+    #[cfg(target_os = "macos")]
+    let hide = |path: &std::path::Path, link: bool| {
+        let mut c = std::process::Command::new("chflags");
+        if link {
+            c.arg("-h");
+        }
+        assert!(c.arg("hidden").arg(path).status().unwrap().success());
+    };
+    hide(&dir.join("hidden-link.jpg"), true);
+    hide(&dir.join("hidden.jpg"), false);
+    assert!(crate::walk::is_hidden_path(&dir.join("hidden-link.jpg")), "the link itself is hidden");
+    assert!(!crate::walk::is_hidden_path(&dir.join("shown.jpg")), "its target isn't");
+    let mut listed = crate::cmd::library::list_auto_import_folder(&dir.to_string_lossy()).unwrap();
+    listed.sort();
+    let entry = |name: &str, size: u64| (dir.join(name).to_string_lossy().to_string(), size);
+    assert_eq!(listed, vec![entry("shown-link.jpg", 7), entry("shown.jpg", 5)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]
@@ -4616,6 +4707,31 @@ fn import_restores_a_deleted_photo_duplicate_from_its_own_file() {
     }
 }
 
+/// Reload from Disk of a Duplicate whose file is as it was made: another file with that content is still the original's
+/// duplicate. Once the Duplicate's file has another content, a file with that one is the Duplicate's.
+#[test]
+fn a_reloaded_photo_duplicate_does_not_pass_for_its_original() {
+    let dir = super::TestDir::new("reload-photo-duplicate");
+    let (file, elsewhere) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&file, 3);
+    write_png(&elsewhere, 3);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let made = s.execute("photo.duplicate", &json!({"ids": [original]})).unwrap();
+    let copy = made["ids"][0].as_u64().unwrap();
+    let existing = |s: &mut Session| {
+        s.execute("photo.reload", &json!({"ids": [copy]})).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [elsewhere.to_string_lossy()]})).unwrap();
+        r["duplicates"][0]["existing"].as_u64()
+    };
+    assert_eq!(existing(&mut s), Some(original));
+
+    write_png(Path::new(&file_source_path(s.catalog.photo(PhotoId(copy)).unwrap())), 8);
+    write_png(&elsewhere, 8);
+    assert_eq!(existing(&mut s), Some(copy));
+}
+
 #[test]
 fn restore_refuses_an_unrelated_file_at_the_deleted_path() {
     let (mut s, src, id) = trashed_photo("trash-different-pixels");
@@ -5521,6 +5637,30 @@ fn a_proxy_with_an_older_encoding_is_refreshed_without_the_camera_look() {
     assert_ne!(std::fs::read(&file).unwrap(), stale_bytes, "the proxy was rebuilt");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Review of #6877: a proxy without the picture that the photo's light is measured on is rebuilt where the file can hold more than
+/// 8 bits on white, and kept for a JPEG.
+#[test]
+fn a_proxy_without_the_picture_of_the_light_is_rebuilt() {
+    let dir = temp_dir("smart-light");
+    write_png(&dir.join("a.png"), 3);
+    let grey = lightcraft_raster::Rgba8 { width: 48, height: 32, data: vec![[90, 90, 90, 255]; 48 * 32] };
+    let jpeg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&grey), 90, Default::default(), &Default::default()).unwrap();
+    std::fs::write(dir.join("b.jpg"), jpeg).unwrap();
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
+    for (name, refreshed) in [("a.png", 1), ("b.jpg", 0)] {
+        let mut s = Session::new().with_fs();
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        s.execute("library.import", &json!({"paths": [dir.join(name).to_string_lossy()]})).unwrap();
+        let photo = s.catalog.photos().next().unwrap().clone();
+        let mut build = || s.execute("library.smartPreviews", &json!({"id": photo.id.0})).unwrap()["refreshed"].clone();
+        assert_eq!(build(), 0);
+        let file = crate::smart::sharded_file_path(&dir.join("Smart Previews"), &photo);
+        edit_smart_header(&file, |h| h["enc"] = json!(6));
+        assert_eq!(build(), refreshed, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #1534 (review): a cached proxy source is not the original. After an offline edit rendered

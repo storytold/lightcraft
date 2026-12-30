@@ -43,6 +43,8 @@ use place::Placer;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use place::fold_key;
 pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subfolder, write_file, write_file_durable, write_file_new};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use prepare::can_carry_alpha;
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
@@ -50,7 +52,7 @@ pub use prepare::{
     subfolder_album_warning_for,
 };
 #[cfg(test)]
-use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
+use prepare::{render_weight, too_big_for_memory};
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]

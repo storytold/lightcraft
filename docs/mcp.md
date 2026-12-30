@@ -226,7 +226,7 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
 | `command_run` | `id`, `params?` | Command result; one with `notSaved` beside what the command did (see below) has `isError: true` |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved`, and an export that lists a photo with an `error` in `files`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -483,7 +483,7 @@ Subtract 128 from an a* or b* index for its signed value.
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
 line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, erased-files,
-preset import or mask effect import result with `notSaved`, and an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), print as `ok: true`, with their
+preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, print as `ok: true`, with their
 contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).

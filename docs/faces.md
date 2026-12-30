@@ -321,10 +321,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
-  smaller) is given to them: about four photos at once on a default setup,
-  whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
+  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's, cgroup's or Windows job's memory limit counts as the
+  RAM when smaller) is given to them, though one photo is always worked on however small the budget: about four photos at
+  once on a default setup, whatever the core count. Eight at once was not much faster and needed about twice the memory
+  (a 2.0 GB peak against 1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
   keep workers busy between updates. With its 250 ms refill interval, the limit for running and waiting photos together
   is five times the worker count plus ten. At light pace that means one running photo and up to 14 waiting. Other callers
   can set `refillMs` on `faces.pump`. The default is 50 ms and the engine limits the interval to 50–250 ms.

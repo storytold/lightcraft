@@ -6,7 +6,7 @@
 //!   its relative position between them in linear light.
 //! - The red, green and blue curves act per channel on sRGB-encoded linear ProPhoto RGB, after the master curve.
 //! - Whites reaches into the midtones, and each parametric region is broad and overlapping; the regions add.
-//! - From process V43 Whites above 0 on a raw follows the photo's tones instead ([`crate::levels`]) and acts per
+//! - From process V51 Whites above 0 on a raw follows the photo's tones instead ([`crate::levels`]) and acts per
 //!   channel, before the hue-preserving curves.
 //! - Whites and the four regions come from a fitted model (`curve_stage_model`, written by `tools/lr_tone_charts.py
 //!   fit`): per slider direction, two smooth bumps whose gain, position and width change with the amount
@@ -45,7 +45,7 @@ pub struct CurveStage {
     /// Whites alone, when Refine Saturation is below 1: the saturation it restores is the colour's after Whites, as
     /// Lightroom's Refine Saturation belongs to the tone curve and Whites comes before it.
     pub whites: Option<Lut1>,
-    /// Process V43's Whites above 0 on a raw ([`crate::levels::whites`]): per channel, before `base`, which then leaves
+    /// Process V51's Whites above 0 on a raw ([`crate::levels::whites`]): per channel, before `base`, which then leaves
     /// Whites out.
     pub photo_whites: Option<Lut1>,
 }
@@ -235,7 +235,7 @@ impl CurveStage {
         Self::for_photo(s, None)
     }
 
-    /// [`Self::new`] with Whites above 0 at the photo's own strength (process V43,
+    /// [`Self::new`] with Whites above 0 at the photo's own strength (process V51,
     /// [`crate::finish::FinishParams::white_gain`]).
     pub(crate) fn for_photo(s: &DevelopSettings, white_gain: Option<f64>) -> Option<CurveStage> {
         if s.process.process() < Process::V18 {

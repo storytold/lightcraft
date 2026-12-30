@@ -113,7 +113,7 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
 }
 
 /// Apple ProRAW renders in its own tone chain only on the file's own profile. An imported one takes it out, so it gets the
-/// tone of any raw on that profile, process V42's Shadows included (`docs/hs-range.md`).
+/// tone of any raw on that profile, process V50's Shadows included (`docs/hs-range.md`).
 #[test]
 fn an_imported_profile_takes_proraw_out_of_its_chain() {
     use lightcraft_raw::profile::ToneCurve;
@@ -132,12 +132,12 @@ fn an_imported_profile_takes_proraw_out_of_its_chain() {
     assert!(curved.proraw.is_none() && curved.default_tone.is_none(), "a profile with one: its own");
 }
 
-/// Process V42 changes global Shadows, and a raw on a profile without a tone curve even without an edit
-/// (`docs/hs-range.md`). Photos saved with V41 before it show neither after the library is opened again: they render as on
+/// Process V50 changes global Shadows, and a raw on a profile without a tone curve even without an edit
+/// (`docs/hs-range.md`). Photos saved with V48 before it show neither after the library is opened again: they render as on
 /// V31, which has the same tones, until Update to Current Process (review on #6877).
 #[test]
-fn photos_saved_with_process_41_keep_their_look_until_updated() {
-    let dir = temp_dir("v41");
+fn photos_saved_with_process_48_keep_their_look_until_updated() {
+    let dir = temp_dir("v48");
     let (lib, raw, dcp) = (dir.join("lib"), dir.join("IMG_0001.dng"), dir.join("Swap.dcp"));
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     std::fs::write(&dcp, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
@@ -150,7 +150,7 @@ fn photos_saved_with_process_41_keep_their_look_until_updated() {
         s.execute("library.select", &json!({"ids": [id]})).unwrap();
         s.execute("develop.merge", &json!({"settings": settings})).unwrap();
     };
-    set(&mut s, unedited, json!({"process": 41, "profile": {"id": profile}}));
+    set(&mut s, unedited, json!({"process": 48, "profile": {"id": profile}}));
     let shadows = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
     set(&mut s, shadows, json!({"light": {"shadows": 60}}));
     s.close_library().unwrap();
@@ -160,22 +160,22 @@ fn photos_saved_with_process_41_keep_their_look_until_updated() {
     s.open_library(&lib, false).unwrap();
     for id in [unedited, shadows] {
         let shot = |s: &mut Session| s.render_now(PhotoId(id), 32, 24).unwrap().image;
-        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 41);
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 48);
         let saved = shot(&mut s);
         set(&mut s, id, json!({"process": 31}));
         assert!(shot(&mut s) == saved, "photo {id} looks as it did");
-        set(&mut s, id, json!({"process": 41}));
+        set(&mut s, id, json!({"process": 48}));
         s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
         assert!(shot(&mut s) != saved, "photo {id} is updated");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Process V43 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V42, V41 or V37 before it keep their
+/// Process V51 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V50, V48 or V37 before it keep their
 /// render after the library is opened again, until Update to Current Process.
 #[test]
-fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
-    let dir = temp_dir("v42");
+fn whites_and_blacks_saved_before_process_51_keep_their_look_until_updated() {
+    let dir = temp_dir("v50");
     let (lib, raw) = (dir.join("lib"), dir.join("IMG_0001.dng"));
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
@@ -188,7 +188,7 @@ fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
     let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
     let first = r["imported"][0].as_u64().unwrap();
     let mut saved = Vec::new();
-    for (process, slider) in [(42, "whites"), (42, "blacks"), (41, "whites"), (41, "blacks"), (37, "whites"), (37, "blacks")] {
+    for (process, slider) in [(50, "whites"), (50, "blacks"), (48, "whites"), (48, "blacks"), (37, "whites"), (37, "blacks")] {
         s.execute("library.select", &json!({"ids": [first]})).unwrap();
         let id = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
         // V31 has the same tones as both on the photo's own curve
@@ -213,7 +213,8 @@ fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
 
 /// A preview is developed from the binned mosaic and an export of the same size from the demosaiced one, which keep small
 /// bright details differently. Whites follows the photo's brightest tones, so it reads both from one
-/// picture, with the strength that Highlights has there (reviews on #6879).
+/// picture, with the strength that Highlights has there (reviews on #6879). A smart preview keeps that picture for when the
+/// original is offline.
 #[test]
 fn whites_are_the_same_in_a_preview_and_an_export_of_a_raw_with_small_lights() {
     let dir = temp_dir("metering");
@@ -229,12 +230,19 @@ fn whites_are_the_same_in_a_preview_and_an_export_of_a_raw_with_small_lights() {
         }
     });
     std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data.collect(), None, Default::default())).unwrap();
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
     let mut s = Session::new().with_fs();
+    s.media.smart_dir = Some(dir.join("Smart Previews"));
     let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
     let id = PhotoId(r["imported"][0].as_u64().unwrap());
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.execute("library.smartPreviews", &json!({"id": id.0})).unwrap()["built"], 1);
     // the mean of the plain part, in a preview and in an export
-    let mut plain = |whites: f64, highlights: f64| {
+    let mean = |img: &lightcraft_raster::Rgba8| {
+        let px = (0..img.height).flat_map(|y| (0..img.width / 3).map(move |x| (x, y)));
+        px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / (img.height * (img.width / 3)) as f64
+    };
+    let plain = |s: &mut Session, whites: f64, highlights: f64| {
         s.execute("develop.merge", &json!({"settings": {"light": {"whites": whites, "highlights": highlights}}})).unwrap();
         let shots = [
             s.render_now(id, 1600, 1600).unwrap().image,
@@ -243,16 +251,18 @@ fn whites_are_the_same_in_a_preview_and_an_export_of_a_raw_with_small_lights() {
         for level in [crate::SourceLevel::Preview, crate::SourceLevel::Full] {
             assert!(s.media.has_source(id, level), "{level:?} is decoded");
         }
-        shots.map(|img| {
-            let px = (0..img.height).flat_map(|y| (0..img.width / 3).map(move |x| (x, y)));
-            px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / (img.height * (img.width / 3)) as f64
-        })
+        shots.map(|img| mean(&img))
     };
-    for highlights in [0.0, -100.0, 100.0] {
-        let (off, on) = (plain(0.0, highlights), plain(100.0, highlights));
+    for highlights in [-100.0, 100.0, 0.0] {
+        let (off, on) = (plain(&mut s, 0.0, highlights), plain(&mut s, 100.0, highlights));
         assert!(on[0] > off[0] + 0.5, "Whites brighten the plain part at Highlights {highlights}: {off:?} {on:?}");
         assert!((off[0] - off[1]).abs() < 0.2 && (on[0] - on[1]).abs() < 0.2, "Highlights {highlights}: {off:?} {on:?}");
     }
+    let online = plain(&mut s, 100.0, 0.0)[0];
+    std::fs::remove_file(&raw).unwrap();
+    s.media.forget(id);
+    let offline = mean(&s.render_now(id, 1600, 1600).unwrap().image);
+    assert!((offline - online).abs() < 0.5, "offline {offline}, online {online}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

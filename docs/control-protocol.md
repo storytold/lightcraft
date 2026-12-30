@@ -698,7 +698,8 @@ one pixel.
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed (an Edit In, export, erased-files, preset import or mask effect
-  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  import result with `notSaved`, an export without `background: true` that lists a photo with an `error` in `files`, and an Edit In or Open
+  Original with a text in `failed` or photos in `notMade`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
@@ -814,6 +815,17 @@ takes no such drag, and a cancelled one changes nothing.
 A scope can be on while another tab covers it. Use `view.scopeFront {"scope": "waveform"}` (or
 `"vectorscope"`) to bring it forward before requesting `selectArea`. For a docked scope this also
 expands a collapsed column (`ui.dock` `open` and `activate` of a scope do too; for any other panel they leave a collapsed column as it is). A scope visible in an open icon flyout updates as you edit the photo.
+
+`view.pixelPins` pins up to eight points on the active photo and reads the colour at each. It takes one change at a
+time: `{"add": [x, y]}`, `{"move": {"point": 1, "at": [x, y]}}`, `{"remove": 1}` or `{"clear": true}`; with no parameters
+it only lists. A place is from 0 to 1 across and down the photo as it is shown (cropped and rotated). The answer is
+`{photo, format, updating, points: [{point, at, rgb, space, values}], added?}`: `rgb` is encoded in `space`, `values` is
+the text Pixel Values shows, and `added` is the new point's number. A point stays on its place in the photo when the
+crop, rotation or perspective changes; one that is cropped away has a null `at` and no colour. The colours come from a
+render: call again while `updating` is true (`ui.settle` waits for it). If that render fails, `updating` is false and
+the points that have a place have no colour. `add` also turns Pixel Values on. The points
+aren't part of the edit and are forgotten when the app closes. To read a colour without the window, use
+`photo.vectorscope {"at": [x, y]}`.
 
 `ui.dock` accepts `operation` and `panel`. Operations are `open`, `close`, `activate`, `float` (with finite positive `rect: [x, y, width, height]`), or `move` (with `target` and `zone: center|tab|left|right|top|bottom|above|below`; `Center`, `Left`, `Right`, `Top` and `Bottom` also parse, while `tab`, `above` and `below` are lowercase only). Center and tab group with the target; side zones split beside it; above and below put the panel in a new group above or below the target's group. `ui.dock.reset` restores the default arrangement. Invalid moves return an error without changing the layout. Both commands return `{"docking": workspace}`.
 

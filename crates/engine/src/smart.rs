@@ -4,18 +4,19 @@
 //! 0..1 by a stored factor, sRGB-encoded and saved as a JPEG after a one-line header. The header
 //! also keeps the decoder's file-local camera tone curve (Sony ARW camera look), which is applied
 //! at render time and is not baked into the pixels, and the file's other decoder facts (its colour
-//! model, gain table map, semantic mattes and, for a camera with measured looks, how the pixels
-//! relate to the camera's own colour) ride in a tail after the JPEG, so offline edits
-//! interpret the stored pixels the same way the online source did.
+//! model, gain table map, semantic mattes, the small picture its light is measured on and, for a
+//! camera with measured looks, how the pixels relate to the camera's own colour) ride in a tail
+//! after the JPEG, so offline edits interpret the stored pixels the same way the online source did.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_catalog::Photo;
 use lightcraft_color::transfer::linear_to_srgb;
-use lightcraft_pipeline::SourceInfo;
+use lightcraft_pipeline::hs_range::PROXY_EDGE;
 use lightcraft_pipeline::masks::{MatteKind, Mattes};
 use lightcraft_pipeline::tone::CameraTone;
+use lightcraft_pipeline::{Metering, SourceInfo};
 use lightcraft_raster::{Image, Rgb32f, Rgba8};
 
 mod availability;
@@ -402,10 +403,11 @@ const FACTS_ENCODE_VERSION: u64 = 3;
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
 /// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
 /// adds the source colour facts needed for measured camera looks, which only a camera with measured looks has
-/// (see [`ENCODE_VERSION_MEASURED`]); version 6 stores the same facts for the X-T5, whose looks came after version 5.
+/// (see [`ENCODE_VERSION_MEASURED`]); version 6 stores the same facts for the X-T5, whose looks came after version 5;
+/// version 7 adds the picture that a photo's light is measured on (see [`ENCODE_VERSION_LIGHT`]).
 /// A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 6;
+pub(crate) const ENCODE_VERSION: u64 = 7;
 
 /// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: it stores the
 /// colour facts those looks render from for every such camera (an X-T5 proxy from before 6 has none; an X-T4 one
@@ -415,6 +417,12 @@ pub(crate) const ENCODE_VERSION: u64 = 6;
 /// **Raise this, and [`ENCODE_VERSION`] with it, when looks are added for another camera**, or its proxies (and the
 /// folders already checked) pass for current.
 const ENCODE_VERSION_MEASURED: u64 = 6;
+
+/// The first [`ENCODE_VERSION`] whose proxy keeps the picture that the photo's light is measured on ([`SmartFacts::metering`]). On
+/// an older proxy it is measured on the pixels, 8 bits deep and flattened onto white. That will do for a JPEG, so its version 4
+/// proxy stays current; every other rendered format can hold transparency or deeper samples ([`light_stale`]). The proxies of raws
+/// are rebuilt for the picture by [`SOURCE_VERSION`].
+const ENCODE_VERSION_LIGHT: u64 = 7;
 
 /// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
 /// pixels or facts every photo has).
@@ -438,7 +446,8 @@ const fn required_encode_version(measured: bool) -> u64 {
 /// the clip mask (#1328).
 /// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
 /// 3: RX1RM3 raw sources carry the baseline exposure and separate baked-in and remaining YCbCr white-balance gains.
-pub const SOURCE_VERSION: u32 = 3;
+/// 4: raw sources carry the picture their light is measured on ([`SourceInfo::metering`]).
+pub const SOURCE_VERSION: u32 = 4;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -479,6 +488,9 @@ struct SmartFacts {
     /// ([`lightcraft_pipeline::SourceInfo::camera_tone_rgb`]; absent in older proxies: on luminance).
     #[serde(default)]
     camera_tone_rgb: bool,
+    /// The picture that the photo's light is measured on ([`encode_metering`]).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_fact")]
+    metering: Option<String>,
 }
 
 /// Deserialize optional curves leniently so a damaged or incompatible curve is ignored
@@ -576,6 +588,61 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     Some((facts, mattes))
 }
 
+/// The stops that a stored [`SmartFacts::metering`] spans, from 1/65536 (far below any tone that counts) to a linear 64. The light is
+/// measured in stops, and 8 sRGB bits have hardly a step for the dark end of a dark photo.
+const LIGHT_STOPS: f32 = 22.0;
+
+/// The linear value `v` as a share of [`LIGHT_STOPS`].
+fn light_code(v: f32) -> f32 {
+    ((1.0 + v.max(0.0) * 65536.0).log2() / LIGHT_STOPS).min(1.0)
+}
+
+/// The value of [`light_code`] `code`.
+fn from_light_code(code: f32) -> f32 {
+    ((code * LIGHT_STOPS).exp2() - 1.0) / 65536.0
+}
+
+/// What the light of the photo with the source `img` is measured on, for [`SmartFacts::metering`]: base64 of a PNG of
+/// [`light_code`]s, 8 bits deep. That of a transparent photo also holds its alpha and is 16 bits deep.
+fn encode_metering(img: &Rgb32f, info: &SourceInfo) -> Result<String, String> {
+    use lightcraft_codecs::{EncodeImage, PngCompression, Samples};
+    let (src, alpha) = info.metering.as_ref().map_or((img, &info.alpha), |m| (&*m.image, &m.alpha));
+    let (mut colours, alpha) = Metering::colours(src, alpha.as_deref());
+    if let Some(c) = info.camera_rgb.as_deref().filter(|c| c.deferred && info.metering.is_some()) {
+        c.apply_starting_colour(&mut colours);
+    }
+    let codes = colours.data.iter().map(|c| c.map(light_code));
+    let png = |channels, samples| {
+        let image = EncodeImage::new(colours.width as u32, colours.height as u32, channels, samples);
+        lightcraft_codecs::encode_png_with(&image, &Default::default(), PngCompression::Best)
+    };
+    let file = match alpha {
+        Some(alpha) => {
+            let sample = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            let samples: Vec<u16> = codes.zip(&alpha.data).flat_map(|([r, g, b], &a)| [r, g, b, a].map(sample)).collect();
+            png(4, Samples::U16(&samples))
+        }
+        None => {
+            let samples: Vec<u8> = codes.flat_map(|c| c.map(|v| (v * 255.0).round() as u8)).collect();
+            png(3, Samples::U8(&samples))
+        }
+    };
+    Ok(craft_mime::transfer::base64(&file.map_err(|e| e.to_string())?))
+}
+
+/// The picture that [`encode_metering`] stored. A damaged one is left out: the light is measured on the proxy then.
+fn decode_metering(stored: &str) -> Option<Metering> {
+    let opts = lightcraft_codecs::DecodeOptions { max_pixels: (PROXY_EDGE * PROXY_EDGE) as u64, ..Default::default() };
+    let d = lightcraft_codecs::decode(&craft_mime::transfer::base64_decode(stored.as_bytes()), opts).ok()?;
+    // (the decoder took the codes for sRGB)
+    let mut image = d.image.map(|c| c.map(|v| from_light_code(linear_to_srgb(v))));
+    // a transparent source comes flattened onto white
+    for (c, a) in image.data.iter_mut().zip(d.alpha.iter().flat_map(|a| &a.data)) {
+        *c = c.map(|v| v * a + (1.0 - a));
+    }
+    Some(Metering { image: Arc::new(image), alpha: d.alpha.map(Arc::new) })
+}
+
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
 ///
@@ -665,6 +732,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
             camera_tone_rgb: i.camera_tone_rgb,
+            metering: Some(encode_metering(img, i)?),
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
         if facts.len() > FACTS_MAX {
@@ -753,9 +821,9 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         native_long: None,
         native_size: None,
         profiles: Default::default(),
-        // (a smart preview keeps no transparency: an offline original exports onto white)
+        // (a smart preview keeps no transparency of its own: an offline original exports onto white)
         alpha: None,
-        metering: None,
+        metering: f.metering.and_then(|m| decode_metering(&m)),
     });
     Ok((img, tone, info))
 }
@@ -1255,6 +1323,12 @@ fn header_is_stale(head: &serde_json::Value, look: bool, measured: bool, lens_ke
 /// condition applies.
 pub fn is_stale(path: &Path) -> bool {
     is_stale_for(path, true, true)
+}
+
+/// Whether the complete proxy at `path` is from before the picture of the photo's light was kept ([`ENCODE_VERSION_LIGHT`]);
+/// only that of a rendered photo in another format than JPEG is out of date for it, which the caller knows.
+pub fn light_stale(path: &Path) -> bool {
+    complete_header(path).is_some_and(|h| header_encode_version(&h) < ENCODE_VERSION_LIGHT)
 }
 
 /// The `(LOOK_VERSION, SOURCE_VERSION)` the complete proxy at `path` was written by (a missing or malformed one: 0), or

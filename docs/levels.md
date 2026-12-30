@@ -1,21 +1,21 @@
-# Whites and Blacks above 0 on raws (process V43)
+# Whites and Blacks above 0 on raws (process V51)
 
 > **Changes:** [revision history](#revision-history)
 
-From process V43 global Whites above 0 depends on the photo, and global Blacks above 0 acts on the scene before the base
-curve. The code is `crates/pipeline/src/levels.rs`. V1 to V42 render as before.
+From process V51 global Whites above 0 depends on the photo, and global Blacks above 0 acts on the scene before the base
+curve. The code is `crates/pipeline/src/levels.rs`. V1 to V50 render as before.
 
 ## The problem
 
 - **Whites** has been one fixed curve since V18 ([curve-stage.md](curve-stage.md)), fitted to grey charts that reach white. On
   such a picture Lightroom's Whites does little. On a photo without bright tones it does a lot: it moves the white point
   towards the photo's own tones. A fixed curve is too weak on dark photos and too strong on bright ones.
-- **Blacks** at positive amounts lifts too much. The operator of V4 to V42, since V31 in even steps (#1371,
+- **Blacks** at positive amounts lifts too much. The operator of V4 to V50, since V31 in even steps (#1371,
   [light-v3.md](light-v3.md)), acts after the base curve.
 
-## What V43 does
+## What V51 does
 
-It covers global sliders on raws, on every kind of base curve ([where](#where-v43-applies)). Below 0 both keep V42's operators:
+It covers global sliders on raws, on every kind of base curve ([where](#where-v51-applies)). Below 0 both keep V50's operators:
 the curve of Whites matched Lightroom's on the charts already, and Blacks moves in V31's even steps (#1371).
 
 Tones are in stops from middle grey (0.18), read from the mean of the three linear Rec.2020 channels as the base curve sees
@@ -60,17 +60,17 @@ tone rises, so it never swaps two tones.
 
 CPU and GPU read the same two tables.
 
-### Where V43 applies
+### Where V51 applies
 
 | Photo | Global Whites and Blacks above 0 | Compared with Lightroom |
 |---|---|---|
-| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V43's rules | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
-| Any other raw, for example on the camera look, on a measured look such as an X-T4 film look, on an imported profile with a tone curve, or a DNG on the default base curve because of its embedded edits | V43's rules | no |
-| Apple ProRAW on an imported camera profile, which takes it out of its own tone chain | V43's rules | no |
-| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V42 | no |
-| JPEG, PNG, TIFF, HEIC and other rendered photos | as on V42 | no |
+| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V51's rules | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
+| Any other raw, for example on the camera look, on a measured look such as an X-T4 film look, on an imported profile with a tone curve, or a DNG on the default base curve because of its embedded edits | V51's rules | no |
+| Apple ProRAW on an imported camera profile, which takes it out of its own tone chain | V51's rules | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V50 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | as on V50 | no |
 
-Both sliders in a mask, and both below 0, are as on V42 on all of them. HDR output follows the same table, but only SDR was
+Both sliders in a mask, and both below 0, are as on V50 on all of them. HDR output follows the same table, but only SDR was
 compared with Lightroom. Offline smart previews and the web version leave imported profiles out, so there a photo counts as one
 without.
 
@@ -96,21 +96,21 @@ claimed, 32 and 33, all photos on our own matrix-only profiles and with an expos
 (#6542), which LightCraft does not have yet. That offset was first found with Adobe's own profile of the camera. Measured
 again with our own profile it comes out the same, so every score stands as it was taken, and none rests on that file.
 
-| | Lightroom's own change | V42 | V43 | Photos that gain |
+| | Lightroom's own change | V50 | V51 | Photos that gain |
 |---|---|---|---|---|
 | Whites +50 | 4.56 | 2.51 | 0.75 | 21 of 26 |
 | Whites +100 | 21.35 | 13.14 | 2.52 | 21 of 26 |
 | Blacks +50 | 3.15 | 1.29 | 0.51 | 22 of 26 |
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
-With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V42 → V43: Whites
+With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V50 → V51: Whites
 +100 at Exposure +1 8.29 → 1.43 and at Exposure −1 19.54 → 2.81 (all five closer in both); Whites +50 with Highlights +50 4.03 → 2.74,
 three of five closer and the others worse by up to 1.0.
 
 ## Limits
 
-- Whites gets worse on 5 of the 26 photos, by up to 2.0: ones V42's fixed curve happened to fit. The largest error left at +100
-  is 6.8; under V42 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
+- Whites gets worse on 5 of the 26 photos, by up to 2.0: ones V50's fixed curve happened to fit. The largest error left at +100
+  is 6.8; under V50 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
 - Whites acts before the parametric and point curves, and Blacks after Shadows. Neither order was measured for amounts above 0.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
@@ -125,22 +125,24 @@ three of five closer and the others worse by up to 1.0.
 - The reach can lie in a gap between two groups of tones, such as a dark street and its lamps. It then depends on how many
   different tones the lamps have, and moves faster with Highlights than on other photos, but without a jump.
 - The small picture that the tones are read from is binned, also for an export. On one of the five photos with other sliders,
-  Whites +100 at Exposure −1 was 1.0 further from Lightroom (before the limit per stop of Exposure) than when it was read from the demosaiced photo. It is still much
-  closer than V42.
-- Offline smart previews are measured on their own pixels, and two kinds of thumbnails only come close to their exports
-  ([hs-range.md](hs-range.md)). Whites can differ a little there.
+  Whites +100 at Exposure −1 was 1.0 further from Lightroom (before the limit per stop of Exposure) than when it was read from
+  the demosaiced photo. It is still much closer than V50.
+- An offline smart preview keeps the small picture, except one made before process V50 whose original has not been back since:
+  that one is measured on its own pixels. Two kinds of thumbnails only come close to their exports ([hs-range.md](hs-range.md)).
+  Whites can differ a little there.
 - Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
   with Lightroom. Measured after Dehaze, the reach (then a single point at 85 %) hardly changed on three of four drawn cloudscapes, but
   on the fourth it jumped by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
   nearly one tone it would change more.)
 - Lightroom's Blacks above 0 follows the photo as well: the brighter its dark end, the more it lifts the dark tones, up to half
-  a stop more on pictures without any tone below −4 to −6 stops. V43's single curve leaves that out.
+  a stop more on pictures without any tone below −4 to −6 stops. V51's single curve leaves that out.
 - An HDR render keeps what lies above SDR white as V18 does ([curve-stage.md](curve-stage.md)).
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | patch | Process 51, above main's 48, #6542's 49 and Shadows' 50, with the same rules; claimed as 43 until then |
 | 2026-12-29 | patch | More Exposure no longer darkens a tone at Whites above 0: the gain changes by a limited amount per stop (review on #6879) |
 | 2026-12-29 | patch | Whites reads the small picture that Shadows does, and how strong Highlights is from it too (review on #6879) |
 | 2026-12-28 | patch | The reach is an average without bins, and previews and exports read it from the same small picture (review on #6879) |

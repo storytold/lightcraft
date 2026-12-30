@@ -1,4 +1,4 @@
-//! Whites and Blacks above 0 on raws (process V43, [`crate::levels`]) in whole renders.
+//! Whites and Blacks above 0 on raws (process V51, [`crate::levels`]) in whole renders.
 
 use lightcraft_develop::{DevelopSettings, Process};
 use lightcraft_raster::{Rgb32f, Rgba8};
@@ -42,26 +42,26 @@ fn level(img: &Rgba8, i: usize) -> f32 {
 }
 
 #[test]
-fn only_raws_above_zero_change_from_v42() {
+fn only_raws_above_zero_change_from_v50() {
     let src = photo(1.0);
     for (name, info) in raws() {
         for (whites, blacks) in [(60.0, 0.0), (0.0, 60.0)] {
             assert_ne!(
-                shot(&src, &info, &on(Process::V42, whites, blacks)).data,
-                shot(&src, &info, &on(Process::V43, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V50, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V51, whites, blacks)).data,
                 "{name}"
             );
         }
         for (whites, blacks) in [(0.0, 0.0), (-60.0, -60.0)] {
             assert_eq!(
-                shot(&src, &info, &on(Process::V42, whites, blacks)).data,
-                shot(&src, &info, &on(Process::V43, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V50, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V51, whites, blacks)).data,
                 "{name}"
             );
         }
     }
     let rendered = SourceInfo::default();
-    assert_eq!(shot(&src, &rendered, &on(Process::V42, 60.0, 60.0)).data, shot(&src, &rendered, &on(Process::V43, 60.0, 60.0)).data);
+    assert_eq!(shot(&src, &rendered, &on(Process::V50, 60.0, 60.0)).data, shot(&src, &rendered, &on(Process::V51, 60.0, 60.0)).data);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn whites_moves_the_same_tone_further_in_a_dark_photo() {
     for (name, info) in raws() {
         // step 8 of the bright photo has nearly the tone of step 9 of the one two stops darker
         let gain = |src: &Rgb32f, i: usize| {
-            level(&shot(src, &info, &on(Process::V43, 60.0, 0.0)), i) - level(&shot(src, &info, &on(Process::V43, 0.0, 0.0)), i)
+            level(&shot(src, &info, &on(Process::V51, 60.0, 0.0)), i) - level(&shot(src, &info, &on(Process::V51, 0.0, 0.0)), i)
         };
         let (bright, dark) = (gain(&photo(0.0), 8), gain(&photo(2.0), 9));
         assert!(bright > 1.0 && dark > 1.3 * bright, "{name}: {bright} {dark}");
@@ -80,9 +80,9 @@ fn whites_moves_the_same_tone_further_in_a_dark_photo() {
 fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
     for (name, info) in raws() {
         let (before, half, full) = (
-            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 0.0)),
-            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 50.0)),
-            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 100.0)),
+            shot(&photo(0.0), &info, &on(Process::V51, 0.0, 0.0)),
+            shot(&photo(0.0), &info, &on(Process::V51, 0.0, 50.0)),
+            shot(&photo(0.0), &info, &on(Process::V51, 0.0, 100.0)),
         );
         let lift = |img: &Rgba8, i: usize| level(img, i) - level(&before, i);
         assert!(lift(&half, 4) > 1.0 && lift(&full, 4) > 1.5 * lift(&half, 4) && lift(&full, 9).abs() < 1.0, "{name}");
@@ -93,7 +93,7 @@ fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
 /// Whites acts on each channel alone: in linear ProPhoto a channel ends up where a grey of its value does.
 #[test]
 fn whites_treats_each_channel_like_a_grey() {
-    let mut s = on(Process::V43, 75.0, 0.0);
+    let mut s = on(Process::V51, 75.0, 0.0);
     s.curve.refine_saturation = 40.0;
     let stage = crate::curve_stage::CurveStage::for_photo(&s, Some(2.5)).unwrap();
     let (to, from) = crate::light_v3::prophoto_matrices();
@@ -114,7 +114,7 @@ fn the_cameras_exposure_offset_counts_as_light() {
     let raw = |ev: f32| SourceInfo { raw: true, default_tone: Some(ev), ..Default::default() };
     for (whites, blacks) in [(100.0, 0.0), (0.0, 100.0), (50.0, 50.0)] {
         for ev in [0.35, -0.1] {
-            let s = on(Process::V43, whites, blacks);
+            let s = on(Process::V51, whites, blacks);
             let (plain, offset) = (shot(&photo(1.0), &raw(0.0), &s), shot(&photo(1.0 + ev), &raw(ev), &s));
             for i in 0..10 {
                 assert!((level(&plain, i) - level(&offset, i)).abs() < 0.6, "{whites} {blacks} {ev}, step {i}");
@@ -134,7 +134,7 @@ fn a_crop_and_a_window_leave_whites_as_it_is() {
 
 fn crop_and_window_keep_whites(highlights: f64, shadows: f64) {
     let (src, (_, info)) = (photo(1.0), raws()[0].clone());
-    let mut s = on(Process::V43, 80.0, 0.0);
+    let mut s = on(Process::V51, 80.0, 0.0);
     (s.light.highlights, s.light.shadows) = (highlights, shadows);
     let whole = shot(&src, &info, &s);
     let window = PixelWindow { x: 300, y: 0, w: 300, h: H };
@@ -156,7 +156,8 @@ fn crop_and_window_keep_whites(highlights: f64, shadows: f64) {
 /// source of a raw shares (review on #6879).
 #[test]
 fn a_gain_map_leaves_whites_as_it_is_in_a_crop() {
-    let metering = Some(std::sync::Arc::new(Rgb32f::from_fn(384, 24, |x, _| [0.18 * [-5.0f32, -4.0, -3.0, -2.0][x / 96].exp2(); 3])));
+    let small = Rgb32f::from_fn(384, 24, |x, _| [0.18 * [-5.0f32, -4.0, -3.0, -2.0][x / 96].exp2(); 3]);
+    let metering = || Some(crate::Metering { image: std::sync::Arc::new(small.clone()), alpha: None });
     let src = Rgb32f::from_fn(W, H, |x, _| [0.18 * [-5.0f32, -4.0, -3.0, -2.0][x / 250].exp2(); 3]);
     // eight times brighter at the right end than at the left one
     let map = lightcraft_raw::gaintable::GainTableMap {
@@ -173,15 +174,15 @@ fn a_gain_map_leaves_whites_as_it_is_in_a_crop() {
     };
     let placement = lightcraft_raw::gaintable::SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal };
     let local_tone = Some(std::sync::Arc::new(crate::local_tone::LocalTone { map, placement }));
-    let info = SourceInfo { metering, local_tone, ..raws()[0].1.clone() };
-    let mut s = on(Process::V43, 100.0, 0.0);
+    let info = SourceInfo { metering: metering(), local_tone, ..raws()[0].1.clone() };
+    let mut s = on(Process::V51, 100.0, 0.0);
     let plain = shot(&src, &info, &s);
     s.profile.camera_local_tone = true;
     // (the crops first, each on its own copy of the shared picture, so that no render finds the measure of another one)
     let crops = [0, 6].map(|first| {
         let x = f64::from(first) / 10.0;
         s.crop.geometry.rect = lightcraft_geom::Rect::new(x, 0.0, x + 0.4, 1.0);
-        let info = SourceInfo { metering: info.metering.as_deref().cloned().map(std::sync::Arc::new), ..info.clone() };
+        let info = SourceInfo { metering: metering(), ..info.clone() };
         (first as usize, render(&src, &info, &s, &RenderRequest::fit(400, H)).image)
     });
     s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -212,7 +213,7 @@ fn a_grey_never_darkens_as_exposure_rises() {
                 [dark * (bright / dark as f32).powf(at); 3]
             });
             for (name, info) in raws() {
-                for (process, whites) in [(Process::V43, 100.0), (Process::V43, 50.0), (Process::V43, 0.0), (Process::V42, 100.0)] {
+                for (process, whites) in [(Process::V51, 100.0), (Process::V51, 50.0), (Process::V51, 0.0), (Process::V50, 100.0)] {
                     let mut s = on(process, whites, 0.0);
                     s.detail.sharpen_amount = 0.0;
                     let levels: Vec<[u8; 4]> = (-6..=6)
@@ -236,7 +237,7 @@ fn highlights_down_makes_whites_work_harder() {
     // step 5 lies below Highlights' reach
     let gain = |highlights: f64| {
         let at = |whites: f64| {
-            let mut s = on(Process::V43, whites, 0.0);
+            let mut s = on(Process::V51, whites, 0.0);
             s.light.highlights = highlights;
             level(&shot(&src, &info, &s), 5)
         };
@@ -256,7 +257,7 @@ fn a_preview_and_an_export_get_the_same_whites() {
         [if light { 4.0 } else { 0.18 * (-6.0 + x as f32 / 160.0).exp2() }; 3]
     });
     for (whites, highlights) in [(50.0, 0.0), (100.0, 0.0), (100.0, -100.0)] {
-        let mut s = on(Process::V43, whites, 0.0);
+        let mut s = on(Process::V51, whites, 0.0);
         s.light.highlights = highlights;
         let [preview, export] = [crate::Downscale::Smooth, crate::Downscale::Sharp]
             .map(|downscale| render(&src, &info, &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
@@ -270,7 +271,7 @@ fn no_slider_jumps_when_whites_or_blacks_leaves_zero() {
     let (_, info) = raws()[0].clone();
     let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.0002 * x as f32; 3] });
     let shot = |[highlights, shadows, dehaze]: [f64; 3], whites: f64, blacks: f64| {
-        let mut s = on(Process::V43, whites, blacks);
+        let mut s = on(Process::V51, whites, blacks);
         (s.light.highlights, s.light.shadows, s.effects.dehaze) = (highlights, shadows, dehaze);
         render(&src, &info, &s, &RenderRequest::fit(960, 640)).image
     };
@@ -290,7 +291,7 @@ fn no_slider_jumps_when_whites_or_blacks_leaves_zero() {
     }
 }
 
-/// A photo saved with V37 and Whites or Blacks above 0 renders as before V42 and V43 (review on #6879). The 16-bit samples, from
+/// A photo saved with V37 and Whites or Blacks above 0 renders as before V50 and V51 (review on #6879). The 16-bit samples, from
 /// dark to bright, were captured on main at 029c53c9c.
 #[test]
 fn a_photo_on_v37_keeps_its_whites_and_blacks() {

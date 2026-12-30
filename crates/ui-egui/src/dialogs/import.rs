@@ -48,7 +48,7 @@ pub(crate) use scan::cards_seen;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, open_staged, poll_scan, running};
-pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing};
+pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing, importing};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};

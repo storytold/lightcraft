@@ -410,7 +410,7 @@ impl LookParams {
         // from process V4 a camera-look raw's Contrast and Blacks are calibrated operators after the rendering, a look's
         // as much as the starting look's: applied here too, they would act twice
         let (contrast, blacks) = if crate::light_v3::applies(s, info) { (0.0, 0.0) } else { (l.contrast, l.blacks) };
-        // from process V43 Blacks above 0 has already lifted the scene the look reads
+        // from process V51 Blacks above 0 has already lifted the scene the look reads
         let blacks = if crate::levels::blacks_lift_scene(s, info) { 0.0 } else { blacks };
         // from process V18 the curve stage applies Whites after the look, to both sides of the profile amount blend
         let curve_stage = s.process.process() >= lightcraft_develop::Process::V18 && crate::proraw::active(s, info).is_none();
@@ -976,11 +976,11 @@ mod tests {
         unregister("look:test/blue_levels");
     }
 
-    /// Whites acts once under a measured look, in the curve stage after it: on a grey it is V43's curve alone, at any profile
+    /// Whites acts once under a measured look, in the curve stage after it: on a grey it is V51's curve alone, at any profile
     /// amount (review on #6879). The look itself has Whites up to V17 only, whichever way the slider goes.
     #[test]
     fn whites_act_once_under_a_look() {
-        use lightcraft_develop::Process::{V17, V18, V42, V43};
+        use lightcraft_develop::Process::{V17, V18, V50, V51};
         register(look_of("look:test/whites", |lab| [(lab[0] / 100.0).clamp(0.0, 1.0); 3]));
         let info = raw_info(Some(camera("X-T4")));
         let src = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, _| [0.3 * (-(x as f32) / 16.0).exp2(); 3]);
@@ -989,7 +989,7 @@ mod tests {
             s.light.whites = whites;
             s
         };
-        for (process, on_look) in [(V17, true), (V18, false), (V42, false), (V43, false)] {
+        for (process, on_look) in [(V17, true), (V18, false), (V50, false), (V51, false)] {
             for whites in [-60.0, 60.0] {
                 let s = DevelopSettings { process: process.version(), ..edit(100.0, whites) };
                 assert_eq!(LookParams::new(&s, &info).unwrap().tone.is_some(), on_look, "{process:?} at {whites}");
@@ -1064,7 +1064,7 @@ mod tests {
             assert!(worst(&at_zero, &want) <= 1, "{what}, amount 0: {} levels apart", worst(&at_zero, &want));
         }
         // Whites follows the photo's tones after Highlights, so what that makes of the blue light reaches a grey far from it
-        // (review on #6879). The blue itself is not compared: Highlights reads it as it did before V43.
+        // (review on #6879). The blue itself is not compared: Highlights reads it as it did before V51.
         // (as large as the render the tones are read from, so that no edge is mixed before the starting colour is complete)
         let lamps = |x: usize, y: usize| if x >= 140 { [0.03, 0.18, 0.90] } else { [0.004 * (1.0 + y as f32 / 32.0); 3] };
         let (decoded, plain, plain_info, look_info) = &decodes(&lightcraft_raster::Rgb32f::from_fn(200, 128, lamps));

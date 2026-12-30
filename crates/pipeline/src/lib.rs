@@ -178,10 +178,11 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
-    /// A small picture of the whole raw, upright, which is developed the same way from the sensor's samples whatever size the
-    /// source was decoded at (`docs/hs-range.md` names two exceptions among thumbnails). From process V42 global Shadows takes the
-    /// light of the photo from it, and from V43 Whites its tones, so that thumbnails, previews and exports render alike. `None`: it is measured on the source.
-    pub metering: Option<Arc<Rgb32f>>,
+    /// From process V50 global Shadows takes the light of the photo from this picture, and from V51 Whites takes the tones of a raw. A raw has one that is developed the same
+    /// way from the sensor's samples whatever size the source was decoded at (`docs/hs-range.md` names two exceptions among
+    /// thumbnails), so that thumbnails, previews and exports render alike. A smart preview keeps it, and holds one of a rendered
+    /// photo too, as its own pixels lack transparency and deep samples. `None`: they are measured on the source.
+    pub metering: Option<Metering>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
@@ -189,11 +190,37 @@ pub struct SourceInfo {
     pub profiles: imported::ImportedProfiles,
 }
 
+/// A small picture of the whole photo, upright, as a source to measure its light on ([`SourceInfo::metering`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Metering {
+    pub image: Arc<Rgb32f>,
+    /// Its transparency, as [`SourceInfo::alpha`] is that of the source.
+    pub alpha: Option<Arc<Plane>>,
+}
+
+impl Metering {
+    /// What the renders of the source `src` measure the light of the photo on, made for a copy that will not have these pixels any
+    /// more: the photo's own colours, and the alpha of one with the transparency `alpha`.
+    pub fn colours(src: &Rgb32f, alpha: Option<&Plane>) -> (Rgb32f, Option<Plane>) {
+        let whole = photo_frame(src, &SourceInfo::default(), &DevelopSettings::default());
+        let frame = geometry::Frame { downscale: lightcraft_raster::resample::Filter::Lanczos3, ..whole };
+        let (w, h) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
+        match alpha.filter(|a| (a.width, a.height) == (src.width, src.height)) {
+            Some(alpha) => {
+                let (colours, alpha) = frame.sample_with_alpha(src, alpha, w.max(1), h.max(1));
+                (colours, Some(alpha))
+            }
+            None => (frame.sample(src, w.max(1), h.max(1)), None),
+        }
+    }
+}
+
 impl SourceInfo {
-    /// The transparency of the source `src`, where it has one of its size.
+    /// The transparency of `src`, the source or its [`Self::metering`] picture, where it has one of its size.
     pub(crate) fn alpha_of(&self, src: &Rgb32f) -> Option<&Arc<Plane>> {
+        let metering = self.metering.as_ref().filter(|m| std::ptr::eq(&*m.image, src));
         let fits = |a: &&Arc<Plane>| (a.width, a.height) == (src.width, src.height) && a.width.checked_mul(a.height) == Some(a.data.len());
-        self.alpha.as_ref().filter(fits)
+        metering.map_or(&self.alpha, |m| &m.alpha).as_ref().filter(fits)
     }
 }
 
@@ -423,7 +450,7 @@ pub struct Prepared {
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
     pub base: Arc<Plane>,
-    /// `base` of the photo's starting colour, for process V42's Shadows on a source decoded for a look ([`looks::Starting`]).
+    /// `base` of the photo's starting colour, for process V50's Shadows on a source decoded for a look ([`looks::Starting`]).
     pub starting_base: Option<Arc<Plane>>,
     pub clarity_blur: Option<Arc<Plane>>,
     pub texture_blur: Option<Arc<Plane>>,
@@ -436,7 +463,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights, process V42's Shadows and process V43's Whites (before exposure;
+    /// The whole frame's tonal range for process V18's Highlights, process V50's Shadows and process V51's Whites (before exposure;
     /// [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
@@ -669,7 +696,7 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, V42 with Shadows or V43 with Whites: the whole frame's tonal range ([`hs_range`]), from a small
+    /// Process V18 with Highlights, V50 with Shadows or V51 with Whites: the whole frame's tonal range ([`hs_range`]), from a small
     /// render of it so that every render of the photo (a window, a preview, an export) shares it. The light that Shadows follows
     /// and the tones that Whites follows are those of the uncropped photo, for a raw on [`SourceInfo::metering`].
     pub hs_range: Option<hs_range::FrameRange>,
@@ -739,10 +766,10 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
-    // Shadows follows the light and Whites the tones of the whole photo. They are measured on the picture that all sources of a raw
-    // share, and otherwise on this source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
+    // Shadows follows the light and Whites the tones of the whole photo. They are measured on the picture that comes with
+    // the source for it, and otherwise on the source. Then one measure is enough when the render shows the whole photo (no crop, or the crop tool).
     let whites = levels::whites_follow(s, info);
-    let photo_source = info.metering.as_ref().map_or(source, Src::Shared);
+    let photo_source = info.metering.as_ref().map_or(source, |m| Src::Shared(&m.image));
     let photo = (measure && (hs_range::shadows_relative(s, lr_tone) || whites))
         .then(|| geometry::Frame { downscale: frame.downscale, uncropped: frame.uncropped, ..photo_frame(photo_source.image(), info, s) })
         .filter(|photo| info.metering.is_some() || *photo != frame);

@@ -177,7 +177,7 @@ fn hs_above(d: f32) -> f32 {
     return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
 }
 
-// `hs_range::ShadowRange::shadows` (process V42): global Shadows between the frame's light and its dark end.
+// `hs_range::ShadowRange::shadows` (process V50): global Shadows between the frame's light and its dark end.
 fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     let knee = pf(F_SH_KNEE);
     let peak = pf(F_SH_PEAK);
@@ -189,7 +189,7 @@ fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     return ss * (max(tent, 0.0) + rest);
 }
 
-// `FinishParams::shadow_mean` (process V42): what global Shadows adds to the base layer at pixel (x, y) before it reads
+// `FinishParams::shadow_mean` (process V50): what global Shadows adds to the base layer at pixel (x, y) before it reads
 // its tone there, from a small plane of the whole frame in `aux` (bilinear, clamped).
 fn shadow_mean(x: u32, y: u32) -> f32 {
     let size = vec2<u32>(pu(F_SH_MEAN_W), pu(F_SH_MEAN_H));
@@ -207,7 +207,7 @@ fn shadow_mean(x: u32, y: u32) -> f32 {
     return mix(mix(aux[upper + i0.x], aux[upper + i1.x], t.x), mix(aux[lower + i0.x], aux[lower + i1.x], t.x), t.y);
 }
 
-// `levels::BlacksLift::apply` (process V43): Blacks above 0, stops by the mean of the scene colour's channels.
+// `levels::BlacksLift::apply` (process V51): Blacks above 0, stops by the mean of the scene colour's channels.
 fn blacks_lift(c: vec3<f32>) -> vec3<f32> {
     let tone = log2(max(c.x + c.y + c.z, 3e-7) / (3.0 * GREY));
     let at = clamp((tone + pf(F_BLACKS_EV) - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
@@ -400,7 +400,7 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     var e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
     let off = pu(F_STAGE_OFF);
     if (pu(F_STAGE_PHOTO_WHITES) != 0u) {
-        // process V43's Whites, per channel before the curves
+        // process V51's Whites, per channel before the curves
         for (var k = 0u; k < 3u; k++) {
             e[k] = stage_lut(off + 4u * CURVE_N, e[k]);
             pc[k] = srgb_linear(e[k]);
@@ -1082,6 +1082,65 @@ fn lut_extend(e: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// The sRGB curve, odd-symmetric: encoded -> linear and back.
+fn srgb_linear_odd(e: vec3<f32>) -> vec3<f32> {
+    return sign(e) * vec3<f32>(srgb_linear(abs(e.x)), srgb_linear(abs(e.y)), srgb_linear(abs(e.z)));
+}
+
+fn srgb_exact_odd(v: vec3<f32>) -> vec3<f32> {
+    return sign(v) * vec3<f32>(srgb_exact(abs(v.x)), srgb_exact(abs(v.y)), srgb_exact(abs(v.z)));
+}
+
+// (`color_table::ContinueSpace::apply`) a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it (HDR,
+// or one the bake couldn't give as sRGB does, `color_table::cube_is_baked`): read as sRGB, with what lies above SDR
+// white carried over there. A colour outside sRGB gets what the colour an sRGB render maps it to gets, and the rest as
+// far as the LUT keeps the colour (`color_table::continued`).
+fn lut_continue(e0: vec3<f32>) -> vec3<f32> {
+    let into = mat_at(F_LUT_INTO);
+    let peak = pf(F_PEAK);
+    let hdr = peak > 1.0;
+    let top = select(1.0, srgb_exact(peak), hdr);
+    let amount = pf(F_LUT_AMT);
+    let e = select(vec3<f32>(0.0), e0, abs(e0) <= vec3<f32>(3.4e38));
+    let held = clamp(e, vec3<f32>(0.0), vec3<f32>(top));
+    let c = srgb_exact_odd(mul3(into, srgb_linear_odd(held)));
+    let outside = any(c < vec3<f32>(0.0)) || any(c > vec3<f32>(top));
+    var near = c;
+    if (outside) {
+        let lin = srgb_linear_odd(c);
+        let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let mapped = gamut_apply(lin, luma, gamut_scale(lin, luma, peak), peak);
+        near = clamp(srgb_exact_odd(mapped), vec3<f32>(0.0), vec3<f32>(top));
+    }
+    let shown = min(near, vec3<f32>(1.0));
+    let m = lut_apply(shown) + (near - shown);
+    // what grain takes below black or past the peak isn't a colour for the LUT: in HDR all of it is carried over, in
+    // SDR what the Amount leaves of it
+    var grain = vec3<f32>(0.0);
+    if (any(held != e)) {
+        let carried = select(1.0 - amount, 1.0, hdr);
+        grain = (srgb_exact_odd(mul3(into, srgb_linear_odd(e))) - c) * carried;
+    }
+    // (cut to what sRGB shows, 0 to SDR white or the render's peak, before it goes to another space: with the grain, as
+    // an sRGB render cuts the sum)
+    var out = clamp(near + (m - near) * amount + grain, vec3<f32>(0.0), vec3<f32>(top));
+    if (outside) {
+        let hue_m = m - (m.x + m.y + m.z) / 3.0;
+        let hue_near = near - (near.x + near.y + near.z) / 3.0;
+        let before = dot(hue_near, hue_near);
+        // (a LUT that leaves the colour as it is keeps all of it, however little chroma it has; a colour with no chroma
+        // has no hue to keep: the CPU's `UNCHANGED` and `NO_CHROMA`)
+        var kept = 0.0;
+        if (all(abs(m - near) <= vec3<f32>(1e-6))) {
+            kept = 1.0;
+        } else if (before > 1e-20) {
+            kept = clamp(dot(hue_m, hue_near) / before, 0.0, 1.0);
+        }
+        out += (c - near) * max(1.0 + (kept - 1.0) * amount, 0.0);
+    }
+    return srgb_exact_odd(mul3(mat_at(F_LUT_BACK), srgb_linear_odd(out)));
+}
+
 const BAYER_8X8 = array<f32, 64>(
      0.0, 32.0,  8.0, 40.0,  2.0, 34.0, 10.0, 42.0,
     48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0,
@@ -1319,8 +1378,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // --- local (mask) contributions
     var lt: array<f32, MASK_SUMS>;
     var tint_on = false;
-    var tint_dir = vec2<f32>(0.0, 0.0);
-    var tint_amt = 0.0;
+    let blend_mask_colours = pu(F_BLEND_MASK_COLOURS) != 0u;
+    var tint = vec2<f32>(0.0, 0.0);
+    var tint_longest = 0.0;
     let nm = pu(F_NMASK);
     for (var m = 0u; m < nm; m++) {
         let a = masks[m * n + i];
@@ -1333,8 +1393,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (aux[t + MASK_SUMS] > 0.0) {
             tint_on = true;
-            tint_dir = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]);
-            tint_amt = a * aux[t + MASK_SUMS + 3u];
+            let amount = a * aux[t + MASK_SUMS + 3u];
+            let shift = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]) * 0.08 * amount;
+            if (blend_mask_colours) {
+                tint_longest = max(tint_longest, length(shift));
+                tint += shift;
+            } else {
+                tint = shift;
+            }
+        }
+    }
+    if (blend_mask_colours && tint_on) {
+        let tint_len = length(tint);
+        if (tint_len > tint_longest) {
+            tint *= tint_longest / tint_len;
         }
     }
     let l_exp = lt[0];
@@ -1425,7 +1497,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
-        // from V42 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
+        // from V50 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
         let sh_range = pu(F_SH_RANGE) != 0u;
         if (sh_range) {
             delta += hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
@@ -1486,7 +1558,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_CALIB) != 0u || pf(F_SHADOW_TINT) != 0.0) {
         c = calibrate(c);
     }
-    // --- process V43: Blacks above 0
+    // --- process V51: Blacks above 0
     if (pu(F_BLACKS) != 0u) {
         c = blacks_lift(c);
     }
@@ -1542,7 +1614,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     d = color_ops(d, lt[11], lt[12]);
     if (tint_on) {
         let lab = oklab(d);
-        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
+        d = oklab_inv(vec3<f32>(lab.x, lab.y + tint.x, lab.z + tint.y));
     }
 
     // --- the masks' own Point Color, in mask order, each weighted by its alpha
@@ -1686,6 +1758,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // table is on, SDR and tables that don't clip included)
         if (extend_lut) {
             e = lut_extend(e);
+        } else if (pu(F_LUT_CONTINUE) != 0u) {
+            e = lut_continue(e);
         } else {
             var held = e;
             if (clips) {

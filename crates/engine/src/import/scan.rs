@@ -31,6 +31,29 @@ pub(super) fn content_owner(library: &lightcraft_catalog::Catalog, p: &Photo) ->
     library_original(library, p).filter(|o| o.content_hash == p.content_hash).map_or(p.id, |o| o.id)
 }
 
+/// Which photo a lookup names for a content that several have: one in use before one in Recently Deleted (a file whose
+/// content the library has in use brings nothing back), and before a virtual copy in use whose original is there.
+fn standing(library: &lightcraft_catalog::Catalog, id: PhotoId) -> u8 {
+    let deleted = |id: PhotoId| library.photo(id).is_some_and(|p| p.deleted);
+    match library.photo(id) {
+        Some(p) if p.deleted => 0,
+        Some(p) if p.copy_of.is_some_and(deleted) => 1,
+        _ => 2,
+    }
+}
+
+/// Whether the lookup by content names `photo` instead of `named`, which it named so far: of two that stand alike
+/// ([`standing`]) the later one.
+pub(super) fn named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) >= standing(library, named))
+}
+
+/// [`named_instead`] for a photo that was converted from a raw with this content: of two that stand alike the one named
+/// already.
+pub(super) fn conversion_named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) > standing(library, named))
+}
+
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
 /// already). One pass over the library, and a record only for a file that was found: a folder of
 /// a hundred files in a library of millions costs a hundred records.
@@ -66,9 +89,9 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     by_path
 }
 
-/// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it, where a virtual copy counts as its original: [`content_owner`]). One pass over the
-/// library, and an entry only for a content that was asked about.
+/// Which photo of the library has each of the contents `hashes` (where several have it, one in use and then the later
+/// one: [`named_instead`]; a virtual copy counts as its original: [`content_owner`]). One pass over the library, and an
+/// entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
     library: &lightcraft_catalog::Catalog,
     photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
@@ -82,13 +105,17 @@ pub(super) fn library_hashes<'a>(
     for p in photos {
         if let Some(raw) = p.imported_raw_hash()
             && wanted.contains(raw)
+            && conversion_named_instead(library, p.id, by_hash.get(raw).copied())
         {
-            by_hash.entry(raw.to_owned()).or_insert(p.id);
+            by_hash.insert(raw.to_owned(), p.id);
         }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
-            by_hash.insert(h.clone(), content_owner(library, p));
+            let owner = content_owner(library, p);
+            if named_instead(library, owner, by_hash.get(h).copied()) {
+                by_hash.insert(h.clone(), owner);
+            }
         }
     }
     by_hash

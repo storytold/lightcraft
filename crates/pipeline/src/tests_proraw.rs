@@ -146,10 +146,10 @@ fn proraw_shadows_measures_nothing() {
     assert!(range(&s).is_some_and(|r| r.light.is_none()));
 }
 
-/// Where V42 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
+/// Where V50 applies (`docs/hs-range.md`): global Shadows on every photo but Apple ProRAW in its own chain, Shadows in a
 /// mask on none, and the darkest tones of an unedited photo on the default base curve only.
 #[test]
-fn v42_leaves_proraw_and_shadows_in_masks_as_they_were() {
+fn v50_leaves_proraw_and_shadows_in_masks_as_they_were() {
     use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
     let kinds = [
         ("ProRAW", proraw_info()),
@@ -160,7 +160,7 @@ fn v42_leaves_proraw_and_shadows_in_masks_as_they_were() {
     ];
     for (kind, info) in kinds {
         let at = |p: Process, s: &DevelopSettings| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() });
-        let changes = |s: &DevelopSettings| at(Process::V41, s) != at(Process::V42, s);
+        let changes = |s: &DevelopSettings| at(Process::V48, s) != at(Process::V50, s);
         let unedited = DevelopSettings::for_raw(5200.0, 4.0);
         assert_eq!(changes(&unedited), kind == "default curve", "{kind}, unedited");
         let mut s = unedited.clone();
@@ -168,20 +168,20 @@ fn v42_leaves_proraw_and_shadows_in_masks_as_they_were() {
         assert_eq!(changes(&s), kind != "ProRAW", "{kind}, Shadows");
         s.light.shadows = 0.0;
         s.masks.push(gradient(LocalAdjustments { shadows: 60.0, ..Default::default() }));
-        assert!(at(Process::V41, &s) != at(Process::V41, &unedited), "{kind}: the mask lifts something");
+        assert!(at(Process::V48, &s) != at(Process::V48, &unedited), "{kind}: the mask lifts something");
         assert_eq!(changes(&s), kind == "default curve", "{kind}, Shadows in a mask");
-        // nor does the mask take V42's rule when the global slider brings it in
-        let masked = at(Process::V42, &s);
+        // nor does the mask take V50's rule when the global slider brings it in
+        let masked = at(Process::V50, &s);
         s.light.shadows = 0.01;
-        let off = at(Process::V42, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
+        let off = at(Process::V50, &s).iter().zip(&masked).map(|(a, b)| a.abs_diff(*b)).max();
         assert!(off < Some(200), "{kind}: {off:?} of 65535 levels when global Shadows leaves zero");
     }
 }
 
-/// Where process V43 applies (docs/levels.md): Whites and Blacks above 0 on every raw but Apple ProRAW in its own chain, on no
+/// Where process V51 applies (docs/levels.md): Whites and Blacks above 0 on every raw but Apple ProRAW in its own chain, on no
 /// rendered photo, and both sliders in a mask on none.
 #[test]
-fn v43_leaves_proraw_rendered_photos_and_masks_as_they_were() {
+fn v51_leaves_proraw_rendered_photos_and_masks_as_they_were() {
     use crate::tests_blacks::{camera_look, default_curve, gradient, raw};
     let kinds = [
         ("ProRAW", proraw_info(), false),
@@ -192,7 +192,7 @@ fn v43_leaves_proraw_rendered_photos_and_masks_as_they_were() {
     ];
     for (kind, info, covered) in kinds {
         let changes = |s: &DevelopSettings| {
-            let [a, b] = [Process::V42, Process::V43].map(|p| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() }));
+            let [a, b] = [Process::V50, Process::V51].map(|p| deep(&info, &DevelopSettings { process: p.version(), ..s.clone() }));
             a != b
         };
         let unedited = DevelopSettings::for_raw(5200.0, 4.0);

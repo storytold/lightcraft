@@ -725,6 +725,16 @@ pub(crate) fn visible(a: f32) -> bool {
     a.is_finite() && a >= VISIBLE
 }
 
+/// How far a pixel of alpha `a` counts where the light of a photo is measured, besides that alpha: not at all where it has no
+/// colour of its own, and in full from four times [`VISIBLE`], just under the least alpha an 8-bit file holds.
+pub(crate) fn counted(a: f32) -> f32 {
+    if !visible(a) {
+        return 0.0;
+    }
+    let t = ((a / VISIBLE - 1.0) / 3.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Rings [`bleed_colour`] fills: enough for output sharpening and small-radius detail (issue
 /// #3127 tracks the wide-radius stages).
 const BLEED_RINGS: usize = 32;
