@@ -482,6 +482,33 @@ fn a_spot_keeps_its_place_on_the_photo_and_is_listed_where_the_picture_shows_it(
     assert!(both[0].points[0].dist(both[1].points[0]) < 1e-6, "{both:?}");
 }
 
+/// A spot whose source the lens correction shows nowhere is kept as it was made, whatever is done to it or another spot
+/// meanwhile, and is where it was once the correction is gone.
+#[test]
+fn a_spot_without_its_source_in_the_picture_is_kept_through_other_edits() {
+    let mut s = Session::with_demo();
+    let listed = |s: &mut Session| s.execute("spot.list", &json!({})).unwrap()["spots"][0].clone();
+    let distort = |s: &mut Session, by: f64| s.execute("develop.set", &json!({"control": "optics.distortion", "value": by})).unwrap();
+    s.execute("spot.add", &json!({"mode": "clone", "points": [[0.5, 0.5]], "source": [-0.46, -0.46]})).unwrap();
+    s.execute("spot.add", &json!({"mode": "clone", "points": [[0.6, 0.5]], "source": [0.1, 0.0]})).unwrap();
+    let (made, shown) = (spots(&s), listed(&mut s));
+    distort(&mut s, 100.0);
+    assert_eq!(listed(&mut s)["points"], json!([]));
+    s.execute("spot.update", &json!({"index": 1, "move": [0.05, 0.02]})).unwrap();
+    assert_ne!(spots(&s)[1], made[1]);
+    assert_eq!(spots(&s)[0], made[0]);
+    for key in ["move", "moveSource"] {
+        assert!(s.execute("spot.update", &json!({"index": 0, key: [0.02, 0.0]})).is_err(), "{key}");
+    }
+    assert!(s.execute("spot.refreshSource", &json!({"index": 0})).is_err());
+    s.execute("spot.update", &json!({"index": 0, "opacity": 60.0})).unwrap();
+    let now = spots(&s).swap_remove(0);
+    assert_eq!((&now.points, now.source_offset, now.on_photo), (&made[0].points, made[0].source_offset, true));
+    distort(&mut s, 0.0);
+    let back = listed(&mut s);
+    assert_eq!((&back["points"], &back["source"]), (&shown["points"], &shown["source"]));
+}
+
 /// A drag that is given up or changes nothing leaves a photo with old spots as it was.
 #[test]
 fn a_drag_that_changes_nothing_leaves_old_spots_alone() {

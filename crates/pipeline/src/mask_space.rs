@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use lightcraft_develop::{Mask, MaskShape, SegMask, Spot};
+use lightcraft_develop::{Mask, MaskShape, SegMask, Spot, SpotMode};
 use lightcraft_geom::{Orientation, Point};
 
 use crate::geometry::Frame;
@@ -140,7 +140,8 @@ pub fn attach_spot(spot: &mut Spot, frame: &Frame) {
 }
 
 /// Heal spot `spot` with its places and size on the corrected image of `frame`: the inverse of [`attach_spot`]. Points the
-/// warp can't undo have no place there and are left out.
+/// warp can't undo have no place there and are left out: all of them when the image shows its chosen source nowhere, as the
+/// spot has nothing to copy then.
 pub fn spot_on_frame<'a>(spot: &'a Spot, frame: &Frame) -> Cow<'a, Spot> {
     if !spot.on_photo {
         return Cow::Borrowed(spot);
@@ -151,11 +152,19 @@ pub fn spot_on_frame<'a>(spot: &'a Spot, frame: &Frame) -> Cow<'a, Spot> {
     }
     let place = |p: Point| shown_at(&f, p);
     let mut placed = spot.points.iter().filter_map(|p| Some((*p, place(*p)?)));
-    let Some((own, first)) = placed.next() else { return Cow::Owned(Spot { points: Vec::new(), on_photo: false, ..spot.clone() }) };
+    let nowhere = || Cow::Owned(Spot { points: Vec::new(), on_photo: false, ..spot.clone() });
+    let Some((own, first)) = placed.next() else { return nowhere() };
+    let source_offset = match spot.source_offset.map(|o| (o, place(own + o.to_vec()))) {
+        Some((_, Some(s))) => Some(Point::new(s.x - first.x, s.y - first.y)),
+        // (a fill reads no source)
+        Some((o, None)) if spot.mode == SpotMode::Fill => Some(o),
+        Some((_, None)) => return nowhere(),
+        None => None,
+    };
     Cow::Owned(Spot {
         points: std::iter::once(first).chain(placed.map(|(_, p)| p)).collect(),
         size: spot.size / warp_scale(&f, first),
-        source_offset: spot.source_offset.map(|o| place(own + o.to_vec()).map_or(o, |s| Point::new(s.x - first.x, s.y - first.y))),
+        source_offset,
         on_photo: false,
         ..*spot
     })
@@ -164,7 +173,12 @@ pub fn spot_on_frame<'a>(spot: &'a Spot, frame: &Frame) -> Cow<'a, Spot> {
 /// Where the corrected image of `f` ([`Frame::for_mask`]) shows place `p` of the photo; `None` where its warp takes nothing.
 fn shown_at(f: &Frame, p: Point) -> Option<Point> {
     let Some(warp) = f.mask_warp() else { return Some(p) };
-    warp.from_source(Point::new(p.x * f.ow, p.y * f.oh)).map(|q| Point::new(q.x / f.ow, q.y / f.oh))
+    let q = warp.from_source(Point::new(p.x * f.ow, p.y * f.oh)).map(|q| Point::new(q.x / f.ow, q.y / f.oh))?;
+    // strong distortion folds what is far out of the picture back over it, flipped or turned half round: that is not
+    // where it shows `p`
+    let l = f.ow.max(f.oh).max(1e-9);
+    let [a, b, c, d] = jacobian(&|p| f.norm_to_mask(p), q, f.ow / l, f.oh / l)?;
+    (a * d - b * c > 0.0 && a + d > 0.0).then_some(q)
 }
 
 /// Spot `own`, which is on the photo, with its places edited on the corrected image of `frame`: `edited` is what
@@ -580,6 +594,45 @@ mod tests {
         let first = edited.points[0];
         edited.source_offset = Some(Point::new(1.5 - first.x, -0.5 - first.y));
         assert_eq!(attach_edited(&own, &edited, &frame), None);
+    }
+
+    /// Strong distortion shows a source near the corner nowhere: the spot changes nothing meanwhile, rather than copy from
+    /// another place, and is back when the distortion is gone.
+    #[test]
+    fn a_spot_waits_while_the_corrected_image_does_not_show_its_source() {
+        let (w, h) = (300usize, 200usize);
+        // a dark speck in the middle, which a spot on it takes away
+        let photo = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            let d = (x as f64 + 0.5 - 150.0).hypot(y as f64 + 0.5 - 100.0);
+            [if d < 4.0 { 0.0 } else { 0.4 }; 3]
+        });
+        let render = |s: &DevelopSettings, spots: &[Spot]| {
+            let frame = Frame::new(w, h, s, false);
+            let mut img = frame.sample(&photo, w, h);
+            crate::spots::apply(&mut img, spots, &frame, frame.px_per_long(w), crate::spots::HealMethod::of(s));
+            img
+        };
+        let plain = DevelopSettings::default();
+        let mut distorted = plain.clone();
+        distorted.optics.distortion = 100.0;
+        let frame = Frame::new(w, h, &distorted, false);
+        let target = Point::new(0.5, 0.5);
+        // (for the second one, inverting the warp ends at a place folded over from far out of the picture)
+        for source in [Point::new(0.04, 0.04), Point::new(0.03, 0.03)] {
+            for mode in [SpotMode::Clone, SpotMode::Heal] {
+                let source_offset = Some(Point::new(source.x - target.x, source.y - target.y));
+                let spot = Spot { mode, points: vec![target], size: 9.0 / w as f64, source_offset, on_photo: true, ..Default::default() };
+                let case = format!("{mode:?} from {source:?}");
+                assert!(spot_on_frame(&spot, &frame).points.is_empty(), "{case}");
+                let with = render(&distorted, std::slice::from_ref(&spot));
+                assert!(with.data == render(&distorted, &[]).data, "{case}: it copied from another place");
+                assert!(render(&plain, std::slice::from_ref(&spot)).get(150, 100)[0] > 0.35, "{case}: it did not come back");
+            }
+        }
+        // a fill reads no source, so it needs none in the picture
+        let source_offset = Some(Point::new(-0.46, -0.46));
+        let fill = Spot { mode: SpotMode::Fill, points: vec![target], source_offset, on_photo: true, ..Default::default() };
+        assert_eq!(spot_on_frame(&fill, &frame).points.len(), 1);
     }
 
     /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where

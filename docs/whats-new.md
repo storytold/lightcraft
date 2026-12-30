@@ -576,7 +576,8 @@
 ### Heal spots stay in place when you correct perspective
 - A spot made with Remove, Heal, Clone or Content-Aware now stays on what it covers, and its source with it, when you
   change Perspective Correction, the Transform sliders or a lens correction. Before, the photo moved under the spots:
-  dust that was gone came back beside the healed place (#7431).
+  dust that was gone came back beside the healed place (#7431). Where a very strong correction shows a spot's source
+  nowhere, the spot changes nothing until the correction is reduced.
 - Photos healed before look the same. Their spots follow too, from the next edit on.
 - The library is upgraded for this (format 42), and older versions of LightCraft can't open it then. Copies of its catalog
   from before (snapshot and log) are kept beside it, but not of its preferences: to be able to go back, see

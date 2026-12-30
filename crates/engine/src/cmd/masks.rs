@@ -1354,7 +1354,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "List Spots",
                 [],
                 None,
-                "{id?: photo (default: the active photo)} → {spots: [{mode, points: [[x, y]], source: [dx, dy]|null, size, feather, opacity}], activeSpot} with their places as spot.add and spot.update take them: on the photo as the lens and perspective corrections show it, before the crop. The photo's settings hold a spot marked `on_photo` where it is on the photo before those corrections",
+                "{id?: photo (default: the active photo)} → {spots: [{mode, points: [[x, y]], source: [dx, dy]|null, size, feather, opacity}], activeSpot} with their places as spot.add and spot.update take them: on the photo as the lens and perspective corrections show it, before the crop. A spot without points, or its source, is shown nowhere by those corrections: it changes nothing until it is again. The photo's settings hold a spot marked `on_photo` where it is on the photo before those corrections",
                 has_active,
                 |s, p| {
                     let id = spot_photo(s, p, "spot.list")?;
@@ -1391,7 +1391,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let moved = ["move", "source", "moveSource"].iter().any(|k| point(p, k).is_some());
                     if moved && spots_shown(s, id).get(i).is_some_and(|sp| sp.points.is_empty()) {
-                        return Err(bad(c, "the lens or perspective correction leaves nothing of this spot in the picture: it can't be moved"));
+                        return Err(bad(c, SPOT_NOT_SHOWN));
                     }
                     spot_edit(s, id, i, "Edit Spot", |sp| {
                         if let Some(d) = point(p, "move") {
@@ -1437,6 +1437,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = spot_index(s, p, c, id)?;
                     let dd = (*s.develop_of(id).unwrap_or_default()).clone();
                     let spot = s.spots_on_frame(id, &dd).swap_remove(i);
+                    if spot.points.is_empty() {
+                        return Err(bad(c, SPOT_NOT_SHOWN));
+                    }
                     let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
                     spot_edit(s, id, i, "Refresh Source", |spot| spot.source_offset = Some(next))?;
                     Ok(json!({"index": i, "source": [next.x, next.y]}))
@@ -1574,6 +1577,9 @@ fn spot_index(s: &Session, p: &Value, c: &str, id: PhotoId) -> Result<usize> {
     }
     Ok(i)
 }
+
+/// Why a spot that has no points on the corrected frame can't be moved or given another source.
+const SPOT_NOT_SHOWN: &str = "the lens or perspective correction shows this spot or its source nowhere: it can't be moved";
 
 /// Edit spot `i` of photo `id`. `f` gets it with its places and size on the corrected frame.
 fn spot_edit(s: &mut Session, id: PhotoId, i: usize, label: &str, f: impl FnOnce(&mut Spot)) -> Result<()> {
