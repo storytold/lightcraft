@@ -285,8 +285,8 @@ pub(crate) fn remeasure_for_choice(
 
 /// Whether `a` and `b` give the same positive of a scan.
 pub(crate) fn converts_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
-    use lightcraft_pipeline::negative::enabled;
-    enabled(a) == enabled(b) && (!enabled(a) || read_by_conversion(&a.negative) == read_by_conversion(&b.negative))
+    use lightcraft_pipeline::negative::{carried, enabled};
+    enabled(a) == enabled(b) && carried(a) == carried(b) && (!enabled(a) || read_by_conversion(&a.negative) == read_by_conversion(&b.negative))
 }
 
 /// `n` as the conversion reads it: out of range numbers fitted, and the Advanced-only choices

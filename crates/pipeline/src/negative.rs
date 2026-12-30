@@ -8,7 +8,7 @@
 //! and a full-size export all convert with the same numbers.
 
 use lightcraft_color::{Mat3, REC2020, SRGB};
-use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement};
+use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement, Process};
 use lightcraft_film::{Analysis, Converter, Encoding, Look, Measurement, Params, Preset, Sliders, Tables, Tone, WbPreset};
 use lightcraft_raster::{Rgb32f, par_rows};
 
@@ -37,6 +37,20 @@ fn unit(v: f32) -> f32 {
 /// (`develop.sectionEnabled`), which keeps the settings for switching it on again.
 pub fn enabled(s: &DevelopSettings) -> bool {
     s.negative.enabled && s.section_enabled("negative")
+}
+
+/// The first process that converts for the edits that follow: the positive keeps its tones above white as linear
+/// values above 1.
+const CARRIED_FROM: Process = Process::V53;
+
+/// Whether the conversion of `s` keeps the tones above white for the later stages ([`CARRIED_FROM`]).
+pub fn carried(s: &DevelopSettings) -> bool {
+    enabled(s) && s.process.process() >= CARRIED_FROM
+}
+
+/// What the positive of a scan depends on in `s`, for cache keys: `None` while it converts no negative.
+pub fn cache_key(s: &DevelopSettings) -> Option<String> {
+    enabled(s).then(|| format!("{:?} {}", s.negative, carried(s)))
 }
 
 /// The film preset `n` names (Standard for a name no preset has).
@@ -149,12 +163,18 @@ fn measurement_of(m: &NegativeMeasurement) -> Measurement {
     Measurement { base: f32x3(m.base), black: f32x3(m.black), white: f32x3(m.white), balance: f32x3(m.balance) }
 }
 
-/// The converter of `n`, for linear sRGB samples.
+/// The converter of `n`, for linear sRGB samples, as the processes before [`CARRIED_FROM`] convert.
 pub fn converter(n: &Negative) -> Converter {
     let n = &n.sanitized();
     let (p, a) = params(n);
     let neutral = if n.advanced { n.gray.map(f32x3) } else { None };
     Converter::new(&a, &p, Encoding::Linear, neutral)
+}
+
+/// The converter `s` renders with.
+fn rendering_converter(s: &DevelopSettings) -> Converter {
+    let c = converter(&s.negative);
+    if carried(s) { c.with_headroom() } else { c }
 }
 
 /// The conversion of `s` one pixel at a time, for stages that read only some of the source's
@@ -172,7 +192,7 @@ impl Pixels {
         if !enabled(s) {
             return None;
         }
-        let converter = converter(&s.negative);
+        let converter = rendering_converter(s);
         let mut tables = Box::new(Tables::blank());
         converter.tables(&mut tables);
         Some(Pixels { converter, tables, into: to_srgb().to_f32(), back: to_rec2020().to_f32() })
@@ -217,7 +237,7 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
 /// few samples (a picker): the identity while the settings convert no negative.
 pub fn pixel_converter(s: &DevelopSettings) -> impl Fn([f32; 3]) -> [f32; 3] + use<> {
     let on = enabled(s).then(|| {
-        let c = converter(&s.negative);
+        let c = rendering_converter(s);
         let mut tables = Box::new(Tables::blank());
         c.tables(&mut tables);
         (c, tables)
@@ -544,6 +564,40 @@ mod tests {
             c.iter().cloned().fold(f32::MIN, f32::max) - c.iter().cloned().fold(f32::MAX, f32::min)
         };
         assert!(chroma(40.0) > chroma(0.0) && chroma(0.0) > chroma(-40.0), "{} {} {}", chroma(-40.0), chroma(0.0), chroma(40.0));
+    }
+
+    /// Two tones the conversion puts above white, and what the Edit panel makes of them.
+    #[test]
+    fn exposure_and_highlights_bring_back_tones_above_white() {
+        // (over dark tones: Highlights works by the frame's range)
+        let bright = |x| if x < 32 { 1.05 } else { 1.15 };
+        let src = Rgb32f::from_fn(64, 64, |x, y| scan_of([if y < 32 { x as f32 / 80.0 } else { bright(x) }; 3]));
+        let gap = |process: Process, edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.negative.enabled = true;
+            edit(&mut s);
+            let img = crate::render(&src, &crate::SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 64)).image;
+            i32::from(img.get(56, 56)[1]) - i32::from(img.get(8, 56)[1])
+        };
+        let edits: [(&str, &dyn Fn(&mut DevelopSettings)); 2] =
+            [("Exposure", &|s| s.light.exposure = -2.0), ("Highlights", &|s| s.light.highlights = -100.0)];
+        for (name, edit) in edits {
+            assert!(gap(Process::V48, edit) <= 1, "{name}: V48 clips both to one tone");
+            assert!(gap(CARRIED_FROM, edit) > 1, "{name}: {}", gap(CARRIED_FROM, edit));
+        }
+    }
+
+    /// Update to Current Process changes the positive, so nothing cached of the old one is reused.
+    #[test]
+    fn a_process_that_converts_another_way_has_another_cache_key() {
+        let on = |process: Process| {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.negative.enabled = true;
+            s
+        };
+        assert_ne!(cache_key(&on(Process::V48)), cache_key(&on(CARRIED_FROM)));
+        assert_eq!(cache_key(&on(Process::V41)), cache_key(&on(Process::V48)));
+        assert_eq!(cache_key(&DevelopSettings::default()), None);
     }
 
     #[test]

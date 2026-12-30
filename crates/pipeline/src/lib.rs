@@ -775,7 +775,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         // and the local tone mapping
         local_tone::enabled(info, s),
         // and Convert Negative
-        negative::enabled(s).then(|| format!("{:?}", s.negative)),
+        negative::cache_key(s),
         src_long,
         // and the lens blur (after noise reduction, but a draft must not reuse planes without it)
         lens_blur::key(s, masks::max_masks(&frame, w, h)),

@@ -153,6 +153,14 @@ impl Curve {
             && self.soft_lows <= 0.0
     }
 
+    /// The curve's slope at white in stops of light out per stop in: how it goes on past its end.
+    pub fn slope_at_white(&self) -> f32 {
+        const H: f32 = 1.0 / 1024.0;
+        let top = self.apply(1.0);
+        // (d ln(linear) is 2.4 · d encoded / (encoded + 0.055) on both sides)
+        ((top - self.apply(1.0 - H)) / H * 1.055 / (top + 0.055)).max(0.0)
+    }
+
     /// `x` (sRGB-encoded, 0..1) through the curve, 0..1.
     pub fn apply(&self, x: f32) -> f32 {
         let mut y = finite(x, 0.0).clamp(0.0, 1.0);

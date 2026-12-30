@@ -1146,10 +1146,10 @@ mod tests {
     fn a_negatives_subject_is_estimated_on_the_positive() {
         use crate::negative::{positive, scan_of};
         // stripes on the scan that both convert to white: contrast everywhere on the scan, none
-        // in the positive
+        // in the positive (up to process V48, which clips them there)
         let (a, b) = (scan_of([1.0; 3]), scan_of([1.4; 3]));
         let scan = Rgb32f::from_fn(384, 256, |x, _| if x % 8 < 4 { a } else { b });
-        let off = on(50.0);
+        let off = DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..on(50.0) };
         let mut converting = off.clone();
         converting.negative.enabled = true;
         let estimate = |img: &Rgb32f, s: &DevelopSettings| subject_estimate(img, s, None).unwrap().plane.data;
