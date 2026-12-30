@@ -1006,6 +1006,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_header_with_line_breaks_is_measured_and_elided_on_one_line() {
+        let width = |s: &str| {
+            assert!(!s.contains(['\r', '\n', '\u{2028}', '\u{2029}']));
+            s.chars().count() as f32
+        };
+        assert_eq!(elide_head("Night\r\nsky", 9.0, width), "Night sky");
+        assert_eq!(elide_head("Night\nsky", 8.0, width), "Night s…");
+        assert_eq!(elide_head("Pictures/Night\u{2028}sky", 11.0, width), "…/Night sky");
+        assert_eq!(elide_head("\n", 8.0, width), "…");
+    }
+
+    #[test]
     fn eliding_long_album_names_and_paths_takes_logarithmically_many_measurements() {
         for (text, expected) in [("夏".repeat(10_000), "夏夏夏夏夏夏夏…"), ("a/".repeat(5_000) + "bc", "…/a/a/bc")] {
             let calls = std::cell::Cell::new(0);
@@ -1280,8 +1292,15 @@ pub(crate) fn one_line(painter: &egui::Painter, text: &str, font: egui::FontId, 
 /// most, stays; a single name still too long loses its end (`2024-06-12 Tri…`: folders tend to
 /// differ at the start). Cuts fall on characters. The result is never empty.
 pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> String {
+    // A line break can make a longer prefix narrower. Measure the same single
+    // line we draw, leaving the caller's original title intact for its tooltip.
+    let line = lightcraft_catalog::keywords::one_line(text);
+    if line.is_empty() {
+        return "…".to_string();
+    }
+    let text = line.as_ref();
     if width(text) <= max {
-        return text.to_string();
+        return line.into_owned();
     }
     // Each measurement can lay out the entire candidate. Search for the first
     // fitting path suffix, then the longest fitting prefix of a single name.
