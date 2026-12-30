@@ -23,7 +23,7 @@ use crate::safety::{self, notice};
 use crate::store::{Originals, content_hash, download_name, storage_key};
 use crate::ui_prefs::{self, PrefsWriter};
 use crate::wire::ThumbIndex;
-use crate::workers::{THUMB_INDEX, Workers};
+use crate::workers::{Pool, THUMB_INDEX, Workers};
 
 /// The web picker's accept list, derived from the engine's import extensions (both
 /// cases) so no format the engine can import is silently filtered out of the dialog.
@@ -67,12 +67,14 @@ pub(crate) fn request_repaint() {
     });
 }
 
-/// URL options (`?bench&store=idb&workers=2&reset&host=parent`).
+/// URL options (`?bench&store=idb&workers=2&gpu&reset&host=parent`).
 struct Options {
     bench: bool,
     /// "opfs" (default: OPFS, falling back to IndexedDB), "idb" or "memory".
     store: String,
     workers: Option<usize>,
+    /// The render workers try the GPU first.
+    gpu: bool,
     reset: bool,
     /// The raw query string, for the host mode ([`crate::host::transport_for`]).
     query: String,
@@ -98,6 +100,7 @@ impl Options {
             // the library in browser storage, so it always runs on the demo photos in an unsaved library
             store: if bench { "memory".into() } else { get("store").filter(|s| s == "idb" || s == "memory").unwrap_or_else(|| "opfs".into()) },
             workers: get("workers").and_then(|v| v.parse().ok()).map(|n: usize| n.min(crate::workers::MAX_WORKERS)),
+            gpu: get("gpu").is_some_and(|v| v != "0"),
             reset: get("reset").is_some(),
             query: q,
         }
@@ -685,7 +688,7 @@ impl WebApp {
         let cache = app.session.media.rendered.clone();
         let workers = (n > 0).then(|| {
             Workers::start(
-                n,
+                Pool { workers: n, gpu: opts.gpu },
                 backend.as_ref().map_or("memory", |b| b.kind()),
                 backend.clone(),
                 index,
@@ -934,7 +937,7 @@ impl WebApp {
             "dirty": self.pending_writes(),
             "flushing": self.flushing.get(),
             "saveError": self.files.error(),
-            "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline},
+            "workers": {"alive": alive, "ready": ready, "remoteJobs": remote, "inlineJobs": inline, "gpuJobs": self.workers.as_ref().map_or(0, Workers::gpu_jobs)},
             "originalsInMemory": orig_n,
             "originalBytesInMemory": orig_bytes,
             "renderQueue": self.app.renderer.queued(),

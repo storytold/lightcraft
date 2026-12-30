@@ -16,6 +16,8 @@ craft-pdf-print = { package = "craft-pdf", git = "https://github.com/storytold/c
 craft = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["ui", "window", "keymap"] }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
+# Opens the browser build's WebGPU device
+craft-gpu-device = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false }
 # Locale sorting for names people see (the Folders tree), on ICU4X collation data it embeds
 craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["collate"] }
 # Agents in the open window: the agent settings, the ArtCraft Launcher's switch, the connection file

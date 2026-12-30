@@ -1,7 +1,9 @@
 //! The wgpu device, the compiled kernels, buffers, dispatch and readback.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A kernel module: WGSL source, its storage bindings (name, writable, element type) after the
 /// parameter block `P` (binding 0), and its entry points.
@@ -170,6 +172,7 @@ async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
 /// compiles each one, single-threaded, inside `create_compute_pipeline`. The
 /// device takes pipeline creation from any thread, so the entry points are shared out to worker
 /// threads. This thread works too: every kernel is built even when no thread can be started.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
     let scopes = push_scopes(device);
     let prepared = prepare_modules(device);
@@ -197,6 +200,27 @@ fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>,
         return Err(e);
     }
     Ok(built.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// [`build_kernels`] in a browser: no threads there, and the page's GPU process compiles the pipelines.
+#[cfg(target_arch = "wasm32")]
+async fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
+    let scopes = push_scopes(device);
+    let prepared = prepare_modules(device);
+    if let Some(e) = pop_scopes(scopes).await {
+        return Err(e);
+    }
+    let mut built = HashMap::new();
+    for (m, p) in MODULES.iter().zip(&prepared) {
+        let scopes = push_scopes(device);
+        for &entry in m.entries {
+            built.insert(entry, build_kernel(device, p, entry));
+        }
+        if let Some(e) = pop_scopes(scopes).await {
+            return Err(e);
+        }
+    }
+    Ok(built)
 }
 
 /// Every module's shader and layouts.
@@ -237,6 +261,7 @@ fn build_kernel(device: &wgpu::Device, p: &Prepared, entry: &'static str) -> Ker
 }
 
 /// One worker of [`build_kernels`]: build kernels until none is left; the first error its scopes caught.
+#[cfg(not(target_arch = "wasm32"))]
 fn build_jobs(
     device: &wgpu::Device,
     jobs: &[(&Prepared, &'static str)],
@@ -408,6 +433,7 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// Whether wgpu reported the render device lost.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Relaxed)
 }
@@ -555,6 +581,7 @@ fn module_source(m: &Module, consts: &str) -> String {
 impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
         let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
@@ -578,13 +605,37 @@ impl Gpu {
         Gpu::with_device(device, queue, info, limits, false)
     }
 
+    /// A device of its own in a browser (in a page or a Web Worker), or why there is none.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn request() -> Result<Gpu, String> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
+        let request = craft_gpu_device::Request { label: Some("lightcraft"), ..Default::default() };
+        let opened = craft_gpu_device::open_async(&wgpu::Instance::new(desc), None, &craft_gpu_device::Preference::Auto, &request)
+            .await
+            .map_err(|e| format!("no WebGPU device: {e}"))?;
+        let (device, queue) = (opened.device, opened.queue);
+        let mut info = opened.adapter.get_info();
+        if info.name.is_empty() {
+            // (a browser may keep the adapter's name to itself)
+            info.name = "WebGPU".into();
+        }
+        let limits = capped(device.limits(), None);
+        enough_bindings(&info, &limits)?;
+        let started = web_time::Instant::now();
+        let kernels = build_kernels(&device).await.map_err(|e| format!("{}: kernels failed to build ({e})", info.name))?;
+        Ok(Gpu::assemble(device, queue, info, limits, false, kernels, started.elapsed().as_millis()))
+    }
+
     /// The renderer on the window's device ([`crate::adopt_window_device`]), within its limits
     /// lowered by `LIGHTCRAFT_GPU_LIMITS` as a device of its own would be.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adopt(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Result<Gpu, String> {
         Gpu::adopt_capped(device, queue, info, limits_override())
     }
 
     /// [`Gpu::adopt`] with the limits override given (`LIGHTCRAFT_GPU_LIMITS`, parsed).
+    #[cfg(not(target_arch = "wasm32"))]
     fn adopt_capped(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, cap: Option<(u64, u64)>) -> Result<Gpu, String> {
         let limits = capped(device.limits(), cap);
         Gpu::with_device(device, queue, info, limits, true)
@@ -592,9 +643,10 @@ impl Gpu {
 
     /// The renderer on an existing device: the window's (`window`, see [`crate::adopt_window_device`])
     /// or one [`Gpu::new`] created with `limits`. Builds the kernels (~0.4–2 s: not on the UI thread).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, limits: wgpu::Limits, window: bool) -> Result<Gpu, String> {
         enough_bindings(&info, &limits)?;
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let kernels = match build_kernels(&device) {
             Ok(kernels) => kernels,
             Err(e) => {
@@ -968,6 +1020,13 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
+        #[cfg(target_arch = "wasm32")]
+        if let Err(e) = map_later(&slice).await {
+            let _ = index;
+            fail(FailKind::Fatal, format!("readback failed: {e}"));
+            return zeros();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Err(why) = self.map_now(&slice, index) {
             fail(FailKind::Fatal, format!("readback failed: {why}"));
             return zeros();
@@ -1000,6 +1059,7 @@ impl Gpu {
     }
 
     /// Map `slice` and wait for it: the copy into it was submission `index`.
+    #[cfg(not(target_arch = "wasm32"))]
     fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -1016,6 +1076,36 @@ impl Gpu {
             Err(e) => Err(format!("map callback: {e}")),
         }
     }
+}
+
+/// Map `slice` from a browser's event loop: ready once the map callback has run.
+#[cfg(target_arch = "wasm32")]
+fn map_later(slice: &wgpu::BufferSlice<'_>) -> impl Future<Output = Result<(), String>> + use<> {
+    use std::task::{Poll, Waker};
+    #[derive(Default)]
+    struct Mapped {
+        result: Option<Result<(), String>>,
+        waker: Option<Waker>,
+    }
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Mapped::default()));
+    let theirs = shared.clone();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let mut m = theirs.lock().unwrap_or_else(|e| e.into_inner());
+        m.result = Some(r.map_err(|e| e.to_string()));
+        if let Some(w) = m.waker.take() {
+            w.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut m = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match m.result.take() {
+            Some(r) => Poll::Ready(r),
+            None => {
+                m.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    })
 }
 
 /// The finish kernel binds ten storage buffers (WebGPU promises eight).
@@ -1046,10 +1136,12 @@ fn copy_chunks_per_task(bytes: usize) -> usize {
 
 /// Longest wait for a render's GPU work: beyond it the render fails over to the CPU (drivers
 /// normally reset a hung GPU much sooner).
+#[cfg(not(target_arch = "wasm32"))]
 const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Whether to turn down an adapter of `device_type`: a software rasterizer (llvmpipe / lavapipe,
 /// WARP) is slower than the CPU pipeline, so it is refused unless `allow_software`.
+#[cfg(not(target_arch = "wasm32"))]
 fn refuse_adapter(device_type: wgpu::DeviceType, allow_software: bool) -> bool {
     device_type == wgpu::DeviceType::Cpu && !allow_software
 }
@@ -1057,6 +1149,7 @@ fn refuse_adapter(device_type: wgpu::DeviceType, allow_software: bool) -> bool {
 /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1`: accept a software adapter. For tests on machines without a
 /// GPU (Mesa lavapipe on Linux, WARP on Windows), so the CPU ↔ GPU equivalence tests run there
 /// instead of skipping; the app never sets it (software rendering is slower than the CPU pipeline).
+#[cfg(not(target_arch = "wasm32"))]
 fn software_allowed() -> bool {
     std::env::var("LIGHTCRAFT_GPU_ALLOW_SOFTWARE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
@@ -1064,6 +1157,7 @@ fn software_allowed() -> bool {
 /// `LIGHTCRAFT_GPU_LIMITS`: lower the device limits, e.g. to reproduce a smaller adapter.
 /// `webgpu` / `downlevel` = 128 MiB storage bindings and 256 MiB buffers (the WebGPU defaults),
 /// `<n>` = n MiB storage bindings and 2n MiB buffers. Returns (binding bytes, buffer bytes).
+#[cfg(not(target_arch = "wasm32"))]
 fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&std::env::var("LIGHTCRAFT_GPU_LIMITS").ok()?)
 }
@@ -1107,6 +1201,7 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<wgpu::PollSta
 }
 
 /// See [`crate::read_texture`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1175,6 +1270,7 @@ pub(crate) fn read_texture(
     Ok(lightcraft_raster::Rgba8 { width, height, data })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_limits(v: &str) -> Option<(u64, u64)> {
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {

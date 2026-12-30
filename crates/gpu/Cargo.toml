@@ -18,12 +18,19 @@ lightcraft-faces = { workspace = true }
 lightcraft-pipeline = { workspace = true }
 log = { workspace = true }
 
-# Native only: Metal / Vulkan / DX12 through wgpu (pure Rust; the drivers are the system's).
-# The browser build keeps the CPU pipeline (WebGPU needs async device creation: see docs/gpu-pipeline.md).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { workspace = true }
-pollster = { workspace = true }
 bytemuck = { workspace = true }
+web-time = { workspace = true }
+
+# WebGPU; one thread per module instance, so the device may sit in the statics it sits in natively
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+# opens the browser's device
+craft-gpu-device = { workspace = true }
+
+# Native: Metal / Vulkan / DX12 through wgpu (pure Rust; the drivers are the system's).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true }
 # the SAM 3 backbone kernels (`sam` feature) implement `lightcraft_segment::BackboneAccel`
 lightcraft-segment = { workspace = true, optional = true }
 

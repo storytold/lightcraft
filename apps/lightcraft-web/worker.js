@@ -7,7 +7,7 @@ self.onmessage = async (e) => {
   self.onmessage = null;
   try {
     await init({ module_or_path: e.data.module });
-    worker_main(e.data.store);
+    worker_main(e.data.store, !!e.data.gpu);
   } catch (err) {
     // surfaces as the Worker's `error` event on the page, which falls back to inline rendering
     setTimeout(() => { throw err; });

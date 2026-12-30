@@ -56,7 +56,7 @@ thread_local! {
 /// Entry point of a render worker (called by `worker.js` after instantiating the module).
 /// `store` is the backend kind the page uses ("opfs", "idb" or "memory").
 #[wasm_bindgen]
-pub fn worker_main(store: String) {
+pub fn worker_main(store: String, gpu: bool) {
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
     // The main thread sends jobs only after "ready", i.e. once storage is open, and one at a time.
@@ -71,6 +71,15 @@ pub fn worker_main(store: String) {
                 }
             },
         };
+        if gpu {
+            // (a render before the device is up runs on the CPU)
+            wasm_bindgen_futures::spawn_local(async {
+                match lightcraft_gpu::web::start().await {
+                    Ok(name) => log::info!("render worker: renders on the GPU ({name})"),
+                    Err(e) => log::info!("render worker: renders on the CPU: {e}"),
+                }
+            });
+        }
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
             let (s, b) = (s.clone(), backend.clone());
@@ -126,7 +135,14 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let rendered = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        let prepared = CORE.with(|c| c.borrow_mut().prepare(&job, original.as_deref()))?;
+        let rendered = match prepared.render_gpu(&job).await {
+            Ok(r) => {
+                set(&out, "gpu", &true.into());
+                r
+            }
+            Err(_) => prepared.render(&job)?,
+        };
         let mut stored = 0;
         if let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
@@ -208,6 +224,8 @@ struct Inner {
     remote_done: u64,
     inline_done: u64,
     inline_this_frame: bool,
+    /// Of `remote_done`, those drawn on the GPU.
+    gpu_done: u64,
 }
 
 impl Inner {
@@ -238,12 +256,19 @@ const MAX_FAILED_STARTS: usize = 3;
 #[derive(Clone)]
 pub struct Workers(Rc<RefCell<Inner>>);
 
+/// How many render workers to start (none: every job runs inline), and whether they try the GPU first.
+#[derive(Clone, Copy)]
+pub struct Pool {
+    pub workers: usize,
+    pub gpu: bool,
+}
+
 impl Workers {
-    /// Start `n` workers (none: every job runs inline). `store` is the backend kind for workers.
+    /// Start the workers of `pool`. `store` is the backend kind for workers.
     /// `index` lists the stored thumbnails of `cache`, the session's rendered-thumbnail cache
     /// now: watching it from the start, a clear before the first render request still counts.
     pub fn start(
-        n: usize,
+        pool: Pool,
         store: &str,
         backend: Option<Backend>,
         index: ThumbIndex,
@@ -264,6 +289,7 @@ impl Workers {
             remote_done: 0,
             inline_done: 0,
             inline_this_frame: false,
+            gpu_done: 0,
         })));
         let module = get(&js_sys::global(), "lightcraftModule");
         if module.is_undefined() {
@@ -272,7 +298,7 @@ impl Workers {
         }
         let mut slots = WorkerSlots::default();
         let mut failed = 0;
-        for attempt in 0..n.min(MAX_WORKERS) {
+        for attempt in 0..pool.workers.min(MAX_WORKERS) {
             if failed >= MAX_FAILED_STARTS {
                 log::warn!("render workers: {failed} failed to start in a row; not trying the rest");
                 break;
@@ -301,6 +327,7 @@ impl Workers {
             let init = Object::new();
             set(&init, "module", &module);
             set(&init, "store", &store.into());
+            set(&init, "gpu", &pool.gpu.into());
             if let Err(e) = worker.post_message(&init) {
                 log::warn!("render worker {attempt}: {e:?}");
                 // It never joins the list, so it must not answer to the index of the next worker.
@@ -409,6 +436,7 @@ impl Workers {
             });
         }
         g.remote_done += 1;
+        g.gpu_done += u64::from(get(&data, "gpu").is_truthy());
         let mut slide_photo = None;
         let rendered = match (rendered, &b.slide) {
             (Ok(mut r), Some(slide)) => {
@@ -446,6 +474,11 @@ impl Workers {
         }
         g.index.dirty = false;
         Some(g.index.to_json())
+    }
+
+    /// Jobs the workers drew on the GPU.
+    pub fn gpu_jobs(&self) -> u64 {
+        self.0.borrow().gpu_done
     }
 
     /// (workers alive, workers ready, jobs done remotely, jobs done inline).

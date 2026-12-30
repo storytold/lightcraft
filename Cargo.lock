@@ -1852,6 +1852,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
+dependencies = [
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
+name = "craft-gpu-device"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
+dependencies = [
+ "craft-gpu",
+ "log",
+ "pollster 0.4.0",
+ "wgpu",
+]
+
+[[package]]
 name = "craft-heif"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=ef61dfcc77558e2c2caea9664c19b35c31a54456#ef61dfcc77558e2c2caea9664c19b35c31a54456"
@@ -6044,6 +6064,7 @@ version = "0.24.0"
 dependencies = [
  "bytemuck",
  "candle-core",
+ "craft-gpu-device",
  "lightcraft-color",
  "lightcraft-denoise",
  "lightcraft-develop",
@@ -6058,6 +6079,7 @@ dependencies = [
  "lightcraft-testkit",
  "log",
  "pollster 1.0.3",
+ "web-time",
  "wgpu",
 ]
 
@@ -6312,6 +6334,7 @@ dependencies = [
  "lightcraft-codecs",
  "lightcraft-color",
  "lightcraft-engine",
+ "lightcraft-gpu",
  "lightcraft-preview",
  "lightcraft-raster",
  "lightcraft-raw",

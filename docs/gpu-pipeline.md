@@ -347,8 +347,10 @@ walks the drive.
   [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)). An export whose
   frame buffers exceed that limit does not fall back: the GPU finishes it in row bands (see
   [Limits](#limits-failures-and-the-cpu-fallback)).
-- wasm32: the crate compiles to the CPU fallback (WebGPU needs asynchronous device creation and a
-  device shared with the canvas — open item below).
+- wasm32: the calls above return the CPU fallback, since a browser can't block on the device. A caller that can wait
+  uses `lightcraft_gpu::web` (`start`, then `try_render`): the same kernels and stages, with device creation, error
+  scopes and readbacks awaited. The render workers do so when the page is opened with `?gpu` (see
+  [web.md](web.md)); each worker has a device of its own, opened by `craft-gpu-device`.
 
 ## Structure
 - Shared parameters, so the two implementations cannot drift apart: `pipeline::plan` (effective
@@ -877,7 +879,8 @@ candle on the CPU from then on (`Sam3::detr_fallback`, `Sam3::mask_fallback`, th
 on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of it off the GPU.
 
 ## Open items
-- WebGPU in the browser build (async init, single device per canvas).
+- WebGPU in the browser build is opt-in (`?gpu`), and its results are read back rather than drawn straight to the
+  canvas.
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
 - Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit
   (24 MP+ on WebGPU-default limits, 60 MP+ on most desktop adapters): these now prepare on the

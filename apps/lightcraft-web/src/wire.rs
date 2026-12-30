@@ -343,8 +343,13 @@ impl WorkerCore {
         }
     }
 
-    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
+    /// Render `job` on the CPU; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
     pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Rendered, String> {
+        self.prepare(job, original)?.render(job)
+    }
+
+    /// Decode what `job` renders (or find it decoded), with the view's kept stages.
+    pub fn prepare(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Prepared, String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
@@ -374,25 +379,55 @@ impl WorkerCore {
             None => src,
         };
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
+        let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
+        Ok(Prepared { image: src.image, info, stages })
+    }
+}
+
+/// A job's decoded source and what rendering it needs besides.
+pub struct Prepared {
+    pub image: Arc<lightcraft_raster::Rgb32f>,
+    pub info: SourceInfo,
+    pub stages: Option<Arc<StageCache>>,
+}
+
+impl Prepared {
+    /// Render `job` on the CPU.
+    pub fn render(&self, job: &WireJob) -> Result<Rendered, String> {
+        let (src, info, stages) = (&self.image, &self.info, self.stages.as_deref());
         if let Some(input) = job.curve_input {
-            let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
-            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+            return lightcraft_engine::pipeline::curve_input::render(src, info, &job.settings, &job.request(), stages, input);
         }
-        // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
-        lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
-        let mut rendered = match &job.stages {
-            Some(view) => {
-                let st = self.stages.entry(view.clone()).or_default().clone();
-                lightcraft_engine::pipeline::render_cached(&src.image, &info, &job.settings, &job.request(), &st)
-            }
-            None => lightcraft_engine::pipeline::render(&src.image, &info, &job.settings, &job.request()),
+        self.check(job)?;
+        let rendered = match stages {
+            Some(st) => lightcraft_engine::pipeline::render_cached(src, info, &job.settings, &job.request(), st),
+            None => lightcraft_engine::pipeline::render(src, info, &job.settings, &job.request()),
         };
-        // an HDR edit's histogram shows its HDR range (as on native)
-        if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
+        Ok(self.with_hdr_histogram(job, rendered))
+    }
+
+    /// Render `job` on the worker's GPU device, or why the CPU must.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn render_gpu(&self, job: &WireJob) -> Result<Rendered, lightcraft_gpu::Fallback> {
+        if job.curve_input.is_some() || self.check(job).is_err() {
+            return Err(lightcraft_gpu::Fallback::NotTried);
+        }
+        let r = lightcraft_gpu::web::try_render(&self.image, &self.info, &job.settings, &job.request(), self.stages.as_deref()).await?;
+        Ok(self.with_hdr_histogram(job, r))
+    }
+
+    /// An over-budget brush mask is an error for the caller, not a preview missing its later strokes.
+    fn check(&self, job: &WireJob) -> Result<(), String> {
+        lightcraft_engine::pipeline::check_brush_budget(&self.image, &self.info, &job.settings, &job.request())
+    }
+
+    /// An HDR edit's histogram shows its HDR range (as on native).
+    fn with_hdr_histogram(&self, job: &WireJob, mut rendered: Rendered) -> Rendered {
+        if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&self.image, &self.info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok(rendered)
+        rendered
     }
 }
 

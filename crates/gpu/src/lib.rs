@@ -16,8 +16,8 @@
 //! the same call reporting why *this* render fell back ([`Fallback`]); [`unavailable_reason`] and
 //! [`last_fallback`] (the latest fallback in the process) feed the status displays (`ui.inspect` →
 //! `perf.gpuReason` / `perf.gpuFallback`).
-//! The browser build has no GPU path yet (WebGPU device creation is asynchronous): everything here
-//! compiles to the CPU fallback on wasm32.
+//! In the browser the device and every readback are asynchronous: the calls here return the CPU
+//! fallback on wasm32, and a caller that can wait (a render worker) uses `web` instead.
 //!
 //! Before the process ends: [`begin_shutdown`], then [`wait_idle`] (issue #620, see `exit.rs`).
 #![forbid(unsafe_code)]
@@ -34,7 +34,6 @@ use lightcraft_raster::Rgb32f;
 pub mod backend;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod bm3d;
-#[cfg(not(target_arch = "wasm32"))]
 mod ctx;
 #[cfg(not(target_arch = "wasm32"))]
 mod exit;
@@ -44,21 +43,26 @@ pub mod faces;
 mod init;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
-#[cfg(not(target_arch = "wasm32"))]
 mod params;
-#[cfg(not(target_arch = "wasm32"))]
 mod render;
 #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
 pub mod sam3;
 #[cfg(not(target_arch = "wasm32"))]
 mod vram;
+/// A browser does not say how much device memory is free.
+#[cfg(target_arch = "wasm32")]
+mod vram {
+    pub fn free_bytes(_: &wgpu::AdapterInfo) -> Option<u64> {
+        None
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 #[cfg(not(target_arch = "wasm32"))]
 use render::Presentation;
-#[cfg(not(target_arch = "wasm32"))]
 pub use render::{DisplayCorrection, DisplayFrame, GpuStages, Output};
 /// The wgpu the renderer is built on (the same crate eframe uses: hosts hand over its device).
-#[cfg(not(target_arch = "wasm32"))]
 pub use wgpu;
 
 /// Unit tests that create the device or swap the crash sentinel's path take turns.
@@ -88,7 +92,6 @@ pub fn incomplete_image_reason() -> Option<String> {
     INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn record_incomplete(reason: &str) {
     let mut r = INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner());
     if r.is_none() {
@@ -144,7 +147,7 @@ pub fn unavailable_reason() -> Option<String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Some("the browser build has no GPU path yet".into())
+        Some("the page draws on the CPU; its render workers use the GPU when it is opened with ?gpu".into())
     }
 }
 
@@ -396,7 +399,6 @@ fn env_disabled() -> bool {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 static GPU: std::sync::OnceLock<Result<ctx::Gpu, String>> = std::sync::OnceLock::new();
 /// Makes the callers that create [`GPU`] take turns (`init::once`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -493,7 +495,6 @@ fn create_device() -> Option<&'static ctx::Gpu> {
 }
 
 /// The device if it has been created (never creates it).
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn existing_device() -> Option<&'static ctx::Gpu> {
     GPU.get().and_then(|g| g.as_ref().ok())
 }
@@ -1069,14 +1070,12 @@ fn run(
 }
 
 /// Stop using the GPU. A simulated failure does so on this thread only (see `BROKEN_HERE`).
-#[cfg(not(target_arch = "wasm32"))]
 fn stop(reason: &str, fault: Option<Fault>) {
     if fault.is_some() { mark_broken_here(reason) } else { mark_broken(reason) }
 }
 
 /// A render that ran: its output, or why the CPU must render it instead. `scoped` is what the
 /// error scopes around it caught.
-#[cfg(not(target_arch = "wasm32"))]
 fn conclude(
     gpu: &ctx::Gpu,
     r: Option<Output>,
