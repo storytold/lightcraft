@@ -2442,6 +2442,185 @@ fn a_refused_commit_leaves_the_kept_profile_of_another_prepared_edit_of_the_phot
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A commit that is refused changes nothing, but its edit may go through on a second try, without the op that failed it:
+/// the photo kept its own profile in that edit, so it counts then (issue #5770). Not when no retry follows. The same
+/// when the command that ran the refused one, which succeeded or failed, commits the edit.
+#[test]
+fn a_refused_commit_keeps_the_kept_profile_for_a_retry_of_the_same_edit() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let src = temp_dir("keptretry");
+    let mut s = Session::with_demo();
+    let (_, photo) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Retry", "Retry Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    // (`plain`: the photo is noted by itself, as a carry does, not for the edit)
+    let refused = |s: &mut Session, plain: bool| {
+        let mut d = (*s.develop_of(photo).unwrap()).clone();
+        d.profile.id = id.clone();
+        let op = s.develop_op(photo, d, "Edit").unwrap();
+        if plain {
+            drop(s.take_kept_own_notes());
+            s.note_kept_own_profile(photo);
+        }
+        assert!(s.commit("Edit", Op::Batch { ops: vec![op.clone(), Op::SetRating { id: PhotoId(9_999), rating: 1 }] }).is_err());
+        op
+    };
+    for plain in [false, true] {
+        let r = s
+            .execute_fn("test.retries", |s| {
+                let op = refused(s, plain);
+                s.commit("Edit", op)?;
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "the retry went through (plain: {plain}): {r}");
+        let r = s
+            .execute_fn("test.gives_up", |s| {
+                refused(s, plain);
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert!(r.get("keptOwnProfile").is_none(), "nothing was changed (plain: {plain}): {r}");
+        for inner_fails in [false, true] {
+            let r = s
+                .execute_fn("test.outer", |s| {
+                    let mut op = None;
+                    let inner = s.execute_fn("test.inner", |s| {
+                        op = Some(refused(s, plain));
+                        if inner_fails { Err(crate::EngineError::Other("fails after its commit".into())) } else { Ok(json!({})) }
+                    });
+                    assert_eq!(inner.is_err(), inner_fails);
+                    assert!(inner.map_or(true, |r| r.get("keptOwnProfile").is_none()), "the inner command changed nothing");
+                    s.commit("Edit", op.unwrap())?;
+                    Ok(json!({}))
+                })
+                .unwrap();
+            assert_eq!(r["keptOwnProfile"], 1, "the outer command's retry (plain: {plain}, inner fails: {inner_fails}): {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A command run by another hands on what it noted with the edit each note is for (issue #5770): a commit the outer
+/// command makes of something else on the photo settles neither an edit the inner one prepared nor a carry of it that
+/// changed nothing.
+#[test]
+fn a_nested_commands_kept_profiles_stay_tied_to_their_edits() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let src = temp_dir("keptnested");
+    let mut s = Session::with_demo();
+    let (_, photo) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Nested", "Nested Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let own = (*s.develop_of(photo).unwrap()).clone();
+    let mut named = own.clone();
+    named.profile.id = id;
+    let rate = |rating| Op::SetRating { id: photo, rating };
+    let refused = |rating| Op::Batch { ops: vec![rate(rating), Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
+    for noop in [false, true] {
+        // an inner command that succeeds, having only prepared its edit (or carried settings that change nothing)
+        let inner = |s: &mut Session| {
+            let r = s
+                .execute_fn("test.inner", |s| {
+                    let op = if noop {
+                        s.note_kept_own_profile(photo);
+                        s.develop_op_carried(photo, own.clone(), "Carry", crate::LensBlurKeep::default(), true)
+                    } else {
+                        s.develop_op(photo, named.clone(), "Edit")
+                    };
+                    assert_eq!(op.is_none(), noop);
+                    Ok(json!({}))
+                })
+                .unwrap();
+            assert_eq!(r["keptOwnProfile"], 1, "its own report (no-op: {noop}): {r}");
+        };
+        // the outer command's rating is refused: it succeeds, and still counts the photo
+        let r = s
+            .execute_fn("test.outer", |s| {
+                inner(s);
+                assert!(s.commit("Rate", refused(2)).is_err());
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "a refused rating doesn't drop it (no-op: {noop}): {r}");
+        // its rating goes through and it fails: no edit that kept the profile was committed
+        let r = s
+            .execute_fn("test.outermost", |s| {
+                let outer = s.execute_fn("test.outer", |s| {
+                    inner(s);
+                    s.commit("Rate", rate(4))?;
+                    Err(crate::EngineError::Other("fails after the rating".into()))
+                });
+                assert!(outer.is_err());
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert!(r.get("keptOwnProfile").is_none(), "a rating doesn't make it count (no-op: {noop}): {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar read's edit without develop settings that a partly applied batch never reached doesn't count for another
+/// rating of the photo in that batch that couldn't be taken back (issue #5770).
+#[test]
+fn a_partly_applied_batch_does_not_count_an_edit_for_another_op_of_the_same_kind() {
+    use lightcraft_catalog::{CatalogError, Op, PhotoId};
+    let mut s = Session::with_demo();
+    // (a rating no edit can set again: the batch replaces it, and its rollback then fails)
+    let mut copy = (**s.catalog.photos().next().unwrap()).clone();
+    copy.id = s.catalog.alloc_photo_id();
+    copy.rating = 9;
+    let photo = copy.id;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let read = Op::Batch { ops: vec![Op::SetRating { id: photo, rating: 2 }] };
+                s.note_kept_own_profile_for(photo, read.clone());
+                let ops = vec![Op::SetRating { id: photo, rating: 3 }, Op::SetRating { id: PhotoId(9_999), rating: 1 }, read];
+                s.commit("Inner", Op::Batch { ops })?;
+                Ok(json!({}))
+            });
+            assert!(matches!(inner, Err(crate::EngineError::Catalog(CatalogError::PartlyApplied { .. }))), "{inner:?}");
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(photo).unwrap().rating, 3, "the other rating stays");
+    assert!(r.get("keptOwnProfile").is_none(), "the read never ran: {r}");
+}
+
+/// What a step's commit settled is told apart from what the command had committed before, which stays counted for the
+/// command, also when the step panics (issue #5770).
+#[test]
+fn a_steps_commit_does_not_take_the_kept_profiles_committed_before_it() {
+    use lightcraft_catalog::Op;
+    let mut s = Session::with_demo();
+    let photo = s.catalog.photos().next().unwrap().id;
+    let photos = std::collections::BTreeSet::from([photo]);
+    let edit = |s: &mut Session, rating| {
+        let op = Op::SetRating { id: photo, rating };
+        s.note_kept_own_profile_for(photo, op.clone());
+        op
+    };
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let inner = s.execute_fn("test.inner", |s| {
+                let op = edit(s, 1);
+                s.commit("Before", op)?;
+                assert_eq!(s.settled_kept_own_profile(&photos, |_| ()).1, 0, "a step that commits nothing");
+                let op = edit(s, 2);
+                let (committed, settled) = s.settled_kept_own_profile(&photos, |s| s.commit("Step", op));
+                committed?;
+                assert_eq!(settled, 1, "the step's own commit");
+                s.settled_kept_own_profile(&photos, |_| -> Result<serde_json::Value, crate::EngineError> { panic!("the step panics") }).0
+            });
+            assert!(inner.is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+}
+
 /// Auto Sync on, the other camera's photo has a profile and Amount of its own and kept them when the active photo took
 /// a profile made for its camera only. An edit of the active photo's Amount alone (a delta naming no profile id) is
 /// that profile's Amount: the other photo keeps its own Amount too, and the result says so. Before, the decision

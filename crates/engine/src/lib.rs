@@ -330,13 +330,23 @@ pub(crate) struct SortSwap {
     pub(crate) to: lightcraft_catalog::Sort,
 }
 
-/// The prepared edits that kept their photo's own profile ([`Session::kept_own_prepared`]): per photo, the edits in the
-/// order they were prepared (`None`: a carry that changed nothing).
-type KeptPrepared = std::collections::BTreeMap<PhotoId, Vec<Option<Op>>>;
+/// A note that an edit left its photo on its own profile ([`Session::kept_own_prepared`]).
+struct KeptEdit {
+    /// The edit the note is for (`None`: a carry that changed nothing).
+    edit: Option<Op>,
+    /// The edit was refused or taken back, or the command that prepared it failed: it changed nothing so far. The note
+    /// counts only once that very edit is committed after all (a retry), not when the command succeeds without it.
+    refused: bool,
+}
+
+/// The prepared edits that kept their photo's own profile ([`Session::kept_own_prepared`]): per photo, in the order they
+/// were prepared.
+type KeptPrepared = std::collections::BTreeMap<PhotoId, Vec<KeptEdit>>;
 
 /// What a running command has noted so far of photos that kept their own profile, taken out of the session
 /// ([`Session::take_kept_own_notes`]) and put back ([`Session::put_back_kept_own_notes`]) with each note's edit: a
-/// caller that holds notes for a while doesn't turn a prepared edit into a photo noted the plain way.
+/// caller that holds notes for a while, or a command that hands its notes to the one that ran it, doesn't turn a
+/// prepared edit into a photo noted the plain way.
 #[derive(Default)]
 pub(crate) struct KeptNotes {
     plain: std::collections::BTreeSet<PhotoId>,
@@ -347,6 +357,25 @@ impl KeptNotes {
     /// The photos these notes are for.
     pub(crate) fn photos(&self) -> std::collections::BTreeSet<PhotoId> {
         self.plain.iter().chain(self.prepared.keys()).copied().collect()
+    }
+
+    /// The photos that count when the command that noted them succeeds: all but those whose every edit was refused.
+    fn counted(&self) -> std::collections::BTreeSet<PhotoId> {
+        let waiting = self.prepared.iter().filter(|(_, edits)| edits.iter().any(|e| !e.refused)).map(|(id, _)| id);
+        self.plain.iter().chain(waiting).copied().collect()
+    }
+
+    /// The notes of a command that failed: none counts for what the command did, and those with an edit wait for a
+    /// commit of that edit.
+    fn refuse(&mut self) {
+        self.plain.clear();
+        self.prepared.retain(|_, edits| {
+            edits.retain_mut(|e| {
+                e.refused = true;
+                e.edit.is_some()
+            });
+            !edits.is_empty()
+        });
     }
 
     /// The notes of photo `id`, taken out of these.
@@ -457,30 +486,32 @@ fn leaf_ops(op: &Op) -> Vec<&Op> {
     leaves
 }
 
-/// The photos whose develop settings `op` (its batches opened) sets.
-fn develop_photos(op: &Op) -> HashSet<PhotoId> {
-    leaf_ops(op)
-        .into_iter()
-        .filter_map(|leaf| match leaf {
-            Op::SetDevelop { id, .. } => Some(*id),
-            _ => None,
-        })
-        .collect()
+/// How many ops of `op` (its batches opened) act on each photo, by the kind of op.
+type OpTargets = HashMap<(std::mem::Discriminant<Op>, PhotoId), usize>;
+
+/// The [`OpTargets`] of `op`.
+fn op_targets(op: &Op) -> OpTargets {
+    let mut targets = OpTargets::new();
+    for leaf in leaf_ops(op) {
+        for id in changed_photos(leaf) {
+            *targets.entry((std::mem::discriminant(leaf), id)).or_default() += 1;
+        }
+    }
+    targets
 }
 
-/// What each op of `op` (its batches opened) acts on: the kind of op and the photo, for the ops that name one.
-fn op_targets(op: &Op) -> HashSet<(std::mem::Discriminant<Op>, PhotoId)> {
-    leaf_ops(op).into_iter().flat_map(|leaf| changed_photos(leaf).into_iter().map(move |id| (std::mem::discriminant(leaf), id))).collect()
-}
-
-/// Whether the prepared edit `edit` of photo `id` is still in `left` (the [`op_targets`] of what stays of a commit): the
-/// edit of the develop settings when it has one, else any op of it. A photo that something else of the commit left
-/// changed, or that an op after a failed one never reached, doesn't hold it.
-fn edit_stays(edit: &Op, id: PhotoId, left: &HashSet<(std::mem::Discriminant<Op>, PhotoId)>) -> bool {
+/// Whether the prepared edit `edit` of photo `id` stays of a commit of the ops `asked`, of which `left` stays: its edit
+/// of the develop settings when it has one, else any op of it. A photo that something else of the commit left changed
+/// doesn't hold it. When only some of several ops of one kind on the photo stay, which ones isn't told (the edit's may
+/// have been taken back, or never reached), so none is taken for it.
+fn edit_stays(edit: &Op, id: PhotoId, asked: &OpTargets, left: &OpTargets) -> bool {
     let leaves = leaf_ops(edit);
     let develop: Vec<&Op> = leaves.iter().copied().filter(|leaf| matches!(leaf, Op::SetDevelop { .. })).collect();
     let deciding = if develop.is_empty() { leaves } else { develop };
-    deciding.into_iter().any(|leaf| left.contains(&(std::mem::discriminant(leaf), id)))
+    deciding.into_iter().any(|leaf| {
+        let target = (std::mem::discriminant(leaf), id);
+        left.get(&target).is_some_and(|n| asked.get(&target) == Some(n))
+    })
 }
 
 /// A folder renamed or moved on disk as part of an undo step, or (`on_disk: false`) a folder
@@ -655,19 +686,21 @@ pub struct Session {
     /// another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a
     /// mixed-camera selection. [`Session::run_command`] reports how many as the command's `keptOwnProfile`: photos,
     /// not events, so a photo named twice (or reached by two steps of one command) counts once
-    /// ([`Session::note_kept_own_profile`]). A photo waits here until an edit that changes it is committed
-    /// ([`Session::settle_kept_own_profile`]); an edit that was prepared for it waits in
+    /// ([`Session::note_kept_own_profile`]). A photo waits here, with no edit named, until an edit of its
+    /// develop settings is about to be committed and becomes the one it was noted for
+    /// ([`Session::attempted_kept_own_edits`]); an edit that was prepared for it waits in
     /// [`Session::kept_own_prepared`] instead.
     pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
     /// The photos a prepared edit ([`Session::develop_op`], a sidecar read) left on their own profile, by photo, each
     /// with the edit it was noted for: only the commit of that very edit settles the photo, not another edit of it, and
-    /// the failed commit of one edit leaves what another prepared edit of the same photo noted. An edit that is never
-    /// committed counts when its command succeeds, like a photo of [`Session::kept_own_profile`]; so does a carry that
-    /// changes nothing, noted with no edit (`None`): no commit settles it.
+    /// the failed commit of one edit leaves what another prepared edit of the same photo noted. An edit no commit was
+    /// tried with counts when its command succeeds, like a photo of [`Session::kept_own_profile`]; so does a carry that
+    /// changes nothing, noted with no edit: no commit settles it. An edit whose commit failed waits on for a retry, and
+    /// counts only if that goes through. The notes of a command run by another go to that one as they are.
     kept_own_prepared: std::sync::Mutex<KeptPrepared>,
-    /// The photos of [`Session::kept_own_profile`] whose edit the running command committed: they count whether or not
-    /// the command then fails.
-    kept_own_profile_committed: std::collections::BTreeSet<PhotoId>,
+    /// The noted photos whose edit the running command committed, each with how many of its edits: they count whether or
+    /// not the command then fails.
+    kept_own_profile_committed: std::collections::BTreeMap<PhotoId, usize>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -1312,34 +1345,28 @@ impl Session {
             self.auto_wb_kept.clear();
         }
         self.depth += 1;
-        // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's.
-        // Of a command that failed, only the photos whose edit it had committed: the others were not changed, so they
-        // kept nothing)
-        let outer_prepared = self.take_kept_own_prepared();
-        let outer = self.take_kept_own_profile();
+        // (a command run by another counts for both: the outer one's notes are put back after it, with the inner one's.
+        // Of a command that failed, only the photos whose edit it had committed count: the others were not changed, so
+        // they kept nothing, unless the outer one commits that very edit)
+        let outer = self.take_kept_own_notes();
         let outer_committed = std::mem::take(&mut self.kept_own_profile_committed);
         // last-resort guard: a panic in a command is that command's error, not a crash
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
-        let inner_prepared = self.take_kept_own_prepared();
-        let mut inner = self.take_kept_own_profile();
+        let mut inner = self.take_kept_own_notes();
         if r.is_err() {
-            inner.clear();
-        } else {
-            // (an edit prepared and never committed counts with its command, like a photo noted without an edit)
-            inner.extend(inner_prepared.keys().copied());
+            inner.refuse();
         }
         let inner_committed = std::mem::take(&mut self.kept_own_profile_committed);
-        let kept = inner.union(&inner_committed).count();
-        // (the outermost command's photos are counted and dropped: none are kept past it, so the set never grows over a
-        // session, nor holds photo ids of a library closed since)
+        let kept = inner.counted().into_iter().chain(inner_committed.keys().copied()).collect::<HashSet<_>>().len();
+        // (the outermost command's photos are counted and dropped: none are kept past it, so the notes never grow over a
+        // session, nor hold photo ids of a library closed since)
         if self.depth > 1 {
-            let mut held = self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            *held = outer;
-            held.extend(inner);
-            drop(held);
-            *self.kept_own_prepared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = outer_prepared;
+            self.put_back_kept_own_notes(outer);
+            self.put_back_kept_own_notes(inner);
             self.kept_own_profile_committed = outer_committed;
-            self.kept_own_profile_committed.extend(inner_committed);
+            for (id, n) in inner_committed {
+                *self.kept_own_profile_committed.entry(id).or_default() += n;
+            }
         }
         // photos an edit carried to that kept their own profile (made for another camera than theirs): a partial
         // result, said so in the result rather than counted as changed like the rest
@@ -1510,11 +1537,11 @@ impl Session {
                 (remaining.clone(), Some(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining: Box::new(remaining) })))
             }
             Err(e) => {
-                self.settle_kept_own_profile(&fwd, &attempted, None);
+                self.settle_kept_own_profile(&fwd, attempted, None);
                 return Err(e);
             }
         };
-        self.settle_kept_own_profile(&fwd, &attempted, Some(if failure.is_some() { &inv } else { &fwd }));
+        self.settle_kept_own_profile(&fwd, attempted, Some(if failure.is_some() { &inv } else { &fwd }));
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
@@ -2909,7 +2936,12 @@ impl Session {
     /// Photo `id` kept its own profile in the edit `edit`, which is prepared and not yet committed: only the commit of
     /// `edit` (as an op, or inside a batch) settles it ([`Session::kept_own_prepared`]).
     pub(crate) fn note_kept_own_profile_for(&self, id: PhotoId, edit: Op) {
-        self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(id).or_default().push(Some(edit));
+        self.kept_own_prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id)
+            .or_default()
+            .push(KeptEdit { edit: Some(edit), refused: false });
     }
 
     /// Photo `id` kept its own profile in a carry that changes nothing: there is no edit to commit, so no commit settles
@@ -2917,23 +2949,22 @@ impl Session {
     pub(crate) fn note_kept_own_profile_without_edit(&self, id: PhotoId) {
         let mut prepared = self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let noted = prepared.entry(id).or_default();
-        if !noted.contains(&None) {
-            noted.push(None);
+        if noted.iter().all(|e| e.edit.is_some()) {
+            noted.push(KeptEdit { edit: None, refused: false });
         }
     }
 
-    /// The photos that kept their own profile so far in the running command, taken (none are left): those noted for
-    /// no edit in particular, and those of a prepared edit.
+    /// The photos that kept their own profile so far in the running command, taken (none are left).
+    #[cfg(test)]
     pub(crate) fn take_kept_own_profile(&self) -> std::collections::BTreeSet<PhotoId> {
-        let mut taken = std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        taken.extend(self.take_kept_own_prepared().into_keys());
-        taken
+        self.take_kept_own_notes().counted()
     }
 
     /// Everything noted so far in the running command, taken (none is left), with the edit of each prepared note.
     pub(crate) fn take_kept_own_notes(&self) -> KeptNotes {
         let plain = std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        KeptNotes { plain, prepared: self.take_kept_own_prepared() }
+        let prepared = std::mem::take(&mut *self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        KeptNotes { plain, prepared }
     }
 
     /// Notes taken with [`Session::take_kept_own_notes`], noted again as they were (a carry that changed nothing once).
@@ -2943,49 +2974,53 @@ impl Session {
         for (id, edits) in notes.prepared {
             let noted = prepared.entry(id).or_default();
             for edit in edits {
-                if edit.is_some() || !noted.contains(&None) {
+                if edit.edit.is_some() || noted.iter().all(|e| e.edit.is_some()) {
                     noted.push(edit);
                 }
             }
         }
     }
 
-    /// Runs `commit` and tells how many of `photos` it settled as kept their own profile: those the running command had
-    /// committed before count for the earlier commit, not for this one (one that changes nothing, or is refused, settles
-    /// none), and stay counted for the command.
+    /// Runs `commit` and tells how many of `photos` it settled as kept their own profile: a photo the running command had
+    /// committed before counts for the earlier commit, not for this one (one that changes nothing, or is refused, settles
+    /// none).
     pub(crate) fn settled_kept_own_profile<R>(
         &mut self,
         photos: &std::collections::BTreeSet<PhotoId>,
         commit: impl FnOnce(&mut Session) -> R,
     ) -> (R, usize) {
-        let earlier: Vec<PhotoId> = photos.iter().copied().filter(|id| self.kept_own_profile_committed.remove(id)).collect();
+        let edits = |s: &Session, id: &PhotoId| s.kept_own_profile_committed.get(id).copied().unwrap_or(0);
+        let before: Vec<usize> = photos.iter().map(|id| edits(self, id)).collect();
         let result = commit(self);
-        let settled = photos.iter().filter(|id| self.kept_own_profile_committed.contains(id)).count();
-        self.kept_own_profile_committed.extend(earlier);
+        let settled = photos.iter().zip(before).filter(|(id, before)| edits(self, id) > *before).count();
         (result, settled)
     }
 
-    /// The prepared edits that kept their photo's own profile so far in the running command, taken.
-    fn take_kept_own_prepared(&self) -> KeptPrepared {
-        std::mem::take(&mut *self.kept_own_prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
     /// The edits of `op` (it, or an op inside its batches) that a prepared edit of [`Session::kept_own_prepared`] was
-    /// noted for, with their photo: what the commit of `op` is about to carry out. Looked up by photo, so a bulk commit
-    /// of many prepared edits doesn't search them all for each of its ops.
+    /// noted for, with their photo: what the commit of `op` is about to carry out. A photo noted the plain way, which
+    /// names no edit, was noted for the edit of its develop settings in `op`, and waits as that one from here on. Looked
+    /// up by photo, so a bulk commit of many prepared edits doesn't search them all for each of its ops.
     fn attempted_kept_own_edits(&mut self, op: &Op) -> Vec<(PhotoId, Op)> {
+        let plain = self.kept_own_profile.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prepared = self.kept_own_prepared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut attempted = Vec::new();
-        if prepared.is_empty() {
+        if plain.is_empty() && prepared.is_empty() {
             return attempted;
         }
         let mut pending = vec![op];
         while let Some(op) = pending.pop() {
-            if let Op::Batch { ops } = op {
-                pending.extend(ops);
+            match op {
+                Op::Batch { ops } => pending.extend(ops),
+                Op::SetDevelop { id, .. } if plain.remove(id) => {
+                    let noted = prepared.entry(*id).or_default();
+                    if noted.iter().all(|e| e.edit.as_ref() != Some(op)) {
+                        noted.push(KeptEdit { edit: Some(op.clone()), refused: false });
+                    }
+                }
+                _ => {}
             }
             for id in changed_photos(op) {
-                if prepared.get(&id).is_some_and(|edits| edits.iter().any(|edit| edit.as_ref() == Some(op))) {
+                if prepared.get(&id).is_some_and(|edits| edits.iter().any(|e| e.edit.as_ref() == Some(op))) {
                     attempted.push((id, op.clone()));
                 }
             }
@@ -2993,45 +3028,30 @@ impl Session {
         attempted
     }
 
-    /// The edit `op` was committed or failed: of the photos noted for it, those in `stays` (the op when it went through,
-    /// what is left of it when it was only partly taken back, `None` when it changed nothing) count from here on, and
-    /// the others kept nothing. Photos `op` doesn't change wait on. A photo noted for a prepared edit
-    /// ([`Session::kept_own_prepared`]) is settled by that edit alone (`attempted`, [`Self::attempted_kept_own_edits`]):
-    /// another edit of the photo, or the failure of another prepared edit of it, leaves it waiting. It counts when what
-    /// stays of the op still holds an op of that edit: a photo whose develop edit was taken back doesn't count for
-    /// another change of it that couldn't be (a rating), nor for an edit of the batch that was never reached. A photo
-    /// noted the plain way, which names no edit, counts the same way when the op sets its develop settings (it counts
-    /// when those stay), else when any change of it stays. A carry that changed nothing is settled by no commit.
-    fn settle_kept_own_profile(&mut self, op: &Op, attempted: &[(PhotoId, Op)], stays: Option<&Op>) {
-        let noted = self.kept_own_profile.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prepared = self.kept_own_prepared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if noted.is_empty() && prepared.is_empty() {
+    /// The commit of `op` went through or failed: of the prepared edits it carried (`attempted`,
+    /// [`Self::attempted_kept_own_edits`]), those still in `stays` (the op when it went through, what is left of it when
+    /// it was only partly taken back, `None` when it changed nothing) count from here on. The others changed nothing, so
+    /// they don't count with the command, but wait: the caller may commit the same edit again. Every other note waits on
+    /// as it was, whatever `op` changes of its photo: another edit of it, or a carry that changed nothing.
+    fn settle_kept_own_profile(&mut self, op: &Op, attempted: Vec<(PhotoId, Op)>, stays: Option<&Op>) {
+        if attempted.is_empty() {
             return;
         }
-        let changed = stays.map(changed_photos).unwrap_or_default();
-        if !noted.is_empty() {
-            let asked = changed_photos(op);
-            // (a photo whose develop settings the op sets counts when that edit stays: not for a rating that couldn't be
-            // put back while the develop edit was, nor when the develop edit came after the failing op and never ran)
-            let asked_develop = develop_photos(op);
-            let develop_left = stays.map(develop_photos).unwrap_or_default();
-            self.kept_own_profile_committed.extend(
-                noted
-                    .extract_if(.., |id| asked.contains(id))
-                    .filter(|id| changed.contains(id) && (!asked_develop.contains(id) || develop_left.contains(id))),
-            );
-        }
+        let prepared = self.kept_own_prepared.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let asked = op_targets(op);
+        let left = stays.map(op_targets).unwrap_or_default();
         // (one prepared edit per edit of the op: the same edit prepared twice is committed twice to settle both)
-        let left = if attempted.is_empty() { HashSet::new() } else { stays.map(op_targets).unwrap_or_default() };
         for (id, edit) in attempted {
-            let Some(edits) = prepared.get_mut(id) else { continue };
-            let Some(at) = edits.iter().position(|e| e.as_ref() == Some(edit)) else { continue };
-            edits.remove(at);
-            if edits.is_empty() {
-                prepared.remove(id);
-            }
-            if edit_stays(edit, *id, &left) {
-                self.kept_own_profile_committed.insert(*id);
+            let Some(edits) = prepared.get_mut(&id) else { continue };
+            if edit_stays(&edit, id, &asked, &left) {
+                let Some(at) = edits.iter().position(|e| e.edit.as_ref() == Some(&edit)) else { continue };
+                edits.remove(at);
+                if edits.is_empty() {
+                    prepared.remove(&id);
+                }
+                *self.kept_own_profile_committed.entry(id).or_default() += 1;
+            } else if let Some(e) = edits.iter_mut().find(|e| !e.refused && e.edit.as_ref() == Some(&edit)) {
+                e.refused = true;
             }
         }
     }
