@@ -4998,9 +4998,16 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             .map(|m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
             .unwrap_or(0)
     };
-    for pick in ["mask", "photo", "next", "hide", "delete", "undo", "new"] {
+    for pick in ["mask", "photo", "next", "hide", "delete", "survey", "undo", "new"] {
         let mut h = detail("panel.masking");
         h.settle(SETTLE);
+        if pick == "survey" {
+            // a hidden photo that a script opens in Detail
+            let photo = h.app.session.active().expect("a photo");
+            exec(&mut h, "photo.hide", json!({}));
+            exec(&mut h, "library.select", json!({"ids": [photo.0]}));
+            h.settle(SETTLE);
+        }
         exec(&mut h, "tool.brush", json!({"new": true}));
         h.app.ui.brush_auto_mask = false;
         brush_at(&mut h, 0.2, 0.5);
@@ -5033,6 +5040,14 @@ fn picking_another_mask_or_photo_mid_stroke_ends_the_stroke() {
             "hide" | "delete" => {
                 exec(&mut h, &format!("photo.{pick}"), json!({}));
                 assert!(h.app.session.active().is_some_and(|now| now != photo), "{pick}: the next photo is active");
+            }
+            "survey" => {
+                let other = h.app.session.visible_cloned()[0];
+                let ids = json!({"ids": [other.0, photo.0], "active": photo.0});
+                h.app.session.execute("library.select", &ids).expect("both selected");
+                exec(&mut h, "view.survey", json!({}));
+                assert_eq!(h.app.session.active(), Some(other), "Survey doesn't show the hidden one");
+                exec(&mut h, "view.detail", json!({}));
             }
             "undo" => {
                 exec(&mut h, "edit.undo", json!({}));

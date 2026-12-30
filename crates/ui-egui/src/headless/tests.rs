@@ -825,6 +825,31 @@ fn a_hidden_active_photo_is_not_rated_in_the_comparisons() {
     }
 }
 
+/// The same when the script's next request comes before a frame is drawn.
+#[test]
+fn a_hidden_photo_is_not_rated_right_after_the_view_is_set() {
+    let mut h = demo([1200.0, 760.0]);
+    h.settle(SETTLE);
+    let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    for view in ["compare", "survey"] {
+        let _ = h.app.run("view.detail", json!({}));
+        for (command, params) in [
+            ("library.showHidden", json!({})),
+            ("photo.rate", json!({"ids": ids, "rating": 1})),
+            ("photo.hide", json!({"ids": [ids[1]]})),
+            ("library.select", json!({"ids": ids, "active": ids[1]})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let set = h.send("ui.set", json!({"view": view})).unwrap();
+        let rate = h.send("engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})).unwrap();
+        h.settle(SETTLE);
+        assert!([set, rate].iter().all(|reply| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "{view}");
+        let rating = |id| h.app.session.catalog.photo(id).unwrap().rating;
+        assert_eq!((rating(ids[0]), rating(ids[1])), (3, 1), "{view}");
+    }
+}
+
 /// In Compare a script that selects a hidden photo is refused: nothing else is selected in its place, for the script's next
 /// command to act on.
 #[test]

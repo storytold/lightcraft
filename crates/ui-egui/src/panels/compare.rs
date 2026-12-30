@@ -216,6 +216,15 @@ pub(crate) fn deselect_hidden(app: &mut LightcraftApp) {
         return;
     }
     let active = app.session.active();
+    select_shown(app, active);
+    // (a brush stroke held on the hidden photo must not go on with the one now active)
+    if app.session.active() != active {
+        app.cancel_brush_gesture();
+    }
+}
+
+/// The part of [`deselect_hidden`] that selects; `active` was active.
+fn select_shown(app: &mut LightcraftApp, active: Option<PhotoId>) {
     if app.ui.view == ViewMode::Compare
         && let Some((a, b)) = compare_pair(app)
     {
