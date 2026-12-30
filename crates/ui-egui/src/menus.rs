@@ -13,7 +13,7 @@ mod run;
 mod ui_commands;
 
 pub use files::{confirm_delete, delete_in_album, reveal_label, reveal_path, show_in_folders_enabled};
-pub(crate) use run::{find_missing_for_control, find_missing_on_other_drives_for_control, profile_row_note, resize_brush};
+pub(crate) use run::{find_missing_for_control, find_missing_here, find_missing_on_other_drives_for_control, profile_row_note, resize_brush};
 pub use run::{parse_rgb, run_ui_command};
 pub use ui_commands::{LANGUAGE_COMMANDS, UI_COMMANDS, language_from_command, ui_commands};
 
@@ -92,6 +92,9 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "view.fullScreenPreview" | "view.infoOverlay" | "view.navigator" => app.session.active().is_some() || app.ui.fullscreen,
         "app.openLibrary" | "app.newLibrary" => app.services.pick_folder.is_some() && crate::panels::settings::can_switch_library(app).is_ok(),
         "file.addFolder" => app.services.pick_folder.is_some() && !crate::lightroom_import::is_running(app),
+        // (native: browser runs on worker thread over `lightcraft-immich`; and server
+        // must passed test in Settings ▸ Integrations first)
+        "file.importImmich" => !cfg!(target_arch = "wasm32") && app.session.immich_servers.iter().any(|s| s.verified),
         // a host with no catalog dialog has it off, as its empty library leaves the button out; the
         // browser build can't read a catalog at all, whatever picker its host offers (#3655)
         "file.importLightroom" => !cfg!(target_arch = "wasm32") && (app.services.pick_lightroom_catalog.is_some() || app.services.picker.is_some()),

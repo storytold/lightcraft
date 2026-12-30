@@ -2566,5 +2566,6 @@
   "Force Quit": "強制終了",
   "Cancel Quit": "終了をキャンセル",
   "Waiting for Trash to finish": "ゴミ箱の操作の完了を待っています",
-  "Wait for Move Files to Trash to finish before switching libraries": "ライブラリを切り替える前に、ファイルのゴミ箱への移動が終わるまでお待ちください"
+  "Wait for Move Files to Trash to finish before switching libraries": "ライブラリを切り替える前に、ファイルのゴミ箱への移動が終わるまでお待ちください",
+  "the craft-fonts families": "craft-fonts の書体ファミリー"
 }

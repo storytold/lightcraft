@@ -193,6 +193,8 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_given_up: Default::default(),
+            quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
             quit_force_trash: false,
             quit_warned_of_opens: false,
@@ -309,6 +311,12 @@ impl LightcraftApp {
             sync: None,
             sync_changes: None,
             sync_run: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_thumb_busy: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_replies: Vec::new(),
             trash_run: None,
             trash_erase_later: Default::default(),
             lightroom: None,
@@ -503,6 +511,7 @@ impl LightcraftApp {
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
+        self.end_stale_mask_curve_drag();
         // after each command, not at the next frame: the next command of the same frame (a script) must not find
         // a way back left over from a loupe since left
         self.forget_person_from_outside_loupe();
@@ -617,7 +626,22 @@ impl LightcraftApp {
         }
     }
 
+    /// The engine's check of the `interaction` a call names, for a command of the engine that the app may carry out
+    /// itself: a call the engine would refuse starts nothing (issue #7190), and is told as any refusal is.
+    pub(crate) fn check_interaction(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
+        let checked = id != "develop.beginInteraction" && params.get("interaction").is_some() && lightcraft_engine::find_command(id).is_some();
+        if !checked {
+            return Ok(());
+        }
+        let refused = self.session.check_interaction_param(id, params).map(|()| Value::Null).map_err(CommandError::from);
+        if refused.is_err() {
+            self.after_command(id, params, &refused);
+        }
+        refused.map(drop)
+    }
+
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        self.check_interaction(id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
@@ -1088,6 +1112,15 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
+        let again = b.again();
+        if again > 0 {
+            let plural = crate::i18n::plural_s(again);
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {again} photo{plural} will follow with the new camera profile",
+                again = again,
+                plural = plural
+            ));
+        }
         Some(msg)
     }
 
@@ -1099,23 +1132,32 @@ impl LightcraftApp {
             (Some((n, e)), false) => {
                 self.ui.unsaved_seen = true;
                 let t = self.tick_now();
-                self.ui.toast = Some((
-                    crate::i18n::tr_format!(
-                        "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
-                        if n == 1 { "" } else { "s" },
-                        n = n,
-                        e = e
-                    ),
-                    t + 6.0,
-                    None,
-                ));
+                let notice = crate::i18n::tr_format!(
+                    "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
+                    if n == 1 { "" } else { "s" },
+                    n = n,
+                    e = e
+                );
+                // a toast still up whose message must not be lost (a synchronize's, with what it left out) takes it in
+                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.as_mut()) {
+                    (Some((text, until, _)), Some((shown, rest))) if text == shown && *until > t => {
+                        *text = format!("{rest}\n\n{notice}");
+                        *until = until.max(t + 12.0);
+                        shown.clone_from(text);
+                    }
+                    _ => self.ui.toast = Some((notice, t + 6.0, None)),
+                }
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
                 let now = self.tick_now();
                 // a toast still up that tells of more than the save keeps the rest, until the same time
                 match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => *text = rest,
+                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => {
+                        text.clone_from(&rest);
+                        // (and keeps it should the next save fail)
+                        self.ui.toast_once_saved = Some((rest.clone(), rest));
+                    }
                     _ => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
@@ -1127,6 +1169,9 @@ impl LightcraftApp {
     /// A host is already exiting and can no longer settle Trash work on later frames.
     pub fn finish_background_file_work_at_exit(&mut self) {
         trash_run::settle_at_exit(self);
+        // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
