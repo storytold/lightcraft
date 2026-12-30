@@ -156,6 +156,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
     ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
+    // {add?: [x, y], move?: {point, at}, remove?: point, clear?: true}: the points pinned on the active photo
+    ("view.pixelPins", "Pinned Pixel Values", None, ""),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
