@@ -1991,6 +1991,54 @@ impl Session {
         }
     }
 
+    /// Record a header-probed photo (no content hash) before a path change so its Smart Preview
+    /// can be carried to the new path-derived key after the catalog update (#7235).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn track_smart_carry(&self, id: PhotoId, smart_carry: &mut std::collections::HashMap<PhotoId, Arc<Photo>>) {
+        if self.media.smart_dir.is_none() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = smart_carry.entry(id)
+            && let Some(p) = self.catalog.photo(id)
+            && p.content_hash.is_none()
+            && matches!(&p.source, lightcraft_catalog::Source::File { .. })
+        {
+            slot.insert(Arc::clone(p));
+        }
+    }
+
+    /// Carry Smart Previews for header-probed photos whose file path changed via a verified move
+    /// (`Op::SetFile`: rename, move, or undo/redo). Never carries across unverified `Op::Relink`
+    /// matches so another photo with the same name and byte count never inherits this proxy (#7235).
+    /// Leaves the old proxy in place for Undo and never overwrites an existing target proxy.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn carry_unhashed_smart_previews(&mut self, before: &std::collections::HashMap<PhotoId, Arc<Photo>>) {
+        let Some(dir) = self.media.smart_dir.as_deref() else { return };
+        for old in before.values() {
+            let Some(new) = self.catalog.photo(old.id) else { continue };
+            if new.content_hash.is_some()
+                || new.file_size != old.file_size
+                || new.kind != old.kind
+                || new.format != old.format
+                || new.width != old.width
+                || new.height != old.height
+                || new.preview_only.is_some() != old.preview_only.is_some()
+                || new.source == old.source
+                || !matches!(&new.source, lightcraft_catalog::Source::File { .. })
+            {
+                continue;
+            }
+            let target = smart::PreviewPath::new(dir, new);
+            match smart::PreviewPath::new(dir, old).carry_to(&target) {
+                Ok(true) => self.media.smart_availability.invalidate(&target.candidates()),
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("smart preview: could not carry preview for photo {} to new path: {error}", old.id.0);
+                }
+            }
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -2013,6 +2061,9 @@ impl Session {
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        // header-probed photos whose path-derived Smart Preview should follow a path change (#7235)
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut smart_carry = std::collections::HashMap::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut requeue_faces = false;
         // photos an edit may turn (Rotate Left/Right, Undo, a paste), with the turn before it: their faces were read
@@ -2062,7 +2113,12 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
-                Op::SetFile { id, .. } | Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
+                Op::SetFile { id, .. } => {
+                    invalidated.push((*id, true));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.track_smart_carry(*id, &mut smart_carry);
+                }
+                Op::SetEmbeddedLens { id, .. } => invalidated.push((*id, true)),
                 // Removing or restoring a photo does not change its file. Pending reads re-check
                 // membership at completion, so a restored same-file copy can use the result.
                 Op::RemovePhoto { id } => invalidated.push((*id, false)),
@@ -2129,6 +2185,9 @@ impl Session {
             self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
         }
         drop(claim);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.carry_unhashed_smart_previews(&smart_carry);
 
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {

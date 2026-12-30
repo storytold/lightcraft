@@ -337,6 +337,10 @@ fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
 }
 
 fn compatible_facts(path: &Path, compatibility: Compatibility) -> std::io::Result<bool> {
+    compatible_facts_with(path, compatibility, false)
+}
+
+fn compatible_facts_with(path: &Path, compatibility: Compatibility, require_facts: bool) -> std::io::Result<bool> {
     use std::io::{ErrorKind, Read, Seek, SeekFrom};
     let mut file = match crate::read_file::open_regular(path) {
         Ok(file) => file,
@@ -349,7 +353,7 @@ fn compatible_facts(path: &Path, compatibility: Compatibility) -> std::io::Resul
     }
     let Some((header, tail)) = framed_header(&mut file, len)? else { return Ok(false) };
     if tail == 0 {
-        return Ok(compatibility.accepts(&header, None));
+        return Ok(!require_facts && compatibility.accepts(&header, None));
     }
     if tail < 4 {
         return Ok(false);
