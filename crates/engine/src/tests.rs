@@ -1514,6 +1514,115 @@ fn upright_and_guides_commands() {
 }
 
 #[test]
+fn changing_upright_mode_or_adding_guides_resets_tilt_in_one_undo_step() {
+    let (w, h) = (900usize, 600usize);
+    let t = 4f32.to_radians().tan();
+    let tilted = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+        let yh = h as f32 / 2.0 + (x as f32 - w as f32 / 2.0) * t;
+        if (y as f32) < yh {
+            [0.6, 0.7, 0.9]
+        } else if (((y as f32 - yh) / 30.0) as i32) % 2 == 0 {
+            [0.05, 0.1, 0.2]
+        } else {
+            [0.1, 0.2, 0.3]
+        }
+    }));
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let p = lightcraft_catalog::Photo::new(
+        id,
+        lightcraft_catalog::Source::File { path: "tilted.png".into() },
+        "tilted.png",
+        "PNG",
+        w as u32,
+        h as u32,
+        "2026-01-01T00:00:00",
+    );
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.media.insert(id, crate::media::SourceLevel::Preview, tilted);
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let seed = |s: &mut Session| {
+        s.execute("crop.straighten", &json!({"angle": -4.5})).unwrap();
+        s.execute("develop.set", &json!({"values": {"geometry.vertical": 12.0, "geometry.horizontal": -8.0, "geometry.rotate": 6.0}})).unwrap();
+    };
+    let tilt = |s: &Session| {
+        let d = active_dev(s);
+        (d.crop.geometry.angle, d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate)
+    };
+
+    // Changing Upright mode resets crop angle and V/H/R in one undo step.
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+    assert_eq!(active_dev(&s).geometry.upright, lightcraft_develop::Upright::Off);
+
+    // Re-running the mode already set keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    seed(&mut s);
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Turning Upright Off keeps manual tilt adjustments.
+    s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Drawing guides resets crop angle and V/H/R in one undo step.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]], "add": true})).unwrap();
+    assert_eq!(tilt(&s), (0.0, 0.0, 0.0, 0.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Clearing guides leaves manual tilt adjustments untouched.
+    s.execute("geometry.guides", &json!({"guides": []})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Switching to Guided before any guide is drawn leaves manual tilt adjustments untouched.
+    s.execute("geometry.upright", &json!({"mode": "off"})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "guided"})).unwrap();
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Deleting one of two guides (UI omits `add`) preserves manual tilt adjustments.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3], [0.2, 0.7, 0.8, 0.7]]})).unwrap();
+    seed(&mut s);
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]]})).unwrap();
+    assert_eq!(active_dev(&s).geometry.guides.len(), 1);
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+
+    // Resubmitting the identical valid guide list while Guided is active preserves manual tilt adjustments.
+    s.execute("geometry.guides", &json!({"guides": [[0.2, 0.3, 0.8, 0.3]]})).unwrap();
+    assert_eq!(active_dev(&s).geometry.guides.len(), 1);
+    assert_eq!(tilt(&s), (-4.5, 12.0, -8.0, 6.0));
+}
+
+#[test]
+fn no_usable_upright_correction_preserves_manual_edits() {
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let p = lightcraft_catalog::Photo::new(
+        id,
+        lightcraft_catalog::Source::File { path: "flat.png".into() },
+        "flat.png",
+        "PNG",
+        64,
+        48,
+        "2026-01-01T00:00:00",
+    );
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.media.insert(id, crate::media::SourceLevel::Preview, std::sync::Arc::new(lightcraft_raster::Rgb32f::filled(64, 48, [0.5; 3])));
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": -4.5})).unwrap();
+    s.execute("develop.set", &json!({"values": {"geometry.vertical": 12.0, "geometry.horizontal": -8.0, "geometry.rotate": 6.0}})).unwrap();
+
+    let r = s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(r["transform"], serde_json::to_value(lightcraft_geom::Homography::IDENTITY).unwrap());
+    assert!(r["note"].as_str().is_some_and(|n| n.starts_with("No level correction: ")), "{r}");
+    let d = active_dev(&s);
+    assert_eq!((d.crop.geometry.angle, d.geometry.vertical, d.geometry.horizontal, d.geometry.rotate), (-4.5, 12.0, -8.0, 6.0));
+}
+
+#[test]
 fn memory_report_counts_decoded_sources_and_renders() {
     let mut s = demo();
     let r = s.execute("library.memory", &json!({})).unwrap();
@@ -4096,4 +4205,49 @@ fn resets_and_switches_that_change_nothing_add_no_undo_step() {
     s.execute("develop.resetControl", &json!({"control": "effects.clarity"})).unwrap();
     s.execute("develop.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
     assert_eq!(s.undo.len(), undo + 2);
+}
+
+/// Issue #6711: disabled Geometry preserves crop/angle on Upright and sloping guides, and
+/// zero-length guides do not reset an existing straighten angle.
+#[test]
+fn disabled_geometry_and_zero_length_guides_preserve_crop() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    s.execute("crop.straighten", &json!({"angle": 4.0})).unwrap();
+    let crop_before = s.develop_of(id).unwrap().crop.geometry;
+
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": false})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "upright while disabled must keep crop");
+    s.execute("geometry.guides", &json!({"guides": [[0.1, 0.4, 0.9, 0.6]]})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "sloping guide while disabled must keep crop");
+
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": true})).unwrap();
+    s.execute("geometry.guides", &json!({"guides": [[0.5, 0.5, 0.5, 0.5]]})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "zero-length guide must not reset crop");
+}
+
+/// Issue #6711: Auto Sync of a perspective correction does not copy the active photo's fitted
+/// constrained crop rectangle onto a recipient photo whose Geometry is disabled or solve differs.
+#[test]
+fn auto_sync_guided_does_not_copy_active_constrained_crop() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    assert_eq!(ids.len(), 2);
+    let (active, other) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [other.0], "active": other.0})).unwrap();
+    s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 3.0})).unwrap();
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": false})).unwrap();
+    let other_crop_before = s.develop_of(other).unwrap().crop.geometry;
+
+    s.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+    s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 6.0})).unwrap();
+
+    s.execute("library.select", &json!({"ids": [active.0, other.0], "active": active.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("geometry.guides", &json!({"guides": [[0.1, 0.4, 0.9, 0.6]]})).unwrap();
+    assert_eq!(s.develop_of(active).unwrap().crop.geometry.angle, 0.0);
+    assert_eq!(s.develop_of(other).unwrap().crop.geometry, other_crop_before, "recipient must not receive active photo's fitted crop");
 }

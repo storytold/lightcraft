@@ -3467,14 +3467,42 @@ impl Session {
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
     /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    ///
+    fn fit_perspective_sync_crop(&self, x: PhotoId, mut synced: DevelopSettings, perspective_reset: bool) -> DevelopSettings {
+        if perspective_reset
+            && synced.section_enabled("geometry")
+            && let Some(photo) = self.catalog.photo(x)
+        {
+            let (pw, ph) = (photo.width.max(1) as usize, photo.height.max(1) as usize);
+            let (tw, th) = if synced.orientation.swaps_axes() { (ph, pw) } else { (pw, ph) };
+            let has_corr = lightcraft_pipeline::upright::homography(&synced.geometry, tw as f64, th as f64) != lightcraft_geom::Homography::IDENTITY;
+            if has_corr && synced.crop.geometry.angle != 0.0 {
+                synced.crop.geometry = synced.crop.geometry.with_angle(0.0, tw as f64, th as f64);
+                if synced.geometry.constrain_crop {
+                    let frame = lightcraft_pipeline::geometry::Frame::with_lens(pw, ph, &synced, true, photo.embedded_lens.as_deref());
+                    synced.crop.geometry.rect = frame.crop.rect;
+                }
+                return synced;
+            }
+        }
+        self.fit_constrained_crop(x, synced)
+    }
+
+    /// Auto Sync carries an edit of photo `id` labelled `label` to the other selected photos.
     /// `supplied` is what the edit supplied to the active photo ([`Session::develop_op_supplied`]).
     fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>, supplied: Supplied) -> Vec<Op> {
         if !self.auto_sync_applies(id, label) {
             return Vec::new();
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
-        let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        let Some(mut delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        // Perspective corrections reset the active photo's angle and refit its constrained crop;
+        // never copy that photo's fitted rectangle onto recipients (refit each recipient instead).
+        let perspective_reset = matches!(label, "Perspective Correction" | "Guided Perspective")
+            && old.crop.geometry.angle != new.crop.geometry.angle
+            && new.crop.geometry.angle == 0.0;
+        if perspective_reset && let Some(obj) = delta.as_object_mut() {
+            obj.remove("crop");
+        }
         // an Upright correction moves only between entries of the same file
         let source = self.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, new, &self.library_identity));
         let ainfo = self.source_info(id);
@@ -3500,7 +3528,7 @@ impl Session {
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
-                let synced = self.fit_constrained_crop(x, synced);
+                let synced = self.fit_perspective_sync_crop(x, synced, perspective_reset);
                 // (the delta's masks are the active photo's before they turned with it: here too, the ones the photo
                 // already has turn, unless the edit supplied them all and none turned)
                 let named = Supplied::of_partial(&delta);
