@@ -185,7 +185,7 @@ fn finish_preview(app: &mut LightcraftApp, ctx: &egui::Context, result: Result<e
 const ACTION_FOCUS: &str = "match-reference-colors-focus";
 
 fn restore_focus(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(ACTION_FOCUS), true));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ACTION_FOCUS), true));
 }
 
 pub(crate) fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, reference: PhotoId, target: PhotoId) {
@@ -202,7 +202,7 @@ pub(crate) fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, reference: Ph
             .busy(enabled && app.tasks.is_running(LABEL))
             .widget("button:matchReferenceColors")
             .show(ui);
-        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new(ACTION_FOCUS))).unwrap_or(false) {
+        if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(ACTION_FOCUS))).unwrap_or(false) {
             button.request_focus();
         }
         if !SUPPORTED {
