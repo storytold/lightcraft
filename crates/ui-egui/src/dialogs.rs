@@ -526,8 +526,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let import = matches!(dlg, Dialog::Import { .. });
     // The Print dialog sizes itself to the window and scrolls its settings column on its own.
     let print = matches!(dlg, Dialog::Print);
-    // Settings keeps its top edge, and the widest it has been, while tabs of different sizes are shown, so its tab
-    // row stays where it is (centred like the others, the row jumped with each tab's height)
+    // Settings keeps its top edge while tabs of different sizes are shown, so its tab row stays where it is
+    // (centred like the others, the row jumped with each tab's height); its width is the explicit size below.
     let settings = matches!(dlg, Dialog::Settings { .. });
     let top = (screen.height() * 0.08).clamp(DIALOG_SCREEN_MARGIN, 96.0);
     // Every dialog fits the window (#781): the framework scrolls a body that doesn't. Settings is never taller than
@@ -540,8 +540,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // round it cannot be measured as the window less the content: it is the window less the room the body
     // actually had, both read back from the last pass.
     let chrome = if settings {
-        match (ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))), ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room")))) {
-            (Some(window), Some(body)) if window > body => window - body,
+        match (ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))), ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room")))) {
+            (Some(window), Some(body)) if window > body.y => window - body.y,
             _ => chrome,
         }
     } else {
@@ -569,15 +569,15 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         ctx.data_mut(|d| d.insert_temp(speculative_id, true));
         raw_blocked = true;
     }
-    let widest_id = id.with("widest");
-    let widest = if settings { ctx.data(|d| d.get_temp::<f32>(widest_id)).unwrap_or(0.0).min(screen.width() * 0.9) } else { 0.0 };
     // (the body's width: the dialog's padding comes on top of it)
     let room = screen.width() - 2.0 * DIALOG_SCREEN_MARGIN - DIALOG_PADDING;
-    let width = dialog_width(&dlg).min(room).max(widest).max(1.0);
+    let width = dialog_width(&dlg).min(room).max(1.0);
     // As the old window did, the dialog starts at its width and grows to what its content needs, never to the
-    // window's: a field that fills the width it is given fills the dialog's.
+    // window's: a field that fills the width it is given fills the dialog's. Not Settings: its dialog keeps an
+    // explicit size (#7444), so its body takes the room the dialog actually has, never a width its content
+    // once needed — what the filter finds is clipped at the window's edge, not remembered.
     let grown_id = id.with("grown");
-    let grown = ctx.data(|d| d.get_temp::<f32>(grown_id)).unwrap_or(0.0).min(room);
+    let grown = if settings { 0.0 } else { ctx.data(|d| d.get_temp::<f32>(grown_id)).unwrap_or(0.0).min(room) };
     let max_width = width.max(grown);
     // before the dialog: drawing it closes a dropdown the key or click lands outside of
     let popup_was_open = egui::Popup::is_any_open(&ctx) || popup_open(&ctx);
@@ -657,8 +657,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         let rows = self::settings::rows(&ctx).unwrap_or(self::settings::ROWS_GUESS);
         let size = self::settings::dialog_size(chrome, rows, body_max);
         // Until the body has shown the room it actually has, the page is sized to the room this size leaves.
-        if ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room"))).is_none() {
-            ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), size.y - chrome));
+        if ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room"))).is_none() {
+            ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), egui::vec2(size.x - DIALOG_PADDING, size.y - chrome)));
         }
         dialog = dialog
             .first_place(egui::pos2(screen.center().x, screen.top() + top), egui::Align2::CENTER_TOP)
@@ -686,9 +686,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
                 if settings {
                     // The room the body actually has (the dialog's explicit size less its chrome), read back
-                    // so the page is sized to it and never overflows into the dialog's own scroll, and so the
-                    // chrome is measured as the window less this room.
-                    ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), ui.clip_rect().height()));
+                    // so the page is sized to it — width and height — and never overflows into the dialog's own
+                    // scroll, and so the chrome is measured as the window less this room.
+                    ctx.data_mut(|d| d.insert_temp(id.with("settings-body-room"), ui.clip_rect().size()));
                 }
             }
             if import {
@@ -698,6 +698,13 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
                 let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
                 crate::import::note_body_room(ui, room);
+            } else if settings {
+                // The body takes the width the dialog actually has (read back above), so a page never lays out
+                // wider than the window: what the filter finds clips at the window's edge, and the filter field,
+                // the tab bar and the pages under it keep their layout (#7444).
+                let body_room = ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room"))).map_or(width, |r| r.x);
+                ui.set_min_width(body_room);
+                ui.set_max_width(body_room);
             } else {
                 ui.set_min_width(width);
                 ui.set_max_width(max_width);
@@ -707,7 +714,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             // Settings' page is sized to the room its dialog actually has (read back above), not only to what
             // the window leaves: the dialog's own scroll must never take the tab bar with it.
             let content_max =
-                if settings { body_max.min(ctx.data(|d| d.get_temp::<f32>(id.with("settings-body-room"))).unwrap_or(body_max)) } else { body_max };
+                if settings { body_max.min(ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room"))).map_or(body_max, |r| r.y)) } else { body_max };
             fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, content_max, &mut confirm, &mut close, &mut dlg));
             if real {
                 content_w = ui.min_rect().width();
@@ -735,9 +742,6 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         ctx.data_mut(|d| d.insert_temp(id.with("window-height"), window_rect.height()));
         ctx.request_repaint();
     }
-    if settings && content_w > widest + 0.5 {
-        ctx.data_mut(|d| d.insert_temp(widest_id, content_w));
-    }
     // The chrome round a body shown whole (not scrolled by the dialog): what the window takes beyond its body.
     // Not for Settings: its dialog keeps an explicit size (#7444), so its content does not fill the window and
     // this measure would read the empty room as chrome; its chrome is read back above as the window less the
@@ -748,7 +752,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         ctx.request_repaint();
     }
     // Grown once: content that fills whatever width it is given would otherwise widen the dialog every frame.
-    if content_w > max_width + 0.5 && ctx.data(|d| d.get_temp::<f32>(grown_id)).is_none() {
+    // Not Settings: its body is sized to the room its dialog has, so a wide content clips there, not here (#7444).
+    if !settings && content_w > max_width + 0.5 && ctx.data(|d| d.get_temp::<f32>(grown_id)).is_none() {
         ctx.data_mut(|d| d.insert_temp(grown_id, content_w));
         ctx.request_repaint();
     }
