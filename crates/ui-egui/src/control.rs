@@ -865,6 +865,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (an eyedropper armed by this request samples the mask's first Color Range, not an earlier pick's; one
                     // that another panel has put away keeps its target through a request that doesn't arm it)
                     u.color_range_target = app.ui.color_range_target.clone().filter(|_| app.ui.tool == "colorRange" || u.tool != "colorRange");
+                    if app.ui.tool == "gradingPicker" {
+                        u.grading_pick_target = app.ui.grading_pick_target;
+                    }
+                    u.cancel_stale_grading_pick(&app.session);
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;

@@ -15,6 +15,11 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Import: a reloaded Duplicate isn't taken for the original
+- After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
+  Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
+  counts as the original.
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
@@ -580,11 +585,21 @@ Update runs: a change made in the moment the file is replaced is lost. It works 
 skipped and failed photos. The library keeps the record this needs from the first export with this version: files
 exported earlier are kept as they are until you export them once more with **Overwrite**.
 
+### Cancelling a quit keeps an import that had not started
+- After Quit Anyway at the question about running tasks, LightCraft may still ask about changes it couldn't save. Cancel
+  there now also brings back an import that had its files but had not started yet, with the choices made for it. Its
+  photos were left out without a word (issue #7455).
+
 ### LUT profiles look the same in every colour space
 - With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
+
+### Import leaves a deleted photo alone when the library has the same picture in use
+- With two photos of the same content, one of them in Recently Deleted, importing another copy of the file could offer to
+  restore the deleted one and bring it back next to the photo that was there all along. The file now counts as a
+  duplicate of the photo in use, in the import review and in the import (issue #7471).
 
 ## 0.24.0 (2026-12-24)
 
