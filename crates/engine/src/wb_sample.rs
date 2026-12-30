@@ -224,7 +224,7 @@ impl Session {
 }
 
 /// What selects the decode of a photo's source: its file, decoder and lens profile, hot pixel setting, camera
-/// profile and denoised picture.
+/// profile, measured look and denoised picture.
 #[derive(Clone, PartialEq)]
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
@@ -237,6 +237,8 @@ pub struct WbSourceKey {
     pub(crate) camera_profile: Option<String>,
     /// The measured camera profiles there are, for a raw.
     pub(crate) profiles: u64,
+    /// Whether the photo is decoded for a measured look.
+    pub(crate) look: bool,
     pub(crate) denoise: Option<String>,
 }
 
