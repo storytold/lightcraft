@@ -339,21 +339,20 @@ impl<'a> Cx<'a> {
     /// [`FLUSH_INVOCATIONS`]: long submissions are what GPU watchdogs reset (Windows TDR, the
     /// i915 hang check; issue #78's iGPU spent seconds on an export recorded as one submission),
     /// and buffers dropped by earlier work become reusable by later work (lower peak memory).
+    ///
+    /// What a failed render recorded is dropped unfinished: it may copy from a placeholder smaller than the
+    /// copy, which wgpu reports on `finish` as an error of its own, and that would stop the GPU.
     pub fn flush(&mut self) {
         self.pending = 0;
         if let Some(enc) = self.enc.take() {
-            self.gpu.submit([enc.finish()]);
+            self.gpu.submit((!crate::ctx::failed()).then(|| enc.finish()));
         }
         self.held.clear();
     }
 
     /// Submit what is recorded and wait for it (profiling only: stage timings).
     pub fn sync(&mut self) {
-        self.pending = 0;
-        if let Some(enc) = self.enc.take() {
-            self.gpu.submit([enc.finish()]);
-        }
-        self.held.clear();
+        self.flush();
         let _ = self.gpu.poll(wgpu::PollType::wait_indefinitely());
     }
 

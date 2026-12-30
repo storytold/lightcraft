@@ -2040,7 +2040,8 @@ mod tests {
         }
         let src = std::sync::Arc::new(lightcraft_scenes::demo_library()[0].render(320, 200));
         let (info, req) = (lightcraft_pipeline::SourceInfo::default(), lightcraft_pipeline::RenderRequest::fit(320, 200));
-        let render = || crate::try_render(&src, &info, &Default::default(), &req, None).map(|_| ());
+        let render_with = |s: &lightcraft_develop::DevelopSettings| crate::try_render(&src, &info, s, &req, None).map(|_| ());
+        let render = || render_with(&Default::default());
         assert_eq!(render(), Ok(()));
         super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
         assert!(matches!(render(), Err(crate::Fallback::Failed(_))), "the CPU renders what the GPU was too slow for");
@@ -2054,8 +2055,18 @@ mod tests {
         assert!(crate::available(), "{:?}", crate::unavailable_reason());
         assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
 
+        // a spot filled on the CPU is written back after its readback timed out
+        let spot = lightcraft_develop::Spot {
+            mode: lightcraft_develop::SpotMode::Fill,
+            points: vec![lightcraft_geom::Point::new(0.5, 0.5)],
+            size: 0.05,
+            ..Default::default()
+        };
+        let filled = lightcraft_develop::DevelopSettings { spots: vec![spot], ..Default::default() };
+        assert_eq!(render_with(&filled), Ok(()));
         super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
-        assert!(matches!(render(), Err(crate::Fallback::Failed(_))));
+        assert!(matches!(render_with(&filled), Err(crate::Fallback::Failed(_))));
+        assert!(crate::enabled(), "{:?}", crate::unavailable_reason());
         super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
         crate::begin_shutdown();
         super::SIMULATED_LOST_POLL.with(|c| c.set(true)); // (a poll would stop the GPU)
