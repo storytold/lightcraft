@@ -774,12 +774,17 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     let walked = crate::walk::files_in_until(Path::new(folder), crate::walk::Limits::default(), crate::import::is_supported, cancel);
+    if stopped() {
+        return Err(STOPPED.into());
+    }
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
     let mut files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
     // (names that aren't text can read the same: such a path counts once, not as two places for the photo)
-    let mut seen = HashSet::new();
-    files.retain(|f| seen.insert(f.clone()));
+    {
+        let mut seen = HashSet::new();
+        files.retain(|f| seen.insert(f.clone()));
+    }
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -820,6 +825,9 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     // camera's file counter wraps, and an older photo of the same name may have no size or hash)
     let mut confirmed: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
     for (c, slot) in lost.iter().zip(confirmed.iter_mut()) {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
         let Some(h) = c.hash.as_deref() else { continue };
         let size = c.size;
         // 1. same name and size, confirmed by the content hash
