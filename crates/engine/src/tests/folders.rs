@@ -1592,28 +1592,27 @@ fn a_linked_sidecar_keeps_only_the_photo_it_belongs_to() {
     }
 }
 
-/// The `Rejects` of two shoots are links to one folder: what can't be there together doesn't go there together.
+/// `Rejects` folders that are links can lead to one folder, where photos of several shoots would get mixed up: their photos
+/// stay. A link further up only gives the same folder a second name, and a file known by both names moves once.
 #[cfg(unix)]
 #[test]
-fn rejects_folders_that_are_one_folder_do_not_mix_photos_up() {
-    let dir = Scratch::new("rejects-one-folder");
-    std::fs::create_dir_all(dir.0.join("all")).unwrap();
-    for shoot in ["one", "two"] {
-        std::fs::create_dir_all(dir.0.join(shoot)).unwrap();
-        std::os::unix::fs::symlink(dir.0.join("all"), dir.0.join(shoot).join("Rejects")).unwrap();
+fn a_rejects_folder_that_is_a_link_takes_nothing() {
+    let dir = Scratch::new("rejects-is-a-link");
+    for folder in ["one", "two", "all"] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
     }
-    // (the first `a.jpg` has no sidecar, and would read the DNG's as its own)
-    std::fs::write(dir.0.join("two/a.jpg.xmp"), "<dng/>").unwrap();
+    std::os::unix::fs::symlink(dir.0.join("all"), dir.0.join("one").join("Rejects")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("two"), dir.0.join("alias")).unwrap();
     let mut s = Session::new();
-    let ids = ["one/a.jpg", "one/b.jpg", "two/a.jpg.dng", "two/b.jpg"].map(|path| add_file(&mut s, &dir.path(path), path));
+    let ids = ["one/a.jpg", "two/a.jpg", "alias/a.jpg"].map(|path| add_file(&mut s, &dir.path(path), "JPEG"));
     for id in ids {
         reject(&mut s, id);
     }
     let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
-    assert_eq!(r["moved"], 2, "{r}");
+    assert_eq!(r["moved"], 1, "{r}");
     let files = ids.map(|id| file_of(&s, id));
-    assert_eq!(files, ["one/Rejects/a.jpg", "one/Rejects/b.jpg", "two/a.jpg.dng", "two/b.jpg"].map(|path| dir.path(path)), "{r}");
-    assert_eq!(std::fs::read_to_string(dir.0.join("two/a.jpg.xmp")).unwrap(), "<dng/>");
+    assert_eq!(files, ["one/a.jpg", "two/Rejects/a.jpg", "alias/a.jpg"].map(|path| dir.path(path)), "{r}");
+    assert!(std::fs::read_dir(dir.0.join("all")).unwrap().next().is_none(), "nothing went through the link");
 }
 
 /// A link to `originals/x.jpg` would lead to `Rejects/originals/x.jpg` from there.

@@ -152,7 +152,12 @@ fn move_rejects(s: &mut Session, p: &Value) -> Result<Value> {
             } else if file(&photo.source).is_some_and(|path| wanted.contains(path)) {
                 Err("another photo of the same file is not rejected".into())
             } else {
-                Ok(Some(dir.join(FOLDER)))
+                let into = dir.join(FOLDER);
+                // (other shoots can have a link to the same folder, where photos and sidecars of one name would meet)
+                if into.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{} is a link to another folder", into.display()));
+                }
+                Ok(Some(into))
             }
         });
     }
@@ -205,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rejects to a Folder",
             ["Photo", "Set Flag"],
             None,
-            "{ids?, id?} — move the files of the rejected photos (default: of the photos shown; named ones that aren't rejected are ignored) with their XMP sidecars into a `Rejects` folder inside the folder each is in, made when needed, and relink them. Never overwrites. A photo stays, with the reason, when it is missing or offline, when `Rejects` has a file of its name, when an XMP sidecar there is in the way of its own or would be taken for it, when its own can't move along, when another photo of the library belongs at the new place, when it is a link with a relative target, when a virtual copy of it isn't rejected, or when it isn't in the library. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            "{ids?, id?} — move the files of the rejected photos (default: of the photos shown; named ones that aren't rejected are ignored) with their XMP sidecars into a `Rejects` folder inside the folder each is in, made when needed, and relink them. Never overwrites. A photo stays, with the reason, when it is missing or offline, when `Rejects` has a file of its name, when an XMP sidecar there is in the way of its own or would be taken for it, when its own can't move along, when another photo of the library belongs at the new place, when it is a link with a relative target, when `Rejects` is itself a link, when a virtual copy of it isn't rejected, or when it isn't in the library. One undo step → {moved: files, stayed: [{id, name, reason}]}",
             always,
             move_rejects
         ),

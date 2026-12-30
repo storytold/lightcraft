@@ -22,7 +22,8 @@
 - **Move Back from Rejects Folder** in the same menu moves the selected ones back, whatever their flag is by then. Undo
   works for both (#7304).
 - Nothing is overwritten. A photo that is offline, whose name or sidecar's name is taken there, or that has a virtual
-  copy which isn't rejected stays where it is, and the message says so. The others still move.
+  copy which isn't rejected stays where it is, and so do the photos of a folder whose `Rejects` is a link to another
+  folder. The message says so, and the others still move.
 - Scripts and AI agents use `photo.moveRejects` and `photo.returnRejects`.
 
 ### Import: a reloaded Duplicate isn't taken for the original
