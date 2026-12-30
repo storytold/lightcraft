@@ -43,8 +43,9 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
    On a dark, flat photo that gain falls faster than Exposure brightens a tone, so more Exposure would darken it. Lightroom does
    not do that. So on the way from Exposure 0, where the gain is the rule's own, its logarithm changes by at most 0.5 per stop
-   above 0 and 0.7 below (`levels::held_gain`). On the way the reach is taken to move by a third of a stop per stop. On a raw
-   without the default base curve the limit is 0.35 on both sides: the generic curve is flatter, so a tone gains less from a stop.
+   above 0 and 0.7 below (`FrameTones::white_gain`). On a raw without the default base curve the limit is 0.35 on both sides:
+   the generic curve is flatter, so a tone gains less from a stop. Where Highlights below 0 takes back part of what Exposure
+   adds, the limit is smaller in the same proportion, that of the tone moved least.
 3. **The curve** (`levels::whites`) on sRGB-encoded linear ProPhoto values, in the place of V18's curve, before the parametric and
    point curves. A value `e` is multiplied by up to `g`, less the darker it is, and a shoulder brings the result back. The
    curve is scaled so that black stays black and white stays white. It acts on each channel alone, not hue-preserving as
@@ -116,9 +117,11 @@ three of five closer and the others worse by up to 1.0.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
   measured. Where it takes hold the rest of the slider does nothing: from about +80 up in the darkest photos.
 - The limits per stop of Exposure are the loosest of a few tried on drawn pictures and on the five photos with Exposure that did
-  not visibly darken a tone. Those photos were part of the fit, and no fresh ones were left to check them. 0.35 for the other base
-  curves comes from drawn pictures alone. The price is that dark, flat photos stay a little too dark at Exposure below 0: the
-  error at Whites +100 and Exposure −1 grew by up to 1.4 on one of the five photos.
+  not visibly darken a tone. Those photos were part of the fit, and no fresh ones were left to check them. 0.35 for the other
+  base curves comes from drawn pictures alone. The price is that dark, flat photos stay a little too dark at Exposure below 0:
+  the error at Whites +100 and Exposure −1 grew by up to 1.4 on one of the five photos. With Highlights at −100 or +100 as well,
+  greys in drawn ramps can still darken by up to 6 levels of 255 as Exposure rises. How Lightroom combines the three sliders was
+  not measured.
 - The bound of 3.5 was the best of four in the fit, on photos without other edits. A large area that is brighter than that by
   itself counts as one tone until Exposure or Highlights spreads its tones below the bound. Whites can then act much more gently
   from one step to the next.

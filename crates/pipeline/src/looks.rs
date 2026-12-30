@@ -1000,8 +1000,8 @@ mod tests {
             let frame = crate::frame_for(&src, &info, &s, true);
             let of = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None };
             let range = crate::local::frame_range((&src).into(), &info, &s, of).unwrap();
-            let reach = range.tones.as_ref().unwrap().reach(0.0, 0.0, 0.0).unwrap();
-            let curve = crate::levels::whites(crate::levels::held_gain(60.0, reach, 0.0, true), 4096);
+            let gain = range.tones.as_ref().unwrap().white_gain(60.0, 0.0, 0.0, 0.0, true).unwrap();
+            let curve = crate::levels::whites(gain, 4096);
             let (plain, got) = (rgba(&src, &info, &edit(amount, 0.0)), rgba(&src, &info, &s));
             assert!(worst(&plain, &got) > 5, "{amount}: Whites lifts");
             for (p, g) in plain.chunks(4).zip(got.chunks(4)) {

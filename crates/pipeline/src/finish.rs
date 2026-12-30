@@ -556,7 +556,7 @@ pub struct FinishParams {
     /// process V50 global Shadows does too, and from V51 Whites reads the photo's tones here.
     pub hs_range: Option<crate::hs_range::FrameRange>,
     /// Process V51 with Whites above 0 on a raw: its strength on this photo, which follows how bright the photo's
-    /// tones reach ([`crate::levels::FrameTones::reach`], [`crate::levels::held_gain`]).
+    /// tones reach ([`crate::levels::FrameTones::reach`], [`crate::levels::FrameTones::white_gain`]).
     pub white_gain: Option<f64>,
     /// Process V51's Blacks above 0 on a raw, on the scene right before the tone map.
     pub blacks: Option<crate::levels::BlacksLift>,
@@ -693,8 +693,8 @@ impl FinishParams {
         let hl = if proraw.is_some() { 0.0 } else { (s.light.highlights / 100.0) as f32 };
         let whites_follow = crate::levels::whites_follow(s, info);
         let hs_range = hs_range.filter(|_| whites_follow || crate::hs_range::wanted(s, proraw.is_some())).map(|r| r.shifted(ev));
-        let reach = hs_range.as_ref().filter(|_| whites_follow).and_then(|r| r.tones.as_ref()?.reach(ev, hl, crate::levels::curve_ev(s, info)));
-        let white_gain = reach.map(|reach| crate::levels::held_gain(s.light.whites, reach, ev, default_curve));
+        let tones = hs_range.as_ref().filter(|_| whites_follow).and_then(|r| r.tones.as_ref());
+        let white_gain = tones.and_then(|t| t.white_gain(s.light.whites, ev, hl, crate::levels::curve_ev(s, info), default_curve));
         let vibrance = crate::vibrance_stage::VibranceStage::new(s, info, look.is_some());
         let mut ops = ColorOps::new(s);
         if vibrance.is_some() {

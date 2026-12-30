@@ -197,10 +197,11 @@ fn a_gain_map_leaves_whites_as_it_is_in_a_crop() {
     }
 }
 
-/// More Exposure never darkens a grey by more than a level, however dark and flat the photo is (review on #6879).
+/// More Exposure darkens a grey by no more than a level, however dark and flat the photo is (review on #6879), and by little
+/// where Highlights holds back or pushes the bright tones too.
 #[test]
-fn a_grey_never_darkens_as_exposure_rises() {
-    for (dark, bright) in [(0.012, 0.09), (0.03, 0.18), (0.004, 0.05), (0.012, 0.9)] {
+fn a_grey_does_not_darken_as_exposure_rises() {
+    for (dark, bright) in [(0.012, 0.09), (0.03, 0.18), (0.004, 0.05), (0.012, 0.9), (0.0014, 0.72)] {
         for ramp in [false, true] {
             let src = Rgb32f::from_fn(200, 100, |x, _| {
                 let at = if x < 20 {
@@ -213,8 +214,17 @@ fn a_grey_never_darkens_as_exposure_rises() {
                 [dark * (bright / dark as f32).powf(at); 3]
             });
             for (name, info) in raws() {
-                for (process, whites) in [(Process::V51, 100.0), (Process::V51, 50.0), (Process::V51, 0.0), (Process::V50, 100.0)] {
+                // (process, Whites, Highlights and by how many levels a grey may darken in half a stop)
+                for (process, whites, highlights, allowed) in [
+                    (Process::V51, 100.0, 0.0, 1),
+                    (Process::V51, 50.0, 0.0, 1),
+                    (Process::V51, 0.0, 0.0, 1),
+                    (Process::V50, 100.0, 0.0, 1),
+                    (Process::V51, 100.0, -100.0, 3),
+                    (Process::V51, 100.0, 100.0, 3),
+                ] {
                     let mut s = on(process, whites, 0.0);
+                    s.light.highlights = highlights;
                     s.detail.sharpen_amount = 0.0;
                     let levels: Vec<[u8; 4]> = (-6..=6)
                         .map(|half_stops| {
@@ -223,8 +233,11 @@ fn a_grey_never_darkens_as_exposure_rises() {
                             [8, 60, 120, 190].map(|x| img.get(x, 50)[1])
                         })
                         .collect();
-                    let darker = levels.windows(2).find(|w| w[0].iter().zip(&w[1]).any(|(&before, &after)| before > after.saturating_add(1)));
-                    assert!(darker.is_none(), "{name}, {process:?}, Whites {whites}, {dark} to {bright}, ramp {ramp}: {darker:?}");
+                    let darker = levels.windows(2).find(|w| w[0].iter().zip(&w[1]).any(|(&before, &after)| before > after.saturating_add(allowed)));
+                    assert!(
+                        darker.is_none(),
+                        "{name}, {process:?}, Whites {whites}, Highlights {highlights}, {dark} to {bright}, ramp {ramp}: {darker:?}"
+                    );
                 }
             }
         }

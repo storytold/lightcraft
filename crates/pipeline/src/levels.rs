@@ -84,6 +84,39 @@ impl FrameTones {
             (tone + curve_ev + pushed).min(TONE_HI + pushed.max(0.0))
         }))
     }
+
+    /// By how much of a stop per stop Exposure moves the tone that it moves least between `from` and `to`: Highlights below 0
+    /// takes back part of it.
+    fn least_move(&self, from: f32, to: f32, highlights: f32) -> f32 {
+        let curve = HighlightCurve::of(self.span);
+        let moved = |base: f32| 1.0 + (curve.apply(highlights, base + to) - curve.apply(highlights, base + from)) / (to - from);
+        if highlights >= 0.0 { 1.0 } else { self.px.iter().map(|&[_, base]| moved(base)).fold(1.0, f32::min).max(0.0) }
+    }
+
+    /// The gain of Whites at `amount` (0..100) on this photo, with the other arguments of [`Self::reach`].
+    ///
+    /// On a dark, flat photo [`white_gain`] would fall faster than Exposure brightens a tone, and more Exposure would darken it
+    /// (review on #6879). So on the way from Exposure 0, where the gain is the rule's own, it changes by at most [`GAIN_PER_EV`],
+    /// or [`GAIN_PER_EV_FLAT`] without the default curve (`default_curve`), and by less where Highlights holds a tone back.
+    pub(crate) fn white_gain(&self, amount: f64, ev: f32, highlights: f32, curve_ev: f32, default_curve: bool) -> Option<f64> {
+        let reach = |at: f64| self.reach((at as f32).copysign(ev), highlights, curve_ev).map(f64::from);
+        let [below, above] = if default_curve { GAIN_PER_EV } else { [GAIN_PER_EV_FLAT; 2] };
+        let (stops, up) = (f64::from(ev.abs()), ev > 0.0);
+        let (mut at, mut from) = (0.0, reach(0.0)?);
+        let mut gain = white_gain(amount, from);
+        while at < stops {
+            let next = (at + HELD_EVERY).min(stops);
+            let to = reach(next)?;
+            let least = f64::from(self.least_move((at as f32).copysign(ev), (next as f32).copysign(ev), highlights));
+            let most = (if up { above } else { below } * least * (next - at) / f64::from(HELD_STEPS)).exp();
+            for i in 1..=HELD_STEPS {
+                let rule = white_gain(amount, from + (to - from) * f64::from(i) / f64::from(HELD_STEPS));
+                gain = if up { rule.max(gain / most) } else { rule.min(gain * most) };
+            }
+            (at, from) = (next, to);
+        }
+        Some(gain)
+    }
 }
 
 /// The cube root of the light at `tone`.
@@ -148,32 +181,16 @@ fn white_gain(amount: f64, reach: f64) -> f64 {
     (1.0 - strength * (amount / 100.0).clamp(0.0, 1.0).powf(WHITES_POW)).max(WHITE_MIN).powi(-2)
 }
 
-/// The gain's logarithm changes by at most this much per stop of Exposure ([`held_gain`]), below and above 0. Each base curve
+/// The gain's logarithm changes by at most this much per stop of Exposure ([`FrameTones::white_gain`]), below and above 0. Each base curve
 /// brightens a tone by its own amount per stop: these hold on the default one, where they were measured ...
 const GAIN_PER_EV: [f64; 2] = [0.7, 0.5];
 /// ... and this one on every other, down to the flat generic curve.
 const GAIN_PER_EV_FLAT: f64 = 0.35;
-/// The steps from Exposure 0 to its value in [`held_gain`].
-const HELD_STEPS: u32 = 64;
-
-/// [`white_gain`] for a photo whose tones reach `reach` with Exposure at `ev` stops.
-///
-/// On a dark, flat photo the gain would fall faster than Exposure brightens a tone, and more Exposure would darken it (review
-/// on #6879). So on the way from Exposure 0, where the gain is the rule's own, it changes by at most [`GAIN_PER_EV`], or
-/// [`GAIN_PER_EV_FLAT`] without the default curve (`default_curve`). A stop
-/// moves the reach by a third of a stop, the cube root it is measured in.
-pub(crate) fn held_gain(amount: f64, reach: f32, ev: f32, default_curve: bool) -> f64 {
-    let [below, above] = if default_curve { GAIN_PER_EV } else { [GAIN_PER_EV_FLAT; 2] };
-    let (reach, ev) = (f64::from(reach), f64::from(ev));
-    let rule = |at: f64| white_gain(amount, reach * ((at - ev) / 3.0).exp2());
-    let most = (if ev > 0.0 { above } else { below } * ev / f64::from(HELD_STEPS)).exp();
-    (1..=HELD_STEPS).fold(rule(0.0), |gain, i| {
-        let (rule, held) = (rule(ev * f64::from(i) / f64::from(HELD_STEPS)), gain / most);
-        if ev > 0.0 { rule.max(held) } else { rule.min(held) }
-    })
-}
-
-/// Whites with this gain ([`held_gain`]) on sRGB-encoded linear ProPhoto values: the gain sets in from the dark tones up, and
+/// On its way from Exposure 0 to `ev` the gain is worked out from the photo's tones every this many stops, and in this many
+/// steps in between.
+const HELD_EVERY: f64 = 0.5;
+const HELD_STEPS: u32 = 16;
+/// Whites with this gain ([`FrameTones::white_gain`]) on sRGB-encoded linear ProPhoto values: the gain sets in from the dark tones up, and
 /// a shoulder brings the result back to white. Black and white stay where they are.
 pub(crate) fn whites(gain: f64, entries: usize) -> Lut1 {
     let onset = 0.36 * gain.powf(-1.351);
@@ -357,9 +374,8 @@ mod tests {
         };
         for (n, second) in [(50, 1.906), (30, 1.906), (10, 1.92), (100, 1.92), (500, 1.906)] {
             let tones = groups(n, second);
-            let out: Vec<f32> = (-100..=100)
-                .map(|i| whites(held_gain(100.0, tones.reach(i as f32 / 100.0, 0.0, 0.0).unwrap(), i as f32 / 100.0, true), 1024).eval(0.2))
-                .collect();
+            let out: Vec<f32> =
+                (-100..=100).map(|i| whites(tones.white_gain(100.0, i as f32 / 100.0, 0.0, 0.0, true).unwrap(), 1024).eval(0.2)).collect();
             let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
             assert!(step < 0.01, "{n} at {second}: {step}");
         }
