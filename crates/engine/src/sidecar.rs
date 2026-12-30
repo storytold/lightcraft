@@ -2431,7 +2431,7 @@ impl Session {
         // (a save to another sidecar of the photo changes nothing about the one that was read)
         let settled = here || matches!(read, Some((_, None)));
         let found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seen = found.get(&id).filter(|found| file_path(p) == Some(&*found.to)).map(|found| found.seen);
+        let seen = found.get(&id).filter(|found| found.is(&path)).map(|found| found.seen);
         drop(found);
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
@@ -2444,17 +2444,22 @@ impl Session {
             sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
-        self.forget_found_sidecar(id);
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
         if settled && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
             log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
+        } else if here {
+            self.forget_found_sidecar(id, &path);
         }
         Ok(SidecarSaved { path, merged, backup })
     }
 
-    /// The sidecar of photo `id` was read or saved: how Find Missing Photos saw it says nothing any more.
-    fn forget_found_sidecar(&self, id: PhotoId) {
-        self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+    /// The sidecar `path` of photo `id` was read or saved: how Find Missing Photos saw it says nothing any more. How it saw
+    /// the photo's other sidecar still does.
+    fn forget_found_sidecar(&self, id: PhotoId, path: &Path) {
+        let mut found = self.found_sidecars.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if found.get(&id).is_some_and(|found| found.is(path)) {
+            found.remove(&id);
+        }
     }
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
@@ -2512,7 +2517,7 @@ impl Session {
         if let Some(info) = &full {
             self.note_orientation(info);
         }
-        self.forget_found_sidecar(id);
+        self.forget_found_sidecar(id, &from);
         let (op, mut warnings, _) = self.sidecar_op_reloading(id, full.as_ref(), |base, changed| {
             // (the packet is parsed again for the reloaded photo; the orientation the file states was read with the
             // packet, and stays what it was)

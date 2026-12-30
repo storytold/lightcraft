@@ -4,7 +4,7 @@
 //! (`library.findMissing`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_catalog::safe_file::same_file;
@@ -574,12 +574,19 @@ struct SameSidecar {
     seen: RestoreStamp,
 }
 
-/// The sidecar beside the file `to` that a photo was relinked to, as the search saw it. One that was put in its place
-/// since was never read: the next save looks at that ([`crate::sidecar::ProfileAtSave::seen`]), as the relink, on the
+/// The sidecar `at` that a photo had read, beside the file it was relinked to, as the search saw it. One that was put in
+/// its place since was never read: the next save looks at that ([`crate::sidecar::ProfileAtSave::seen`]), as the relink, on the
 /// app's drawing thread, must not wait for the drive.
 pub(crate) struct FoundSidecar {
-    pub to: String,
+    pub at: PathBuf,
     pub seen: RestoreStamp,
+}
+
+impl FoundSidecar {
+    /// Whether it is `sidecar`: a photo can have two (`IMG_1.xmp` and `IMG_1.CR3.xmp`), and this says nothing of the other.
+    pub fn is(&self, sidecar: &Path) -> bool {
+        self.at.parent() == sidecar.parent() && crate::sidecar::one_file(&self.at, sidecar)
+    }
 }
 
 impl ComparedSidecars {
@@ -1330,8 +1337,10 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         for f in &found {
             s.media.forget(f.id);
         }
-        let seen = found.iter().filter_map(|f| Some((f.id, compared.get(&f.id).filter(|same| same.is_of(f))?)));
-        let seen = seen.map(|(id, same)| (id, FoundSidecar { to: same.to.clone(), seen: same.seen }));
+        let seen = found.iter().filter_map(|f| {
+            let same = compared.get(&f.id).filter(|same| same.is_of(f))?;
+            Some((f.id, FoundSidecar { at: same.ending.beside(&same.to)?, seen: same.seen }))
+        });
         s.found_sidecars.lock().unwrap_or_else(PoisonError::into_inner).extend(seen);
     }
     Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())

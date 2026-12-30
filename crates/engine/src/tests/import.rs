@@ -2024,6 +2024,39 @@ fn a_sidecar_replaced_after_the_relink_counts_as_unread_until_it_is_read() {
     }
 }
 
+/// A found photo has both `one.jpeg.xmp` and `one.xmp`, and the second was replaced after the search. Saving or reading the
+/// first says nothing of the second: a later save there keeps the title LightCraft never read (review of #6787).
+#[test]
+fn using_one_sidecar_of_a_found_photo_leaves_its_replaced_other_one_unread() {
+    for read in [false, true] {
+        let (dir, mut s, plan) = two_photos_found_through_a_link(&format!("find-both-sidecars-{read}"));
+        let full = dir.join("real").join("one.jpeg.xmp");
+        std::fs::write(&full, titled("First light")).unwrap();
+        std::fs::write(dir.join("real").join("one.xmp"), titled("Teton dawn")).unwrap();
+        s.execute("library.findMissing", &plan.to_json()).unwrap();
+        let one = s.catalog.photos().find(|p| p.file_name == "one.jpeg").unwrap().id;
+        let ids = json!([one.0]);
+        let saved = || lightcraft_meta::parse_xmp(&std::fs::read_to_string(&full).unwrap()).unwrap().metadata;
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+        if read {
+            s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+            assert_eq!(s.catalog.photo(one).unwrap().meta.title, "First light");
+            s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+            assert_eq!(saved().title, None, "cleared in the one that was read");
+            // back to when `one.xmp` was the last one read
+            for _ in 0..2 {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert_eq!(s.catalog.photo(one).unwrap().meta.title, "");
+        } else {
+            s.execute("photo.rate", &json!({"ids": ids, "rating": 3})).unwrap();
+            assert_eq!((saved().rating, saved().title.as_deref()), (Some(3), Some("First light")));
+        }
+        s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+        assert_eq!(rated_sidecars(&mut s, &dir)[0], (Some(4), Some("Teton dawn".into())), "read: {read}");
+    }
+}
+
 /// Locate Folder and Synchronize Folder relink on the app's drawing thread too: the part that reads the disk compares the
 /// sidecars. The photo's file turns up in its own folder under another name, beside the sidecar that was read, or in
 /// another folder beside another one.
