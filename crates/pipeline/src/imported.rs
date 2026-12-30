@@ -53,7 +53,8 @@ impl Registration {
         h.str("imported-profile-v2");
         match &self.lut {
             Some(l) => {
-                h.str("lut").u64(l.size as u64);
+                // (read as sRGB whatever the output)
+                h.str("lut-srgb").u64(l.size as u64);
                 for v in l.domain_min.iter().chain(&l.domain_max) {
                     h.u64(u64::from(v.to_bits()));
                 }

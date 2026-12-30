@@ -2,9 +2,11 @@
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
 //! disk; undo relinks the photo to it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use lightcraft_catalog::{MediaKind, Op, Source};
+use lightcraft_catalog::{MediaKind, Op, Photo, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
@@ -278,6 +280,7 @@ struct PlannedConversion {
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
+    s.refuse_while_trashing(C)?;
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut prepared = false;
@@ -285,6 +288,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
     let holders = std::cell::OnceCell::new();
+    let copies_by_original = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
@@ -303,6 +307,35 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     "already a DNG"
                 }
             ]));
+            continue;
+        }
+        let copies = copies_by_original.get_or_init(|| {
+            let mut copies: HashMap<_, Vec<_>> = HashMap::new();
+            for copy in s.catalog.photos() {
+                if let Some(original) = copy.copy_of
+                    && seen.contains(&original)
+                {
+                    copies.entry(original).or_default().push(copy.clone());
+                }
+            }
+            copies
+        });
+        let group = converted_source_group(&ph, copies.get(&id).map_or(&[], Vec::as_slice));
+        if let Some(p) = group.clone().find(|p| crate::media::uses_infrared(p, &p.develop)) {
+            let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+            skipped.push(json!([
+                id.0,
+                format!(
+                    "DNG cannot preserve the Infrared camera look on {name} (photo {}). Keep the original raw to retain the look, or turn off Infrared camera look before converting.",
+                    p.id.0
+                )
+            ]));
+            continue;
+        }
+        // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
+        // it) would lose the look without a word
+        if let Some(look) = group.clone().find_map(|p| crate::camera_looks::find(&p.develop.profile.id)) {
+            skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
             continue;
         }
         if !prepared {
@@ -364,7 +397,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
-                relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
+                relink_converted_source(group, &out, &file_name, &info, &mut ops);
                 // A physical Duplicate deliberately does not claim another import of the original.
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
@@ -469,23 +502,19 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
     warnings
 }
 
-fn relink_converted_source(
-    catalog: &lightcraft_catalog::Catalog,
-    photo: &lightcraft_catalog::Photo,
+fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
+    // Independently relinked copies keep their own source.
+    copies.iter().map(Arc::as_ref).filter(move |copy| shares_reload_source(copy, photo)).chain(std::iter::once(photo))
+}
+
+fn relink_converted_source<'a>(
+    group: impl Iterator<Item = &'a Photo> + Clone,
     path: &str,
     file_name: &str,
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
-    // Independently relinked copies keep their own source.
-    let mut relinked = Vec::new();
-    for copy in catalog
-        .photos()
-        .filter(|copy| copy.copy_of == Some(photo.id) && shares_reload_source(copy, photo))
-        .map(|copy| copy.as_ref())
-        .chain(std::iter::once(photo))
-    {
-        relinked.push(copy.id);
+    for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
             file_name: file_name.into(),
@@ -495,13 +524,14 @@ fn relink_converted_source(
         });
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
+        ops.extend(fuji_recipe_op(copy, &info.meta));
         let lens = converted_lens(copy, info);
         if lens.as_ref() != copy.embedded_lens.as_deref() {
             ops.push(Op::SetEmbeddedLens { id: copy.id, lens: lens.map(Box::new) });
         }
     }
     // A lens lookup may obtain different facts from the converted file.
-    ops.extend(clear_lens_stamps(catalog, relinked));
+    ops.extend(group.filter_map(clear_lens_miss));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -510,7 +540,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look. → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
         has_selection,
         convert
     )]
@@ -519,10 +549,14 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Edit in an external editor, the engine half: render the photo with its edits as a 16-bit
 /// TIFF (or PSD, or 8-bit) next to the original (`<name>-Edit.tif`, never overwriting), add it to
 /// the library and stack it on top of the original. The host opens the file in the editor.
+/// A photo that fails after another got its copy is reported in the result's `notMade`, not as an error.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
+    s.refuse_while_trashing(C)?;
     let mut ids = s.targets(p)?;
-    ids.dedup();
+    // one copy a photo, however often `ids` names it: never both copied and in `notMade`
+    let mut named = std::collections::HashSet::new();
+    ids.retain(|id| named.insert(*id));
     if ids.is_empty() {
         return Err(bad(C, "no active photo"));
     }
@@ -553,17 +587,38 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    // An edit in progress on any of the photos is committed before the first copy is rendered: Auto Sync carries it to
+    // other photos of the selection, and a copy made before would hold the look they no longer have.
+    s.prepare_settled(&ids, |_| Ok(())).map_err(|e| bad(C, e))?;
     let mut copies = Vec::new();
-    for id in ids {
-        copies.push(edit_copy(s, p, id, &opts)?);
+    // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
+    // so they are the result, with the photos that got none (#6116)
+    let mut not_made = Vec::new();
+    let mut ids = ids.into_iter();
+    for id in ids.by_ref() {
+        match edit_copy(s, p, id, &opts) {
+            Ok(copy) => copies.push(copy),
+            Err(e) if copies.is_empty() => return Err(e),
+            Err(e) => {
+                not_made.push(json!({"id": id.0, "error": e.to_string()}));
+                break;
+            }
+        }
     }
+    not_made.extend(ids.map(|id| json!({"id": id.0})));
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(stacked_result(
+    let mut result = stacked_result(
         json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}),
         copies.iter().all(|c| c["stacked"] == true),
-    ))
+    );
+    if !not_made.is_empty() {
+        result["notMade"] = Value::Array(not_made);
+    }
+    // a full disk can fail a render and then the catalog save: the copies on disk are still told
+    s.not_saved_in_result = true;
+    Ok(result)
 }
 
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
@@ -581,37 +636,35 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let mut written = Vec::new();
-    let mut write = |path: &str, bytes: &[u8]| -> std::result::Result<(), String> {
-        // durable: the TIFF becomes a library photo the external editor then changes
-        crate::export::write_file_durable(path, bytes)?;
-        written.push(path.to_string());
-        Ok(())
-    };
+    // The edit copy becomes a library photo. Publish it durably even under Unique.
+    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
+    let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
-    let ext = format!(".{}", opts.format.extension());
-    let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
+    let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
+    let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
         // restored a trashed copy by relinking it to this very file
-        let existing = r["restored"]
+        let found = r["restored"]
             .get(0)
             .and_then(Value::as_u64)
             .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
             .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
             .filter(|p| !p.deleted)
             .and_then(|p| match &p.source {
-                // only a copy this command could have made (next to the original, named `<name>-Edit…`: same bytes
-                // alone don't make another photo this one's copy) and whose file is still there
-                Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && Path::new(path).is_file() => Some((p.id.0, path.clone())),
+                Source::File { path } if Path::new(path).is_file() => Some((p.id.0, path.clone())),
                 _ => None,
             });
-        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
+        // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
+        let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
+        if !is_render {
             let _ = std::fs::remove_file(&out);
         }
+        // else only a copy this command could have made (next to the original, named `<name>-Edit…`): same bytes alone
+        // don't make another photo this one's copy
+        let existing = found.filter(|(_, path)| is_render || is_edit_copy_name(&ph.file_name, &dir, path));
         return match existing {
             Some((copy, path)) => {
                 // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
@@ -683,6 +736,13 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
     }
 }
 
+/// The content hash of `ph` after its file was read as `info`: the file's, but a Duplicate whose file still has the content
+/// it was made with keeps its `:dup<id>`, or it would pass for the photo that has that content.
+pub(crate) fn hash_after<'a>(ph: &'a lightcraft_catalog::Photo, info: &'a crate::media::ProbeInfo) -> Option<&'a str> {
+    let read = info.content_hash.as_deref();
+    if read.is_some() && read == super::missing::stored_hash(ph) { ph.content_hash.as_deref() } else { read }
+}
+
 /// Content facts after a caller's classification change, stamped for its effective format.
 pub(crate) fn content_facts_op(
     id: lightcraft_catalog::PhotoId,
@@ -690,44 +750,215 @@ pub(crate) fn content_facts_op(
     format: &str,
     info: &crate::media::ProbeInfo,
 ) -> Option<Op> {
-    let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
-    let same = info.content_hash == ph.content_hash
+    let preview_checked = if info.kind == MediaKind::Raw
+        && info.preview_only.is_none()
+        && !format.eq_ignore_ascii_case("ORF")
+        && (ph.preview_only.is_some() || ph.sensor_promoted)
+    {
+        lightcraft_catalog::SENSOR_PROMOTION_STAMP.to_owned()
+    } else {
+        lightcraft_catalog::preview_stamp_for(format, &info.preview_only)
+    };
+    let hash = hash_after(ph, info);
+    let same = hash == ph.content_hash.as_deref()
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
-        && preview_checked == ph.preview_checked;
+        && preview_checked == ph.content_stamp();
     (!same).then(|| Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash.clone(),
+        content_hash: hash.map(str::to_owned),
         preview_only: info.preview_only.clone(),
         preview_checked,
     })
 }
 
-/// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
-pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    let (mut m, src) = (ph.meta.clone(), &info.meta);
-    let before = m.clone();
-    if m.camera.is_empty() {
+/// What a read of its file gives a chosen photo ([`fill_missing_meta_for`]): a current one (`current`) takes the names
+/// the file states and may replace the file's recipe; otherwise it only fills empty fields.
+#[cfg(test)]
+pub(crate) fn fill_missing_meta(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    info: &crate::media::ProbeInfo,
+    current: bool,
+) -> Vec<Op> {
+    fill_missing_meta_for(id, ph, info, current, current.then_some(NameRule::File), is_generated_dng(ph, info))
+}
+
+/// Whether `info` probed a DNG LightCraft wrote, byte for byte as `ph` has it: the file holds no MakerNote.
+/// Either the photo records that conversion ([`lightcraft_catalog::Photo::dng_origin`]), or the file says
+/// so itself ([`crate::media::ProbeInfo::generated_dng`]) and is the one the photo stored (a converted
+/// physical Duplicate records no origin). A DNG replaced since, or any other file, is not.
+pub(crate) fn is_generated_dng(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let hash = info.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h));
+    let origin = ph.dng_origin.as_deref().is_some_and(|(_, output)| hash == Some(output.as_str()));
+    origin || (info.generated_dng && hash.is_some() && hash == super::missing::stored_hash(ph))
+}
+
+/// [`is_generated_dng`] for a photo that may be a virtual copy: the conversion is recorded on its original.
+pub(crate) fn shares_generated_dng(cat: &lightcraft_catalog::Catalog, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    is_generated_dng(ph, info) || ph.copy_of.and_then(|id| cat.photo(id)).is_some_and(|root| is_generated_dng(root, info))
+}
+
+/// Whether the catalog records `ph` (or the original it is a copy of) as the DNG a conversion wrote, as it
+/// stands now. Without a probe of the file nothing else can tell: that file holds no MakerNote, so no
+/// later read gives the recipe stored from the raw back, and the paths that cannot probe keep it.
+pub(crate) fn converted_dng(cat: &lightcraft_catalog::Catalog, ph: &lightcraft_catalog::Photo) -> bool {
+    let hash = super::missing::stored_hash(ph);
+    hash.is_some()
+        && std::iter::once(ph)
+            .chain(ph.copy_of.and_then(|id| cat.photo(id)).map(|root| root.as_ref()))
+            .any(|p| p.dng_origin.as_deref().is_some_and(|(_, output)| Some(output.as_str()) == hash))
+}
+
+/// Fills empty camera fields and the capture time; `names` also replaces camera and lens names ([`take_source_names`]).
+fn fill_missing_meta_for(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    info: &crate::media::ProbeInfo,
+    refresh_recipe: bool,
+    names: Option<NameRule>,
+    generated_dng: bool,
+) -> Vec<Op> {
+    let mut m = ph.meta.clone();
+    if let Some(rule) = names {
+        take_source_names(&mut m, &info.meta, lens_chosen(ph), rule);
+    }
+    fill_empty_meta(&mut m, &info.meta);
+    if refresh_recipe {
+        adopt_fuji_recipe(&mut m, &info.meta, generated_dng);
+    }
+    let mut ops = Vec::new();
+    if m != ph.meta {
+        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+    }
+    if ph.captured.is_none() && info.captured.is_some() {
+        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
+    }
+    ops
+}
+
+/// Which camera and lens names of a photo a read of its file replaces ([`take_source_names`]).
+pub(crate) enum NameRule<'a> {
+    /// Each name the file states (a photo chosen for Reload, or Relink to another file).
+    File,
+    /// Only an empty name: Relink found the same bytes at a new place, and a name the catalog has may be the person's
+    /// correction.
+    Empty,
+    /// A photo of the virtual-copy family that was not chosen, and the stored metadata, from before the read, of the
+    /// family members it is measured against (they share its file). Such a photo keeps its metadata as it has it (an
+    /// empty field is not filled): a name follows the file only where it is one of theirs, the name of the shared file,
+    /// so the camera and lens filters list one body and one lens for the file. A copy with a name of its own keeps it.
+    Shared(&'a [&'a lightcraft_catalog::Meta]),
+}
+
+/// The camera or lens name a read of a photo's file gives it: the one the file states (it was corrected since), else the
+/// names stored by an earlier read, as a file that states none says nothing (issue #4182).
+/// `keep_catalog`: a name the catalog has stays ([`NameRule::Empty`]); only an empty one is filled.
+pub(crate) fn source_name<'a>(file: &'a str, catalog: &'a str, keep_catalog: bool) -> &'a str {
+    if file.trim().is_empty() || (keep_catalog && !catalog.is_empty()) { catalog } else { file }
+}
+
+/// Gives `m` the camera and lens names (camera, make, lens, lens make) of `src`, its file's, by [`source_name`];
+/// returns whether any changed. Relink and Reload share it.
+///
+/// A file whose camera or lens name is the photo's film camera or film lens states the film gear, not the device that
+/// took the picture: an export can put the film camera in the Exif and record the device only in the file's XMP or
+/// the sidecar (`lc:scanCamera`), which a read of the file without it does not give. The photo keeps its device then.
+///
+/// `lens_chosen`: the photo's lens profile was chosen by hand, which gave its Lens field the profile's name (issue
+/// #1049); the lens name stays, as the profile does. The lens make was not chosen and follows the file.
+///
+/// `rule`: which of the photo's names the file's replace.
+pub(crate) fn take_source_names(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta, lens_chosen: bool, rule: NameRule) -> bool {
+    let own = |mine: &str, of: fn(&lightcraft_catalog::Meta) -> &str| match rule {
+        NameRule::Shared(stored) => mine.is_empty() || !stored.iter().any(|stored| of(stored) == mine),
+        NameRule::File | NameRule::Empty => false,
+    };
+    let keep_catalog = matches!(rule, NameRule::Empty);
+    let (film_camera, film_lens) = states_film_gear(m, src);
+    let mut changed = false;
+    let fields: [(&mut String, &String, bool, fn(&lightcraft_catalog::Meta) -> &str); 4] = [
+        (&mut m.camera, &src.camera, film_camera, |m| &m.camera),
+        (&mut m.make, &src.make, film_camera, |m| &m.make),
+        (&mut m.lens, &src.lens, film_lens || lens_chosen, |m| &m.lens),
+        (&mut m.lens_make, &src.lens_make, film_lens, |m| &m.lens_make),
+    ];
+    for (mine, file, film, of) in fields {
+        let name = if film || own(mine, of) { mine.as_str() } else { source_name(file, mine, keep_catalog) };
+        if name != mine.as_str() {
+            *mine = name.to_owned();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether `src`, a file's metadata, names `m`'s film camera and film lens as its camera and lens: it states the film
+/// gear, not the device ([`take_source_names`]), so those names give the photo neither a device nor its make.
+///
+/// A file's camera name is its make and model joined ([`lightcraft_catalog::Meta::make`]), so a film camera named by
+/// its model alone ("K1000") is also the one a file names as make "Pentax" and model "K1000". The lens name is the
+/// file's lens model as it stands.
+fn states_film_gear(m: &lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) -> (bool, bool) {
+    // the names are typed by hand, so their letter case says nothing
+    let film = |gear: &str, named: &str| !gear.trim().is_empty() && named.trim().eq_ignore_ascii_case(gear.trim());
+    let (camera, make) = (src.camera.trim(), src.make.trim());
+    let model = camera.strip_prefix(make).filter(|rest| !make.is_empty() && rest.starts_with(char::is_whitespace));
+    let film_camera = film(&m.film_camera, camera) || model.is_some_and(|model| film(&m.film_camera, model));
+    (film_camera, film(&m.film_lens, &src.lens))
+}
+
+/// `info` without the camera and lens names that are film gear noted on one of `family` ([`states_film_gear`]), the
+/// photos whose names go with this file's: for each of them such a name, and its make, states no device.
+pub(crate) fn without_film_gear<'a>(
+    info: &crate::media::ProbeInfo,
+    family: impl IntoIterator<Item = &'a lightcraft_catalog::Meta>,
+) -> crate::media::ProbeInfo {
+    let mut device = info.clone();
+    for m in family {
+        let (camera, lens) = states_film_gear(m, &info.meta);
+        if camera {
+            device.meta.camera.clear();
+            device.meta.make.clear();
+        }
+        if lens {
+            device.meta.lens.clear();
+            device.meta.lens_make.clear();
+        }
+    }
+    device
+}
+
+/// Whether `ph`'s lens profile was chosen by hand ([`lightcraft_develop::LensSource::Chosen`]).
+pub(crate) fn lens_chosen(ph: &lightcraft_catalog::Photo) -> bool {
+    ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
+}
+
+/// Fills the empty camera fields of `m` (camera, lens, exposure, GPS, focus point) from `src`, a file's. A camera or
+/// lens name that is the photo's film camera or film lens, and its make, fill nothing ([`take_source_names`]).
+pub(crate) fn fill_empty_meta(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) {
+    let (film_camera, film_lens) = states_film_gear(m, src);
+    if m.camera.is_empty() && !film_camera {
         m.camera = src.camera.clone();
     }
-    if m.lens.is_empty() {
+    if m.lens.is_empty() && !film_lens {
         m.lens = src.lens.clone();
     }
-    if m.make.is_empty() {
+    if m.make.is_empty() && !film_camera {
         m.make = src.make.clone();
     }
-    if m.lens_make.is_empty() {
+    if m.lens_make.is_empty() && !film_lens {
         m.lens_make = src.lens_make.clone();
     }
     if m.shutter.is_empty() {
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
     } else {
-        repair_legacy_shutter(&mut m, src);
+        repair_legacy_shutter(m, src);
     }
     m.focal_mm = m.focal_mm.or(src.focal_mm);
     m.aperture = m.aperture.or(src.aperture);
@@ -742,14 +973,50 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     if m.focus.is_none() {
         m.focus = src.focus.clone();
     }
-    let mut ops = Vec::new();
-    if m != before {
-        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+}
+
+/// `SetMeta` that stores the probe's film recipe on `ph`, or nothing when the photo already has it.
+/// The DNG a conversion just wrote has no MakerNote: it never replaces the raw's recipe with an absence.
+fn fuji_recipe_op(ph: &lightcraft_catalog::Photo, fresh: &lightcraft_catalog::Meta) -> Option<Op> {
+    let mut meta = ph.meta.clone();
+    adopt_fuji_recipe(&mut meta, fresh, true).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe. The photo now points at a file that was not confirmed to be the same
+/// bytes, and there is no probe of it. The Info panel may read that file. Nothing when the photo
+/// had no recipe and had not been checked.
+pub(crate) fn forget_fuji_recipe_op(ph: &lightcraft_catalog::Photo) -> Option<Op> {
+    let mut meta = ph.meta.clone();
+    forget_fuji_recipe(&mut meta).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+}
+
+/// Drop a stored film recipe from `meta`; returns whether it changed.
+pub(crate) fn forget_fuji_recipe(meta: &mut lightcraft_catalog::Meta) -> bool {
+    if meta.fuji_recipe.is_none() && !meta.fuji_recipe_known {
+        return false;
     }
-    if ph.captured.is_none() && info.captured.is_some() {
-        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
+    meta.fuji_recipe = None;
+    meta.fuji_recipe_known = false;
+    true
+}
+
+/// Accept a known fresh recipe, including absence. Reload also refreshes labels after parser
+/// improvements when the file's bytes did not change. Returns whether `meta` changed.
+///
+/// `generated_dng`: the probed file is a DNG LightCraft wrote from the decoded raster. It carries no
+/// MakerNote, so its probe finding no recipe says nothing about the capture: the stored answer stays
+/// (a recipe, or not yet known), and only a recipe the DNG does hold replaces it.
+pub(crate) fn adopt_fuji_recipe(meta: &mut lightcraft_catalog::Meta, fresh: &lightcraft_catalog::Meta, generated_dng: bool) -> bool {
+    if !fresh.fuji_recipe_known || (generated_dng && fresh.fuji_recipe.is_none()) {
+        return false;
     }
-    ops
+    if meta.fuji_recipe == fresh.fuji_recipe && meta.fuji_recipe_known {
+        return false;
+    }
+    meta.fuji_recipe.clone_from(&fresh.fuji_recipe);
+    meta.fuji_recipe_known = true;
+    meta.fuji_recipe_recheck = false;
+    true
 }
 
 /// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
@@ -778,6 +1045,9 @@ pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &ligh
         || old.exposure_bias != new.exposure_bias
         || old.serial_number != new.serial_number
         || old.focus != new.focus
+        || old.fuji_recipe_known != new.fuji_recipe_known
+        || old.fuji_recipe_recheck != new.fuji_recipe_recheck
+        || old.fuji_recipe != new.fuji_recipe
 }
 
 /// Repair only the shutter data an old import wrote, keeping independently edited metadata.
@@ -807,9 +1077,7 @@ fn legacy_shutter_text(t: f64) -> Option<String> {
 /// its settings.
 pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     // a profile the user chose stays whatever the file says (issue #1049)
-    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref()
-        || ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
-    {
+    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref() || lens_chosen(ph) {
         return Vec::new();
     }
     let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];
@@ -855,7 +1123,8 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
 
 /// The ops that bring photo `id` and its same-file family up to date with what their file is now
 /// (`info`, a fresh probe), appended to `ops`; the photos they change are appended to `changed`.
-/// Reload and the preview-only recheck (`library.recheckPreviewOnly`) share it.
+/// Reload and the preview-only recheck (`library.recheckPreviewOnly`) use [`reload_ops_held`]; tests use this.
+#[cfg(test)]
 pub(crate) fn reload_ops(
     cat: &lightcraft_catalog::Catalog,
     id: lightcraft_catalog::PhotoId,
@@ -865,17 +1134,139 @@ pub(crate) fn reload_ops(
     targets: impl IntoIterator<Item = lightcraft_catalog::PhotoId>,
     metadata_target: impl Fn(lightcraft_catalog::PhotoId) -> bool,
 ) {
-    let Some(ph) = cat.photo(id) else { return };
+    let member = |id| if metadata_target(id) { Member::Chosen } else { Member::Follows };
+    reload_ops_held(cat, id, info, ops, changed, targets.into_iter().map(|id| (id, false)), member);
+}
+
+/// How a read of a family's file treats one of its photos ([`reload_ops_held`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Member {
+    /// A metadata target: its empty fields are filled and it takes the names the file states.
+    Chosen,
+    /// A metadata target whose names the read only fills where it has none: the read is automatic (the preview-only
+    /// recheck, which records no undo step and would split the names a virtual copy shares), or may be older than the
+    /// names the catalog has now (an import's promotion of a browsed photo, read when the import was prepared).
+    Fills,
+    /// Not chosen: it keeps its metadata, but a camera or lens name follows the file where it was the shared one
+    /// ([`NameRule::Shared`]).
+    Follows,
+    /// Not chosen, and its names stay too (the preview-only recheck, which keeps virtual-copy metadata).
+    Keeps,
+}
+
+/// The names a member of `ph`'s file family that was not chosen is measured against ([`NameRule::Shared`]), as stored
+/// before the read: the original's (`root`) when it shares the file (its own names always follow, and so do its
+/// copies' that had them), else those of every chosen member (each of them takes the file's names, whichever was read
+/// first). With neither there is no shared name, and every name stays.
+fn shared_names<'a>(root: Option<&'a lightcraft_catalog::Photo>, chosen: Vec<&'a lightcraft_catalog::Meta>) -> Vec<&'a lightcraft_catalog::Meta> {
+    root.map_or(chosen, |root| vec![&root.meta])
+}
+
+/// What a read still gives the photos of its file when a later one has already given them its source facts
+/// ([`crate::cmd::reload::Item::read_ops`]): camera fields only, to those of `targets` whose recorded bytes are the ones
+/// it read. A `chosen` photo's empty fields are filled. With `take_names` (no later read took names) the camera and
+/// lens names follow too, as in [`reload_ops_held`]. Returns whether it took names.
+pub(crate) fn superseded_read_ops(
+    cat: &lightcraft_catalog::Catalog,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+    changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: &[lightcraft_catalog::PhotoId],
+    chosen: impl Fn(lightcraft_catalog::PhotoId) -> bool,
+    take_names: bool,
+) -> bool {
+    let Some(ph) = targets.first().and_then(|id| cat.photo(*id)) else { return false };
+    let family: Vec<_> = targets.iter().filter_map(|id| cat.photo(*id)).filter(|c| shares_reload_source(c, ph)).collect();
+    let root = cat.photo(ph.copy_of.unwrap_or(ph.id)).filter(|root| shares_reload_source(root, ph)).map(|root| &**root);
+    let device = &without_film_gear(info, family.iter().map(|c| &c.meta).chain(root.map(|root| &root.meta)));
+    let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && hash_after(c, info) == c.content_hash.as_deref()).collect();
+    let shared = shared_names(root, same_bytes.iter().filter(|c| chosen(c.id)).map(|c| &c.meta).collect());
+    let mut lookup = Vec::new();
+    for c in &same_bytes {
+        let metadata = if chosen(c.id) {
+            fill_missing_meta_for(c.id, c, device, false, take_names.then_some(NameRule::File), false)
+        } else {
+            let mut meta = c.meta.clone();
+            let names = take_names && take_source_names(&mut meta, &device.meta, lens_chosen(c), NameRule::Shared(&shared));
+            names.then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
+        };
+        if lookup_meta_changed(c, &metadata) {
+            lookup.push(c.id);
+        }
+        if !metadata.is_empty() {
+            changed.push(c.id);
+            ops.extend(metadata);
+        }
+    }
+    ops.extend(clear_lens_stamps(cat, lookup));
+    take_names && !shared.is_empty() && !same_bytes.is_empty()
+}
+
+pub(super) struct ReloadTarget {
+    pub(super) id: lightcraft_catalog::PhotoId,
+    pub(super) held: bool,
+    pub(super) keep_unhashed: bool,
+}
+
+/// [`reload_ops`] where a held target's promotion to sensor decoding waits, so it takes
+/// every fact of the file except that promotion. It keeps its preview-only state and the stamp that state had (so
+/// it is checked again), and gets no sensor white balance.
+/// `member` tells how each target is treated. Returns whether there were names to measure the family against
+/// ([`shared_names`]): without them a read gives no photo that was not chosen a name, and no chosen one is left.
+pub(crate) fn reload_ops_held(
+    cat: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::PhotoId,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+    changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: impl IntoIterator<Item = (lightcraft_catalog::PhotoId, bool)>,
+    member: impl Fn(lightcraft_catalog::PhotoId) -> Member,
+) -> bool {
+    let targets = targets.into_iter().map(|(id, held)| ReloadTarget { id, held, keep_unhashed: false });
+    reload_ops_for_targets(cat, id, info, ops, changed, targets, member)
+}
+
+/// [`reload_ops_held`] with control over whether a target keeps its path-based preview key.
+pub(super) fn reload_ops_for_targets(
+    cat: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::PhotoId,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+    changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: impl IntoIterator<Item = ReloadTarget>,
+    member: impl Fn(lightcraft_catalog::PhotoId) -> Member,
+) -> bool {
+    let Some(ph) = cat.photo(id) else { return false };
     let mut lookup_changed = false;
     let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
-    for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
-        let metadata = if metadata_target(c.id) {
-            fill_missing_meta(c.id, c, info)
+    let targets: Vec<_> =
+        targets.into_iter().filter_map(|target| Some((cat.photo(target.id)?, target))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
+    let root = cat.photo(ph.copy_of.unwrap_or(ph.id)).filter(|root| shares_reload_source(root, ph)).map(|root| &**root);
+    let chosen = targets.iter().filter(|(c, _)| member(c.id) == Member::Chosen).map(|(c, _)| &c.meta).collect();
+    let shared = shared_names(root, chosen);
+    // film gear noted on any photo of the file is not the device, for every one of them
+    let device = without_film_gear(info, targets.iter().map(|(c, _)| &c.meta).chain(root.map(|root| &root.meta)));
+    for (c, target) in targets {
+        let held = target.held;
+        let mut info = super::missing::facts_for(info.clone(), c, held);
+        if target.keep_unhashed && unchanged_unhashed_source(c, &info) {
+            info.content_hash = None;
+        }
+        let info = &info;
+        let generated = shares_generated_dng(cat, c, info);
+        let role = member(c.id);
+        let metadata = if matches!(role, Member::Chosen | Member::Fills) {
+            fill_missing_meta_for(c.id, c, &device, true, (role == Member::Chosen).then_some(NameRule::File), generated)
         } else {
             // Repair recognizable legacy shutter values without filling a copy's independent metadata.
+            // A recipe and the camera and lens names are file metadata; a name follows the file where it was the
+            // shared one.
             let mut meta = c.meta.clone();
-            repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
+            let names = role == Member::Follows && take_source_names(&mut meta, &device.meta, lens_chosen(c), NameRule::Shared(&shared));
+            let shutter = repair_legacy_shutter(&mut meta, &info.meta);
+            let recipe = adopt_fuji_recipe(&mut meta, &info.meta, generated);
+            (names || shutter || recipe).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let camera = metadata
             .iter()
@@ -890,7 +1281,8 @@ pub(crate) fn reload_ops(
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
         clear_misses.extend(clear_lens_miss(c));
         let before = ops.len();
-        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
+        let content = content_op(c.id, c, info).map(|op| super::missing::keep_stamp(op, c, held)).filter(|op| !(held && restates(c, op)));
+        ops.extend(content.into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
             changed.push(c.id);
         }
@@ -900,6 +1292,31 @@ pub(crate) fn reload_ops(
     if lookup_changed {
         ops.extend(clear_misses);
     }
+    !shared.is_empty()
+}
+
+/// An unchanged header-probed original keeps its path-based key through Reload and rechecks.
+/// Refreshing a preview-only reason or version stamp does not change its decoding mode.
+pub(crate) fn unchanged_unhashed_source(photo: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let (Some(original), Source::File { path }) = (&photo.header_probe_source, &photo.source) else { return false };
+    photo.content_hash.is_none()
+        && original.path == *path
+        && Some(original.modified) == info.file_modified_stamp
+        && photo.file_size == info.file_size
+        && (photo.width, photo.height) == (info.width, info.height)
+        && photo.kind == info.kind
+        && photo.format == info.format
+        && photo.preview_only.is_some() == info.preview_only.is_some()
+}
+
+/// Whether `op` only sets the content facts `ph` already has.
+fn restates(ph: &lightcraft_catalog::Photo, op: &Op) -> bool {
+    matches!(op, Op::SetContent { width, height, file_size, content_hash, preview_only, preview_checked, .. }
+        if (*width, *height) == (ph.width, ph.height)
+            && *file_size == ph.file_size
+            && *content_hash == ph.content_hash
+            && *preview_only == ph.preview_only
+            && preview_checked == ph.content_stamp())
 }
 
 /// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)
@@ -917,11 +1334,15 @@ pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_cata
         .collect()
 }
 
-/// Whether `metadata`'s ops give `ph` another camera, lens or focal length: what a lens lookup reads of its metadata.
+/// Whether `metadata`'s ops give `ph` another camera, lens, lens make or focal length: what a lens lookup reads of its
+/// metadata.
 pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op]) -> bool {
-    metadata
-        .iter()
-        .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm))
+    metadata.iter().any(|op| {
+        matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera
+            || meta.lens != ph.meta.lens
+            || meta.lens_make != ph.meta.lens_make
+            || meta.focal_mm != ph.meta.focal_mm)
+    })
 }
 
 /// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
@@ -929,7 +1350,7 @@ pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op
 /// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
 /// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
 pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
-    info.content_hash != ph.content_hash
+    hash_after(ph, info) != ph.content_hash.as_deref()
         || info.file_size != ph.file_size
         || (info.width, info.height) != (ph.width, ph.height)
         || info.preview_only.is_some() != ph.preview_only.is_some()
@@ -939,8 +1360,13 @@ pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::
 /// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
 /// confirmed to have the same content. Each photo once; pending database replacements stay queued.
 pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
+    clear_lens_misses(cat, ids.into_iter().flat_map(|id| file_family(cat, id)))
+}
+
+/// Drop remembered misses for these exact photos, keeping pending database replacements.
+pub(crate) fn clear_lens_misses(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter().flat_map(|id| file_family(cat, id)).filter(|m| seen.insert(*m)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+    ids.into_iter().filter(|id| seen.insert(*id)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
 }
 
 fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
@@ -959,12 +1385,15 @@ pub(crate) fn shares_reload_source(a: &lightcraft_catalog::Photo, b: &lightcraft
 /// ([`crate::cmd::reload`]) with the files read on a worker thread. → {reloaded: [ids], failed?: [{id, path, error}]}
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::cmd::reload as r;
-    let items = r::plan(s, p)?;
+    let mut items = r::plan(s, p)?;
     if items.is_empty() {
         return Ok(r::Reloaded::default().to_json());
     }
     let probe = r::file_probe(s).ok_or_else(|| bad("photo.reload", "this session has no file access"))?;
-    let results = r::probe(Some(&probe), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    let upgrade = r::upgrade_job(s, &items);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut results = r::probe(Some(&probe), &items, &cancel, &|_| {});
+    upgrade(&mut items, &mut results, &cancel);
     Ok(r::apply(s, items, results)?.to_json())
 }
 
@@ -972,6 +1401,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
 /// same settings, metadata, rating, flag, label and albums. → {ids}
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.duplicate";
+    s.refuse_while_trashing(C)?;
     let mut made = Vec::new();
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
@@ -996,7 +1426,10 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
+        q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history.clear();
+        q.history_exports.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {
@@ -1032,7 +1465,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Reload from Disk",
                 ["Photo"],
                 None,
-                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
+                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, the camera and lens names (camera, make, lens, lens make) follow the file wherever it states one (on the photo's original and virtual copies of the same file too, where a copy had the name it shared with them; a lens name a chosen lens profile gave stays, its lens make follows the file; where the file names the film camera or film lens noted on the photo, its original or a virtual copy of the same file, the camera or lens and its make stay as they are, empty ones too), and so does the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets; a raw that decodes now is switched to its raw data once its old Smart Preview without decoder facts is replaced by a verified sensor one, and when that fails (a failed decode, a preview that can't be written) the photo still takes the file's other facts and stays preview-only; a chosen Smart Previews folder that can't be read does not hold it back, and a preview there without decoder facts is not used afterwards → {reloaded, failed?: [{id, path, error}], warnings?: [why]}",
                 has_selection,
                 reload
             )
@@ -1042,7 +1475,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}]}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked) (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
             has_active,
             edit_external
         ),
@@ -1119,7 +1552,7 @@ mod tests {
         let items = crate::cmd::reload::plan(&mut s, &json!({"id": id.0})).unwrap();
         crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
         let p = s.catalog.photo(id).unwrap();
-        assert_eq!(p.meta.camera, OLD_CAMERA);
+        assert_eq!(p.meta.camera, "SONY ILCA-99M2", "the camera the file states replaces the catalog's (#4182)");
         assert!(p.as_shot_wb.is_none() && !p.relative_wb());
         let updated = s.render_job(id, 32, 32, false, true).unwrap();
         assert_eq!(old.source_key, updated.source_key, "the original decode supplies its own white balance");
@@ -1160,20 +1593,330 @@ mod tests {
         let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.cr3".into() }, "x.cr3", "CR3", 1620, 1080, "2026-10-06T00:00:00");
         ph.meta.title = "Mine".into();
         ph.meta.iso = Some(800);
+        // whatever code the photo has (here "FR") is kept: the file read again has none (files do not carry it yet)
+        ph.meta.country_code = "FR".into();
         let mut info = crate::media::ProbeInfo { captured: Some("2026-10-04T08:16:11".into()), ..Default::default() };
         info.meta.camera = "Canon EOS R6 Mark III".into();
         info.meta.lens = "RF24-105mm".into();
         info.meta.iso = Some(400);
         info.meta.aperture = Some(6.3);
-        let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!((meta.camera.as_str(), meta.lens.as_str(), meta.aperture), ("Canon EOS R6 Mark III", "RF24-105mm", Some(6.3)));
-        assert_eq!((meta.title.as_str(), meta.iso), ("Mine", Some(800)), "set fields are kept");
+        assert_eq!((meta.title.as_str(), meta.iso, meta.country_code.as_str()), ("Mine", Some(800), "FR"), "set fields are kept");
         assert!(matches!(ops.get(1), Some(Op::SetCaptured { captured: Some(_), .. })));
         // nothing missing → nothing to do
         ph.meta = (**meta).clone();
         ph.captured = Some("2026-10-04T08:16:11".into());
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty());
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty());
+    }
+
+    /// Reload takes the camera and lens names the file states now (corrected with a metadata editor since import, issue
+    /// #4182). A name the file does not state is kept, and so is
+    /// every other field already set; reading the same file again changes nothing.
+    #[test]
+    fn reload_takes_the_camera_and_lens_names_the_file_states() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.dng".into() }, "x.dng", "DNG", 1620, 1080, "2026-10-06T00:00:00");
+        ph.captured = Some("2026-10-04T08:16:11".into());
+        ph.meta.title = "Mine".into();
+        ph.meta.iso = Some(800);
+        for (field, value) in [("camera", "Body A"), ("make", "Maker A"), ("lens", "Zoom A"), ("lens_make", "Lens Maker A")] {
+            let mut info = crate::media::ProbeInfo::default();
+            info.meta.iso = Some(400);
+            let mut want = ph.meta.clone();
+            want.camera = "Old Body".into();
+            want.make = "Old Maker".into();
+            want.lens = "Old Zoom".into();
+            want.lens_make = "Old Lens Maker".into();
+            ph.meta = want.clone();
+            let (stated, kept) = match field {
+                "camera" => (&mut info.meta.camera, &mut want.camera),
+                "make" => (&mut info.meta.make, &mut want.make),
+                "lens" => (&mut info.meta.lens, &mut want.lens),
+                _ => (&mut info.meta.lens_make, &mut want.lens_make),
+            };
+            *stated = value.into();
+            *kept = value.into();
+            let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+            let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{field}: {ops:?}") };
+            assert_eq!(**meta, want, "{field}: the stated name replaces the catalog's, the others and the set fields stay");
+            assert_eq!(lookup_meta_changed(&ph, &ops), field != "make", "{field}: the lens lookup reads the names again");
+            ph.meta = (**meta).clone();
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "{field}: a second read changes nothing");
+        }
+        // a file that states no name (or only blanks) keeps the catalog's
+        let mut info = crate::media::ProbeInfo::default();
+        info.meta.lens = "  ".into();
+        let before = ph.meta.clone();
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty());
+        assert_eq!(ph.meta, before);
+        // a file that names the photo's film camera and lens in its Exif (an export that kept the device only in XMP
+        // or the sidecar) states the film gear: the photo keeps the device
+        ph.meta.film_camera = "Film Body".into();
+        ph.meta.film_lens = "Film Lens".into();
+        let mut info = crate::media::ProbeInfo::default();
+        (info.meta.camera, info.meta.lens) = ("Film Body".into(), "Film Lens".into());
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty());
+        // a lens profile chosen by hand named the Lens field: the choice and its name stay; the camera and the lens
+        // make, which the choice did not set, follow the file
+        ph.embedded_lens = Some(Box::new(lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() }));
+        let mut info = crate::media::ProbeInfo::default();
+        (info.meta.camera, info.meta.lens, info.meta.lens_make) = ("Body B".into(), "File Zoom".into(), "File Lens Maker".into());
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(meta.lens, ph.meta.lens);
+        assert_eq!((meta.camera.as_str(), meta.lens_make.as_str()), ("Body B", "File Lens Maker"));
+    }
+
+    /// A file that names only the photo's film camera and film lens states the film gear: a read leaves the photo's
+    /// empty device fields (camera, make, lens, lens make) empty instead of filling them with the film gear, and still
+    /// fills its other empty fields. A file that states another device fills them.
+    #[test]
+    fn a_read_does_not_fill_an_empty_device_with_the_film_gear() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.tif".into() }, "x.tif", "TIFF", 1620, 1080, "2026-10-06T00:00:00");
+        (ph.meta.film_camera, ph.meta.film_lens) = ("Film Body".into(), "Film Lens".into());
+        let mut info = crate::media::ProbeInfo::default();
+        (info.meta.camera, info.meta.make) = ("Film Body".into(), "Film Maker".into());
+        (info.meta.lens, info.meta.lens_make) = ("Film Lens".into(), "Film Lens Maker".into());
+        info.meta.iso = Some(400);
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(meta.iso, info.meta.iso, "the other empty fields are filled");
+        let device = |m: &lightcraft_catalog::Meta| [m.camera.clone(), m.make.clone(), m.lens.clone(), m.lens_make.clone()];
+        assert_eq!(device(meta), device(&ph.meta), "the film gear is not the device");
+        // control: a file that states another device fills the empty fields
+        (info.meta.camera, info.meta.lens) = ("Scanner".into(), "Scanner Lens".into());
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(device(meta), device(&info.meta));
+    }
+
+    /// A film camera named by its model alone is the one a file names as make and model, which a read joins
+    /// ("Pentax" and "K1000" give "Pentax K1000"): a Reload keeps the photo's scanner and its make. Only a whole word
+    /// after the make counts ("PentaxK1000" or a make "Pen" is another camera), and only for the camera.
+    #[test]
+    fn a_reload_keeps_the_device_when_the_file_names_the_film_camera_by_make_and_model() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.tif".into() }, "x.tif", "TIFF", 1620, 1080, "2026-10-06T00:00:00");
+        (ph.meta.camera, ph.meta.make) = ("Scanner Co Scan 9".into(), "Scanner Co".into());
+        (ph.meta.lens, ph.meta.lens_make) = ("Scan Lens".into(), "Scanner Co".into());
+        (ph.meta.film_camera, ph.meta.film_lens) = ("K1000".into(), "50mm f/2".into());
+        let mut info = crate::media::ProbeInfo::default();
+        (info.meta.camera, info.meta.make) = ("Pentax K1000".into(), "Pentax".into());
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "the file names the film camera: the device stays");
+        // typed in another letter case than the file's, it is the same camera
+        for film_camera in ["k1000", "Pentax k1000"] {
+            ph.meta.film_camera = film_camera.into();
+            (info.meta.camera, info.meta.make) = ("PENTAX K1000".into(), "PENTAX".into());
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "{film_camera}: the device stays");
+        }
+        ph.meta.film_camera = "K1000".into();
+        // control: the same model under a make that is not a whole word of the name is another camera
+        for (camera, make) in [("PentaxK1000", "Pentax"), ("Pentax K1000", "Pen")] {
+            (info.meta.camera, info.meta.make) = (camera.into(), make.into());
+            let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+            let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{camera}/{make}: {ops:?}") };
+            assert_eq!((meta.camera.as_str(), meta.make.as_str()), (camera, make), "{camera}/{make} names another camera");
+        }
+        // the lens is not joined with its make: a lens make before the film lens's name is another lens
+        let mut info = crate::media::ProbeInfo::default();
+        (info.meta.lens, info.meta.lens_make) = ("Pentax 50mm f/2".into(), "Pentax".into());
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let [Op::SetMeta { meta, .. }] = ops.as_slice() else { panic!("{ops:?}") };
+        assert_eq!(meta.lens, "Pentax 50mm f/2");
+    }
+
+    /// The film camera and film lens noted on any photo of a file are the film gear for all of them: a copy without the
+    /// original's notes keeps the device they share, filled or empty, and so does the original when only its copy has
+    /// the notes (#4182).
+    #[test]
+    fn a_reload_keeps_the_device_of_every_photo_of_a_file_with_film_notes() {
+        for (noted, chosen) in [(1, vec![1]), (1, vec![1, 2, 3]), (2, vec![2])] {
+            let mut cat = lightcraft_catalog::Catalog::new();
+            let mut ph = Photo::new(PhotoId(1), Source::File { path: "/x.tif".into() }, "x.tif", "TIFF", 1620, 1080, "");
+            for id in [1, 2, 3] {
+                ph.id = PhotoId(id);
+                ph.copy_of = (id != 1).then_some(PhotoId(1));
+                // the second copy has no device yet
+                (ph.meta.camera, ph.meta.lens) = if id == 3 { Default::default() } else { ("Scanner".into(), "Scan Lens".into()) };
+                (ph.meta.film_camera, ph.meta.film_lens) = if id == noted { ("K1000".into(), "50mm".into()) } else { Default::default() };
+                cat.apply(Op::AddPhoto { photo: Box::new(ph.clone()) }).unwrap();
+            }
+            let mut info = crate::media::ProbeInfo::default();
+            (info.meta.camera, info.meta.lens) = ("K1000".into(), "50mm".into());
+            let (mut ops, mut changed) = (Vec::new(), Vec::new());
+            reload_ops(&cat, PhotoId(1), &info, &mut ops, &mut changed, [1, 2, 3].map(PhotoId), |id| chosen.contains(&id.0));
+            for op in ops {
+                cat.apply(op).unwrap();
+            }
+            for (id, camera, lens) in [(1, "Scanner", "Scan Lens"), (2, "Scanner", "Scan Lens"), (3, "", "")] {
+                let m = &cat.photo(PhotoId(id)).unwrap().meta;
+                assert_eq!((m.camera.as_str(), m.lens.as_str()), (camera, lens), "{id}: noted on {noted}, chosen {chosen:?}");
+            }
+        }
+    }
+
+    fn eterna() -> lightcraft_meta::FujiRecipe {
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] }
+    }
+
+    /// Reload stores a recipe the file already had when the photo was imported before recipes were
+    /// kept, and replaces it when a different file is now at that path. A virtual copy shares the file.
+    #[test]
+    fn reload_adopts_a_fuji_recipe_and_refreshes_it_when_the_file_changes() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "2026-10-12T00:00:00");
+        ph.meta.title = "Mine".into();
+        ph.content_hash = Some("old".into());
+        let mut info = crate::media::ProbeInfo { content_hash: Some("old".into()), ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        info.meta.fuji_recipe = Some(eterna());
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert_eq!(meta.title, "Mine");
+        assert!(meta.fuji_recipe_known);
+        assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+        ph.meta = (**meta).clone();
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "the same file is not written again");
+
+        info.content_hash = Some("new".into());
+        info.meta.fuji_recipe = None;
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert!(meta.fuji_recipe_known && meta.fuji_recipe.is_none(), "a replaced file drops the old recipe");
+
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let original = Photo::new(id, Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "t");
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        let cid = cat.alloc_photo_id();
+        let mut copy = original.clone();
+        copy.id = cid;
+        copy.copy_of = Some(id);
+        copy.copy_name = Some("Copy 1".into());
+        cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        info.meta.fuji_recipe = Some(eterna());
+        info.content_hash = Some("old".into());
+        let mut ops = Vec::new();
+        let mut changed = Vec::new();
+        reload_ops(&cat, id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |target| target == id);
+        let recipes: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetMeta { id, meta } if meta.fuji_recipe.is_some() => Some(id.0),
+                _ => None,
+            })
+            .collect();
+        assert!(recipes.contains(&id.0) && recipes.contains(&cid.0), "{ops:?}");
+    }
+
+    #[test]
+    fn reload_refreshes_a_known_recipe_from_the_same_bytes() {
+        let mut ph = Photo::new(PhotoId(1), Source::File { path: "/a.jpg".into() }, "a.jpg", "JPEG", 100, 80, "t");
+        ph.content_hash = Some("same".into());
+        ph.meta.title = "Mine".into();
+        ph.meta.fuji_recipe_known = true;
+        let mut old = eterna();
+        old.rows[0].value = "F2/Fujichrome (Velvia)".into();
+        ph.meta.fuji_recipe = Some(old);
+        let mut fresh = eterna();
+        fresh.rows[0].value = "Velvia/Vivid".into();
+        for recipe in [Some(fresh), None] {
+            let info = crate::media::ProbeInfo {
+                content_hash: ph.content_hash.clone(),
+                meta: lightcraft_catalog::Meta { fuji_recipe: recipe.clone(), fuji_recipe_known: true, ..Default::default() },
+                ..Default::default()
+            };
+            let ops = fill_missing_meta(ph.id, &ph, &info, true);
+            let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+            assert_eq!(meta.fuji_recipe, recipe);
+            assert!(meta.fuji_recipe_known);
+            assert_eq!(meta.title, "Mine");
+            assert!(fill_missing_meta(ph.id, &ph, &info, false).is_empty(), "a superseded probe cannot change the recipe");
+            let mut refreshed = ph.clone();
+            refreshed.meta = (**meta).clone();
+            assert!(fill_missing_meta(ph.id, &refreshed, &info, true).is_empty(), "unchanged recipes add no operation");
+        }
+    }
+
+    /// A DNG LightCraft wrote has no MakerNote: Reload and Relink of it, for the photo or a virtual copy,
+    /// keep the recipe stored from the raw. A DNG that is not the recorded output is read as any file.
+    #[test]
+    fn a_generated_dng_never_replaces_a_stored_recipe_with_an_absence() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let mut original = Photo::new(id, Source::File { path: "/a.dng".into() }, "a.dng", "DNG", 100, 80, "t");
+        original.content_hash = Some("dng".into());
+        original.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        original.meta.fuji_recipe_known = true;
+        original.meta.fuji_recipe = Some(eterna());
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        let cid = cat.alloc_photo_id();
+        let mut copy = original.clone();
+        copy.id = cid;
+        copy.copy_of = Some(id);
+        copy.copy_name = Some("Copy 1".into());
+        copy.dng_origin = None;
+        cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+
+        let mut info = crate::media::ProbeInfo { content_hash: Some("dng".into()), ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        let (mut ops, mut changed) = (Vec::new(), Vec::new());
+        reload_ops(&cat, id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |_| true);
+        assert!(ops.iter().all(|op| !matches!(op, Op::SetMeta { .. })), "{ops:?}");
+        assert!(fill_missing_meta(id, &original, &info, true).is_empty());
+
+        // the DNG holds a recipe of its own: that one is taken
+        let mut held = info.clone();
+        held.meta.fuji_recipe = Some(eterna());
+        let mut other = eterna();
+        other.rows[0].value = "Acros".into();
+        let mut stored = original.clone();
+        stored.meta.fuji_recipe = Some(other);
+        assert!(!fill_missing_meta(id, &stored, &held, true).is_empty());
+
+        // another file at the path: its absence is the answer
+        info.content_hash = Some("replaced".into());
+        let ops = fill_missing_meta(id, &original, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert!(meta.fuji_recipe_known && meta.fuji_recipe.is_none());
+    }
+
+    /// A converted physical Duplicate records no origin, and Find Missing and Redo have no probe: Reload
+    /// knows the DNG by its Software tag while the bytes are the stored ones, and the paths without a probe
+    /// keep the recipe of a photo the catalog records as a conversion's output.
+    #[test]
+    fn a_generated_dng_keeps_its_recipe_without_an_origin_or_a_probe() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let mut dup = Photo::new(id, Source::File { path: "/dup.dng".into() }, "dup.dng", "DNG", 100, 80, "t");
+        dup.content_hash = Some("dng".into());
+        dup.meta.fuji_recipe_known = true;
+        dup.meta.fuji_recipe = Some(eterna());
+        cat.apply(Op::AddPhoto { photo: Box::new(dup.clone()) }).unwrap();
+        let mut info = crate::media::ProbeInfo { content_hash: Some("dng".into()), generated_dng: true, ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        assert!(fill_missing_meta(id, &dup, &info, true).is_empty(), "the Software tag and the stored bytes keep the recipe");
+        info.content_hash = Some("replaced".into());
+        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "another file at the path is read as any file");
+        info.content_hash = Some("dng".into());
+        info.generated_dng = false;
+        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "a DNG not written by LightCraft says what it holds");
+
+        assert!(!converted_dng(&cat, &dup), "no origin recorded");
+        let mut converted = dup.clone();
+        converted.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        assert!(converted_dng(&cat, &converted));
+        converted.content_hash = Some("replaced".into());
+        assert!(!converted_dng(&cat, &converted), "the file is not the recorded output any more");
+        let mut op = Op::Batch {
+            ops: vec![Op::Relink { id, file_name: "dup.dng".into(), source: Source::File { path: "/b.dng".into() }, format: None, kind: None }],
+        };
+        let mut origin = (*cat.photo(id).unwrap().clone()).clone();
+        origin.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        let mut cat = lightcraft_catalog::Catalog::new();
+        cat.apply(Op::AddPhoto { photo: Box::new(origin) }).unwrap();
+        crate::cmd::missing::redo_find(&cat, &mut op);
+        let Op::Batch { ops } = &op else { panic!() };
+        assert_eq!(ops.len(), 1, "Redo of Find Missing adds no SetMeta that clears the recipe: {ops:?}");
     }
 
     /// Reload from Disk repairs a shutter speed an older import rounded (0.4 s stored as `1/2`, with no
@@ -1189,24 +1932,24 @@ mod tests {
             info.meta.shutter = lightcraft_meta::format_exposure_time(t).unwrap();
             ph.meta.shutter = legacy.into();
             ph.meta.exposure_time = None;
-            let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+            let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
             let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{t}: {ops:?}") };
             assert_eq!((meta.shutter.as_str(), meta.exposure_time), (shown, Some(t)), "{t}");
             assert_eq!(meta.shutter_seconds(), Some(t), "{t}");
             // repaired → nothing more to do
             ph.meta = (**meta).clone();
-            assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "{t}");
+            assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "{t}");
         }
         // typed by hand, not what any import wrote for this file
         info.meta.exposure_time = Some(0.4);
         info.meta.shutter = "0.4".into();
         ph.meta.shutter = "1/8".into();
         ph.meta.exposure_time = None;
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a hand-set shutter speed is kept");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a hand-set shutter speed is kept");
         // already has an exact time (the text was edited afterwards): kept
         ph.meta.shutter = "1/2".into();
         ph.meta.exposure_time = Some(0.4);
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a photo with an exact time is left alone");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a photo with an exact time is left alone");
     }
 
     #[test]
@@ -1262,11 +2005,11 @@ mod tests {
         ph.captured = Some("2026-10-04T08:16:11".into());
         let mut info = crate::media::ProbeInfo { captured: ph.captured.clone(), ..Default::default() };
         info.meta.focus = Some(fp(0.3));
-        let ops = fill_missing_meta(PhotoId(1), &ph, &info);
+        let ops = fill_missing_meta(PhotoId(1), &ph, &info, true);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!(meta.focus, Some(fp(0.3)));
         ph.meta.focus = Some(fp(0.1));
-        assert!(fill_missing_meta(PhotoId(1), &ph, &info).is_empty(), "a known focus point is kept");
+        assert!(fill_missing_meta(PhotoId(1), &ph, &info, true).is_empty(), "a known focus point is kept");
     }
 
     fn lens() -> lightcraft_develop::EmbeddedLens {

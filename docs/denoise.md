@@ -197,8 +197,11 @@ manifest and shows the catalog model and its terms.
 Installation checks the manifest, model hash and size, then runs a synthetic self-test:
 finite output of the promised shape, repeatability, the declared scale and reduced
 noise. Unsupported operators, malformed files and a failed self-test return errors.
-The UI performs copying, extraction, hashing, parsing and CPU/GPU self-tests on one
-background installation worker. `denoise.models.downloads` and `denoise.pump` report
+Before that, the UI checks the picked file (its manifest and any SHA-256 it has to match) in a
+background task and shows the terms when the check ends, if Settings → AI Denoise is still open in the same library
+(otherwise a toast says how the check ended). After consent, it performs copying,
+extraction, hashing, parsing and CPU/GPU self-tests on one background installation worker.
+`denoise.models.inspect` runs the same check in place, for scripts. `denoise.models.downloads` and `denoise.pump` report
 `installing`, `installed` or `failed`; an existing model is preserved on a failed replacement.
 Command clients can request the same asynchronous path with `background: true`.
 The synchronous command remains available for scripts that require the result immediately.

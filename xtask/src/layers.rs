@@ -39,10 +39,12 @@ pub const TABLE: &[(&str, Class)] = &[
     ("raster", Class::Layer(0)),
     ("sysmem", Class::Layer(0)),
     ("coreml", Class::Layer(0)),
+    ("cameras", Class::Layer(0)),
     ("wincolor", Class::Layer(0)),
     ("fetch", Class::Layer(0)),
     ("denoise-core", Class::Layer(1)),
     ("denoise", Class::Layer(1)),
+    ("immich", Class::Layer(0)),
     ("raw", Class::Layer(1)),
     ("codecs", Class::Layer(1)),
     ("meta", Class::Layer(1)),
@@ -73,11 +75,13 @@ pub const TABLE: &[(&str, Class)] = &[
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
-/// L0: `raster` builds on `color` and `geom`; `color` uses `geom` for matrices.
+/// L0: `raster` builds on `color` and `geom`; `color` uses `geom` for matrices;
+/// `immich` talks over `fetch`'s HTTP/TLS client.
 /// L1: `raw` and `codecs` read metadata through `meta`; `develop` uses `meta` for XMP.
 /// L3: `gpu` runs the SAM 3 backbone of `segment` (its `sam` feature).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
+    &["fetch", "immich"],
     &["denoise-core", "denoise"],
     &["meta", "raw"],
     &["meta", "codecs"],
