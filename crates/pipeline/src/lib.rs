@@ -685,13 +685,11 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     visualize::adjust_settings(req.overlay, &mut settings);
     // a window must not choose a spot's source from the pixels it happens to hold: fix them
     // from a fixed-size render of the whole frame first
-    if req.window.is_some() && settings.spots.iter().any(|sp| sp.source_offset.is_none()) {
-        let proxy = spots::SourceProxy::new(src, info, &settings);
-        let picked: Vec<Option<lightcraft_geom::Point>> =
-            settings.spots.iter().map(|sp| sp.source_offset.or_else(|| proxy.as_ref()?.pick(sp, None))).collect();
-        for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
-            sp.source_offset = o;
-        }
+    if req.window.is_some()
+        && settings.spots.iter().any(|sp| sp.source_offset.is_none())
+        && let Some(proxy) = spots::SourceProxy::new(src, info, &settings)
+    {
+        settings.to_mut().spots.iter_mut().filter(|sp| sp.source_offset.is_none()).for_each(|sp| proxy.settle(sp));
     }
     let s = &*settings;
     let mut frame = frame_for(src, info, s, req.apply_crop);

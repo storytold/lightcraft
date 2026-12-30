@@ -319,9 +319,10 @@ pub(crate) fn run_capped(
     // cap left out of the first
     // (in the spots' frame, in pixels)
     let at = |n: Point| ((n.x * ow) as f32, (n.y * oh) as f32);
-    let existing = film_dust::Discs::new(plan.settings.spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+    let existing = film_dust::Discs::new(settings.spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+        let sp = lightcraft_pipeline::mask_space::spot_on_frame(sp, &frame).into_owned();
         let r = (sp.size * long) as f32;
-        sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
+        sp.points.into_iter().map(move |p| (at(p).0, at(p).1, r))
     }));
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| norm(*q).is_some_and(|n| in_convex(&polygon, n));
@@ -517,6 +518,7 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
             feather: FEATHER,
             opacity: 100.0,
             source_offset: Some(sp.source),
+            on_photo: false,
         });
     }
     s.set_develop(plan.id, dd, "Find Film Defects")?;

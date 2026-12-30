@@ -61,6 +61,7 @@ fn spot(mode: SpotMode) -> Spot {
         opacity: 100.0,
         // (Remove picks its own source)
         source_offset: (mode != SpotMode::Remove).then(|| Point::new(0.0, -80.0 / n)),
+        on_photo: false,
     }
 }
 

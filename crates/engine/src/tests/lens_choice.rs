@@ -247,6 +247,25 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
     assert!(crate::cmd::lens_choice::ops_for(&s, PhotoId(3), &db(), "Testcam 50mm f/1.8", &file(None)).is_err());
 }
 
+/// #7431: a heal spot from before `Spot::on_photo` goes onto the photo as it was shown, before the new profile moves the
+/// photo under it.
+#[test]
+fn an_old_heal_spot_stays_on_the_photo_when_a_profile_is_chosen() {
+    use lightcraft_geom::Point;
+    let mut s = Session::new();
+    let mut p = raw(1, "");
+    let mut d = (*p.develop).clone();
+    let spot = lightcraft_develop::Spot { points: vec![Point::new(0.1, 0.15)], on_photo: false, ..Default::default() };
+    d.spots = vec![spot.clone()];
+    p.develop = Arc::new(d);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ops = crate::cmd::lens_choice::ops_for(&s, PhotoId(1), &db(), "Testcam 18-55mm f/3.5-5.6", &file(Some(18.0))).unwrap();
+    s.commit("Choose Lens Profile", Op::Batch { ops }).unwrap();
+    let d = s.develop_of(PhotoId(1)).unwrap();
+    assert_eq!((d.spots[0].on_photo, &d.spots[0].points), (true, &spot.points), "no correction moved it before");
+    assert!(s.spots_on_frame(PhotoId(1), &d)[0].points[0].dist(spot.points[0]) > 1e-4, "the profile moves it in the picture");
+}
+
 fn chosen_lens() -> EmbeddedLens {
     EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.02, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),

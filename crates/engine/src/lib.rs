@@ -628,6 +628,9 @@ pub struct Interaction {
     history_control: Option<Option<String>>,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
+    /// The photo's heal spots from before old ones went onto it for this drag ([`Session::on_photo`]): a drag that changes
+    /// nothing leaves these. (Old masks stay on the photo then.)
+    unattached: Option<Vec<lightcraft_develop::Spot>>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
     pub original_edited: Option<String>,
     /// A committed edit to this photo needs XMP once its live preview is gone.
@@ -1868,6 +1871,7 @@ impl Session {
         if auto_wb == AutoWb::Refresh {
             self.refresh_auto_wb_in(&mut op, kept_wb);
         }
+        self.solve_upright_in(&mut op);
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
             self.end_interaction()?;
@@ -3179,6 +3183,13 @@ impl Session {
                     }
                 }
             }
+            // (a spot added or moved in this drag stays on its content through the rest of it too)
+            if shown.spots.iter().any(|s| !s.on_photo)
+                && !lightcraft_pipeline::upright::needs_resolution(&shown)
+                && let Some(frame) = self.mask_frame(id, &shown)
+            {
+                shown.spots.iter_mut().for_each(|s| lightcraft_pipeline::mask_space::attach_spot(s, &frame));
+            }
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
                 let previous = i.history_control.get_or_insert_with(|| control.clone());
@@ -3294,6 +3305,38 @@ impl Session {
                             changed.insert(*at, Arc::new(next));
                         }
                     }
+                }
+            }
+        }
+        if !changed.is_empty() {
+            write_refreshed(op, &mut 0, &changed);
+        }
+    }
+
+    /// Work out the automatic Upright of the photos `op` gives one without its correction (Sync, a preset), when they have
+    /// heal spots on the photo before the warp: else the render alone would know where the corrected picture shows those, not
+    /// their outlines and the commands that edit them. A photo whose pixels don't load keeps the mode alone.
+    fn solve_upright_in(&mut self, op: &mut Op) {
+        let mut asked: Vec<(usize, PhotoId, Arc<DevelopSettings>)> = Vec::new();
+        let mut at = 0;
+        visit_set_develop(op, &mut |o| {
+            if let Op::SetDevelop { id, settings, .. } = o {
+                if lightcraft_pipeline::upright::needs_resolution(settings) && settings.spots.iter().any(|s| s.on_photo) {
+                    asked.push((at, *id, settings.clone()));
+                }
+                at += 1;
+            }
+        });
+        let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
+        // (a few decoded photos at a time)
+        for chunk in asked.chunks(rayon::current_num_threads().clamp(1, 16)) {
+            let photos: Vec<_> = chunk.iter().map(|(_, id, d)| (*id, Some(d.clone()))).collect();
+            for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with(&photos, crate::media::SourceLevel::Preview)) {
+                match src {
+                    Ok((src, info)) => {
+                        changed.insert(*at, Arc::new(lightcraft_pipeline::upright::resolve(&src, &info, d).into_owned()));
+                    }
+                    Err(e) => log::warn!("Upright on photo {}: {e}", id.0),
                 }
             }
         }
@@ -3600,14 +3643,14 @@ impl Session {
                 }
             }
         }
-        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
+        self.place_spots(id, target, &mut settings, supplied);
+        // Red eyes and the Lens Blur area and strokes turn from the photo's current
         // settings, not `before`: an open interaction's original is stale once an edit is
         // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
         // `rotate()` reads `develop_of` too.
         if let Some(now) = self.develop_of(id)
             && let Some(t) = orientation_change(now.orientation, settings.orientation)
         {
-            let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
             let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
             // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
             // turns with the photo by becoming the other one
@@ -3626,7 +3669,7 @@ impl Session {
             let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
             let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
             let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
-            if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            if (turn_area || turn_focus || turn_blur || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
             {
                 if turn_area && let Some(area) = &mut settings.lens_blur.area {
@@ -3645,9 +3688,6 @@ impl Session {
                             lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
                         }
                     }
-                }
-                for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
-                    lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
                 }
                 for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
                     lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
@@ -3671,6 +3711,52 @@ impl Session {
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
+    }
+
+    /// Put the heal spots of `settings`, about to go on photo `target` (`id`), that are on the corrected frame (new ones, and
+    /// those from before `Spot::on_photo`) on the photo, as [`Self::develop_op_with`] does masks, and turn those the photo
+    /// keeps when the edit turns it.
+    fn place_spots(&self, id: PhotoId, target: &Photo, settings: &mut DevelopSettings, supplied: Supplied) {
+        let now = self.develop_of(id);
+        let turn = now.as_ref().and_then(|now| orientation_change(now.orientation, settings.orientation));
+        if turn.is_none() && settings.spots.iter().all(|s| s.on_photo) {
+            return;
+        }
+        // an Upright correction that only the render works out isn't in the frame
+        let known = |d: &DevelopSettings| !lightcraft_pipeline::upright::needs_resolution(d);
+        let old = now.as_ref().and_then(|now| Some((self.mask_frame(id, now)?, known(now))));
+        let new = (mask_frame_of(target, settings), known(settings));
+        for spot in &mut settings.spots {
+            let kept = old.as_ref().filter(|_| !supplied.spots && now.as_ref().is_some_and(|now| now.spots.contains(spot)));
+            let (frame, known) = kept.unwrap_or(&new);
+            if *known {
+                lightcraft_pipeline::mask_space::attach_spot(spot, frame);
+            }
+            if let (Some((old, _)), Some(turn)) = (kept, turn) {
+                lightcraft_pipeline::mask_space::turn_spot(spot, turn, old, &new.0);
+            }
+        }
+    }
+
+    /// The settings of photo `id` with its old masks and spots, which are on the corrected frame, on the photo; `None` when
+    /// it has none that can go there.
+    pub(crate) fn on_photo(&self, id: PhotoId) -> Option<DevelopSettings> {
+        let photo = self.catalog.photo(id)?;
+        let d = self.develop_of(id)?;
+        if d.masks.iter().all(|m| m.on_photo) && d.spots.iter().all(|s| s.on_photo) {
+            return None;
+        }
+        let mut on = (*d).clone();
+        self.attach_masks(id, &d, &mut on);
+        self.place_spots(id, photo, &mut on, Supplied::default());
+        (on != *d).then_some(on)
+    }
+
+    /// The heal spots of photo `id` under settings `d` with their places and sizes on the corrected frame, which is how the
+    /// `spot.*` commands give and take them.
+    pub fn spots_on_frame(&self, id: PhotoId, d: &DevelopSettings) -> Vec<lightcraft_develop::Spot> {
+        let Some(frame) = self.mask_frame(id, d) else { return d.spots.clone() };
+        d.spots.iter().map(|spot| lightcraft_pipeline::mask_space::spot_on_frame(spot, &frame).into_owned()).collect()
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
@@ -3699,11 +3785,11 @@ impl Session {
         }
         let id = self.active().ok_or_else(|| EngineError::Other("no active photo".into()))?;
         let original_edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
-        // old masks go onto the photo before a drag moves the frame under them (they then stay on
+        // old masks and spots go onto the photo before a drag moves the frame under them (they then stay on
         // their content while it does, not only once it ends)
-        if let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
-            let mut on = (*d).clone();
-            self.attach_masks(id, &d, &mut on);
+        let mut unattached = None;
+        if let Some(on) = self.on_photo(id) {
+            unattached = self.develop_of(id).filter(|before| before.spots != on.spots).map(|before| before.spots.clone());
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
@@ -3719,6 +3805,7 @@ impl Session {
             numbers_wb: false,
             auto_failed_at: None,
             original,
+            unattached,
             original_edited,
             deferred_sidecar: false,
             crop_edited: false,
@@ -3744,9 +3831,9 @@ impl Session {
         let Some(cur) = self.develop_of(i.photo) else { return Ok(()) };
         // What the drag started from: its own snapshot, or the edit committed over it mid-drag
         // (which is then what Undo of this step goes back to).
-        let (start, start_edited) = match i.superseded {
-            Some((settings, edited)) => (settings, edited),
-            None => (i.original, i.original_edited),
+        let (start, start_edited, unattached) = match i.superseded {
+            Some((settings, edited)) => (settings, edited, None),
+            None => (i.original, i.original_edited, i.unattached),
         };
         // What the edits asked for: the previews may show another white balance (the Auto of the positive they drew, or
         // the last one for pixels that didn't load). A crop nobody edited goes back to the original's: Constrain Crop
@@ -3777,8 +3864,9 @@ impl Session {
         }
         if last == *start {
             // Live previews can change only the timestamp (or the white balance shown) when a drag returns to its start.
-            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
-                self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
+            let settings = with_spots(start, unattached);
+            if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *settings {
+                self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited: start_edited })?;
             }
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
@@ -3820,7 +3908,7 @@ impl Session {
             self.last_cancel_photo = Some(i.photo);
             let (settings, edited) = match i.superseded {
                 Some((settings, edited)) => (settings, edited),
-                None => (i.original, i.original_edited),
+                None => (with_spots(i.original, i.unattached), i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
@@ -4421,6 +4509,14 @@ mod tests;
 use tests::face_recognize as tests_face_recognize;
 #[cfg(test)]
 use tests::xmp as tests_xmp;
+
+/// `settings` with `spots` for its own, if there are any.
+fn with_spots(mut settings: Arc<DevelopSettings>, spots: Option<Vec<lightcraft_develop::Spot>>) -> Arc<DevelopSettings> {
+    if let Some(spots) = spots {
+        Arc::make_mut(&mut settings).spots = spots;
+    }
+    settings
+}
 
 /// The turn or flip that takes orientation `from` to `to` (`None` when they are the same): what the
 /// masks, on the oriented photo, must follow ([`lightcraft_pipeline::mask_space::turn`]).

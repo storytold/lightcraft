@@ -555,6 +555,14 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Heal spots stay in place when you correct perspective
+- A spot made with Remove, Heal, Clone or Content-Aware now stays on what it covers, and its source with it, when you
+  change Perspective Correction, the Transform sliders or a lens correction. Before, the photo moved under the spots:
+  dust that was gone came back beside the healed place (#7431).
+- Photos healed before look the same. Their spots follow too, from the next edit on.
+- The library is upgraded for this (format 42). Older versions of LightCraft can't open it afterwards; the files it was
+  are kept beside it.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

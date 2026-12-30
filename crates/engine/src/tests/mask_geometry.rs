@@ -105,7 +105,8 @@ fn a_spot_stays_on_its_content_when_a_transformed_photo_turns() {
     assert!(near(norm_of(&s, &d, 0), p) && near(norm_of(&s, &d, 1), q), "masks start at the spot and its source");
     s.execute("photo.rotateRight", &json!({})).unwrap();
     let d = active_dev(&s);
-    let (spot, eye) = (&d.spots[0], &d.red_eye[0]);
+    // (where the picture shows it)
+    let (spot, eye) = (&s.spots_on_frame(id, &d)[0], &d.red_eye[0]);
     let moved = spot.points[0];
     assert!(near(moved, norm_of(&s, &d, 0)), "{moved:?} vs {:?}", norm_of(&s, &d, 0));
     assert!(near(eye.center, norm_of(&s, &d, 0)), "{:?} vs {:?}", eye.center, norm_of(&s, &d, 0));
@@ -826,4 +827,60 @@ fn reset_brings_back_the_imported_corrections_as_they_were() {
     let d = s.develop_of(a).unwrap();
     assert_eq!((d.orientation, d.lens_blur.shape), (import.orientation, import.lens_blur.shape));
     assert!(corrections_are_at(&d, PLACE), "{:?} {:?} {:?}", d.masks, d.spots, d.red_eye);
+}
+
+/// Where the spot of the active photo is on the photo itself, whatever its corrections, and on its corrected frame.
+fn spot_places(s: &Session) -> (Point, Spot) {
+    let (id, d) = (s.active().unwrap(), active_dev(s));
+    let placed = s.spots_on_frame(id, &d).swap_remove(0);
+    (s.mask_frame(id, &d).unwrap().for_mask(true).norm_to_mask(placed.points[0]), placed)
+}
+
+/// A heal spot stays on its place in the photo when Transform changes, in one edit and in a slider drag, also a spot from
+/// before spots were kept there.
+#[test]
+fn a_heal_spot_stays_on_the_photo_when_transform_changes() {
+    let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.horizontal = 20.0;
+    let old = Spot { points: vec![Point::new(0.3, 0.4)], source_offset: Some(Point::new(0.1, 0.0)), ..Default::default() };
+    d.spots = vec![old.clone()];
+    // (as an older version left it)
+    s.apply_silent(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Remove".into(), edited: None }).unwrap();
+    let (place, placed) = spot_places(&s);
+    assert_eq!(placed, old);
+
+    s.execute("develop.set", &json!({"control": "geometry.vertical", "value": 50})).unwrap();
+    let (now, on_frame) = spot_places(&s);
+    assert!(near(now, place), "{now:?} {place:?}");
+    assert!(!near(on_frame.points[0], old.points[0]), "the photo moved: {on_frame:?}");
+
+    s.begin_interaction("Vertical").unwrap();
+    for value in [30, -20, 40] {
+        s.execute("develop.set", &json!({"control": "geometry.vertical", "value": value})).unwrap();
+    }
+    s.end_interaction().unwrap();
+    assert!(near(spot_places(&s).0, place));
+}
+
+/// The spot commands give and take places on the photo as it is shown, with its corrections.
+#[test]
+fn spot_commands_work_on_the_corrected_frame() {
+    let near = |a: Point, b: Point| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    let mut s = Session::with_demo();
+    s.execute("develop.set", &json!({"control": "geometry.vertical", "value": 60})).unwrap();
+    s.execute("spot.add", &json!({"points": [[0.3, 0.3]], "source": [0.1, 0.0], "size": 0.02})).unwrap();
+    let spot = spot_places(&s).1;
+    assert!(near(spot.points[0], Point::new(0.3, 0.3)) && near(spot.source_offset.unwrap(), Point::new(0.1, 0.0)), "{spot:?}");
+    assert!((spot.size - 0.02).abs() < 1e-6, "{spot:?}");
+    s.execute("spot.update", &json!({"move": [0.2, 0.1], "size": 0.03})).unwrap();
+    let spot = spot_places(&s).1;
+    assert!(near(spot.points[0], Point::new(0.5, 0.4)) && near(spot.source_offset.unwrap(), Point::new(0.1, 0.0)), "{spot:?}");
+    assert!((spot.size - 0.03).abs() < 1e-6, "{spot:?}");
+    // its look alone leaves its places exactly as they are
+    let stored = active_dev(&s).spots.swap_remove(0);
+    s.execute("spot.update", &json!({"feather": 10})).unwrap();
+    assert_eq!(active_dev(&s).spots, [Spot { feather: 10.0, ..stored }]);
 }

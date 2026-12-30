@@ -454,3 +454,72 @@ fn spot_add_thins_a_stroke_to_a_quarter_of_the_size() {
     s.execute("spot.add", &json!({"points": [[0.5, 0.5], [0.5, 0.5], [0.5001, 0.5]], "size": size, "source": [0.1, 0.0]})).unwrap();
     assert_eq!(spots(&s)[2].points.len(), 1, "a jitter below the spacing is the same spot");
 }
+
+/// Another session's or an older edit's spot, on the corrected frame.
+fn old_spot() -> lightcraft_develop::Spot {
+    let points = vec![lightcraft_geom::Point::new(0.3, 0.35)];
+    lightcraft_develop::Spot { points, source_offset: Some(lightcraft_geom::Point::new(0.1, 0.05)), on_photo: false, ..Default::default() }
+}
+
+/// #7431: a perspective change moves a spot in the picture and not on the photo, in a drag as in one edit, and spot.list
+/// gives its place in the picture, which spot.add takes.
+#[test]
+fn a_spot_keeps_its_place_on_the_photo_and_is_listed_where_the_picture_shows_it() {
+    let mut s = Session::with_demo();
+    let listed = |s: &mut Session| s.execute("spot.list", &json!({})).unwrap()["spots"][0].clone();
+    s.begin_interaction("Edit").unwrap();
+    s.execute("spot.add", &json!({"points": [[0.3, 0.35]], "source": [0.1, 0.05]})).unwrap();
+    let on_photo = spots(&s);
+    assert_eq!(listed(&mut s)["points"], json!([[0.3, 0.35]]));
+    s.execute("develop.set", &json!({"control": "geometry.vertical", "value": 40.0})).unwrap();
+    assert_eq!(spots(&s), on_photo, "while it is previewed");
+    s.end_interaction().unwrap();
+    assert_eq!(spots(&s), on_photo);
+    let shown = listed(&mut s);
+    assert_ne!(shown["points"], json!([[0.3, 0.35]]));
+    s.execute("spot.add", &json!({"points": shown["points"], "source": shown["source"]})).unwrap();
+    let both = spots(&s);
+    assert!(both[0].points[0].dist(both[1].points[0]) < 1e-6, "{both:?}");
+}
+
+/// A drag that is given up or changes nothing leaves a photo with old spots as it was.
+#[test]
+fn a_drag_that_changes_nothing_leaves_old_spots_alone() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut old = (*s.develop_of(id).unwrap()).clone();
+    old.geometry.vertical = 40.0;
+    old.spots = vec![old_spot()];
+    s.catalog
+        .apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(old.clone()), label: "Old".into(), edited: None })
+        .unwrap();
+    for cancel in [true, false] {
+        s.begin_interaction("Exposure").unwrap();
+        assert!(spots(&s)[0].on_photo);
+        if cancel {
+            s.cancel_interaction().unwrap()
+        } else {
+            s.end_interaction().unwrap()
+        }
+        assert_eq!(*s.develop_of(id).unwrap(), old, "cancel: {cancel}");
+    }
+}
+
+/// An automatic Upright that comes without its correction, as from Sync or a preset, is worked out for a photo with spots:
+/// what lists and edits them has to know where the picture shows them.
+#[test]
+fn an_upright_mode_alone_is_worked_out_for_a_photo_with_spots() {
+    use lightcraft_develop::Upright;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let set = |s: &mut Session| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        (d.geometry.upright, d.geometry.upright_transform) = (Upright::Auto, None);
+        s.set_develop(id, d, "Sync").unwrap();
+        s.develop_of(id).unwrap().geometry.upright_transform.is_some()
+    };
+    assert!(!set(&mut s), "the render does it for others");
+    s.execute("develop.reset", &json!({})).unwrap();
+    s.execute("spot.add", &json!({"points": [[0.3, 0.35]], "source": [0.1, 0.05]})).unwrap();
+    assert!(set(&mut s));
+}

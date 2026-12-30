@@ -98,6 +98,8 @@ pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp:
 /// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
 /// click there adds a new one.
 pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
+    let on_frame = app.session.active().map(|id| DevelopSettings { spots: app.session.spots_on_frame(id, d), ..d.clone() });
+    let d = on_frame.as_ref().unwrap_or(d);
     // spot sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = map.per_long() as f64;
     let active = app.session.active_spot.filter(|i| *i < d.spots.len());
