@@ -1332,7 +1332,9 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
             // balance, colour samples, targeted adjustment) means the same point of the photo.
             // Zoomed in, a view's image reaches past its pane: what counts is the pane clicked.
             // A click-zoom there centres both views on the point clicked (#1742).
-            let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+            // A targeted drag stays with the view it was pressed in.
+            let pressed = if app.ui.tool.starts_with("tat:") { ui.input(|i| i.pointer.press_origin()) } else { None };
+            let pointer = pressed.or(resp.interact_pointer_pos()).or(resp.hover_pos());
             let (map, img, pane) = match (tv.split, v.areas.first(), pointer) {
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
