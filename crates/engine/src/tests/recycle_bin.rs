@@ -48,7 +48,7 @@ impl Drop for Folder {
     fn drop(&mut self) {
         // (what a failed check left in the bin; its own names, given by Windows, are used once)
         for at in self.1.get_mut() {
-            let _ = std::fs::remove_file(at.as_path());
+            let _ = std::fs::remove_file(at.as_path()).or_else(|_| std::fs::remove_dir_all(at.as_path()));
             let _ = lightcraft_recycle::remove_note(at);
         }
         let _ = std::fs::remove_dir_all(&self.0);
@@ -111,6 +111,26 @@ fn a_file_put_in_the_place_of_the_one_meant_is_not_recycled() {
     assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
     assert_eq!(std::fs::read_to_string(&photo).unwrap(), "another");
     assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
+}
+
+/// The same with a folder, which would go with all that is in it.
+#[test]
+fn a_folder_put_in_the_place_of_the_file_meant_is_not_recycled() {
+    let folder = Folder::new("replaced-by-folder");
+    let (photo, inside) = (folder.file("1.nef", "photo"), folder.0.join("1.nef").join("keep.txt"));
+    let said = lightcraft_recycle::recycle_through(&photo, |name, before| {
+        std::fs::rename(&photo, folder.0.join("aside.nef")).unwrap();
+        std::fs::create_dir(&photo).unwrap();
+        std::fs::write(&inside, "keep").unwrap();
+        lightcraft_recycle::on_its_thread(name, before)
+    });
+    if said == Err(Error::NoBin) {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+        return;
+    }
+    folder.1.borrow_mut().extend(said.clone().ok());
+    assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
+    assert_eq!(std::fs::read_to_string(&inside).unwrap(), "keep");
 }
 
 /// What the shell says is held against the file that was at the path when it was asked. (The shell's part is played here,

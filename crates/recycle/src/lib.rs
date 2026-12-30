@@ -73,6 +73,13 @@ fn is_another(path: &Path, before: Option<shell::FileNumber>) -> bool {
     before.zip(shell::file_id(&verbatim(path))).is_some_and(|(was, is)| was != is)
 }
 
+/// Whether the shell may take what is at `path` for the file that had the number `before`. A folder never is one (the
+/// whole of it would go), and neither is anything whose number can't be read when the file had one.
+fn is_the_file(path: &Path, before: Option<shell::FileNumber>) -> bool {
+    let path = verbatim(path);
+    std::fs::symlink_metadata(&path).is_ok_and(|is| !is.is_dir()) && (before.is_none() || shell::file_id(&path) == before)
+}
+
 /// Whether the file that was at `name` as `before` ([`shell::file_id`]) still is. `None`: something is there, or the
 /// folder can't be read just then, and it can't be told whether it is that file.
 fn still_there(name: &Path, before: Option<shell::FileNumber>) -> Option<bool> {

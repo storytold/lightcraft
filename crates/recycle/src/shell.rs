@@ -79,7 +79,7 @@ impl Drop for Com {
 struct Said {
     /// The number of the file meant, from before the shell looked at its path.
     before: Option<FileNumber>,
-    /// Another file was at the path when the shell was about to move it, and it was stopped.
+    /// The file meant wasn't certainly at the path any more when the shell was about to move it, and it was stopped.
     replaced: bool,
     /// It was about to delete the file for good, and was stopped.
     not_the_bin: bool,
@@ -99,7 +99,7 @@ impl IFileOperationProgressSink_Impl for Watch_Impl {
         let to_the_bin = flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
         let before = self.0.lock().unwrap_or_else(PoisonError::into_inner).before;
         // (the last time the shell asks: a sync program can have put another file at the path since `before`)
-        let replaced = item.as_ref().and_then(path_of).is_some_and(|at| crate::is_another(&at, before));
+        let replaced = !item.as_ref().and_then(path_of).is_some_and(|at| crate::is_the_file(&at, before));
         if to_the_bin && !replaced {
             return Ok(());
         }
@@ -179,7 +179,7 @@ pub(crate) fn recycle(path: &Path, before: Option<FileNumber>) -> std::result::R
     let ran = run(path, &said);
     let said = std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner));
     if said.replaced {
-        return Err(Error::Replaced("another file was just put in its place, so nothing was moved".into()));
+        return Err(Error::Replaced("something else may have just been put in its place, so nothing was moved".into()));
     }
     if said.not_the_bin {
         return Err(Error::NoBin);
