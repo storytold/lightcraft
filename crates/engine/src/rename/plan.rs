@@ -181,6 +181,13 @@ impl Session {
     pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
         for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
             let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
+            if let Some(was) = &read.found {
+                let at_path = photo.is_some_and(|p| p.library_file() == Some(read.path.as_str()));
+                if let Some(now) = crate::sidecar::SidecarEnding::of(&repair.to, &read.path).filter(|_| at_path) {
+                    self.found_sidecar_renamed(read.photo, was, &now);
+                }
+                continue;
+            }
             let Some(op) = photo.and_then(|p| crate::sidecar::sidecar_returned(p, &read.path, &repair.to)) else { continue };
             if let Err(e) = self.apply_system(op) {
                 log::warn!("{}: the sidecar counts as unread: {e}", repair.to.display());
@@ -191,11 +198,16 @@ impl Session {
     /// A stuck move takes the read record from a photo whose packet stayed behind ([`Self::follow_stuck`]): keep it with
     /// the queued repair of that very packet, for when it follows.
     pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
-        // (a record that names no sidecar loses nothing, and must not be given one)
+        // (a record that names no sidecar loses nothing, and must not be given one: what the search saw follows the packet)
         let named = |read: &MovingSidecarRead<'_>| crate::sidecar::sidecar_read(&read.photo).is_some_and(|(_, ending)| ending.is_some());
-        for read in reads.iter().filter(|read| named(read) && e.stuck.iter().any(|(_, to)| to == read.destination)) {
+        for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
             for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
-                repair.reads.push(PacketRead { library: self.library_generation(), photo: read.photo.id, path: read.destination.to_owned() });
+                repair.reads.push(PacketRead {
+                    library: self.library_generation(),
+                    photo: read.photo.id,
+                    path: read.destination.to_owned(),
+                    found: (!named(read)).then(|| read.ending.clone()),
+                });
             }
         }
     }

@@ -27,6 +27,9 @@ pub(crate) struct PacketRead {
     pub(super) photo: PhotoId,
     /// Where the photo's file ended up.
     pub(super) path: String,
+    /// The packet's ending before the move, where only what Find Missing Photos saw of it tells that it was read: the
+    /// photo's record names none, and gets none.
+    pub(super) found: Option<crate::sidecar::SidecarEnding>,
 }
 
 /// A content version, not an assertion that a pathname still names the same packet.
