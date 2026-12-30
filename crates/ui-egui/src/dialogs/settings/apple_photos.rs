@@ -85,8 +85,13 @@ pub(super) fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
 
-    let formats: Vec<String> =
+    let mut formats: Vec<String> =
         now["formats"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+    // a saved format this build can't write stays shown, so that another can be chosen
+    let saved = now["format"].as_str().unwrap_or_default();
+    if !formats.iter().any(|f| f == saved) {
+        formats.push(saved.to_owned());
+    }
     if formats.len() > 1 {
         let mut format = now["format"].as_str().unwrap_or_default().to_owned();
         let options: Vec<(usize, &str)> = formats.iter().enumerate().map(|(i, f)| (i, format_name(f))).collect();

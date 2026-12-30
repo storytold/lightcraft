@@ -206,11 +206,19 @@ impl Settings {
         self.min_rating = self.min_rating.clamp(1, 5);
         self.quality = self.quality.clamp(1, 100);
         self.long_edge = self.long_edge.filter(|e| *e > 0).map(|e| e.clamp(256, 65_535));
-        if !formats().contains(&self.format) {
+        // (HEIC saved by a build that writes it is the user's choice, kept in one that can't: see `paused`)
+        if !matches!(self.format, ExportFormat::Jpeg | ExportFormat::Heic) {
             self.format = default_format();
         }
         self.album = self.album.trim().chars().filter(|c| !c.is_control()).take(200).collect();
         self
+    }
+
+    /// Why nothing can be sent: the chosen format is one this build can't write. Sending another would replace every
+    /// copy, so the sync waits for the user to choose.
+    pub fn paused(&self) -> Option<&'static str> {
+        (!self.format.available())
+            .then_some("HEIC isn't available in this build. To sync again, choose another format in Settings → Integrations → Apple Photos")
     }
 
     pub fn is_default(&self) -> bool {
@@ -1159,13 +1167,21 @@ fn render(export: PreparedExport, dir: &Path, photo: PhotoId) -> Result<PathBuf,
 
 /// Start a run that sends `photos` and deletes the copies of `remove`, after looking in Photos for the copies of
 /// `check` (`None`: every copy).
-fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, check: Option<&[PhotoId]>, automatic: bool) -> Result<(), String> {
+fn start(s: &mut Session, mut photos: Vec<PhotoId>, remove: Vec<PhotoId>, mut check: Option<&[PhotoId]>, automatic: bool) -> Result<(), String> {
     let lib = s.photos_library.clone().ok_or_else(|| unavailable().to_string())?;
     // (a run that couldn't record its copies is not started)
     s.photos_sync.save();
     let st = &s.photos_sync;
     if let Some(why) = st.broken.as_ref().or(st.save_error.as_ref()) {
         return Err(why.clone());
+    }
+    // paused: copies can still be deleted, nothing is rendered or looked for
+    if let Some(why) = st.settings.paused() {
+        if remove.is_empty() {
+            return Err(why.to_string());
+        }
+        photos.clear();
+        check = Some(&[]);
     }
     let claims = st.path.as_ref().ok_or("no library on this Mac")?.with_file_name(ADDING_DIR);
     let title = st.settings.album.clone();
@@ -1487,7 +1503,15 @@ fn follow_up(s: &mut Session) {
 /// user started was allowed, it only looks whether the library may be used.
 fn automatic(s: &mut Session) {
     let st = &s.photos_sync;
-    if !st.settings.automatic || st.halted || st.job.is_some() || st.path.is_none() || st.broken.is_some() || st.unsaved || !st.in_use() {
+    if !st.settings.automatic
+        || st.halted
+        || st.job.is_some()
+        || st.path.is_none()
+        || st.broken.is_some()
+        || st.unsaved
+        || !st.in_use()
+        || st.settings.paused().is_some()
+    {
         return;
     }
     let Some(lib) = s.photos_library.clone() else { return };
@@ -1533,7 +1557,7 @@ fn status_json(s: &mut Session) -> Value {
         "running": running,
         "last": st.last.as_ref().map(Summary::json),
         "copies": st.record.copies.len(),
-        "error": st.broken.as_ref().or(st.save_error.as_ref()),
+        "error": st.broken.as_deref().or(st.save_error.as_deref()).or(st.settings.paused()),
         "current": c.current,
         "outdated": c.outdated,
         "waiting": c.waiting,

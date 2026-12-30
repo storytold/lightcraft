@@ -366,6 +366,55 @@ fn the_copies_and_the_settings_are_remembered_with_the_library() {
     photos.look(|p| assert_eq!((p.pictures.len(), p.albums[0].1.as_str()), (1, "Trip")));
 }
 
+/// A HEIC choice saved by a build that writes HEIC survives one that can't: nothing is sent, so no copy turns into a
+/// JPEG, and saving another setting keeps the choice.
+#[test]
+fn a_saved_heic_choice_pauses_a_build_without_heic() {
+    if crate::export::ExportFormat::Heic.available() {
+        return;
+    }
+    let mut f = fixture("no-heic", true);
+    let (a, b) = f.two();
+    f.run("applePhotos.settings", json!({"quality": 80}));
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
+    let Fixture { s, photos, clock, dir } = f;
+    drop(s);
+    // as the other build saved it
+    let path = dir.join("prefs.json");
+    let mut prefs: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    prefs["applePhotosSync"]["format"] = json!("heic");
+    std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+
+    let s = open(&dir, &photos, &clock);
+    let mut f = Fixture { s, photos, clock, dir };
+    // a copy deleted in Photos and an edited photo: both would be sent
+    f.photos.look(|p| {
+        let id = p.pictures.keys().next().unwrap().clone();
+        p.pictures.remove(&id);
+    });
+    f.edit(a, 1.0);
+    f.edit(b, 1.0);
+    let before = f.photos.look(|p| (p.pictures.clone(), p.tried));
+    for command in ["applePhotos.sync", "applePhotos.keep"] {
+        let error = f.s.execute(command, &json!({"ids": [a.0, b.0], "wait": true})).unwrap_err().to_string();
+        assert!(error.contains("available in this build"), "{command}: {error}");
+    }
+    f.later(SETTLE_SECS + 1);
+    look_now(&mut f.s);
+    f.settle();
+    assert!(f.run("applePhotos.status", json!({}))["error"].as_str().is_some_and(|e| e.contains("available in this build")));
+    f.run("applePhotos.settings", json!({"quality": 70}));
+    let mut f = f.reopen();
+    assert_eq!(f.run("applePhotos.settings", json!({}))["format"], "heic");
+    f.settle();
+    assert_eq!(f.photos.look(|p| (p.pictures.clone(), p.tried)), before, "nothing written to Photos");
+
+    f.run("applePhotos.settings", json!({"format": "jpg"}));
+    let r = f.run("applePhotos.sync", json!({"wait": true}));
+    assert_eq!(r["last"]["failed"], 0, "{r}");
+    assert_eq!((f.status(a), f.status(b)), (Status::Current, Status::Current));
+}
+
 /// A smaller copy is asked for: the picture sent is smaller, and every copy made before is out of date.
 #[test]
 fn the_render_settings_decide_the_picture_and_date_the_copies() {
