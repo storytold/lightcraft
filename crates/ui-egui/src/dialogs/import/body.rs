@@ -877,7 +877,7 @@ fn candidate_cell(
     want_focus: bool,
 ) -> Option<craft::behavior::NavMove> {
     let t = Tokens::get(ui.ctx());
-    let Some(c) = d.candidates.get(i).cloned() else { return None };
+    let c = d.candidates.get(i).cloned()?;
     let Ok(slot_index) = u32::try_from(i) else { return None };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
