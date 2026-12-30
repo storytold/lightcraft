@@ -1831,6 +1831,21 @@ fn a_panorama_smaller_only_by_its_overlap_is_not_refused() {
     }
 }
 
+/// Photos that overlap less at full size than in a preview shown at full size make a panorama larger than the
+/// one shown. It keeps its own floor: one memory holds under 40 MP was never agreed to. The 2% that still count as
+/// full size are no reason to refuse it: its preview, opened again, would show the same size.
+#[test]
+fn a_panorama_larger_than_its_full_size_preview_keeps_the_40_mp_floor() {
+    let photos = photos_24mp(3);
+    let f = forecast_of(&panorama(), &photos, 1, 39.0, 1e12).unwrap().unwrap();
+    assert_eq!((f.megapixels, f.limit), (39.0, None), "{f:?}");
+    let room = 2_686_000_000.0; // holds a stitch of 39.5 MP
+    assert_eq!(agreed_stitch(&photos, f, 39.0, room), Ok(()), "the canvas its preview had");
+    assert_eq!(agreed_stitch(&photos, f, 39.8, room), Ok(()), "39.5 of its 39.8 MP");
+    assert!(agreed_stitch(&photos, f, 42.0, room).is_err(), "39.5 of its 42 MP");
+    assert_eq!(agreed_stitch(&photos, f, 42.0, 1e12), Ok(()), "with memory for it");
+}
+
 /// Five ~1.9 MP panorama photos as PNG files, imported: their ids.
 fn import_pano_pngs(s: &mut Session, tag: &str) -> (std::path::PathBuf, Vec<lightcraft_catalog::PhotoId>) {
     let dir = temp_dir(tag);

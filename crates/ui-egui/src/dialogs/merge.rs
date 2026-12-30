@@ -660,11 +660,13 @@ pub(crate) fn smaller_notice(forecast: &Value) -> Option<String> {
     // whole megapixels, as the merge's own message names them; tenths under 10 MP, where a whole
     // one would hide much of the difference, and as many more decimals as tell the two sizes apart
     let mp = |k: &str| forecast[k].as_f64().unwrap_or(0.0);
-    let (made, full) = (mp("megapixels"), mp("nativeMegapixels"));
+    // what more memory would give: the photos' own resolution may be more than a panorama can have
+    let full_size = if forecast["fullMegapixels"].is_number() { "fullMegapixels" } else { "nativeMegapixels" };
+    let (made, full) = (mp("megapixels"), mp(full_size));
     let least = if made.min(full) < 10.0 { 1 } else { 0 };
     let decimals = (least..3).find(|&d| format!("{made:.d$}") != format!("{full:.d$}")).unwrap_or(3);
     let size = |k: &str| forecast[k].as_f64().map(|mp| format!("{mp:.decimals$} MP"));
-    match (forecast["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
+    match (forecast["limit"].as_str(), size("megapixels"), size(full_size)) {
         (Some("memory"), Some(mp), Some(full)) => Some(crate::i18n::tr_format!(
             "Not enough memory for the full size, {full}: the panorama will be made at about {mp}",
             mp = mp,
@@ -1224,6 +1226,13 @@ mod tests {
             let sizes: Vec<&str> = notice.split(" MP").filter_map(|s| s.rsplit(' ').next()).filter(|s| s.parse::<f64>().is_ok()).collect();
             assert!(sizes.len() == 2 && sizes[0] != sizes[1], "{notice}");
         }
+    }
+
+    /// The full size it names is one more memory would give, not the photos' resolution past the largest a panorama can be.
+    #[test]
+    fn the_smaller_notice_names_the_largest_size_the_panorama_can_have() {
+        let notice = smaller_notice(&json!({"megapixels": 400.0, "nativeMegapixels": 600.0, "fullMegapixels": 512.0, "limit": "memory"})).unwrap();
+        assert!(notice.contains("512 MP") && !notice.contains("600"), "{notice}");
     }
 
     /// A merge refused once its dialog has closed, for memory that dropped since its preview, says why where any failed

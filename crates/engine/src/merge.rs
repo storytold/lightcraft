@@ -166,8 +166,8 @@ impl Agreed {
     /// smaller is taken as it comes.
     pub(crate) fn least(&self, kind: &MergeKind, expected: f64, own: f64) -> f64 {
         let least = if self.reduced { MIN_SMALLER_MEGAPIXELS } else { MIN_PANORAMA_MEGAPIXELS };
-        // no more than the forecast's: with the memory its preview had it isn't refused for overlapping less
-        let own = self.full.map_or(own, |full| full.min(own));
+        // no more than the preview's, so it isn't refused for overlapping less; one shown at full size keeps its own
+        let own = self.full.map_or(own, |full| own.min(if self.reduced { full } else { full.max(own * FULL_SIZE) }));
         self.least_canvas(expected).max(panorama_floor(plan::asked(kind).min(least), own * 1e6))
     }
 

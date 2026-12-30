@@ -230,7 +230,8 @@ RGB space.
   10% for a size the forecast said memory makes smaller (it may so come out under 40 MP), or memory for less than the
   1 MP floor. For any other, which nobody was asked to accept smaller, it is more than 2% under its full size, or
   memory for less than the 40 MP floor. Either floor is the panorama's own size when that is less: its canvas scaled
-  back by its photos' pixels, which for photos of several sizes can be less than `nativeMegapixels`. A panorama
+  back by its photos' pixels, which for photos of several sizes can be less than `nativeMegapixels`; when the dialog
+  showed it at full size, up to 2% under that still counts. A panorama
   smaller because its photos overlap more than the preview's did is not refused. A command does the same when it is
   passed the preview's `forecast`; without one it is held only to its floor.
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
