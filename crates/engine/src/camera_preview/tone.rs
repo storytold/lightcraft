@@ -89,6 +89,9 @@ pub(super) struct FitContext {
     /// The camera JPEG is black and white ([`fit_tone_only_with`]): the check compares luminance, as that
     /// fit's gates do, since the JPEG has no colour to match.
     pub(super) grey: bool,
+    /// A given colour without a hue/saturation table of its own also tries one fitted to the pairs
+    /// ([`fit_hue_sat`], kept only when it lowers the held-out error): a CFA TIFF's bare matrix (#1277).
+    pub(super) hue_sat: bool,
 }
 
 impl FitContext {
@@ -100,7 +103,15 @@ impl FitContext {
         dro: bool,
         policy: FitPolicy,
     ) -> Self {
-        Self { policy, jpeg_space, pairs: highlights(sensor, reference), clipped: clipped_highlights(sensor, reference, clipped), dro, grey: false }
+        Self {
+            policy,
+            jpeg_space,
+            pairs: highlights(sensor, reference),
+            clipped: clipped_highlights(sensor, reference, clipped),
+            dro,
+            grey: false,
+            hue_sat: false,
+        }
     }
 }
 

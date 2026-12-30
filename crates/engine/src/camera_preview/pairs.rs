@@ -670,7 +670,13 @@ fn fit_pairs_on(
         Some(look)
     };
     if let Some((matrix, table)) = colour {
-        return fit(matrix, vec![table]);
+        // A file's colour without a look of its own (a CFA TIFF's bare matrix, `FitContext::hue_sat`) may take a
+        // hue/saturation table fitted to the photo; `fit` keeps it only when it helps the held-out pixels.
+        let tables = match (table, highlights.hue_sat) {
+            (None, true) => fit_hue_sat(&pairs, &matrix).map_or_else(|| vec![None], |t| vec![Some(t), None]),
+            (table, _) => vec![table],
+        };
+        return fit(matrix, tables);
     }
     let policy = highlights.policy;
     let (matrix, least_squares) = matrix_fits(&pairs, policy)?;

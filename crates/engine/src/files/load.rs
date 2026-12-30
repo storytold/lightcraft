@@ -302,14 +302,17 @@ fn load_bytes_now(
         }
         let twin = twin.map(|picture| finish(picture, use_twin_mask).0);
         // White balance re-evaluates the file's own colour model (when it has one and no file-local look sits
-        // on top of it, whose matrix an accepted fit has already folded into the camera transform). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
+        // on top of it, whose matrix an accepted fit has already folded into the camera transform; a DNG's or CFA TIFF's
+        // tone fit keeps the file's matrix). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lightcraft_pipeline::local::legacy_white`).
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lightcraft_raw::RawFormat::Dng))
-            .then(|| {
-                let tags = lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-                Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy })
-            });
+        let camera_color = (scale.own_matrix
+            && !t.matrix_is_fallback
+            && (camera_look.is_none() || matches!(raw.format, lightcraft_raw::RawFormat::Dng | lightcraft_raw::RawFormat::CfaTiff)))
+        .then(|| {
+            let tags = lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
+            Arc::new(lightcraft_pipeline::CameraColor { tags, developed_for: xy })
+        });
         let profile_curve = raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve);
         // an imported profile's own curve is applied per channel, as Adobe applies it (issue #5147)
         let camera_tone_rgb = dcp.is_some() && profile_curve.is_some();

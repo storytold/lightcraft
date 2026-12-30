@@ -4526,10 +4526,12 @@ fn dng_sensor_proxy_applies_lens_opcodes_before_downsampling() {
     assert_eq!(small.data, fit(&full, 16, 16, Filter::Box).data, "correct first, then reduce");
 }
 
-/// Which DNGs get a tone fitted to their camera JPEG: a colour matrix, a tone curve that is absent or the
-/// identity, with or without a look table; and no other raw format.
+/// Which DNGs and CFA TIFFs (Hasselblad 3FR/FFF, #1277) get a tone fitted to their camera JPEG: a colour matrix, a
+/// tone curve that is absent or the identity, with or without a look table, and no gain table map; and no other raw
+/// format.
 #[test]
 fn dng_tone_gates_follow_the_files_own_tags() {
+    use lightcraft_raw::gaintable::GainTableMap;
     use lightcraft_raw::profile::{HsvTable, ToneCurve};
     let own = Mat3([[0.6, -0.1, -0.05], [-0.4, 1.3, 0.1], [-0.1, 0.2, 0.7]]);
     let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(own), None], ..Default::default() };
@@ -4538,18 +4540,170 @@ fn dng_tone_gates_follow_the_files_own_tags() {
         let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
         dng_tone_eligible(&raw, &t)
     };
-    assert!(eligible(RawFormat::Dng, color.clone()));
-    assert!(!eligible(RawFormat::Cr2, color.clone()), "other formats keep their own path");
-    assert!(!eligible(RawFormat::Dng, Default::default()), "no matrix, no colour to keep");
-    let mut identity = color.clone();
-    identity.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0]);
-    assert!(identity.profile.tone_curve.is_some() && eligible(RawFormat::Dng, identity), "an identity ProfileToneCurve is no tone");
-    let mut curved = color.clone();
-    curved.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
-    assert!(curved.profile.tone_curve.is_some() && !eligible(RawFormat::Dng, curved), "the file's own tone curve is kept");
-    let mut looked = color;
-    looked.profile.look_table = HsvTable::from_tags(&[1, 2, 1], &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0], 0);
-    assert!(looked.profile.look_table.is_some() && eligible(RawFormat::Dng, looked), "a look table defines colour, not tone");
+    for format in [RawFormat::Dng, RawFormat::CfaTiff] {
+        assert!(eligible(format, color.clone()), "{format:?}");
+        assert!(!eligible(format, Default::default()), "{format:?}: no matrix, no colour to keep");
+        let mut identity = color.clone();
+        identity.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0]);
+        assert!(identity.profile.tone_curve.is_some() && eligible(format, identity), "{format:?}: an identity ProfileToneCurve is no tone");
+        let mut curved = color.clone();
+        curved.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
+        assert!(curved.profile.tone_curve.is_some() && !eligible(format, curved), "{format:?}: the file's own tone curve is kept");
+        let mut mapped = color.clone();
+        mapped.profile.gain_table_map = Some(GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 1,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.2, 0.2, 0.2, 0.2, 0.2],
+            gamma: 1.0,
+            gains: vec![2.0],
+        });
+        assert!(!eligible(format, mapped), "{format:?}: a gain table map defines the tone");
+        let mut looked = color.clone();
+        looked.profile.look_table = HsvTable::from_tags(&[1, 2, 1], &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0], 0);
+        assert!(looked.profile.look_table.is_some() && eligible(format, looked), "{format:?}: a look table defines colour, not tone");
+    }
+    for format in [RawFormat::Cr2, RawFormat::Nef, RawFormat::Arw, RawFormat::Raf, RawFormat::Mef] {
+        assert!(!eligible(format, color.clone()), "{format:?} keeps its own path");
+    }
+}
+
+/// A raw in the Hasselblad 3FR/FFF layout (`format` CFA TIFF; RGGB, 16 bits) of `raw` size with its own colour matrix
+/// (a camera whose RGB is linear sRGB), whose camera preview of `preview` size shows the same scene: a textured
+/// gradient, so the preview shows the same picture at any size (`structure_agrees`), tinted so a fit's pairs have some
+/// colour (`collect_pairs`).
+fn cfa_tiff_with_preview(format: RawFormat, (w, h): (usize, usize), (pw, ph): (usize, usize)) -> (RawImage, Vec<u8>) {
+    let texture = |u: f32, v: f32| (((u * 64.0) as usize).wrapping_mul(2_654_435_761) ^ ((v * 43.0) as usize).wrapping_mul(40_503)) % 7;
+    let scene = |u: f32, v: f32| (0.01 + 0.5 * u * (0.3 + 0.7 * v)) * (0.55 + 0.075 * texture(u, v) as f32);
+    let at = |x: usize, y: usize, w: usize, h: usize| scene((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+    let (raw, bytes) = grey_raw_with_jpeg((pw, ph), |_, _| 0.0, |x, y| at(x, y, pw, ph), [1.0, 0.95, 0.9]);
+    let data = (0..w * h).map(|i| (at(i % w, i / w, w, h) * 65535.0).round() as u16).collect();
+    let area = lightcraft_raw::Rect::new(0, 0, w, h);
+    let xyz_to_camera = Mat3([[3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]]);
+    let raw = RawImage {
+        format,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: lightcraft_raw::RawData::U16(data),
+        cfa: lightcraft_raw::Cfa::bayer("RGGB"),
+        white: vec![65535.0],
+        linearized: false,
+        active_area: area,
+        crop: area,
+        color: lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_camera), None], ..Default::default() },
+        metadata: lightcraft_meta::Metadata { make: Some("Hasselblad".into()), model: Some("Synthetic".into()), ..Default::default() },
+        ..raw
+    };
+    (raw, bytes)
+}
+
+/// Issue #1277: a CFA TIFF with its own matrix and no tone of its own gets its tone fitted to its camera preview, as a
+/// DNG with the same tags does, and keeps its own colour; a proprietary raw with a matrix keeps its own path.
+#[test]
+fn cfa_tiff_gets_the_dng_tone_fit_and_keeps_its_matrix() {
+    let start = |format: RawFormat| {
+        let (mut raw, bytes) = cfa_tiff_with_preview(format, (2400, 1600), (400, 267));
+        let plain = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+        let (_, t, look) = starting_colour(&mut raw, &bytes, None, None);
+        (plain, t, look)
+    };
+    let (plain, t, look) = start(RawFormat::CfaTiff);
+    let look = look.expect("a CFA TIFF's tone fitted to its preview");
+    assert_eq!(t.matrix.0, plain.matrix.0, "the file's own colour stays");
+    let (_, _, dng) = start(RawFormat::Dng);
+    let dng = dng.expect("the same file as a DNG is fitted too");
+    for x in [0.02, 0.1, 0.18, 0.4] {
+        let (cfa, dng) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(x), ToneMap::camera(&dng.tone, 0.0, 0.0, 0.0).apply(x));
+        assert!((cfa - dng).abs() < 1e-6, "as a DNG is fitted, at {x}: {cfa} vs {dng}");
+    }
+    let (_, _, proprietary) = start(RawFormat::Cr2);
+    assert!(proprietary.is_none(), "a proprietary raw with its own matrix gets no tone fit");
+}
+
+/// Issue #1277: a CFA TIFF's preview must not be a thumbnail, as a DNG's: under 384 px, or under a tenth of the crop's
+/// long edge, it is refused; just above both it is fitted.
+#[test]
+fn cfa_tiff_tone_fit_refuses_a_thumbnail_preview() {
+    let fitted = |raw_size: (usize, usize), preview: (usize, usize)| {
+        let (mut raw, bytes) = cfa_tiff_with_preview(RawFormat::CfaTiff, raw_size, preview);
+        let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+        assert!(dng_tone_eligible(&raw, &t));
+        starting_colour(&mut raw, &bytes, None, None).2.is_some()
+    };
+    assert!(!fitted((2400, 1600), (360, 240)), "under 384 px");
+    assert!(fitted((2400, 1600), (400, 267)), "over 384 px and a tenth of the raw");
+    assert!(!fitted((4200, 2800), (400, 267)), "under a tenth of the raw");
+    assert!(fitted((4200, 2800), (432, 288)), "over a tenth of the raw");
+}
+
+/// A CFA TIFF in the Hasselblad layout (as [`cfa_tiff_with_preview`]) of six colour bands, whose camera preview renders
+/// the first band (red) half again as saturated as the file's matrix and the fourth (orange) 30% more, the others as
+/// the matrix does: a camera's own rendering of colour, hue by hue.
+fn colourful_cfa_tiff_with_preview(format: RawFormat) -> (RawImage, Vec<u8>) {
+    let ((w, h), (pw, ph)) = ((2400, 1600), (400, 267));
+    let bands: [[f32; 3]; 6] = [[0.9, 0.25, 0.2], [0.25, 0.3, 0.9], [0.3, 0.8, 0.3], [0.9, 0.6, 0.2], [0.7, 0.3, 0.8], [0.3, 0.75, 0.85]];
+    let boost = [1.5, 1.0, 1.0, 1.3, 1.0, 1.0];
+    let texture = |u: f32, v: f32| (((u * 64.0) as usize).wrapping_mul(2_654_435_761) ^ ((v * 43.0) as usize).wrapping_mul(40_503)) % 7;
+    let band = |u: f32| ((u * 6.0) as usize).min(5);
+    let scene = |u: f32, v: f32| bands[band(u)].map(|c| c * (0.02 + 0.4 * v) * (0.55 + 0.075 * texture(u, v) as f32));
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let pixels: Vec<u8> = (0..pw * ph)
+        .flat_map(|i| {
+            let (u, v) = (((i % pw) as f32 + 0.5) / pw as f32, ((i / pw) as f32 + 0.5) / ph as f32);
+            let c = scene(u, v);
+            let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let o = 1.0 - (-3.0 * y).exp();
+            c.map(|x| (srgb(o * (1.0 + boost[band(u)] * (x / y - 1.0))).clamp(0.0, 1.0) * 255.0).round() as u8)
+        })
+        .collect();
+    let bytes = tiff_with_jpeg((pw, ph), &pixels);
+    let data = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let c = scene((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+            // RGGB
+            let channel = [[0, 1], [1, 2]][y % 2][x % 2];
+            (c[channel] * 65535.0).round() as u16
+        })
+        .collect();
+    let (raw, _) = cfa_tiff_with_preview(format, (w, h), (pw, ph));
+    (RawImage { data: lightcraft_raw::RawData::U16(data), ..raw }, bytes)
+}
+
+/// Issue #1277: a CFA TIFF's colour model is a bare matrix, so the DNG tone fit of one without profile tables also
+/// fits a hue/saturation table to its preview, which saturates the hues the camera saturates more than the others. A
+/// DNG keeps its colour model as it is, and so does a CFA TIFF with a hue/saturation map of its own.
+#[test]
+fn cfa_tiff_without_profile_tables_gets_a_hue_sat_table() {
+    let fitted = |format: RawFormat, own_table: bool| {
+        let (mut raw, bytes) = colourful_cfa_tiff_with_preview(format);
+        if own_table {
+            raw.color.profile.hue_sat_map[0] = HsvTable::from_tags(&[1, 2, 1], &[0.0, 1.0, 1.0, 0.0, 1.0, 1.0], 0);
+        }
+        let t = camera_transform(&raw, as_shot_white_xy(&raw));
+        assert!(dng_tone_eligible(&raw, &t), "{format:?}");
+        (fit_dng_tone(&raw, &bytes, &t, None).expect("a tone fitted to the preview"), t)
+    };
+    let (look, t) = fitted(RawFormat::CfaTiff, false);
+    let table = look.hue_sat.as_ref().expect("a CFA TIFF without profile tables gets a hue/saturation table");
+    let correction = HueSat::new(table).unwrap();
+    let gain = |camera: [f64; 3]| {
+        let p = t.matrix.apply(camera);
+        let chroma = |p: [f64; 3]| {
+            let y = luminance_2020(p.map(|v| v as f32)) as f64;
+            p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
+        };
+        chroma(correction.apply(p.map(|v| v as f32)).map(f64::from)) / chroma(p)
+    };
+    let (red, blue) = (gain([0.9 * 0.1, 0.25 * 0.1, 0.2 * 0.1]), gain([0.25 * 0.1, 0.3 * 0.1, 0.9 * 0.1]));
+    assert!(red > 1.1 && red > blue + 0.1, "the table saturates the red the preview saturates: red {red}, blue {blue}");
+    assert!(fitted(RawFormat::Dng, false).0.hue_sat.is_none(), "a DNG keeps its colour model");
+    assert!(fitted(RawFormat::CfaTiff, true).0.hue_sat.is_none(), "a CFA TIFF with its own hue/saturation map keeps it");
 }
 
 /// A DNG's tone fit takes a lens database's vignetting correction in the share its camera JPEG shows, as the other

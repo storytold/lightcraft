@@ -278,7 +278,7 @@ pub(super) const FIT_PREVIEW_MAX_PIXELS: u64 = 128_000_000;
 
 /// A DNG's tone and chroma curves fitted to its own camera JPEG ([`dng_tone_eligible`]); the file's colour model
 /// (matrix, profile tables, white balance) stays as it is: the proxy goes through the file's tables and the given
-/// colour of the search is the identity. Same held-out acceptance gates as [`fit_look`]; the preview must not be a
+/// colour of the search is the identity. A CFA TIFF without profile tables also gets a hue/saturation table. Same held-out acceptance gates as [`fit_look`]; the preview must not be a
 /// thumbnail ([`MIN_PREVIEW_FRACTION`]), must show the same picture ([`structure_agrees`]), and the curve must not
 /// clip more highlights than the plain render ([`clips_more`]).
 pub(super) fn fit_dng_tone(
@@ -317,7 +317,12 @@ pub(super) fn fit_dng_tone(
     let unclipped = without_clipped(&sensor, &clipped);
     let fit_on = unclipped.as_ref().unwrap_or(&sensor);
     let colour = Some((Mat3::IDENTITY, None));
-    let bright = FitContext::new(&sensor, &reference, &clipped, jpeg_space, false, FitPolicy::StandardPhoto);
+    // A CFA TIFF's colour model (Hasselblad 3FR/FFF) is a bare `ColorMatrix1`: no hue/saturation map or look table
+    // carries the camera's rendering of colour as a DNG profile's do, so, as for the raws without a matrix, a
+    // hue/saturation table is fitted to the preview around the file's matrix, which stays (#1277).
+    let profile = &raw.color.profile;
+    let hue_sat = raw.format == lightcraft_raw::RawFormat::CfaTiff && profile.hue_sat_map.iter().all(Option::is_none) && profile.look_table.is_none();
+    let bright = FitContext { hue_sat, ..FitContext::new(&sensor, &reference, &clipped, jpeg_space, false, FitPolicy::StandardPhoto) };
     let look = TONE_FITS.iter().find_map(|&tone| {
         [false, true].into_iter().find_map(|away_from_edges| {
             fit_attempt(fit_on, &reference, &colour, Attempt { tone, profile: true, away_from_edges, dark: true }, &bright)
