@@ -2783,6 +2783,92 @@ fn persistent_reimport_keeps_copy_and_collection_ids_and_capture_time() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Both adjacent integers rounded to this id in older import indexes.
+const ROUNDED_COPY: i64 = 1 << 54;
+
+fn without_copy_uuids(ids: &[i64]) -> CatalogImport {
+    let mut data = sample();
+    data.collections.clear();
+    data.members.clear();
+    let mut copy = data.photos.remove(0);
+    copy.uuid.clear();
+    for &id in ids {
+        copy.source_id = id;
+        copy.image.insert("id_local".into(), json!(id));
+        data.photos.push(copy.clone());
+    }
+    data
+}
+
+#[test]
+fn a_legacy_copy_key_migrates_once_and_cannot_claim_a_new_copy() {
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let exact = ROUNDED_COPY + 1;
+    let before = import_indexed(&mut s, without_copy_uuids(&[ROUNDED_COPY]), &mut index).unwrap();
+    let original = &before["mapping"][ROUNDED_COPY.to_string()];
+    let again = import_indexed(&mut s, without_copy_uuids(&[exact]), &mut index).unwrap();
+    assert_eq!(&again["mapping"][exact.to_string()], original);
+    assert_eq!(again["imported"], 0);
+
+    let both = import_indexed(&mut s, without_copy_uuids(&[exact, ROUNDED_COPY]), &mut index).unwrap();
+    assert_eq!(both["imported"], 1);
+    assert_ne!(&both["mapping"][ROUNDED_COPY.to_string()], original);
+    assert_eq!(&both["mapping"][exact.to_string()], original);
+    // Both keys now exist and match the same file and master. The exact one wins.
+    let last = import_indexed(&mut s, without_copy_uuids(&[exact]), &mut index).unwrap();
+    assert_eq!(&last["mapping"][exact.to_string()], original);
+}
+
+#[test]
+fn a_copy_cannot_claim_a_rounded_key_shared_with_a_later_batch_or_skipped_image() {
+    for skipped in [false, true] {
+        let mut s = crate::Session::new();
+        let mut index = ImportIndex::default();
+        let before = import_indexed(&mut s, without_copy_uuids(&[ROUNDED_COPY]), &mut index).unwrap();
+        let original = &before["mapping"][ROUNDED_COPY.to_string()];
+        let first = ROUNDED_COPY - 1;
+        let second = ROUNDED_COPY + 1;
+        let mut data = without_copy_uuids(&[first, second]);
+        if skipped {
+            let other = data.photos.pop().unwrap();
+            data.skipped.push(SkippedImage { image: other.source_id, reason: SkipReason::MissingFile });
+        }
+        let photos = std::mem::take(&mut data.photos);
+        let mut apply = LightroomApply::new(data, &photos, false, index);
+        for src in photos {
+            let shape = Shape::of(&catalog_photo(&src, PhotoId(0), ""));
+            let mapped = MappedPhoto::new(src, shape, s.xmp.region_frame);
+            apply.batch(&mut s, vec![mapped], Default::default(), &HashSet::new(), 0).unwrap();
+        }
+        let report = apply.finish(&mut s, true, None, 0).unwrap();
+        assert_eq!(report["imported"], if skipped { 1 } else { 2 }, "{report}");
+        assert_ne!(&report["mapping"][first.to_string()], original, "{report}");
+        if !skipped {
+            assert_ne!(&report["mapping"][second.to_string()], original, "{report}");
+            assert_ne!(report["mapping"][first.to_string()], report["mapping"][second.to_string()]);
+        }
+    }
+}
+
+#[test]
+fn a_rounded_copy_key_requires_the_same_file_and_master() {
+    for changed in [0, 1] {
+        let mut s = crate::Session::new();
+        let mut index = ImportIndex::default();
+        import_indexed(&mut s, without_copy_uuids(&[ROUNDED_COPY]), &mut index).unwrap();
+        let exact = ROUNDED_COPY + 1;
+        let mut data = without_copy_uuids(&[exact]);
+        // Change only the master's path, then only the copy's.
+        data.photos[changed].path = "/missing/other.ARW".into();
+        let report = import_indexed(&mut s, data, &mut index).unwrap();
+        let copy = PhotoId(report["mapping"][exact.to_string()].as_u64().unwrap());
+        let master = PhotoId(report["mapping"]["1"].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(master));
+        assert_eq!(s.catalog.photos().filter(|p| p.copy_of.is_some()).count(), 2, "{report}");
+    }
+}
+
 /// Issue #3114: a library on exFAT (no hard links) aborted every import when saving the archive.
 #[test]
 fn imports_into_a_library_on_a_volume_without_hard_links() {
@@ -3006,6 +3092,7 @@ fn leaf_with_rowids(page: &mut [u8], offset: usize, rows: &[(u64, Vec<SqlValue>)
         let mut cell = varint(payload.len() as u64);
         cell.extend(varint(*rowid));
         cell.extend(payload);
+        assert!(offset + 8 + 2 * rows.len() + cell.len() <= end, "fixture cell would overlap the leaf header or pointer array");
         end -= cell.len();
         page[end..end + cell.len()].copy_from_slice(&cell);
         page[offset + 8 + i * 2..offset + 10 + i * 2].copy_from_slice(&(end as u16).to_be_bytes());
@@ -3024,12 +3111,16 @@ fn native_catalog_with_last_table_page(tables: &[(&str, &str, Vec<SqlValue>)], l
 /// A SQLite file with one leaf page per table: `(name, columns, rows)` each. `last_page` overrides the last
 /// table's root page.
 pub(crate) fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>) -> Vec<u8> {
+    native_catalog_pages(tables, last_page, 2048)
+}
+
+fn native_catalog_pages(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], last_page: Option<i64>, page_size: usize) -> Vec<u8> {
     use SqlValue::{Integer as I, Text as T};
     // the schema page, then one page per table (at least four: the photo tables)
     let pages = (tables.len() + 1).max(5);
-    let mut bytes = vec![0u8; pages * 2048];
+    let mut bytes = vec![0u8; pages * page_size];
     bytes[..16].copy_from_slice(b"SQLite format 3\0");
-    bytes[16..18].copy_from_slice(&2048u16.to_be_bytes());
+    bytes[16..18].copy_from_slice(&(page_size as u16).to_be_bytes());
     bytes[18] = 1;
     bytes[19] = 1;
     bytes[21] = 64;
@@ -3047,9 +3138,9 @@ pub(crate) fn native_catalog_rows(tables: &[(&str, &str, Vec<Vec<SqlValue>>)], l
             I(if i + 1 == tables.len() { last_page.unwrap_or(i as i64 + 2) } else { i as i64 + 2 }),
             T(format!("CREATE TABLE {name} ({columns})")),
         ]);
-        leaf(&mut bytes[(i + 1) * 2048..(i + 2) * 2048], 0, rows);
+        leaf(&mut bytes[(i + 1) * page_size..(i + 2) * page_size], 0, rows);
     }
-    leaf(&mut bytes[..2048], 100, &schema);
+    leaf(&mut bytes[..page_size], 100, &schema);
     bytes
 }
 
@@ -3369,7 +3460,8 @@ fn read_and_inspect_reject_duplicate_image_ids_even_if_a_row_would_be_skipped() 
 /// whole number `n` (in an `id_local INTEGER PRIMARY KEY` table) gets rowid `n` and NULL in its place in the record,
 /// so a record with id 0 has rowid 0. Rows must come in rowid order, ids in `0..2^56` (the test `varint`'s range).
 fn native_catalog_by_rowid(tables: &[(&str, &str, Vec<Vec<SqlValue>>)]) -> Vec<u8> {
-    let mut bytes = native_catalog_rows(tables, None);
+    const PAGE_SIZE: usize = 4096;
+    let mut bytes = native_catalog_pages(tables, None, PAGE_SIZE);
     for (i, (name, columns, rows)) in tables.iter().enumerate() {
         assert!(columns.starts_with("id_local INTEGER PRIMARY KEY"), "{name}: no rowid alias");
         let mut last = None;
@@ -3389,7 +3481,7 @@ fn native_catalog_by_rowid(tables: &[(&str, &str, Vec<Vec<SqlValue>>)]) -> Vec<u
                 (rowid, values)
             })
             .collect();
-        let page = &mut bytes[(i + 1) * 2048..(i + 2) * 2048];
+        let page = &mut bytes[(i + 1) * PAGE_SIZE..(i + 2) * PAGE_SIZE];
         page.fill(0);
         leaf_with_rowids(page, 0, &rows);
     }
