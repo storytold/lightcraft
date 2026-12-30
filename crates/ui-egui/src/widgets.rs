@@ -1006,6 +1006,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn eliding_long_album_names_and_paths_takes_logarithmically_many_measurements() {
+        for (text, expected) in [("夏".repeat(10_000), "夏夏夏夏夏夏夏…"), ("a/".repeat(5_000) + "bc", "…/a/a/bc")] {
+            let calls = std::cell::Cell::new(0);
+            let label = elide_head(&text, 8.0, |candidate| {
+                calls.set(calls.get() + 1);
+                candidate.chars().count() as f32
+            });
+            assert_eq!(label, expected);
+            assert!(calls.get() <= 2 * text.len().ilog2() + 3, "{} width measurements", calls.get());
+        }
+    }
+
+    #[test]
     fn high_efficiency_nef_explains_the_codec_limit_and_workarounds() {
         let reason = "Nikon High Efficiency NEF (HE / HE★, a JPEG XS-based codec with no public specification; shoot RAW Lossless compressed to edit the raw data)";
         let explanation = preview_only_explanation(reason);
@@ -1270,22 +1283,27 @@ pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> S
     if width(text) <= max {
         return text.to_string();
     }
-    let mut rest = text;
-    while let Some(i) = rest.find('/') {
-        rest = rest.get(i + 1..).unwrap_or("");
-        let cand = format!("…/{rest}");
-        if width(&cand) <= max {
-            return cand;
-        }
+    // Each measurement can lay out the entire candidate. Search for the first
+    // fitting path suffix, then the longest fitting prefix of a single name.
+    let suffixes: Vec<_> = text.match_indices('/').map(|(i, _)| &text[i + 1..]).collect();
+    let first = suffixes.partition_point(|suffix| width(&format!("…/{suffix}")) > max);
+    if let Some(suffix) = suffixes.get(first) {
+        return format!("…/{suffix}");
     }
-    let n = rest.chars().count();
-    for keep in (1..n).rev() {
+    let rest = suffixes.last().copied().unwrap_or(text);
+    let (mut fit, mut limit) = (0, rest.chars().count());
+    let mut best = "…".to_string();
+    while fit + 1 < limit {
+        let keep = usize::midpoint(fit, limit);
         let cand: String = rest.chars().take(keep).chain(std::iter::once('…')).collect();
         if width(&cand) <= max {
-            return cand;
+            fit = keep;
+            best = cand;
+        } else {
+            limit = keep;
         }
     }
-    "…".to_string()
+    best
 }
 
 pub mod album_picker;
