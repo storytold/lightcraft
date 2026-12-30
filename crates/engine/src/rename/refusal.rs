@@ -3,12 +3,16 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 
-use super::moves::{OccupiedPackets, move_all_guarded};
-use super::{HashSet, MoveFs, Path, RenamePlan, Session};
+use super::fs::{ListedSources, folded_path};
+use super::moves::{OccupiedPackets, StemShares, move_all_guarded, own_sidecars, share_of};
+use super::{HashMap, HashSet, MoveFs, Path, RenamePlan, Session, SidecarNaming};
 
 /// The files as they are, on which no change goes through.
 struct Unchanged<'a> {
     files: &'a dyn MoveFs,
+    /// The photo asked about, and the sidecars that go with other photos of the batch: its move waits until they are gone.
+    photo: &'a str,
+    departing: &'a HashMap<String, &'a str>,
     /// A change was asked for: nothing had refused the move until then.
     tried: Cell<bool>,
 }
@@ -18,14 +22,34 @@ impl Unchanged<'_> {
         self.tried.set(true);
         Err(std::io::Error::other("nothing is moved"))
     }
+
+    fn departs(&self, p: &Path) -> bool {
+        !self.departing.is_empty() && self.departing.get(&folded_path(&p.to_string_lossy())).is_some_and(|photo| *photo != self.photo)
+    }
+}
+
+/// The sidecars that `moves` take out of a folder that some of them lead to, each with its photo.
+fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String)], shares: &StemShares) -> HashMap<String, &'m str> {
+    let into: HashSet<&Path> = moves.iter().filter_map(|(_, to)| Path::new(to).parent()).collect();
+    let leaving: HashSet<&Path> = moves.iter().map(|(from, _)| Path::new(from)).collect();
+    let mut departing = HashMap::new();
+    for (from, to) in moves.iter().filter(|(from, _)| Path::new(from).parent().is_some_and(|dir| into.contains(dir))) {
+        for (sidecar, naming, _) in own_sidecars(files, from, share_of(shares, from, to).unwrap_or_default(), &HashMap::new()) {
+            // (one that another photo there still uses is copied)
+            if naming != SidecarNaming::Stem || !files.staying_photo(Path::new(from), &leaving) {
+                departing.insert(folded_path(&sidecar.to_string_lossy()), from.as_str());
+            }
+        }
+    }
+    departing
 }
 
 impl MoveFs for Unchanged<'_> {
     fn exists(&self, p: &Path) -> bool {
-        self.files.exists(p)
+        !self.departs(p) && self.files.exists(p)
     }
     fn is_file(&self, p: &Path) -> bool {
-        self.files.is_file(p)
+        !self.departs(p) && self.files.is_file(p)
     }
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         self.files.same_file(a, b)
@@ -62,12 +86,15 @@ impl Session {
     pub(crate) fn refused_file_plans(&self, fs: &dyn MoveFs, plans: &[RenamePlan]) -> Vec<(String, String)> {
         let mut moves: Vec<(String, String)> = plans.iter().filter_map(|plan| Some((plan.from_path.clone()?, plan.to_path.clone()?))).collect();
         let mut refused = Vec::new();
+        // (each folder is read once, not for every photo in it)
+        let listed = ListedSources::new(fs, &moves);
         loop {
             // (which photo owns a sidecar that several share depends on which of them move)
             let (shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
+            let departing = departing_sidecars(&listed, &moves, &shares);
             let before = refused.len();
             for m in &moves {
-                let files = Unchanged { files: fs, tried: Cell::new(false) };
+                let files = Unchanged { files: &listed, photo: &m.0, departing: &departing, tried: Cell::new(false) };
                 let occupied = OccupiedPackets::Refuse(self.xmp.naming);
                 if let Err(e) = move_all_guarded(&files, std::slice::from_ref(m), &shares, &displaces, &arrives_owning, occupied)
                     && !files.tried.get()

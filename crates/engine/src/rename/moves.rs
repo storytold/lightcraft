@@ -245,7 +245,12 @@ fn destination_taken(fs: &dyn MoveFs, from: &str, to: &str) -> bool {
 }
 
 /// The sidecar names a move of `from` decided as `share` looks for, whether or not they are there ([`is_present`]).
-fn own_sidecars(fs: &dyn MoveFs, from: &str, share: StemShare, delivered: &HashMap<String, Vec<PathBuf>>) -> Vec<(PathBuf, SidecarNaming, bool)> {
+pub(super) fn own_sidecars(
+    fs: &dyn MoveFs,
+    from: &str,
+    share: StemShare,
+    delivered: &HashMap<String, Vec<PathBuf>>,
+) -> Vec<(PathBuf, SidecarNaming, bool)> {
     // A stem sidecar another catalogued file owns isn't this file's: not moved, copied or tracked.
     // (an extensionless file's own sidecar path is its stem sidecar path: that one packet is the owner's too)
     // A previous photo in this batch may just have installed a packet at this

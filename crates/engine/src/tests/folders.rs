@@ -1423,6 +1423,32 @@ fn a_reject_whose_sidecar_cannot_move_stays_without_keeping_the_others() {
     assert!(dir.0.join("a/Rejects/y.jpg").is_file());
 }
 
+/// `Rejects/Rejects/a.dng` goes to where `Rejects/a.jpg` leaves in the same step, with the `a.xmp` that is in its way until
+/// then. When the JPEG can't leave, both stay.
+#[test]
+fn a_sidecar_that_leaves_in_the_same_step_is_in_nobodys_way() {
+    for blocked in [false, true] {
+        let dir = Scratch::new("rejects-nested");
+        std::fs::create_dir_all(dir.0.join("Rejects/Rejects")).unwrap();
+        let mut s = Session::new();
+        let ids = ["Rejects/a.jpg", "Rejects/Rejects/a.dng"].map(|path| add_file(&mut s, &dir.path(path), path));
+        std::fs::write(dir.0.join("Rejects/a.xmp"), "<jpeg/>").unwrap();
+        std::fs::write(dir.0.join("Rejects/Rejects/a.xmp"), "<raw/>").unwrap();
+        if blocked {
+            std::fs::write(dir.0.join("a.xmp"), "<another/>").unwrap();
+        }
+        let r = s.execute("photo.returnRejects", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.0.join(path)).unwrap();
+        if blocked {
+            assert_eq!((&r["moved"], r["stayed"].as_array().unwrap().len()), (&json!(0), 2), "{r}");
+            assert_eq!((read("Rejects/a.xmp"), read("Rejects/Rejects/a.xmp")), ("<jpeg/>".into(), "<raw/>".into()));
+        } else {
+            assert_eq!((&r["moved"], &r["stayed"]), (&json!(2), &json!([])), "{r}");
+            assert_eq!((read("a.xmp"), read("Rejects/a.xmp")), ("<jpeg/>".into(), "<raw/>".into()));
+        }
+    }
+}
+
 /// A photo and its virtual copy, both rejected, share a file that is gone: both are named.
 #[test]
 fn every_photo_of_a_file_that_stays_is_named() {
