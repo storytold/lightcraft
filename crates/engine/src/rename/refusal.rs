@@ -5,14 +5,17 @@ use std::ffi::OsString;
 
 use super::fs::{ListedSources, folded_path};
 use super::moves::{OccupiedPackets, StemShares, move_all_guarded, own_sidecars, share_of};
-use super::{HashMap, HashSet, MoveFs, Path, RenamePlan, Session, SidecarNaming};
+use super::{HashMap, HashSet, MoveFs, Path, PathBuf, RenamePlan, Session, SidecarNaming};
+
+/// Sidecars that leave, by [`folded_path`], each with its photo. (Two that differ in case can be two files.)
+type Departing<'m> = HashMap<String, Vec<(PathBuf, &'m str)>>;
 
 /// The files as they are, on which no change goes through.
 struct Unchanged<'a> {
     files: &'a dyn MoveFs,
     /// The photo asked about, and the sidecars that go with other photos of the batch: its move waits until they are gone.
     photo: &'a str,
-    departing: &'a HashMap<String, &'a str>,
+    departing: &'a Departing<'a>,
     /// A change was asked for: nothing had refused the move until then.
     tried: Cell<bool>,
 }
@@ -24,20 +27,24 @@ impl Unchanged<'_> {
     }
 
     fn departs(&self, p: &Path) -> bool {
-        !self.departing.is_empty() && self.departing.get(&folded_path(&p.to_string_lossy())).is_some_and(|photo| *photo != self.photo)
+        if self.departing.is_empty() {
+            return false;
+        }
+        let alike = self.departing.get(&folded_path(&p.to_string_lossy()));
+        alike.is_some_and(|all| all.iter().any(|(sidecar, photo)| *photo != self.photo && self.files.same_file(sidecar, p)))
     }
 }
 
 /// The sidecars that `moves` take out of a folder that some of them lead to, each with its photo.
-fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String)], shares: &StemShares) -> HashMap<String, &'m str> {
+fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String)], shares: &StemShares) -> Departing<'m> {
     let into: HashSet<&Path> = moves.iter().filter_map(|(_, to)| Path::new(to).parent()).collect();
     let leaving: HashSet<&Path> = moves.iter().map(|(from, _)| Path::new(from)).collect();
-    let mut departing = HashMap::new();
+    let mut departing = Departing::new();
     for (from, to) in moves.iter().filter(|(from, _)| Path::new(from).parent().is_some_and(|dir| into.contains(dir))) {
         for (sidecar, naming, _) in own_sidecars(files, from, share_of(shares, from, to).unwrap_or_default(), &HashMap::new()) {
             // (one that another photo there still uses is copied)
             if naming != SidecarNaming::Stem || !files.staying_photo(Path::new(from), &leaving) {
-                departing.insert(folded_path(&sidecar.to_string_lossy()), from.as_str());
+                departing.entry(folded_path(&sidecar.to_string_lossy())).or_default().push((sidecar, from.as_str()));
             }
         }
     }

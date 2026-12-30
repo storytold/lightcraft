@@ -160,6 +160,30 @@ fn file_photo(id: u64, path: &str) -> Photo {
     Photo::new(PhotoId(id), Source::File { path }, &name, "JPG", 1, 1, "2026-01-01T00:00:00")
 }
 
+/// `Rejects/Rejects/A.dng` goes to where `Rejects/a.jpg` leaves with its `a.xmp`: that one is in nobody's way, but another
+/// file `A.xmp` there, on a volume that tells the two apart, is.
+#[test]
+fn only_the_sidecar_that_leaves_is_out_of_the_way() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let plans = [plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"), plan(2, "/s/Rejects/Rejects/A.dng", "/s/Rejects/A.dng")];
+    let photos = [("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.xmp", "jx"), ("/s/Rejects/Rejects/A.dng", "d"), ("/s/Rejects/Rejects/A.xmp", "dx")];
+    let mut s = Session::new();
+    for (id, plan) in (1..).zip(&plans) {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &plan.from)) }).unwrap();
+    }
+    for (ci, another) in [(true, false), (false, false), (false, true)] {
+        let fs = FakeFs::new(ci, &photos);
+        if another {
+            fs.files.borrow_mut().push(("/s/Rejects/A.xmp".into(), b"other".to_vec()));
+        }
+        let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
+        let expected = if another { vec![host("/s/Rejects/Rejects/A.dng")] } else { Vec::new() };
+        assert_eq!(refused, expected, "folds case: {ci}, another: {another}");
+    }
+}
+
 /// Compare the unfinished operation and every observed packet after partial progress.
 /// Companion order is incidental; paths and recorded content versions are exact.
 pub(crate) fn assert_repair_packets(actual: &SidecarMove, unfinished: &SidecarMove, packets: &[(PathBuf, &[u8])]) {
