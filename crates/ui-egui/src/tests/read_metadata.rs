@@ -177,6 +177,7 @@ fn a_background_command_whose_interaction_ends_meanwhile_applies_nothing() {
             };
             let before = state(&app);
             app.ui.toast = None;
+            app.ui.status.clear();
             assert!(crate::tasks::wait_for(
                 &mut app,
                 &egui::Context::default(),
@@ -184,8 +185,10 @@ fn a_background_command_whose_interaction_ends_meanwhile_applies_nothing() {
                 crate::headless::test_wait(std::time::Duration::from_secs(60))
             ));
             let (applied, toast) = (state(&app) != before, app.ui.toast.take().map(|t| t.0).unwrap_or_default());
-            if applied != meanwhile.is_none() || toast.contains("interaction") != meanwhile.is_some() {
-                wrong.push(format!("{id} with {meanwhile:?} meanwhile: applied {applied}, told {toast:?}"));
+            let status = app.ui.status.clone();
+            let refused = meanwhile.is_some();
+            if applied == refused || toast.contains("interaction") != refused || status.contains("interaction") != refused {
+                wrong.push(format!("{id} with {meanwhile:?} meanwhile: applied {applied}, told {toast:?}, status {status:?}"));
             }
         }
     }

@@ -136,12 +136,13 @@ pub(crate) fn command(app: &mut LightcraftApp, params: &Value, fix: bool) -> Res
         cancel,
         move |progress| prepared.run(Some(&progress)),
         move |app, ctx, result| {
-            let applied = result.and_then(|done| {
-                // the interaction the call named may have ended while the photos were read (issue #7246)
-                app.session.check_interaction_param(id, &params).map_err(|e| e.to_string())?;
-                apply(app, done)
-            });
-            match applied {
+            // the interaction the call named may have ended while the photos were read (issue #7246)
+            if result.is_ok()
+                && let Err(e) = app.check_interaction(id, &params)
+            {
+                return app.toast_error(ctx, e.message);
+            }
+            match result.and_then(|done| apply(app, done)) {
                 Ok(0) => app.toast(ctx, crate::i18n::tr(label).to_owned()),
                 Ok(skipped) => app.toast(ctx, format!("{}: {skipped} photo(s) could not be read", crate::i18n::tr(label))),
                 Err(error) => app.toast(ctx, error),

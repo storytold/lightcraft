@@ -53,13 +53,11 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
                 similar::keep(&mut app.session, found);
                 if stopped.load(Ordering::Relaxed) {
                     End::Dropped("the search was stopped")
+                } else if let Err(e) = app.check_interaction("library.findSimilar", &params) {
+                    // the interaction the call named ended while the photos were read (issue #7246)
+                    End::Failed(e.message)
                 } else {
-                    let answer = app.session.execute_fn("library.findSimilar", |s| {
-                        // the interaction the call named may have ended while the photos were read (issue #7246)
-                        s.check_interaction_param("library.findSimilar", &params)?;
-                        similar::apply(s, &search)
-                    });
-                    match answer {
+                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
                         Ok(answer) => End::Found(answer),
                         Err(e) => End::Failed(e.to_string()),
                     }
