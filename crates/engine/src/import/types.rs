@@ -220,11 +220,27 @@ pub struct ImportCandidate {
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_only: Option<String>,
-    /// The file's colour label: its photo's for one the library has at this path, else what its XMP says.
+    /// The colour label the review goes by: the photo's for a file the library has (a `duplicate` of one of its
+    /// photos, a deleted one included), the record's for a browsed file, else what the file's XMP says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<lightcraft_catalog::ColorLabel>,
-    /// The file is locked (read-only), as a camera's protect button marks it. Not looked at for a photo the library has at this path (also a deleted
-    /// one that can be restored); looked at for a browsed file and for a file whose restore is refused.
+    /// The file is locked (read-only), as a camera's protect button marks it. Not so for a file the library has (a
+    /// `duplicate` of one of its photos, a deleted one included); looked at for any other, a browsed one and one whose
+    /// restore is refused among them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
+    /// On a file of a deleted photo: its own label and lock, which the review goes by instead when such files are
+    /// imported as new ([`ImportCandidate::marks`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_new: Option<FileMarks>,
+}
+
+/// A file's colour label and lock, as an import review shows and filters them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileMarks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<lightcraft_catalog::ColorLabel>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
 }

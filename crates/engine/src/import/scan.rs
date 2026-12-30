@@ -540,6 +540,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     // still the browsed record's file, as for one that is as browsed: Copy and Move leave it out, and the
                     // first twin of its own stands in for it there
                     c.local = true;
+                    // (the import keeps the record's label)
+                    c.label = input.library.photo(*id).and_then(|p| p.label);
                     if c.duplicate.is_none() {
                         c.existing = Some(id.0);
                         if let Some(h) = &info.content_hash {

@@ -2,8 +2,8 @@
 //! locked, and its colour label (issue #7337).
 
 use super::scan::ScanOutput;
-use super::{Deserialize, ImportCandidate, ListedFolders, Path, Serialize};
-use lightcraft_catalog::{Catalog, ColorLabel};
+use super::{Deserialize, FileMarks, ImportCandidate, ListedFolders, Path, Serialize};
+use lightcraft_catalog::{Catalog, ColorLabel, PhotoId};
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -48,6 +48,12 @@ impl ImportCandidate {
             type_name(&self.format)
         }
     }
+
+    /// The label and lock a review goes by. `as_new`: the files of deleted photos are imported as new ones
+    /// ([`super::OnDeleted::Fresh`]), so they go by their own.
+    pub fn marks(&self, as_new: bool) -> FileMarks {
+        self.as_new.filter(|_| as_new).unwrap_or(FileMarks { label: self.label, locked: self.locked })
+    }
 }
 
 /// Which candidates a review shows: those that pass every part that is set. The default shows all.
@@ -67,10 +73,12 @@ impl ReviewFilter {
         *self == Self::default()
     }
 
-    pub fn shows(&self, c: &ImportCandidate) -> bool {
+    /// Whether `c` passes, by the label and lock of [`ImportCandidate::marks`] (`as_new` as there).
+    pub fn shows(&self, c: &ImportCandidate, as_new: bool) -> bool {
+        let marks = c.marks(as_new);
         (self.types.is_empty() || self.types.iter().any(|t| *t == c.file_type()))
-            && (self.labels.is_empty() || self.labels.contains(&c.label))
-            && self.locked.is_none_or(|locked| locked == c.locked)
+            && (self.labels.is_empty() || self.labels.contains(&marks.label))
+            && self.locked.is_none_or(|locked| locked == marks.locked)
     }
 
     /// The `filter` param of `library.importPreview`: `{types?, labels?, locked?}`. An unknown key or value is an
@@ -106,15 +114,44 @@ fn packet_label(xmp: &str) -> Option<String> {
     lightcraft_meta::parse_xmp(xmp).ok()?.metadata.label
 }
 
-/// Read the colour label of each file `out` lists from what an import of it would read: its embedded XMP and its XMP
-/// sidecar, whose label wins. Several files at once; the ones not reached once `cancel` is set have no label. A file
-/// the library knows by path keeps its photo's and doesn't count as locked, also a deleted one that can be restored, and
-/// a browsed one is looked at for its lock.
+/// Set the label and lock of each file `out` lists. A file the library has (a duplicate of one of its photos, by path
+/// or by content) goes by that photo's label and doesn't count as locked; for a deleted photo it keeps its own too
+/// ([`ImportCandidate::as_new`]). Any other file goes by its own ([`own_marks`]).
 pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate::sidecar::SidecarNaming, cancel: &std::sync::atomic::AtomicBool) {
     // (the web has no files to look at)
-    if cfg!(target_arch = "wasm32") {
-        return;
+    let own = if cfg!(target_arch = "wasm32") { Vec::new() } else { own_marks(out, library, naming, cancel) };
+    let own = own.into_iter().chain(std::iter::repeat(None));
+    for (c, own) in out.candidates.iter_mut().zip(own) {
+        match library_photo(library, c) {
+            Some(photo) => {
+                // (one not read has no label of its own known, but for a browsed file's record)
+                c.as_new = photo.deleted.then(|| own.unwrap_or(FileMarks { label: c.label.filter(|_| c.local), locked: false }));
+                (c.label, c.locked) = (photo.label, false);
+            }
+            None => {
+                if let Some(own) = own {
+                    (c.label, c.locked) = (own.label, own.locked);
+                }
+            }
+        }
     }
+}
+
+/// The photo of the library that `c` is a duplicate of.
+fn library_photo<'a>(library: &'a Catalog, c: &ImportCandidate) -> Option<&'a lightcraft_catalog::Photo> {
+    c.duplicate.as_ref().and(c.existing).and_then(|id| library.photo(PhotoId(id))).map(|p| &**p)
+}
+
+/// Each candidate's own label and lock, which an import of it as a new photo gives: the label from what such an import
+/// reads, its embedded XMP and its XMP sidecar, whose label wins. A browsed file has the label of its record, which the
+/// import keeps. Several files at once; `None` for the ones not reached once `cancel` is set. Nothing is read for a
+/// file of a photo the library shows, which never goes by its own.
+fn own_marks(
+    out: &ScanOutput,
+    library: &Catalog,
+    naming: crate::sidecar::SidecarNaming,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<Option<FileMarks>> {
     // the folders of files picked one by one were not listed by the walk: one listing each says which have sidecars
     let probed: Vec<String> = out.candidates.iter().filter(|c| out.probes.contains_key(&c.path)).map(|c| c.path.clone()).collect();
     let picked_from = out.listed.unlisted(&probed);
@@ -124,25 +161,23 @@ pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate:
     // (every file listed takes part in who owns a shared `IMG_0001.xmp`, as in an import of them all)
     let arriving = out.candidates.iter().filter(|c| c.error.is_none()).map(|c| (c.path.as_str(), c.kind));
     let stems = crate::sidecar::ImportStems::for_moves(Some(library), arriving, &Default::default());
-    let marks = super::files::at_once(&out.candidates, cancel, |c| {
+    super::files::at_once(&out.candidates, cancel, |c| {
+        if library_photo(library, c).is_some_and(|p| !p.deleted) {
+            return FileMarks::default();
+        }
         let Some(info) = out.probes.get(&c.path) else {
             let locked = c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
-            return (locked, c.label);
+            return FileMarks { label: c.label, locked };
         };
-        if c.duplicate.as_deref() == Some("path") {
-            return (false, c.label);
+        if c.local {
+            return FileMarks { label: c.label, locked: info.locked };
         }
         let by_hand = Path::new(&c.path).parent().is_some_and(|dir| picked_from.contains(dir));
         let listed = if by_hand { &picked } else { &out.listed };
         let sidecar = listed.find_for_import(&stems, naming, &c.path).and_then(|f| crate::sidecar::read_import_sidecar(&f));
         let name = sidecar.as_deref().and_then(packet_label).or_else(|| info.xmp.as_deref().and_then(packet_label));
-        (info.locked, name.and_then(|name| library.label_from_name(&name)))
-    });
-    for (c, mark) in out.candidates.iter_mut().zip(marks) {
-        if let Some((locked, label)) = mark {
-            (c.locked, c.label) = (locked, label);
-        }
-    }
+        FileMarks { label: name.and_then(|name| library.label_from_name(&name)), locked: info.locked }
+    })
 }
 
 #[cfg(test)]
@@ -162,7 +197,7 @@ mod tests {
         ];
         let shown = |filter: Value| -> String {
             let filter = ReviewFilter::parse(&filter).unwrap();
-            files.iter().filter(|c| filter.shows(c)).map(|c| &c.path[..1]).collect()
+            files.iter().filter(|c| filter.shows(c, false)).map(|c| &c.path[..1]).collect()
         };
         assert_eq!(shown(Value::Null), "abcd");
         assert_eq!(shown(json!({"types": ["NEF"]})), "ab");

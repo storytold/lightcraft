@@ -354,8 +354,8 @@ fn filter_row(app: &LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let types = d.found_types();
     // (a menu appears only when its choices tell some files apart: two labels, no label counting as one; some locked
     // and some not)
-    let labelled = d.candidates.first().is_some_and(|first| d.candidates.iter().any(|c| c.label != first.label));
-    let locked = d.candidates.iter().any(|c| c.locked) && d.candidates.iter().any(|c| !c.locked);
+    let labelled = (1..d.candidates.len()).any(|i| d.marks(i).label != d.marks(0).label);
+    let locked = (0..d.candidates.len()).any(|i| d.marks(i).locked) && (0..d.candidates.len()).any(|i| !d.marks(i).locked);
     if types.len() < 2 && !labelled && !locked && d.filter.is_empty() {
         return;
     }
@@ -866,10 +866,11 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         None => candidate_tip(&c),
     };
     let mut tip = tip;
-    if let Some(label) = c.label {
+    let marks = d.marks(i);
+    if let Some(label) = marks.label {
         tip = format!("{tip}\n{}", crate::i18n::color_label(&app.session.catalog, label));
     }
-    if c.locked {
+    if marks.locked {
         tip = format!("{tip}\n{}", crate::i18n::tr("Locked (read-only)"));
     }
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
