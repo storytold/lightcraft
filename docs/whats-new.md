@@ -589,6 +589,11 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Find Missing Photos can be stopped
+- The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
+  at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
+  started again (issue #7452).
+
 ### Import leaves a deleted photo alone when the library has the same picture in use
 - With two photos of the same content, one of them in Recently Deleted, importing another copy of the file could offer to
   restore the deleted one and bring it back next to the photo that was there all along. The file now counts as a
