@@ -837,10 +837,13 @@ pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
     })
 }
 
-/// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
-/// (`AlreadyExists` when `dst` is taken).
+/// `dst` = `src` without touching `src`: a hard link when unconfined, else a verified single-name
+/// copy. Under automation roots, copying trades extra disk space so prepared Auto white-balance and
+/// negative-conversion reads via `fs_load` and any kept-source Move destination remain readable
+/// under the single-name rule without relaxing `check_read`. Never overwrites (`AlreadyExists`
+/// when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = crate::file_access::current().is_some() || injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
     if !force_copy && !is_symlink(src) {
         match fs::hard_link(src, dst) {
             Ok(()) => {

@@ -1054,7 +1054,6 @@ mod tests {
                     "smart.rs::mark_look_checked_with_lens_key",
                     "smart.rs::invalidate_look_check_for_write",
                     "lightroom_backup.rs::drop",
-                    "import_move.rs::link_or_copy",
                     "cmd/face_recognize.rs::finished",
                     "slideshow_export.rs::drop",
                     "smart.rs::check_writable",

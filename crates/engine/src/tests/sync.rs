@@ -1455,3 +1455,34 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// A cached synchronize scan refuses an original replaced by a symlink outside the read root
+/// before reading its metadata or applying its sidecar.
+#[cfg(unix)]
+#[test]
+fn a_cached_synchronize_refuses_an_original_relinked_outside_the_read_root() {
+    use crate::file_access::{AutomationRoots, confine};
+    let dir = Scratch::new("sync-cached-symlink-outside");
+    let root = dir.0.join("root");
+    let outside = dir.0.join("outside");
+    let trip = root.join("trip");
+    let photo = trip.join("a.png");
+    let outside_photo = outside.join("target.png");
+    write_png(&photo.to_string_lossy(), 1);
+    write_png(&outside_photo.to_string_lossy(), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [trip.to_string_lossy()]})).unwrap();
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    write_sidecar(&photo.to_string_lossy(), 5, Duration::ZERO);
+    let roots = AutomationRoots::new(Some(&root), None).unwrap().unwrap();
+    confine(Some(&roots), || s.execute("folder.scanChanges", &json!({"path": trip.to_string_lossy(), "mode": "full"}))).unwrap();
+    std::fs::remove_file(&photo).unwrap();
+    std::os::unix::fs::symlink(&outside_photo, &photo).unwrap();
+    let r =
+        confine(Some(&roots), || s.execute("folder.synchronize", &json!({"path": trip.to_string_lossy(), "scanned": true, "readMetadata": true})))
+            .unwrap();
+    assert_eq!(r["read"], 0, "{r}");
+    let failed = r["failed"].as_array().expect("failed array");
+    assert!(failed.iter().any(|entry| entry[1].as_str().is_some_and(|msg| msg.contains("automation"))), "{r}");
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 0, "{r}");
+}

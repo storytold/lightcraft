@@ -85,7 +85,9 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// Read a file's size and modification time when permitted by the active read roots.
     pub(crate) fn read(path: &str) -> Option<Self> {
+        crate::file_access::check_read(path).ok()?;
         let meta = std::fs::metadata(path).ok()?;
         Some(Self { len: meta.len(), modified: meta.modified().ok()? })
     }
@@ -1260,6 +1262,11 @@ fn read_sidecars(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        if let Err(e) = crate::file_access::check_read(&path) {
+            read.push((photo.id, path, None, Err(e)));
+            step(1);
+            continue;
+        }
         // (before the probe: a file that changes after this is not the one a held crop is acknowledged for)
         let stamp = FileStamp::read(&path);
         let sc = read_sidecar(&path, naming, target, probe).map(|(mut sc, text)| {
@@ -1284,9 +1291,9 @@ fn looked_at<T>(items: Vec<T>, cancel: &std::sync::atomic::AtomicBool, step: imp
     items.into_iter().take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed)).filter(asked).collect()
 }
 
-/// The first sidecar candidate for `path` that is a regular file and passes `check_read`.
+/// The first sidecar candidate for `path` that passes `check_read` and is a regular file.
 fn find_readable_sidecar(naming: SidecarLookup, path: &str) -> Option<PathBuf> {
-    naming.candidates(path).find(|c| c.is_file() && crate::file_access::check_read(c).is_ok())
+    naming.candidates(path).find(|c| crate::file_access::check_read(c).is_ok() && c.is_file())
 }
 
 /// Read and parse photo file `path`'s XMP sidecar file, its crop and saved Upright in the frame the
@@ -1297,6 +1304,7 @@ fn read_sidecar(
     target: crate::crs::Target,
     probe: Option<&crate::media::FileProbe>,
 ) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
+    crate::file_access::check_read(path)?;
     let file = find_readable_sidecar(naming, path).ok_or_else(|| "no XMP sidecar".to_string())?;
     crate::file_access::check_read(&file)?;
     let len = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();

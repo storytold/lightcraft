@@ -853,7 +853,8 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A confined same-volume move may remove a source with exactly one placed hard-link name.
+/// A confined same-volume move creates verified independent copies so destinations stay readable
+/// before and after the source is removed.
 #[test]
 fn a_confined_move_removes_its_placed_photo_and_sidecar_hard_links() {
     use crate::file_access::{AutomationRoots, confine};
@@ -870,16 +871,25 @@ fn a_confined_move_removes_its_placed_photo_and_sidecar_hard_links() {
     let roots = AutomationRoots::new(Some(&root), Some(&root)).unwrap().unwrap();
 
     let placed = confine(Some(&roots), || place(&src, &dst_dir, "a.png", true)).unwrap();
-    assert!(lightcraft_catalog::safe_file::same_file(&src, &placed.dst), "the photo was linked on the same volume");
-    assert!(lightcraft_catalog::safe_file::same_file(&sidecar, &placed.sidecars[0].dst), "the sidecar was linked too");
+    assert!(!lightcraft_catalog::safe_file::same_file(&src, &placed.dst), "confined move copies instead of hard-linking the photo");
+    assert!(!lightcraft_catalog::safe_file::same_file(&sidecar, &placed.sidecars[0].dst), "confined move copies instead of hard-linking the sidecar");
+    confine(Some(&roots), || {
+        crate::file_access::check_read(&placed.dst).unwrap();
+        crate::file_access::check_read(&placed.sidecars[0].dst).unwrap();
+    });
     confine(Some(&roots), || finish(&placed)).unwrap();
     assert!(confine(Some(&roots), || finish_sidecars(&placed, None)).is_empty());
     assert!(!src.exists() && !sidecar.exists(), "both source names were removed");
     assert!(placed.dst.exists() && placed.sidecars[0].dst.exists(), "both placed files remain");
+    confine(Some(&roots), || {
+        crate::file_access::check_read(&placed.dst).unwrap();
+        crate::file_access::check_read(&placed.sidecars[0].dst).unwrap();
+    });
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A third hard-link name outside the roots keeps a placed sidecar's source in place.
+/// An external hard-link name on a moved sidecar keeps the source in place while the copied
+/// destination stays readable under the automation roots.
 #[test]
 fn a_confined_move_keeps_a_sidecar_with_an_unknown_hard_link_name() {
     use crate::file_access::{AutomationRoots, confine};
@@ -902,9 +912,10 @@ fn a_confined_move_keeps_a_sidecar_with_an_unknown_hard_link_name() {
     std::fs::hard_link(&sidecar, &unknown).unwrap();
     confine(Some(&roots), || finish(&placed)).unwrap();
     let kept = confine(Some(&roots), || finish_sidecars(&placed, None));
-    assert!(!src.exists(), "the photo pair is wholly inside the roots and is removed");
-    assert!(sidecar.exists() && unknown.exists(), "the sidecar's untrusted third name is preserved");
-    assert!(kept.iter().any(|(_, why)| why.contains("has 3 names")), "{kept:?}");
+    assert!(!src.exists(), "the photo is removed once its independent copy is in place");
+    assert!(sidecar.exists() && unknown.exists(), "the sidecar's untrusted extra name is preserved");
+    assert!(kept.iter().any(|(_, why)| why.contains("has more than one name")), "{kept:?}");
+    confine(Some(&roots), || crate::file_access::check_read(&placed.sidecars[0].dst)).unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
 
