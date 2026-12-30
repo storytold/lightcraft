@@ -582,8 +582,13 @@ impl MediaCache {
         let outliers = p.develop.removes_hot_pixels();
         let lens = chosen_lens(p);
         let wanted = self.camera_profile_of(p);
-        self.get_source(p.id, level)
-            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+        let for_look = self.for_look(p);
+        self.get_source(p.id, level).filter(|a| {
+            a.fits_outliers(outliers)
+                && a.fits_lens(lens.as_deref())
+                && self.cached_source_stands_in(a, p, wanted.as_ref())
+                && Self::is_decoded_for(a, for_look)
+        })
     }
 
     /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
