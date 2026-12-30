@@ -183,6 +183,20 @@ fn calibrate_reads_raf_inputs_and_reports_bad_files() {
     assert!(!out.join("X-T4.json").exists(), "bad input must not produce a profile");
 }
 
+/// Every raw whose colour is fitted to its own JPEG is read, whatever its maker; a `.raw` only when it is Panasonic's.
+#[test]
+fn calibrate_finds_the_raws_of_every_maker_it_can_fit() {
+    let shoot = tmp("calibrate-makers");
+    std::fs::create_dir_all(&shoot).unwrap();
+    for (name, bytes) in [("a.RW2", "IIU\0"), ("b.orf", "IIRO"), ("c.RAW", "IIU\0"), ("d.raw", "from another maker"), ("e.jpg", "")] {
+        std::fs::write(shoot.join(name), bytes).unwrap();
+    }
+    let result = Command::new(binary()).args(["calibrate", "--out"]).arg(tmp("maker-profiles")).arg(&shoot).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(["a.RW2", "b.orf", "c.RAW"].iter().all(|read| stderr.contains(read)), "{stderr}");
+    assert!(!stderr.contains("d.raw") && !stderr.contains("e.jpg"), "{stderr}");
+}
+
 fn mean(path: &std::path::Path) -> f64 {
     let d = lightcraft_codecs::decode(&std::fs::read(path).unwrap(), Default::default()).unwrap();
     let img = d.to_srgb8();
