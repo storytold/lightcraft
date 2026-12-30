@@ -445,10 +445,9 @@ mod tests {
         };
         assert!(h.step_until(limit, failed), "the failed check shows no result");
         assert!(blocks_input(&h.app));
-        let ctx = h.view.ctx.clone();
-        let dialogs = &mut h.app.updates_rt.dialogs;
-        dialogs.get_mut::<UpdateCheckDialog>().unwrap().set_choice(CheckChoice::CheckAgain);
-        assert!(dialogs.confirm::<UpdateCheckDialog>(&ctx));
+        assert!(h.step_until(limit, |h| h.app.widget_hits.iter().any(|(id, _)| id == "button:updatesCheckAgain")), "Check Again is not registered");
+        let answer = h.request("ui.clickWidget", serde_json::json!({"id": "button:updatesCheckAgain"}), limit);
+        assert_eq!(answer["ok"], true, "{answer}");
         assert!(h.step_until(limit, |h| matches!(h.app.updates_rt.updater.status(), Status::UpToDate)), "Check Again ran no check");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(h.step_until(limit, |h| h.app.widget_hits.iter().any(|(id, _)| id == "button:updatesOK")), "the result's OK is not registered");
