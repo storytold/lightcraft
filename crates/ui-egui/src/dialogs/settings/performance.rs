@@ -320,8 +320,12 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             result = Some(app.run("library.smartPreviewsLocation", json!({"reset": true, "existing": existing, "background": true})));
         }
     });
-    if moving {
-        hint(ui, t, crate::i18n::tr("Smart previews are moving to the new folder. They stay in use where they are until it is done."));
+    match app.session.smart_relocation_mode() {
+        Some("move") => {
+            hint(ui, t, crate::i18n::tr("Smart previews are moving to the new folder. They stay in use where they are until it is done."));
+        }
+        Some(_) => hint(ui, t, crate::i18n::tr("Smart previews in the old folder are being deleted. The new folder is in use.")),
+        None => {}
     }
     if let Some(r) = result {
         ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
@@ -345,8 +349,12 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 pub(crate) fn smart_previews_changed(v: &Value) -> String {
     let existing = v["existing"].as_str().unwrap_or("leave");
     // (a move stops only while it copies, before the folder changes; a delete stops part way)
-    if v["stopped"] == true && existing == "move" {
-        return crate::i18n::tr("Move stopped; the smart previews folder did not change").to_string();
+    if v["changed"] == false {
+        if v["stopped"] == true {
+            return crate::i18n::tr("Move stopped; the smart previews folder did not change").to_string();
+        }
+        let failed = v["failed"].as_array().map_or(0, Vec::len);
+        return crate::i18n::tr_format!("The smart previews folder did not change: {failed} could not be copied", failed = failed);
     }
     let handled = v["handled"].as_u64().unwrap_or(0);
     let failed = v["failed"].as_array().map_or(0, Vec::len);

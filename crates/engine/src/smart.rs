@@ -1038,60 +1038,126 @@ pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, go: &dyn F
     (done, failed)
 }
 
+/// Size, modification time and (on Unix) file identity: whether a file was replaced since it was looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        #[cfg(unix)]
+        file: {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        },
+    })
+}
+
+/// A second copy [`place_copies`] made, with both files as they were then.
+#[derive(Debug)]
+pub(crate) struct Placed {
+    src: PathBuf,
+    dst: PathBuf,
+    src_stamp: Option<Stamp>,
+    dst_stamp: Option<Stamp>,
+}
+
+/// What [`place_copies`] did: the copies made, and the complete previews that have no copy in `to` (why not).
+#[derive(Debug, Default)]
+pub(crate) struct Placement {
+    pub(crate) copies: Vec<Placed>,
+    pub(crate) unplaced: Vec<String>,
+}
+
 /// Before a move to `to` on a worker: put a second copy of each complete smart preview in `from` at its name in `to`
 /// (a hard link on the same volume, else a copy written atomically) and leave `from` as it is, so photos keep reading
-/// their previews there until the folder setting changes; [`migrate`] then removes the first copies. Nothing at a
-/// name in `to` is replaced: a preview already there (`from` itself under another name included) is left, and so is
-/// anything else, for [`migrate`] to deal with and report. Previews a crash set aside are left for it too.
-/// `go(done, total)` is called before each preview and stops it when it returns false → the copies made, which
-/// [`remove_copies`] takes away when the move is called off.
-pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> bool) -> Vec<PathBuf> {
+/// their previews there until the folder setting changes; [`migrate`] then removes the first copies. A complete
+/// preview already at the name (`from` itself under another name included) is that preview. A damaged one of ours is
+/// replaced. A complete preview that gets no copy (a write that fails on a full or unplugged drive, a file at its name
+/// that isn't ours) is listed in `unplaced`, and the folder must not change while there is one. Damaged previews in
+/// `from`, files there that aren't ours and previews a crash set aside are left for [`migrate`], which moves or
+/// reports them. `go(done, total)` is called before each preview and stops it when it returns false.
+pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> bool) -> Placement {
     let (previews, _) = scan(from);
     let total = previews.len();
-    let mut made = Vec::new();
+    let mut out = Placement::default();
     for (at, src) in previews.iter().enumerate() {
         if !go(at, total) {
             break;
         }
         let Some((name, shard)) = src.file_name().and_then(|n| n.to_str()).and_then(|n| Some((n, n.get(..2)?))) else { continue };
+        if !matches!(held(src), Ok(Held::Complete)) {
+            continue;
+        }
         let dst = to.join(shard).join(name);
-        if !matches!(held(src), Ok(Held::Complete)) || !matches!(held(&dst), Ok(Held::Free)) {
-            continue;
-        }
-        let parent = dst.parent().unwrap_or(to);
-        // only the shard, as in [`migrate`]
-        if !parent.is_dir() && std::fs::create_dir(parent).is_err() {
-            continue;
-        }
-        let placed = match std::fs::hard_link(src, &dst) {
-            Ok(()) => Ok(()),
-            // something took the name meanwhile: it stays
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-            Err(_) => std::fs::read(src).and_then(|b| {
-                if matches!(held(&dst), Ok(Held::Free)) {
-                    lightcraft_catalog::safe_file::write_atomic(&dst, &b)
-                } else {
-                    Err(std::io::ErrorKind::AlreadyExists.into())
-                }
-            }),
-        };
-        if placed.is_ok() {
-            made.push(dst);
+        let src_stamp = stamp(src);
+        match place_one(src, &dst, to) {
+            Ok(true) => out.copies.push(Placed { src: src.clone(), dst_stamp: stamp(&dst), dst, src_stamp }),
+            Ok(false) => {}
+            Err(e) => out.unplaced.push(format!("{}: {e}", src.display())),
         }
     }
-    made
+    out
+}
+
+/// A second copy of `src` at `dst` → whether one was made (false: a complete preview is there already).
+fn place_one(src: &Path, dst: &Path, to: &Path) -> std::io::Result<bool> {
+    let parent = dst.parent().unwrap_or(to);
+    // only the shard, as in [`migrate`]
+    if !parent.is_dir() {
+        std::fs::create_dir(parent)?;
+    }
+    match held(dst)? {
+        Held::Complete => return Ok(false),
+        Held::Free => match std::fs::hard_link(src, dst) {
+            Ok(()) => return Ok(true),
+            // something took the name meanwhile: it stays
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        },
+        Held::Damaged => {}
+    }
+    let bytes = std::fs::read(src)?;
+    // (checked again right before the write: whatever is there now and isn't ours stays)
+    if held(dst)? == Held::Complete {
+        return Ok(false);
+    }
+    lightcraft_catalog::safe_file::write_atomic(dst, &bytes).map(|()| true)
+}
+
+/// After the setting changed, before [`migrate`] removes the first copies: a preview in the old folder replaced while
+/// its copy was being made (a repair, a conversion's proxy) is the newer one, so it replaces its copy, unless the copy
+/// changed too (then that one is newer still) → what could not be done.
+pub(crate) fn refresh_changed(copies: &[Placed]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for c in copies {
+        if stamp(&c.src) == c.src_stamp || stamp(&c.dst) != c.dst_stamp || !matches!(held(&c.src), Ok(Held::Complete)) {
+            continue;
+        }
+        if let Err(e) = std::fs::read(&c.src).and_then(|b| lightcraft_catalog::safe_file::write_atomic(&c.dst, &b)) {
+            failed.push(format!("{}: {e}", c.src.display()));
+        }
+    }
+    failed
 }
 
 /// Take away the copies [`place_copies`] made for a move that was called off, and the shards left empty.
-pub(crate) fn remove_copies(made: &[PathBuf]) {
-    for path in made {
-        if let Err(e) = std::fs::remove_file(path)
+pub(crate) fn remove_copies(copies: &[Placed]) {
+    for c in copies {
+        if let Err(e) = std::fs::remove_file(&c.dst)
             && !missing(&e)
         {
-            log::warn!("smart previews: {}: {e}", path.display());
+            log::warn!("smart previews: {}: {e}", c.dst.display());
         }
     }
-    let shards: std::collections::BTreeSet<&Path> = made.iter().filter_map(|p| p.parent()).collect();
+    let shards: std::collections::BTreeSet<&Path> = copies.iter().filter_map(|c| c.dst.parent()).collect();
     for shard in shards {
         // (only an empty one goes)
         let _ = std::fs::remove_dir(shard);

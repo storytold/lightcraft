@@ -8,10 +8,12 @@
   (#7132). Before, every preview was moved or deleted on the window's thread: thousands of copies to another drive
   with no progress and no Cancel. A move copies the previews to the new folder first (on the same drive a second name
   for each file, which takes no room) and the setting changes only once they are all there, so photos keep using
-  their previews meanwhile; then the old copies are removed. Stopping it while it copies leaves the folder as it was.
-  A delete changes the folder first; stopping it leaves the rest in the folder no longer used. While it runs, another
-  folder change, Build Smart Previews and opening another library wait for it. The CLI and MCP still answer with the
-  result when the move ends.
+  their previews meanwhile; then the old copies are removed. If a preview can't be copied (a full or unplugged
+  drive), the folder doesn't change and the copies made are removed again. Stopping it while it copies leaves the
+  folder as it was. A delete changes the folder first; stopping it leaves the rest in the folder no longer used.
+  While it runs, another folder change, Build Smart Previews and opening another library are refused: try them again
+  when it ends. A Build Smart Previews that was set to wait in line starts by itself then. The CLI and MCP still
+  answer with the result when the move ends.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders

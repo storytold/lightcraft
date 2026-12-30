@@ -104,3 +104,55 @@ fn a_delete_in_the_background_changes_the_folder_first_and_empties_the_old_one()
     assert_eq!(r["handled"], 2, "{r}");
     assert_eq!(crate::smart::stats(&old).0, 0);
 }
+
+/// The smart preview files of the library's photos in `dir`.
+fn preview_files(s: &Session, dir: &Path) -> Vec<std::path::PathBuf> {
+    s.catalog.photos().map(|p| crate::smart::sharded_file_path(dir, p)).collect()
+}
+
+#[test]
+fn a_move_that_cannot_copy_every_preview_keeps_the_old_folder() {
+    let (lib, src, away) = (TestDir::new("relo-full-lib"), TestDir::new("relo-full-src"), TestDir::new("relo-full-away"));
+    let mut s = library(&lib, &src);
+    let old = lib.join("Smart Previews");
+    let to = away.join("proxies");
+    // one preview's shard can't be made in the new folder (as on a full or unplugged drive): a file has its name
+    std::fs::create_dir(&to).unwrap();
+    let first = preview_files(&s, &old).remove(0);
+    let shard = first.parent().unwrap().file_name().unwrap().to_owned();
+    std::fs::write(to.join(&shard), b"in the way").unwrap();
+    s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy(), "existing": "move", "background": true})).unwrap();
+    let r = wait_for_end(&mut s);
+    assert_eq!((r["changed"].clone(), r["path"].as_str()), (json!(false), Some(&*old.to_string_lossy())), "{r}");
+    assert!(r["failed"].as_array().is_some_and(|f| !f.is_empty()), "the preview that got no copy is reported: {r}");
+    assert_eq!((crate::smart::stats(&old).0, crate::smart::stats(&to).0), (2, 0), "the copies made are gone again");
+    assert!(shown(&mut s));
+}
+
+#[test]
+fn a_preview_replaced_while_the_move_copies_reaches_the_new_folder() {
+    let (lib, src, away) = (TestDir::new("relo-repl-lib"), TestDir::new("relo-repl-src"), TestDir::new("relo-repl-away"));
+    let mut s = library(&lib, &src);
+    let old = lib.join("Smart Previews");
+    let to = away.join("proxies");
+    let gate = shut();
+    s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy(), "existing": "move", "background": true})).unwrap();
+    drop(gate);
+    // the copies are made (the row can't be stopped any more), and the setting has not changed yet
+    let started = Instant::now();
+    while row(&s).is_some_and(|t| t.cancellable) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // a repair replaces the first preview in the folder still in use (a new file under its name)
+    let [first, second] = <[_; 2]>::try_from(preview_files(&s, &old)).unwrap();
+    let newer = std::fs::read(&second).unwrap();
+    assert_ne!(std::fs::read(&first).unwrap(), newer);
+    let spare = first.with_extension("new");
+    std::fs::write(&spare, &newer).unwrap();
+    std::fs::rename(&spare, &first).unwrap();
+    let r = wait_for_end(&mut s);
+    assert_eq!(r["changed"], true, "{r}");
+    let moved = to.join(first.strip_prefix(&old).unwrap());
+    assert_eq!(std::fs::read(&moved).unwrap(), newer, "the new folder holds the replacement, not the copy made before it");
+}

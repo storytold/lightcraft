@@ -2,9 +2,10 @@
 //! moving or deleting thousands of previews (a full copy of each one to another drive) no longer holds the window.
 //!
 //! A move puts a second copy of each preview in the new folder first ([`crate::smart::place_copies`]: a hard link on
-//! the same volume) and leaves the old folder as it is, so photos keep reading their previews there. Only then does
-//! the session thread switch the setting, and a second worker removes the first copies ([`crate::smart::migrate`],
-//! which also moves anything written meanwhile). A stop or a crash before the switch leaves every preview in the
+//! the same volume) and leaves the old folder as it is, so photos keep reading their previews there. Only when every
+//! complete preview has its copy does the session thread switch the setting (one that could not be copied keeps the
+//! old folder, and the copies made go again). A second worker then brings over a preview replaced meanwhile and
+//! removes the first copies ([`crate::smart::migrate`], which also moves anything written meanwhile). A stop or a crash before the switch leaves every preview in the
 //! folder in use; one after it leaves some in the old folder, as "Leave them" does. A delete switches first and
 //! deletes on the worker. While a job runs, another folder change, a Smart Previews build and opening a library are
 //! refused.
@@ -44,6 +45,9 @@ enum Step {
 struct Placed {
     /// It was stopped: the copies made are gone again.
     stopped: bool,
+    /// Complete previews that got no copy (why not): the folder does not change, and the copies made are gone again.
+    unplaced: Vec<String>,
+    copies: Vec<crate::smart::Placed>,
 }
 
 /// Start changing the folder from `from` to `to` on a worker. `existing` is Move or Discard (Leave has nothing to
@@ -58,7 +62,7 @@ pub(crate) fn start(s: &mut Session, from: PathBuf, to: PathBuf, custom: Option<
     let step = if existing == Existing::Discard {
         // nothing to read in the old folder afterwards: the setting changes now
         switch(s, &to, custom.clone())?;
-        Step::Clearing(clear(task.handle(), from.clone(), to.clone(), existing)?)
+        Step::Clearing(clear(task.handle(), from.clone(), to.clone(), existing, Vec::new())?)
     } else {
         Step::Placing(place(task.handle(), from.clone(), to.clone())?)
     };
@@ -72,27 +76,38 @@ fn place(handle: TaskHandle, from: PathBuf, to: PathBuf) -> Result<Arc<Mutex<Opt
     let slot = Arc::new(Mutex::new(None));
     let out = slot.clone();
     spawn(move || {
-        let made = crate::smart::place_copies(&from, &to, &|done, total| go(&handle, done, total));
+        let placement = crate::smart::place_copies(&from, &to, &|done, total| go(&handle, done, total));
         // a stop is seen here or never: from now on the row can't be stopped until the old folder is cleared
         handle.set_cancellable(false);
         let stopped = handle.is_cancelled();
-        if stopped {
-            crate::smart::remove_copies(&made);
+        let crate::smart::Placement { mut copies, unplaced } = placement;
+        if stopped || !unplaced.is_empty() {
+            crate::smart::remove_copies(&copies);
+            copies.clear();
         }
-        *lock(&out) = Some(Placed { stopped });
+        *lock(&out) = Some(Placed { stopped, unplaced, copies });
     })?;
     Ok(slot)
 }
 
-fn clear(handle: TaskHandle, from: PathBuf, to: PathBuf, existing: Existing) -> Result<Arc<Mutex<Option<(usize, Vec<String>)>>>> {
+fn clear(
+    handle: TaskHandle,
+    from: PathBuf,
+    to: PathBuf,
+    existing: Existing,
+    copies: Vec<crate::smart::Placed>,
+) -> Result<Arc<Mutex<Option<(usize, Vec<String>)>>>> {
     let slot = Arc::new(Mutex::new(None));
     let out = slot.clone();
     // a delete can stop (what is left stays in the folder no longer used); the end of a move is only removals of
     // previews that have their second copy, and runs to its end
     handle.set_cancellable(existing == Existing::Discard);
     spawn(move || {
-        let r = crate::smart::migrate_tracked(&from, &to, existing, &|done, total| go(&handle, done, total));
-        *lock(&out) = Some(r);
+        // (the old folder is no longer written to: what changed there while it was copied is final)
+        let mut failed = crate::smart::refresh_changed(&copies);
+        let (handled, more) = crate::smart::migrate_tracked(&from, &to, existing, &|done, total| go(&handle, done, total));
+        failed.extend(more);
+        *lock(&out) = Some((handled, failed));
     })?;
     Ok(slot)
 }
@@ -136,8 +151,9 @@ pub(crate) fn pump(s: &mut Session) {
     match &job.step {
         Step::Placing(slot) => {
             let Some(placed) = lock(slot).take() else { return };
-            if placed.stopped {
-                return finish(s, Ok(json!({"handled": 0, "failed": [], "stopped": true})));
+            if placed.stopped || !placed.unplaced.is_empty() {
+                let unchanged = json!({"handled": 0, "failed": placed.unplaced, "stopped": placed.stopped, "changed": false});
+                return finish(s, Ok(unchanged));
             }
             if job.folder.check().is_err() {
                 // the library closed meanwhile: its setting is not changed, and the old folder keeps its previews
@@ -148,7 +164,7 @@ pub(crate) fn pump(s: &mut Session) {
                 // the setting is in memory only, or not changed: the old folder keeps its previews either way
                 return finish(s, Err(e.to_string()));
             }
-            match clear(handle, from, to, existing) {
+            match clear(handle, from, to, existing, placed.copies) {
                 Ok(slot) => {
                     if let Some(job) = s.smart_relocation.as_mut() {
                         job.step = Step::Clearing(slot);
@@ -160,7 +176,7 @@ pub(crate) fn pump(s: &mut Session) {
         Step::Clearing(slot) => {
             let Some((handled, failed)) = lock(slot).take() else { return };
             let stopped = job.task.is_cancelled();
-            finish(s, Ok(json!({"handled": handled, "failed": failed, "stopped": stopped})));
+            finish(s, Ok(json!({"handled": handled, "failed": failed, "stopped": stopped, "changed": true})));
         }
     }
 }
@@ -184,8 +200,16 @@ impl Session {
         self.smart_relocation.is_some()
     }
 
+    /// What the folder change running on a worker does with the previews: `move` (they stay in use where they are
+    /// until it switches) or `discard` (the new folder is in use already).
+    pub fn smart_relocation_mode(&self) -> Option<&'static str> {
+        self.smart_relocation.as_ref().map(|job| if job.existing == Existing::Discard { "discard" } else { "move" })
+    }
+
     /// The result of the last folder change that ran on a worker, once: as the command's answer without
-    /// `background` (`{path, …, handled, failed}`, plus `stopped` and `existing`: move or discard), or why it failed.
+    /// `background` (`{path, …, handled, failed}`, plus `stopped`, `existing`: move or discard, and `changed`: false when
+    /// a move ended before the setting changed, stopped or with previews it could not copy, listed in `failed`), or
+    /// why it failed.
     pub fn take_smart_relocated(&mut self) -> Option<std::result::Result<Value, String>> {
         self.smart_relocated.take()
     }
@@ -203,11 +227,12 @@ pub(crate) mod tests {
 
     /// Keep every folder change waiting before its next preview until the returned value is dropped. One test at a
     /// time holds it (`SERIAL`).
-    pub(crate) fn shut() -> (std::sync::MutexGuard<'static, ()>, Shut) {
+    /// (`Shut` first: a tuple drops in order, so the gate opens before the next test can take `SERIAL` and shut it)
+    pub(crate) fn shut() -> (Shut, std::sync::MutexGuard<'static, ()>) {
         static SERIAL: Mutex<()> = Mutex::new(());
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         *GATE.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        (serial, Shut)
+        (Shut, serial)
     }
 
     impl Drop for Shut {
