@@ -2777,6 +2777,14 @@ impl Session {
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
         });
+        // a folder made again (redo of New Folder): its record is written before this returns, as for
+        // the command, so a stop right after leaves no folder without its row. A failure stays queued
+        // for the next save, which reports it.
+        if let Some(f) = e.folder.as_ref().filter(|f| f.on_disk && f.from.is_empty())
+            && let Err(err) = self.persist_and_flush()
+        {
+            log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
+        }
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
@@ -4014,7 +4022,7 @@ impl Session {
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)
             self.base = (!whole || holds).then(|| (view, self.catalog.revision, visible.clone()));
-            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_is_listed() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not
                 // an empty grid under the name of a folder that is gone from the sidebar
                 self.source = LibrarySource::All;
@@ -4185,11 +4193,13 @@ impl Session {
         whole
     }
 
-    /// Whether the library still holds a photo imported from the folder a `LibraryFolder` source
-    /// shows.
-    fn folder_holds_photos(&self) -> bool {
-        let f = Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-        self.library_folder.is_some() && !self.catalog.query(&f, &Sort::default()).is_empty()
+    /// Whether the folder a `LibraryFolder` source shows is still in the folder list: the library
+    /// holds a photo imported from it, or it was made through LightCraft (and so stays listed
+    /// empty).
+    fn folder_is_listed(&self) -> bool {
+        let Some(folder) = self.library_folder.as_deref() else { return false };
+        let f = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        self.catalog.holds_made_folder(folder) || !self.catalog.query(&f, &Sort::default()).is_empty()
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
