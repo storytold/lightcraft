@@ -639,6 +639,9 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.autoFix" {
         return Some(crate::auto_settings::command(app, p, true));
     }
+    if id == lightcraft_engine::cmd::reference_match::COMMAND {
+        return Some(crate::reference_match::command(app, p));
+    }
     if id == "spot.findFilmDefects" {
         // the scan is read at its full size and searched in the background
         return crate::film_defects::command(app, p);

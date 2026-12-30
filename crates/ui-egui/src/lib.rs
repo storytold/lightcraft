@@ -113,6 +113,7 @@ mod caches;
 mod clock;
 mod film_defects;
 mod negative_task;
+mod reference_match;
 mod services;
 
 #[cfg(test)]
@@ -463,6 +464,7 @@ pub struct LightcraftApp {
     /// The window render each pane of Compare / Reference asked for last (left, right), as
     /// [`Self::region_view`] is for the loupe.
     pub compare_windows: [Option<region::RegionView>; 2],
+    pub(crate) reference_match: Option<reference_match::Preview>,
     /// Compare / Reference window renders by (pane, job key): which texture shows what.
     pub(crate) compare_tiles: std::collections::HashMap<(u8, u64), region::RegionView>,
     /// Until when (s) a pinch or scroll in Compare / Reference holds the windows there are.

@@ -54,6 +54,7 @@ mod query;
 pub use face_detect::set_gpu_rendering;
 pub use query::gpu_status;
 pub mod recheck;
+pub mod reference_match;
 pub mod reload;
 pub mod similar;
 mod slideshow;
@@ -190,6 +191,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(color::specs());
         v.extend(curves::specs());
         v.extend(grading::specs());
+        v.extend(reference_match::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
         v.extend(film_defects::specs());

@@ -235,12 +235,24 @@ fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
 }
 
 /// Ask for the render of a tile (about `want` pixels on its long edge) and for the thumbnail shown meanwhile.
-fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: usize, aspect: f32) {
+fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: usize, aspect: f32) -> bool {
     let (rw, rh) = if aspect >= 1.0 { (want, (want as f32 / aspect) as usize) } else { ((want as f32 * aspect) as usize, want) };
-    if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
+    let (rw, rh) = (rw.max(8), rh.max(8));
+    let preview = if slot == Slot::Compare(1) && app.ui.view == ViewMode::Reference {
+        app.reference_match.as_ref().and_then(|preview| preview.settings(id))
+    } else {
+        None
+    };
+    let previewing = preview.is_some();
+    let job = match preview {
+        Some(settings) => app.session.preview_job(id, rw, rh, true, settings),
+        None => app.session.render_job(id, rw, rh, false, true),
+    };
+    if let Some(job) = job {
         app.request_view_render(slot, job, 60);
     }
     request_thumb(app, id);
+    previewing
 }
 
 /// Ask for the thumbnail a tile shows until its render is there.
@@ -350,11 +362,12 @@ fn photo_tile(
         (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp).min(2560.0_f32.min(texture_side as f32)) as usize;
     // a gliding survey tile asks for its render once it has landed, not one per size it passes on
     // the way, and for its thumbnail (one size) meanwhile; tiles that stay put render as usual
-    if app.ui.view == ViewMode::Survey && app.survey_motion.gliding(id, ui.input(|i| i.time)) {
+    let previewing_match = if app.ui.view == ViewMode::Survey && app.survey_motion.gliding(id, ui.input(|i| i.time)) {
         request_thumb(app, id);
+        false
     } else {
-        request_tile_renders(app, id, slot, want, aspect);
-    }
+        request_tile_renders(app, id, slot, want, aspect)
+    };
     // zoomed past what that render holds (1:1 to check focus): the part on screen as a window, as
     // in the loupe. Compare and Reference only; Survey tiles are fit views.
     let pane = match slot {
@@ -376,7 +389,8 @@ fn photo_tile(
             now: ui.input(|i| i.time),
         };
         let plain = shown_aspect.is_none_or(|a| crate::region::same_aspect(a, aspect));
-        let view = if plain { request_window(app, &tile) } else { None };
+        // A window crop of the stored edit would cover the temporary color match at high zoom.
+        let view = if plain && !previewing_match { request_window(app, &tile) } else { None };
         if view.is_some_and(|v| v.needs_full_source) {
             app.need_full_source(id);
         }
@@ -434,7 +448,11 @@ fn photo_tile(
             let state = d.get_temp_mut_or(egui::Id::unique(("compare-rendering", i)), (id, None));
             super::detail::rendering_overdue_for(state, id, keys, coming, now, super::detail::RENDERING_AFTER_SECS)
         });
-        let failed = (!rendering && mine(slot).is_none() && (!r.is_pending(slot) || r.retrying(slot))).then(|| r.failure_of(slot, id)).flatten();
+        let failed = if previewing_match {
+            r.wanted(slot).and_then(|key| r.failure_for_key(slot, id, key))
+        } else {
+            (!rendering && mine(slot).is_none() && (!r.is_pending(slot) || r.retrying(slot))).then(|| r.failure_of(slot, id)).flatten()
+        };
         let over = display.intersect(img_area);
         let over = if over.is_positive() { over } else { img_area };
         if let Some(e) = failed {
@@ -792,8 +810,7 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Reference view: the reference photo (left, fixed) beside the active photo (right) — the one
-/// the Edit panel works on, so a look can be matched by eye.
+/// Reference view: the pinned reference beside the active photo and its optional color match preview.
 fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
@@ -801,7 +818,12 @@ fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         super::empty_message(ui, canvas, "No reference photo", "Right-click a photo → Set as Reference Photo, then View → Reference View (Shift+R)");
         return;
     };
-    let area = canvas.shrink(18.0);
+    let mut area = canvas.shrink(18.0);
+    let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+        crate::reference_match::controls(app, ui, r, active);
+    });
+    area.min.y = (toolbar.response.rect.bottom() + 8.0).min(area.bottom());
     let half = (area.width() - 16.0) / 2.0;
     let zoom = app.ui.zoom;
     let left = Rect::from_min_size(area.min, vec2(half, area.height()));

@@ -3693,6 +3693,11 @@ impl Session {
         if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
             return None;
         }
+        Some(self.develop_history_op(id, settings, label, before))
+    }
+
+    /// Record an edit that already has its final settings, without retargeting other controls.
+    fn develop_history_op(&self, id: PhotoId, settings: DevelopSettings, label: &str, before: Option<Arc<DevelopSettings>>) -> Op {
         let settings = Arc::new(settings);
         let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false, control: None };
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
@@ -3704,7 +3709,7 @@ impl Session {
             });
         }
         ops.push(Op::PushHistory { id, step });
-        Some(Op::Batch { ops })
+        Op::Batch { ops }
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
