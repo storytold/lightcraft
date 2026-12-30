@@ -552,5 +552,20 @@
   "Stopped: files left in the folder: {n}": "Teisaldamine peatati. Kausta jäänud faile: {n}",
   "Deleted {date}": "Kustutatud {date}",
   "Lightroom import cancelled · {imported} photos added": "Lightroomi import tühistati · lisatud {imported} fotot",
-  "{message} · Import index warning: {warning}": "{message} · Impordiindeksi hoiatus: {warning}"
+  "{message} · Import index warning: {warning}": "{message} · Impordiindeksi hoiatus: {warning}",
+  "Added {} photo{} from Immich.": "Immichist lisatud fotosid: {0}{1:.0}.",
+  "Page {}": "Lehekülg {}",
+  "{} on this page · {} selected": "Sellel lehel: {} · valitud: {}",
+  "Import {} Photo{}": "Impordi fotod ({0}{1:.0})",
+  "Imported {} · {} already in the library · {} failed": "Imporditud: {} · juba fotokogus: {} · ebaõnnestunud: {}",
+  "1 photo skipped: {why}": "Üks foto jäeti vahele. Põhjus: {why}",
+  "{n} photos skipped, the first because: {why}": "Vahele jäetud fotosid: {n}. Esimese foto vahelejätmise põhjus: {why}",
+  "{range} Color": "{range} – värv",
+  "Hue {hue:.0}°, saturation {sat:.0}%": "Värvitoon {hue:.0}°, küllastus {sat:.0}%",
+  "Hue {hue}°, Saturation {sat}": "Värvitoon {hue}°, küllastus {sat}",
+  "Picked hue {hue:.0}°, saturation {sat:.0}%": "Valitud värvitoon {hue:.0}°, küllastus {sat:.0}%",
+  "Remove “{name}” from the library?": "Kas eemaldada kaust „{name}“ fotokogust?",
+  "{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.": "Faili „{name}“ ei lisatud, sest brauser ei saanud seda salvestada ({e}). Vabasta ruumi või varunda vanad fotod ja seejärel kustuta need.",
+  "The profile “{name}” needs the original file, which is offline: its smart preview was made by an older version and can't render it. Reconnect the original or choose another profile.": "Profiili „{name}“ rakendamiseks on vaja originaalfaili, mis pole praegu kättesaadav. Nutikas eelvaade on loodud vanemas versioonis ja selle põhjal ei saa profiili rakendada. Taasta ühendus originaalfailiga või vali muu profiil.",
+  "The profile “{name}” can't be rendered from this file. Choose another profile.": "Sellele failile ei saa profiili „{name}“ rakendada. Vali muu profiil."
 }
