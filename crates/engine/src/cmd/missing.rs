@@ -748,9 +748,8 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
 /// [`plan_find_missing`] that leaves the disk alone from its next step on, and fails, once `cancel` is set.
 pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &AtomicBool) -> std::result::Result<FindPlan, String> {
     let stopped = || cancel.load(Ordering::Relaxed);
-    if stopped() {
-        return Err(STOPPED.into());
-    }
+    let go_on = || if stopped() { Err(STOPPED.to_string()) } else { Ok(()) };
+    go_on()?;
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
@@ -760,9 +759,7 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     let candidates = &snapshot.photos;
     let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !stopped() && !Path::new(&c.path).exists()).collect();
-    if stopped() {
-        return Err(STOPPED.into());
-    }
+    go_on()?;
     if lost.is_empty() {
         return Ok(plan);
     }
@@ -774,9 +771,7 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     let walked = crate::walk::files_in_until(Path::new(folder), crate::walk::Limits::default(), crate::import::is_supported, cancel);
-    if stopped() {
-        return Err(STOPPED.into());
-    }
+    go_on()?;
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
     let mut files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
@@ -825,9 +820,7 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     // camera's file counter wraps, and an older photo of the same name may have no size or hash)
     let mut confirmed: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
     for (c, slot) in lost.iter().zip(confirmed.iter_mut()) {
-        if stopped() {
-            return Err(STOPPED.into());
-        }
+        go_on()?;
         let Some(h) = c.hash.as_deref() else { continue };
         let size = c.size;
         // 1. same name and size, confirmed by the content hash
@@ -864,11 +857,13 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     // for every photo, those before it too
     let mut sizes: HashMap<&str, Option<u64>> = HashMap::new();
     for (c, _) in lost.iter().zip(&confirmed).filter(|(c, confirmed)| confirmed.is_none() && c.size > 0) {
+        go_on()?;
         for f in by_name.get(&name_key(&c.path)).into_iter().flatten().filter(|f| !used.contains(*f)) {
             sizes.entry(f.as_str()).or_insert_with(|| size_of(f));
         }
     }
     for (c, confirmed) in lost.iter().zip(confirmed) {
+        go_on()?;
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
         let mut hit = confirmed;
@@ -904,7 +899,7 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     }
     plan.missing = lost.len() - plan.found.len();
     plan.incomplete = unseen.get();
-    if stopped() { Err(STOPPED.into()) } else { Ok(plan) }
+    go_on().map(|()| plan)
 }
 
 /// The error of a search that was stopped.
