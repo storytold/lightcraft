@@ -289,6 +289,14 @@ impl Backend for Live {
         self.progress = hook;
     }
 
+    fn pump(&mut self) -> bool {
+        // (the window starts what waits by itself)
+        match self.shared.current() {
+            Some(Route::Headless(session)) => session.lock().unwrap_or_else(PoisonError::into_inner).pump(),
+            _ => false,
+        }
+    }
+
     fn runs_exports_here(&self) -> bool {
         // an export may go to a session without a window, which needs the hook to report progress
         // and to stop on `notifications/cancelled`; the window ignores it

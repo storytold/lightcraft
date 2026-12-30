@@ -152,8 +152,9 @@ RGB space.
   file size in the catalog (when it has none, its file's header; when that can't be read either, the largest known),
   using the available measurements. Three quarters of measured total RAM less the cache budget and three quarters
   of measured available memory can each cap the merge. When both are measured, the smaller bound applies.
-  On Linux, available memory includes free and reclaimable memory within the cgroup's limit. The remaining quarter
-  leaves headroom for changes in memory use, including cache growth.
+  On Linux, available memory includes free and reclaimable memory within the cgroup's limit. On macOS and Windows only the total
+  is measured (on Windows, the RAM held to the memory limit of the job object LightCraft runs in), so its share is the
+  bound. The remaining quarter leaves headroom for changes in memory use, including cache growth.
   The final merge waits for a running preview to finish and discards its result before sampling available memory
   (issue #6237). The planner checks each phase in the order it runs. Photos are decoded at full size and then resampled
   when smaller frames are needed. Each decode holds the file and about 36 bytes per pixel, or 48 with resampling, beside

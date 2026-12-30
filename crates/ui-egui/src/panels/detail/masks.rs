@@ -506,6 +506,10 @@ fn invitation_shown(rect: Rect, label: Rect, pointer: Option<Pos2>) -> bool {
     pointer.is_some_and(|h| rect.union(label).expand(3.0).contains(h))
 }
 
+/// Above this many visible face/region boxes, skip global collision checks against `placed` so
+/// opening a photo with tens of thousands of faces stays linear per frame (#7460).
+const MAX_COLLISION_CHECKED_LABELS: usize = 256;
+
 /// Each box's label: its name, a guess or (on hover) the invitation to name it, placed in the regions' order (so
 /// they don't move with the pointer), each clear of those before it.
 fn layout_labels(
@@ -518,7 +522,12 @@ fn layout_labels(
 ) -> Vec<Option<Label>> {
     // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
     // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
-    let mut placed: Vec<Rect> = boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
+    let avoid_collisions = boxes.iter().filter(|(_, b)| b.intersects(clip)).count() <= MAX_COLLISION_CHECKED_LABELS;
+    let mut placed: Vec<Rect> = if avoid_collisions {
+        boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect()
+    } else {
+        Vec::new()
+    };
     let t = Tokens::get(p.ctx());
     let mut labels: Vec<Option<Label>> = regions
         .photo
@@ -546,7 +555,7 @@ fn layout_labels(
                 return Some(Label { text, galley, color, fill_alpha, invitation, rect: Rect::NOTHING, caret: None });
             }
             let (rect, caret) = place_label(boxes[index].1, galley.size() + pad * 2.0, clip, &placed, caret);
-            if boxes[index].1.intersects(clip) {
+            if avoid_collisions && boxes[index].1.intersects(clip) {
                 placed.push(rect);
             }
             Some(Label { text, galley, color, fill_alpha, invitation, rect, caret })
@@ -557,7 +566,7 @@ fn layout_labels(
     for (index, label) in labels.iter_mut().enumerate() {
         if let Some(l) = label.as_mut().filter(|l| l.invitation) {
             (l.rect, l.caret) = place_label(boxes[index].1, l.galley.size() + pad * 2.0, clip, &placed, caret);
-            if boxes[index].1.intersects(clip) && invitation_shown(boxes[index].1, l.rect, pointer) {
+            if avoid_collisions && boxes[index].1.intersects(clip) && invitation_shown(boxes[index].1, l.rect, pointer) {
                 placed.push(l.rect);
             }
         }
@@ -2596,6 +2605,54 @@ mod region_drag_tests {
             frame(&[]);
             assert!(ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique("region-drag"))).is_none(), "the stale drag at {index} is dropped");
         }
+    }
+
+    /// Issue #7460: above `MAX_COLLISION_CHECKED_LABELS` visible boxes, `layout_labels` skips
+    /// global collision checks against `placed` so frames stay linear even when many named faces
+    /// overlap on screen.
+    #[test]
+    fn many_overlapping_face_labels_skip_quadratic_collision_checks() {
+        let ctx = egui::Context::default();
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 400.0));
+        let count = MAX_COLLISION_CHECKED_LABELS + 10;
+        let screen = Rect::from_min_max(pos2(150.0, 150.0), pos2(210.0, 210.0));
+        let boxes: Vec<(lightcraft_geom::Rect, Rect)> =
+            (0..count).map(|_| (lightcraft_geom::Rect { x0: 0.375, y0: 0.375, x1: 0.525, y1: 0.525 }, screen)).collect();
+        let mut photo = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::Demo { scene: 0 },
+            "crowd.jpg",
+            "JPEG",
+            400,
+            400,
+            "2026-10-01T00:00:00",
+        );
+        photo.meta.regions = boxes
+            .iter()
+            .map(|(rect, _)| lightcraft_meta::Region {
+                rect: *rect,
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some("Jane Doe".into()),
+                description: None,
+            })
+            .collect();
+        let mut rects = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+            let regions = RegionContext {
+                photo: &photo,
+                orient: lightcraft_geom::Orientation::Normal,
+                hints: None,
+                people: &[],
+                setup: crate::panels::faces::Setup::Running,
+                movable: true,
+            };
+            let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
+            rects = labels.iter().map(|l| l.as_ref().map_or(Rect::NOTHING, |l| l.rect)).collect();
+        });
+        output.textures_delta.clear();
+        assert_eq!(rects.len(), count);
+        assert!(rects.iter().all(|r| *r == rects[0]), "labels place in O(1) directly against their boxes without shifting across `placed`");
+        assert!(rects[0].bottom() < screen.top(), "label sits directly above the box");
     }
 
     /// egui drops its own drag when another button comes up (a stray secondary click) or the pointer is reported gone

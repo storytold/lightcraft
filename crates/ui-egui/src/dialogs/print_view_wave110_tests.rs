@@ -1,6 +1,6 @@
 //! Production settings controls exercised with real pointer and keyboard input, without previews or file I/O.
 use super::*;
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 
 struct Settings {
     app: LightcraftApp,
@@ -87,7 +87,7 @@ fn sdk_print_wave110_checks_and_integer_grid_reach_engine() {
 #[test]
 fn sdk_print_wave110_typed_metric_length_and_disabled_color_are_preserved() {
     let mut h = Settings::new(json!({"guides": {"units": "mm"}, "layout": {"page": {"margins": {"left": 0.25}}}}));
-    h.edit("drag:printMarginLeft", "25.4");
+    h.edit("drag:printMarginLeft", &typed_decimal("25.4"));
     assert!((h.app.session.print.layout.page.margins.left - 1.0).abs() < 1e-8, "millimeters convert to stored inches");
     let bpc = h.app.session.print.job.color.black_point_compensation;
     h.click("check:printBpc");

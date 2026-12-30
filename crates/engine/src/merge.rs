@@ -151,7 +151,7 @@ impl Memory {
     /// This computer's allowance from [`merge_room`], using its measured total or available RAM.
     /// When neither is available, it uses 8 GiB of total RAM as a sizing estimate.
     fn of_this_computer() -> Memory {
-        merge_room(crate::memory::total_ram(), crate::memory::available_ram(), crate::memory::budget())
+        merge_room(crate::memory::addressable_ram(), crate::memory::available_ram(), crate::memory::budget())
     }
 }
 
@@ -593,9 +593,9 @@ pub(crate) fn size_limit(asked: f64, fit: f64, native: f64, megapixels: f64) -> 
 const PANO_TILE_BYTES: f64 = 36.0;
 const PANO_BLEND_BYTES: f64 = 68.0;
 
-/// What a merge may use of the computer's memory ([`crate::memory::total_ram`]: a cgroup's memory
-/// limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
-/// the app's own memory budget (its caches).
+/// What a merge may use of the computer's memory ([`crate::memory::addressable_ram`]: a cgroup's or
+/// Windows job's memory limit when smaller): three quarters of it (the rest is the system's and
+/// the other apps'), less the app's own memory budget (its caches).
 fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
     // 8 GiB is the sizing estimate when neither total nor available RAM can be measured
     let ram = ram.map_or((8_u64 << 30) as f64, |bytes| bytes as f64);
@@ -927,8 +927,28 @@ impl Session {
     /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory. So is a photo
     /// named along with its virtual copies, which are the same file ([`lightcraft_catalog::Catalog::one_per_file`]).
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
+        self.plan_merge_asked(kind, finish, ids, &[], preview)
+    }
+
+    /// [`Session::plan_merge`] of `ids`, with the photos of `asked` checked as well as those of `ids`. A bracket set is
+    /// planned from its frames, one photo per file ([`lightcraft_catalog::Catalog::bracket_sets`]), and `asked` holds the
+    /// photos of those files that were asked for in the frames' place (a virtual copy for its photo): they are no more
+    /// merged, but their settings still count.
+    pub fn plan_merge_asked(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], asked: &[PhotoId], preview: bool) -> Result<MergeJob> {
         let mut sources = Vec::new();
         let mut sizes = Vec::new();
+        // every photo named is checked, not only the one kept per file: a virtual copy has settings of its own, and the
+        // merged file is made from the same file whichever of the two is kept (as Convert to DNG checks them all)
+        for id in ids.iter().chain(asked) {
+            let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
+            if crate::media::uses_infrared(p, &p.develop) {
+                let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+                return Err(EngineError::Other(format!(
+                    "a merged DNG cannot preserve the Infrared camera look on {name} (photo {}): turn off Infrared camera look on the photos before merging",
+                    id.0
+                )));
+            }
+        }
         for id in &self.catalog.one_per_file(ids) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
@@ -1035,7 +1055,12 @@ impl Session {
 
     /// Plan, run and finish a merge synchronously (CLI, MCP, control channel).
     pub fn merge_now(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId]) -> Result<Value> {
-        let job = self.plan_merge(kind, finish, ids, false)?;
+        self.merge_now_asked(kind, finish, ids, &[])
+    }
+
+    /// [`Session::merge_now`] with the photos of `asked` checked too ([`Session::plan_merge_asked`]).
+    pub fn merge_now_asked(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], asked: &[PhotoId]) -> Result<Value> {
+        let job = self.plan_merge_asked(kind, finish, ids, asked, false)?;
         let out = job.run(&|_, _| true).map_err(EngineError::Other)?;
         self.finish_merge(&job, out)
     }

@@ -248,6 +248,9 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     if let Some(record) = record {
         (track, value_id) = publish(ui, row, id, spoken.unwrap_or(&name), &events, &record);
     }
+    if row.enabled {
+        super::slider_wheel::consume_claim(ui, track.into_iter().chain(value_id));
+    }
     if real(ui)
         && let Some(value_id) = value_id
     {
@@ -513,7 +516,7 @@ fn publish(
                     && !focus.stop.text
                 {
                     // The shortcut gate tells a focused slider (it owns the vertical arrows) from a text field.
-                    super::note_slider_focus(ctx, focus.stop.root);
+                    super::note_slider_focus(ctx, focus.stop.root, focus.stop.id);
                 }
             }
             "sliderValue" => {

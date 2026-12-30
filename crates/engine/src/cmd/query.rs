@@ -31,12 +31,29 @@ pub fn photo_summary(p: &Photo) -> Value {
         "keywords": p.meta.keywords,
         "camera": p.meta.camera,
         "deleted": p.deleted,
+        // when it moved to Recently Deleted; null when it is not there, or the date was not kept yet
+        "deletedAt": p.deleted_at,
         "copyOf": p.copy_of.map(|c| c.0),
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
         "previewOnlyDamaged": p.preview_only.as_deref().is_some_and(crate::files::preview_only_damaged),
     })
+}
+
+/// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
+fn query_summary(s: &Session, p: &Photo) -> Value {
+    let mut v = photo_summary(p);
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
+    v
 }
 
 fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
@@ -96,6 +113,7 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         "id": a.id.0,
         "name": a.name,
         "folder": a.folder,
+        // (the tally leaves folders out: the sidebar shows them none; an agent is told their photos' number)
         "count": counts.get(&a.id).copied().unwrap_or(0),
         "cover": a.cover.map(|c| c.0),
         "children": children,
@@ -333,11 +351,14 @@ pub fn gpu_status(wait: bool) -> Value {
         lightcraft_gpu::warm_up();
         let settled = wait && lightcraft_gpu::wait_warm_up(std::time::Duration::from_secs(15));
         if !settled && !lightcraft_gpu::ready() {
+            // turned away while another device's creation, given up on, is still in the driver: not
+            // starting, and the reason is known
+            let refused = lightcraft_gpu::creation_refused();
             return json!({
                 "enabled": on,
-                "available": null,
+                "available": refused.as_ref().map(|_| false),
                 "adapter": null,
-                "reason": null,
+                "reason": refused,
                 "lastFallback": lightcraft_gpu::last_fallback(),
             });
         }
@@ -351,13 +372,14 @@ pub fn gpu_status(wait: bool) -> Value {
     })
 }
 
+/// The query commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
             let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
                 let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f, None)).transpose()?.unwrap_or_default();
-                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or(s.sort);
+                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_else(|| s.chosen_sort());
                 tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
                     return Err(bad("catalog.query", problem.to_string()));
@@ -368,7 +390,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
-            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
+            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| query_summary(s, p)).collect();
             let mut page = json!({"total": ids.len(), "photos": items});
             // Confirm this predicate on the page itself. A client can reconnect to
             // a window that ignores the filter between two successive calls.
@@ -401,13 +423,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
                 "filter": s.filter,
-                "sort": s.sort,
+                "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
-                "undo": s.undo.last().map(|u| u.label.clone()),
-                "redo": s.redo.last().map(|u| u.label.clone()),
+                "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
+                "redo": s.redo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
                 "clipboard": s.clipboard.is_some(),
             }))
         }),
@@ -437,7 +459,10 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let xmp: Vec<Value> = packet
                 .and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
-                .map(|d| d.properties.into_iter().filter(|(k, _)| !k.starts_with("lc:")).map(|(k, v)| json!({"name": k, "value": v.join("; ")})).collect())
+                .map(|d| {
+                    let ours = |k: &str| k.starts_with("lc:") || k.starts_with("lcKeep:");
+                    d.properties.into_iter().filter(|(k, _)| !ours(k)).map(|(k, v)| json!({"name": k, "value": v.join("; ")})).collect()
+                })
                 .unwrap_or_default();
             Ok(json!({"catalog":catalog,"exif":exif,"xmp":xmp}))
         }),
@@ -491,11 +516,14 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(read "albums.list", "List Albums", [], None, "{}", always, |s, _| {
             let all: Vec<Album> = s.catalog.albums().cloned().collect();
-            // every album counted in one pass, so a smart album tested by others is worked out once
-            let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
-            Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
+            // every album but the folders counted in one pass, so a smart album tested by others is worked out once
+            // (a folder's photos are counted on their own, as the whole count leaves folders out)
+            let mut counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog).counts().clone();
+            // the folders' too, all in one pass over the photos rather than one pass per folder
+            counts.extend(s.catalog.folder_counts());
+            Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, &counts, &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `deleted_at`: when a photo in Recently Deleted was moved there (absent for one moved there before the date was kept); `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
@@ -552,9 +580,12 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then measured camera looks with their camera model, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
+            let looks = crate::camera_looks::all().iter().map(|l| {
+                json!({"id": l.id, "name": l.name, "group": l.group, "favorite": favorite(&l.id), "camera": l.model, "description": l.description})
+            });
             // imported LUT profiles too (#618), marked as in `profiles.menu`
             // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
@@ -562,9 +593,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
-            Ok(Value::Array(builtin.chain(imported).collect()))
+            Ok(Value::Array(builtin.chain(looks).chain(imported).collect()))
         }),
-        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups; notice explains when the active photo needs its offline original to render its measured look", always, |s, _| Ok(s.profile_menu())),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;
@@ -574,23 +605,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
-                lightcraft_gpu::set_enabled(on);
+                super::face_detect::set_gpu_rendering(s, on);
             }
             Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented), and the catalog's photo records beside them", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
-        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB", always, |s, p| {
-            if let Some(mb) = p.get("mb").and_then(Value::as_f64) {
+        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number|null} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing or null: report only. 0: automatic, which is LIGHTCRAFT_MEMORY_MB when that is set to 64 or more, else a quarter of the lower of RAM and the cgroup or Windows job memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB. Any other value is refused", always, |s, p| {
+            // missing or null: the report only; anything else must be 0 or a number in range (issue #3706)
+            if let Some(v) = p.get("mb").filter(|v| !v.is_null()) {
+                let refused = || bad("app.memoryBudget", "`mb` must be 0 for the automatic budget (which can be below 64 MB), a number of megabytes from 64 to 1048576, or null");
+                let mb = v.as_f64().ok_or_else(refused)?;
                 if mb == 0.0 {
                     s.reset_memory_budget();
                 } else if (64.0..=1_048_576.0).contains(&mb) {
                     s.set_memory_budget((mb * 1048576.0) as usize);
                 } else {
-                    return Err(bad("app.memoryBudget", "mb must be 0 for the automatic budget (which can be below 64 MB), or a number of megabytes from 64 to 1048576"));
+                    return Err(refused());
                 }
             }
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
@@ -658,5 +692,89 @@ mod pagination_tests {
         let by_explicit_sort =
             s.execute("catalog.query", &json!({"filter": {"album": album}, "sort": {"key": "fileName", "ascending": false}})).unwrap();
         assert_eq!(names(by_explicit_sort), vec!["c.jpg", "b.jpg", "a.jpg"]);
+    }
+}
+
+#[cfg(test)]
+mod memory_budget_tests {
+    use serde_json::json;
+
+    use crate::{EngineError, Session};
+
+    /// Issue #3706: an `mb` that is there but isn't a number is refused, not taken as "report only".
+    #[test]
+    fn a_memory_budget_that_is_not_a_number_is_refused() {
+        let mut s = Session::new();
+        let before = crate::memory::budget();
+        for mb in [json!("512"), json!(true), json!([512]), json!({"mb": 512})] {
+            let r = s.execute("app.memoryBudget", &json!({ "mb": mb }));
+            assert!(
+                matches!(&r, Err(EngineError::BadParams { cmd, msg }) if cmd == "app.memoryBudget" && msg.contains("64") && msg.contains("1048576")),
+                "{mb}: {r:?}"
+            );
+        }
+        assert_eq!(crate::memory::budget(), before, "a refused call changes nothing");
+    }
+
+    /// Missing or null `mb`: the report only; numbers out of 64..1048576, other than 0, are refused.
+    #[test]
+    fn a_missing_null_or_out_of_range_memory_budget_changes_nothing() {
+        let mut s = Session::new();
+        let before = crate::memory::budget();
+        for p in [json!({}), json!({"mb": null})] {
+            let r = s.execute("app.memoryBudget", &p).unwrap();
+            assert_eq!(r["budget"].as_u64(), Some(before as u64), "{p}: {r}");
+        }
+        for mb in [json!(0.5), json!(63), json!(1_048_577), json!(-1)] {
+            let r = s.execute("app.memoryBudget", &json!({ "mb": mb }));
+            assert!(matches!(&r, Err(EngineError::BadParams { cmd, .. }) if cmd == "app.memoryBudget"), "{mb}: {r:?}");
+        }
+        assert_eq!(crate::memory::budget(), before, "nothing changed");
+    }
+
+    /// A number in range is applied: the process-wide budget and this session's cache share; then
+    /// 0 goes back to the automatic budget. Run in a process of its own, so the other tests in this
+    /// one keep their budget.
+    #[test]
+    fn a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cmd::query::memory_budget_tests::applies_a_memory_budget_in_its_own_process", "--ignored", "--test-threads=1"])
+            .env("LC_MEMORY_BUDGET_CHILD", "1")
+            // the automatic budget must differ from the ones the child sets, which an override
+            // such as LIGHTCRAFT_MEMORY_MB=1048576 would not
+            .env_remove("LIGHTCRAFT_MEMORY_MB")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// The child of [`a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one`].
+    #[test]
+    #[ignore = "run by a_memory_budget_in_range_is_applied_and_0_goes_back_to_the_automatic_one in a process of its own"]
+    fn applies_a_memory_budget_in_its_own_process() {
+        if std::env::var_os("LC_MEMORY_BUDGET_CHILD").is_none() {
+            return;
+        }
+        let mut s = Session::new();
+        // a budget other than the one the process has, in whole MB (and a fractional one), and both
+        // ends of the range, which are accepted: setting a budget only moves limits (nothing is
+        // allocated, even for 1 TiB), and this process runs nothing else
+        let mb = if crate::memory::budget() == 512 << 20 { 768.0 } else { 512.0 };
+        for mb in [mb, mb + 0.5, 64.0, 1_048_576.0] {
+            let r = s.execute("app.memoryBudget", &json!({ "mb": mb })).unwrap();
+            let bytes = (mb * 1_048_576.0) as u64;
+            assert_eq!(r["budget"].as_u64(), Some(bytes), "{r}");
+            assert_eq!(r["cacheBudget"].as_u64(), Some(bytes / 2), "{r}");
+            assert_eq!(crate::memory::budget() as u64, bytes);
+        }
+        // 0, the one number below 64 that is accepted, leaves the explicit budget just set for the
+        // automatic one (#3072), as a fresh process computes it
+        let automatic = crate::memory::default_budget();
+        assert_ne!(crate::memory::budget(), automatic, "the budget set above is not the automatic one");
+        let r = s.execute("app.memoryBudget", &json!({ "mb": 0 })).unwrap();
+        assert_eq!(r["budget"].as_u64(), Some(automatic as u64), "{r}");
+        assert_eq!(r["cacheBudget"].as_u64(), Some(crate::memory::cache_share(automatic) as u64), "{r}");
+        assert_eq!(crate::memory::budget(), automatic);
     }
 }

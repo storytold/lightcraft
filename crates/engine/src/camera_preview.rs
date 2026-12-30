@@ -4,7 +4,7 @@
 //! A global matrix can't follow the camera's hue-dependent rendering (the best matrix rendered a
 //! lime shirt olive that the camera kept lime): a hue/saturation table fitted to the residuals
 //! (applied like a DNG `ProfileHueSatMap`) corrects that when it also improves the held-out pixels.
-use lightcraft_color::{D50, D65, Mat3, PROPHOTO, REC2020, Xy, bradford, luminance_2020};
+use lightcraft_color::{D50, D65, Mat3, REC2020, Xy, bradford, luminance_2020};
 use lightcraft_pipeline::tone::{CameraTone, ToneMap};
 use lightcraft_raster::{
     Rgb32f,
@@ -32,9 +32,10 @@ use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
     correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags, with_starting_colour,
 };
-pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
-use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation, restore_weight};
+use hue_sat::{fit_hue_sat, hue_saturation};
+// the table is applied in the finishing stage too (camera looks), so it lives in the pipeline
+pub(crate) use lightcraft_pipeline::hue_sat::HueSat;
 #[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
@@ -116,7 +117,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 39: fitted Sony A7 IV, A7R V and A7C II M/S looks account for the baked-in white balance (#4078).
 /// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
-pub const LOOK_VERSION: u32 = 41;
+/// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
+pub const LOOK_VERSION: u32 = 42;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

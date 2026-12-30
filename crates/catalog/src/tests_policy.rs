@@ -1,7 +1,7 @@
 //! When the log is compacted into a snapshot ([`SnapshotPolicy`]): once it has grown to a share
 //! of the snapshot's size, so the cost of saving follows what changed, not the library's size.
 
-use crate::journal::SNAPSHOT;
+use crate::journal::{LOG, SNAPSHOT};
 use crate::*;
 
 fn add(c: &mut Catalog) -> Op {
@@ -201,9 +201,10 @@ fn closing_a_large_library_keeps_a_short_log_and_compacts_a_long_one() {
     assert!(!j.wants_snapshot(), "during the session the log may still grow to its share of the snapshot");
 }
 
-/// A store whose writes fail while `full` is set.
+/// A store whose writes fail while `full` is set: all of them, or only those of the file `only`.
 struct Fillable {
     files: MemStore,
+    only: Option<&'static str>,
     full: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -212,7 +213,7 @@ impl Store for Fillable {
         self.files.read(name)
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.only.is_none_or(|only| only == name) && self.full.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("disk full"));
         }
         self.files.write_atomic(name, data)
@@ -238,7 +239,7 @@ fn an_upgrade_that_could_not_be_written_is_written_on_close() {
     let older = format!("{{\"format\":\"lightcraft-catalog\",\"version\":8,\"seq\":0,\"catalog\":{}}}\n", Catalog::new().to_snapshot());
     m.set(SNAPSHOT, older.into_bytes());
     let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let (mut j, c, _) = Journal::open(Box::new(Fillable { files: m.clone(), full: full.clone() })).unwrap();
+    let (mut j, c, _) = Journal::open(Box::new(Fillable { files: m.clone(), only: None, full: full.clone() })).unwrap();
     assert_eq!(head_version(&m), 8, "the upgrade could not be written");
     // large, with nothing in the log: closing would write nothing but for the upgrade
     j.policy.close_bytes = 0;
@@ -247,6 +248,37 @@ fn an_upgrade_that_could_not_be_written_is_written_on_close() {
     j.snapshot(&c).unwrap();
     assert!(!j.wants_snapshot_on_close(), "written: nothing left to do");
     assert_eq!(head_version(&m), crate::journal::VERSION);
+}
+
+/// Given a store without a background writer whose log can't be emptied, when a snapshot was written, then the next one
+/// waits until the log has grown again: the app asks on every frame, and each answer would write the whole library.
+/// The log is emptied once it can be.
+#[test]
+fn a_log_that_cannot_be_emptied_is_not_tried_again_at_once() {
+    let m = MemStore::new();
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store = Fillable { files: m.clone(), only: Some(LOG), full: full.clone() };
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    j.policy = SnapshotPolicy { max_records: 10, max_bytes: u64::MAX, snapshot_share: 0, ..Default::default() };
+    let edit = |j: &mut Journal, c: &mut Catalog| {
+        let op = add(c);
+        j.append(&[op]).unwrap();
+    };
+    while !j.wants_snapshot() {
+        edit(&mut j, &mut c);
+    }
+
+    full.store(true, std::sync::atomic::Ordering::SeqCst);
+    j.snapshot_in_background(&c).expect_err("the log can't be emptied");
+    assert_eq!(j.snapshot_seq(), j.seq(), "the snapshot itself is written");
+    assert!(!j.wants_snapshot(), "not again on the next frame");
+
+    full.store(false, std::sync::atomic::Ordering::SeqCst);
+    while !j.wants_snapshot() {
+        edit(&mut j, &mut c);
+    }
+    j.snapshot_in_background(&c).unwrap();
+    assert!(m.get(LOG).unwrap().is_empty());
 }
 
 fn head_version(m: &MemStore) -> u32 {
