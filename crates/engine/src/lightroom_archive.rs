@@ -71,6 +71,8 @@ pub struct LeftOut {
     pub skipped_records: bool,
     /// How many of the last skipped images aren't listed in `skipped` with their id and reason, only counted.
     pub skipped_unlisted: usize,
+    /// The skipped images altogether: there was no room even to count them (all are `skipped_unlisted`).
+    pub skipped_uncounted: bool,
     /// The settings (`text`) of history steps and snapshots.
     pub settings: bool,
 }
@@ -224,16 +226,17 @@ fn retire(quarantined: &[(PathBuf, PathBuf)]) -> Vec<String> {
 
 /// Store source data when possible, so catalog import can still complete. An archive past
 /// [`MAX_ARCHIVE_BYTES`] is stored again without the skipped images' records, then with only the first
-/// [`SKIPPED_LISTED`] of those images listed, then with none, so they never cost an imported photo
-/// anything. Only then do the history-step and snapshot settings go, which can be most of a catalog's
+/// [`SKIPPED_LISTED`] of those images listed, then with none, then without even their count, so they never cost an
+/// imported photo anything. Only then do the history-step and snapshot settings go, which can be most of a catalog's
 /// data, again first with every skipped image listed. One still too big is not stored at all.
 pub fn store_best_effort(directory: &Path, data: &CatalogImport) -> Result<Kept, String> {
     let skipped_records = !data.skipped_photos.is_empty();
-    let unlisted = data.skipped.len().saturating_sub(SKIPPED_LISTED);
+    let all = data.skipped.len();
+    let unlisted = all.saturating_sub(SKIPPED_LISTED);
     let mut tries = vec![LeftOut::default()];
     for settings in [false, true] {
-        for skipped_unlisted in [0, unlisted, data.skipped.len()] {
-            tries.push(LeftOut { skipped_records, skipped_unlisted, settings });
+        for (skipped_unlisted, skipped_uncounted) in [(0, false), (unlisted, false), (all, false), (all, all > 0)] {
+            tries.push(LeftOut { skipped_records, skipped_unlisted, skipped_uncounted, settings });
         }
     }
     // what a catalog has nothing of is no try of its own
@@ -571,11 +574,12 @@ struct ArchiveRef<'a>(&'a CatalogImport, LeftOut);
 
 impl Serialize for ArchiveRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let LeftOut { skipped_records, skipped_unlisted, settings } = self.1;
+        let LeftOut { skipped_records, skipped_unlisted, skipped_uncounted, settings } = self.1;
         let settings = !settings;
-        let skipped = !self.0.skipped.is_empty();
+        let skipped = !self.0.skipped.is_empty() && !skipped_uncounted;
+        let unlisted = skipped && skipped_unlisted > 0;
         let skipped_photos = skipped && !skipped_records;
-        let fields = 7 + [skipped, skipped_unlisted > 0, skipped_photos].into_iter().map(usize::from).sum::<usize>();
+        let fields = 7 + [skipped, unlisted, skipped_photos].into_iter().map(usize::from).sum::<usize>();
         let mut out = serializer.serialize_struct("CatalogImportArchive", fields)?;
         out.serialize_field("version", &FORMAT_VERSION)?;
         out.serialize_field("source", &self.0.source)?;
@@ -593,7 +597,7 @@ impl Serialize for ArchiveRef<'_> {
             out.skip_field("skipped")?;
         }
         // how many more there were
-        if skipped_unlisted > 0 {
+        if unlisted {
             out.serialize_field("skipped_unlisted", &skipped_unlisted)?;
         } else {
             out.skip_field("skipped_unlisted")?;
@@ -821,7 +825,7 @@ mod tests {
     fn an_archive_too_big_with_its_history_settings_is_kept_without_them() {
         let path = tempdir();
         let kept = store_best_effort(&path, &large_catalog(true)).unwrap();
-        let Kept::Without(archive, LeftOut { settings: true, skipped_records: false, skipped_unlisted: 0 }) = kept else {
+        let Kept::Without(archive, LeftOut { settings: true, skipped_records: false, skipped_unlisted: 0, .. }) = kept else {
             panic!("the archive should be kept without settings, not {kept:?}")
         };
         let decoded = crate::lightroom_fixture::read_archive(&archive.path);
@@ -864,7 +868,7 @@ mod tests {
             let path = tempdir();
             let kept = store_best_effort(&path, &input).unwrap();
             let Kept::Without(archive, left_out) = kept else { panic!("some parts should be left out: {kept:?}") };
-            assert_eq!(left_out, LeftOut { skipped_records: true, skipped_unlisted: 0, settings: !settings });
+            assert_eq!(left_out, LeftOut { skipped_records: true, settings: !settings, ..LeftOut::default() });
             let decoded = crate::lightroom_fixture::read_archive(&archive.path);
             assert_eq!(decoded["photos"].as_array().unwrap().len(), input.photos.len(), "every photo is archived");
             assert_eq!(decoded["photos"][7]["settings"], serde_json::json!(input.photos[7].settings));
@@ -936,6 +940,30 @@ mod tests {
         assert_eq!(decoded["skipped_unlisted"], serde_json::json!(input.skipped.len()));
         assert!(decoded["photos"][0]["history"][0].get("text").is_some(), "history settings are kept");
         fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Photos that leave no room even for the count of skipped images are still archived, with their history settings
+    /// when those fit.
+    #[test]
+    fn an_archive_with_no_room_to_count_skipped_images_goes_without_them() {
+        use crate::lightroom_catalog::{SkipReason, SkippedImage};
+        for settings in [true, false] {
+            let mut input = large_catalog(true);
+            input.photos.truncate(1);
+            let fits = LeftOut { settings: !settings, ..LeftOut::default() };
+            let size = serde_json::to_vec(&ArchiveRef(&input, fits)).unwrap().len();
+            input.photos[0].settings = "x".repeat(MAX_ARCHIVE_BYTES as usize - size - 16);
+            input.skipped = vec![SkippedImage { image: 100_000, reason: SkipReason::MissingFile }];
+            let path = tempdir();
+            let kept = store_best_effort(&path, &input).unwrap();
+            let Kept::Without(archive, left_out) = kept else { panic!("the photos should be kept: {kept:?}") };
+            assert_eq!(left_out, LeftOut { skipped_unlisted: 1, skipped_uncounted: true, ..fits });
+            let decoded = crate::lightroom_fixture::read_archive(&archive.path);
+            assert_eq!(decoded["photos"][0]["settings"], serde_json::json!(input.photos[0].settings));
+            assert_eq!(decoded["photos"][0]["history"][0].get("text").is_some(), settings, "history settings go only when they must");
+            assert!(decoded.get("skipped").is_none() && decoded.get("skipped_unlisted").is_none());
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     /// Only the size limit leads to a smaller archive or none: any other failure is reported as such.

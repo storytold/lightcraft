@@ -65,35 +65,28 @@ fn text<'a>(r: &'a Row, k: &str) -> &'a str {
 /// truncates a fraction (1.5 names record 1).
 fn id_of(r: &Row, k: &str) -> Option<i64> {
     let n = r.get(k)?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes the `id_local` of the record it names, so both get the same key
-    // past 2^53 too.
-    if n.is_i64() {
-        return Some(f as i64);
+    // An integer is read exactly, as [`number`] reads the `id_local` it names: through f64 two ids past 2^53 can be one.
+    if let Some(id) = n.as_i64() {
+        return Some(id);
     }
+    let f = n.as_f64()?;
     // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
 }
+/// A row's `k` column as a whole number: an integer exactly, a fraction truncated, and 0 when it is missing, NULL or text.
 fn number(r: &Row, k: &str) -> i64 {
-    r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
+    let Some(v) = r.get(k) else { return 0 };
+    v.as_i64().unwrap_or_else(|| v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0) as i64)
 }
 
 pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
     number(r, k)
 }
 /// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
-/// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
-/// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
+/// its `image` ([`id_of`]). [`number`] would read a missing, NULL or text one as 0, giving the row to a photo whose
+/// `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
-    let n = r.get("image")?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes a photo's `id_local`, so a row and its photo get the same key
-    // past 2^53 too (read exactly, the row would miss its rounded photo and be lost without a warning).
-    if n.is_i64() {
-        return Some(f as i64);
-    }
-    // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
-    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
+    id_of(r, "image")
 }
 /// `rows` of `table` with the photo each belongs to ([`image_of`]). Rows that name no photo are left out, with one
 /// warning for the table.

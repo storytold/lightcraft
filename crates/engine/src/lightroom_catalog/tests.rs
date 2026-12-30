@@ -3135,9 +3135,9 @@ fn a_reference_names_a_record_only_by_a_whole_number() {
             ("null", None),
             ("nan_like", None),
             ("missing", None),
-            // an integer rounds through f64 as `number` reads the `id_local` it names
-            ("past_f64", Some(number(&r, "past_f64"))),
-            ("max", Some(number(&r, "max"))),
+            // an integer exactly, as `number` reads the `id_local` it names
+            ("past_f64", Some(9_007_199_254_740_993)),
+            ("max", Some(i64::MAX)),
             // 2^63, the first value past i64::MAX: a cast would saturate onto record i64::MAX
             ("edge", None),
             ("low_edge", Some(i64::MIN)),
@@ -4350,8 +4350,24 @@ fn caption_rows_without_a_photo_id_go_to_no_photo() {
     assert_eq!(missing.warnings, ["skipping optional Lightroom table AgLibraryIPTC: it has no image column"]);
 }
 
-/// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
-/// the same way and still find it, with no warning, as before this check existed.
+/// Two photos whose ids f64 can't tell apart (past 2^53) stay two photos, each with its own file and caption.
+#[test]
+fn ids_past_f64_precision_name_their_own_photo() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let (one, two) = (9_007_199_254_740_992_i64, 9_007_199_254_740_993_i64);
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    let file = |id, name: &str| vec![I(id), I(1), T(name.into())];
+    let photo = |id, uuid: &str| vec![I(id), T(uuid.into()), I(id), T("ARW".into()), I(20), I(10), I(1), I(0)];
+    tables[2].2 = vec![file(one, "one.ARW"), file(two, "two.ARW")];
+    tables[3].2 = vec![photo(one, "a"), photo(two, "b")];
+    tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Second".into()), I(two)]]));
+    let catalog = read_tables(&tables, "ids-past-f64");
+    let read: Vec<_> = catalog.photos.iter().map(|p| (p.source_id, p.path.rsplit(['/', '\\']).next().unwrap(), p.caption.as_str())).collect();
+    assert_eq!(read, [(one, "one.ARW", ""), (two, "two.ARW", "Second")]);
+    assert!(catalog.skipped.is_empty() && catalog.warnings.is_empty(), "{:?} {:?}", catalog.skipped, catalog.warnings);
+}
+
+/// A photo whose `id_local` is past 2^53 has its side-table rows, with no warning.
 #[test]
 fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -4440,8 +4456,8 @@ fn a_side_table_row_names_a_photo_only_by_a_whole_number() {
     assert_eq!(image(json!(0)), Some(0));
     assert_eq!(image(json!(2.0)), Some(2));
     assert_eq!(image(json!(-3)), Some(-3));
-    // as `number` reads a photo's `id_local`: rounded through f64, saturating at i64::MAX
-    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_992));
+    // exactly, as `number` reads a photo's `id_local`, though f64 can't hold it
+    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_993));
     assert_eq!(image(json!(i64::MAX)), Some(i64::MAX));
     for bad in [json!(null), json!(2.5), json!("2"), json!(1e19), json!(-1e19), json!(u64::MAX)] {
         assert_eq!(image(bad.clone()), None, "{bad}");

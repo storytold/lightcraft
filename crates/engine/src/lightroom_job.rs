@@ -88,6 +88,7 @@ fn left_out_text(left_out: crate::lightroom_archive::LeftOut, skipped: usize) ->
     }
     if left_out.skipped_unlisted > 0 {
         parts.push(match skipped.saturating_sub(left_out.skipped_unlisted) {
+            0 if left_out.skipped_uncounted => format!("without saying that {skipped} images were skipped"),
             0 => format!("with none of the {skipped} skipped images listed"),
             listed => format!("with only {listed} of {skipped} skipped images listed"),
         });
