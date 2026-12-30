@@ -131,6 +131,14 @@ pub(crate) struct ComponentShift {
 }
 
 impl ComponentShift {
+    pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "sam")]
+        let subjects_empty = self.subjects_before.is_empty() && self.subjects_after.is_empty();
+        #[cfg(not(feature = "sam"))]
+        let subjects_empty = true;
+        subjects_empty && self.pending_before.is_empty() && self.pending_after.is_empty()
+    }
+
     pub(crate) fn reversed(self) -> Self {
         ComponentShift {
             photo: self.photo,
