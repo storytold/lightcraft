@@ -1727,10 +1727,11 @@ impl Session {
 
     /// [`Session::commit_keeping_wb`] for a batch that can land while a slider is dragged on one of its photos. Undo goes
     /// back to what the catalog held, so that photo first gets back the settings from before the drag: its preview was
-    /// never committed. A batch that fails leaves the drag as it was: the lock of a running Discard Smart Previews,
-    /// which the swap, the batch and the putting back each need when they change what a photo decodes from, is taken
-    /// once, before the catalog is touched, and held through all three. A discard that holds it refuses the batch with
-    /// the catalog and the preview as they were; it cannot take it between the swap and the putting back.
+    /// never committed. A batch that fails leaves the drag as it was. When the preview decodes the photo differently
+    /// from the committed settings, the swap and the putting back need the lock of a running Discard Smart Previews: it
+    /// is taken once, before the catalog is touched, and held through them and the batch, so a discard that holds it
+    /// refuses the batch with the catalog and the preview as they were, and cannot take it between the swap and the
+    /// putting back. Else neither needs it, and the batch takes it only if its own edits do, as outside a drag.
     pub(crate) fn commit_keeping_wb_in_a_drag(&mut self, label: &str, op: Op) -> Result<()> {
         let dragged = self.interaction.as_ref().filter(|i| sets_develop(&op, i.photo) && self.catalog.photo(i.photo).is_some());
         let committed = dragged.map(|i| {
@@ -1739,7 +1740,16 @@ impl Session {
         });
         let Some(committed) = committed else { return self.commit_keeping_wb(label, op) };
         #[cfg(not(target_arch = "wasm32"))]
-        let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.clone());
+        let retention = {
+            // (the putting back changes what the photo decodes from exactly when the swap does)
+            let mut invalidated = Vec::new();
+            if let Op::SetDevelop { id, settings, .. } = &committed
+                && let Some(p) = self.catalog.photo(*id)
+            {
+                self.track_decode_change(p, settings, &mut invalidated, &mut Vec::new());
+            }
+            self.preview_build.as_ref().filter(|b| b.running() && !invalidated.is_empty()).and_then(|b| b.discard_retention.clone())
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let mut held: Held<'_> = retention.as_deref().map(cmd::previews::DiscardRetention::for_edit).transpose()?;
         #[cfg(target_arch = "wasm32")]
