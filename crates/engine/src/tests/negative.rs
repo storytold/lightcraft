@@ -1553,17 +1553,18 @@ fn cast_scan() -> Session {
     s
 }
 
-/// A photo converted for the first time keeps the scene's color, whichever way the conversion starts: the command, a
-/// batch, the picker, a preset, or a paste that brings no measurement.
+/// A photo converted for the first time keeps the scene's color, whichever way the conversion starts: the command, the
+/// picker, a preset, or a paste that brings no measurement. A preset does not measure: its photo has the choice and no
+/// measurement until the scan is measured.
 #[test]
 fn a_new_conversion_keeps_the_scenes_color() {
-    let starts: [(&str, serde_json::Value); 4] = [
-        ("develop.negative", json!({})),
-        ("develop.negativePick", json!({"x": 0.5, "y": 0.5})),
-        ("preset.apply", json!({"id": "user.film"})),
-        ("develop.paste", json!({})),
+    let starts: [(&str, serde_json::Value, bool); 4] = [
+        ("develop.negative", json!({}), true),
+        ("develop.negativePick", json!({"x": 0.5, "y": 0.5}), true),
+        ("preset.apply", json!({"id": "user.film"}), false),
+        ("develop.paste", json!({}), true),
     ];
-    for (command, params) in starts {
+    for (command, params, measures) in starts {
         let mut s = cast_scan();
         s.presets.push(lightcraft_develop::Preset {
             id: "user.film".into(),
@@ -1575,13 +1576,13 @@ fn a_new_conversion_keeps_the_scenes_color() {
         });
         s.clipboard = Some(json!({"negative": {"enabled": true, "preset": "Portra 400"}}));
         s.execute(command, &params).unwrap();
-        let mut n = negative(&s);
+        let n = negative(&s);
         assert!(n.enabled && !n.measure_neutral, "{command}: {n:?}");
-        if n.measured.is_none() {
+        assert_eq!(n.measured.is_some(), measures, "{command}");
+        if !measures {
             s.execute("develop.negative", &json!({"measure": true})).unwrap();
-            n = negative(&s);
         }
-        assert_eq!(n.measured.unwrap().balance, [1.0; 3], "{command}");
+        assert_eq!(negative(&s).measured.unwrap().balance, [1.0; 3], "{command}");
     }
 }
 

@@ -8,8 +8,9 @@
   under Measure.
 - Photos you already converted keep the look they have, and so do presets and sidecars that hold a conversion with its
   measurement. To give such a photo the new default, choose Scene Color under Measure.
-- A preset or a paste with Convert Negative but without Negative Measurement measures each photo on its own. On a photo
-  you never converted, it now measures with Scene Color, so the result can differ from before.
+- A preset that has Convert Negative but not Negative Measurement leaves the balance to the photo. On a photo you never
+  converted, the scan is now measured with Scene Color. A paste and an import measure at once. Applying such a preset
+  doesn't: the photo converts from the film preset's levels until you choose Measure Again.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
