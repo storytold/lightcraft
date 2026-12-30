@@ -51,6 +51,7 @@ mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
+mod rejects;
 pub use face_detect::set_gpu_rendering;
 pub use query::gpu_status;
 pub mod recheck;
@@ -214,6 +215,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(print::specs());
         v.extend(before::specs());
         v.extend(browse::specs());
+        v.extend(rejects::specs());
         v.extend(missing::specs());
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());

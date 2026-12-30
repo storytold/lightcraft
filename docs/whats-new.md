@@ -15,6 +15,16 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Set rejected photos aside without deleting them
+- **Photo ▸ Set Flag ▸ Move Rejects to a Folder** moves the rejected photos of the view you are in, with their
+  sidecars, into a `Rejects` folder inside the folder each is in. They stay in the library with their edits, ratings
+  and albums.
+- **Move Back from Rejects Folder** in the same menu moves the selected ones back, whatever their flag is by then. Undo
+  works for both (#7304).
+- Nothing is overwritten. A photo that is offline, whose name is taken there, or that has a virtual copy which isn't
+  rejected stays where it is, and the message says so.
+- Scripts and AI agents use `photo.moveRejects` and `photo.returnRejects`.
+
 ### Import: a reloaded Duplicate isn't taken for the original
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still

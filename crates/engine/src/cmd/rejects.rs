@@ -1,0 +1,173 @@
+//! Rejected photos set aside on disk: into a `Rejects` folder beside them, and back.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use lightcraft_catalog::{Flag, Photo, PhotoId, Source};
+use serde_json::{Value, json};
+
+use super::{CommandSpec, always, bad, cmd, photo_ids};
+use crate::rename::{RealFs, RenamePlan};
+use crate::{Result, Session};
+
+/// The folder's name on disk, in every language: moving back finds it by this name.
+const FOLDER: &str = "Rejects";
+
+fn is_rejects(dir: &Path) -> bool {
+    dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(FOLDER))
+}
+
+/// The files that move and the photos that stay, with why.
+#[derive(Default)]
+struct Moves {
+    plans: Vec<RenamePlan>,
+    stay: Vec<Value>,
+    /// The files looked at (virtual copies share one).
+    seen: HashSet<String>,
+    /// The new places given out, without regard to case.
+    taken: HashSet<String>,
+}
+
+impl Moves {
+    /// Plan `photo`'s file into the folder that `into` gives for the one it is in. `None` from `into`: the file is
+    /// where it belongs already, which is no reason to mention the photo.
+    fn add(&mut self, photo: &Photo, into: impl Fn(&Path) -> std::result::Result<Option<PathBuf>, String>) {
+        if let Err(why) = self.plan(photo, into) {
+            self.stay.push(json!({"id": photo.id.0, "name": photo.file_name, "reason": why}));
+        }
+    }
+
+    fn plan(&mut self, photo: &Photo, into: impl Fn(&Path) -> std::result::Result<Option<PathBuf>, String>) -> std::result::Result<(), String> {
+        if photo.local {
+            return Err("not in the library (Local): add it first".into());
+        }
+        if photo.deleted {
+            return Err("in Recently Deleted".into());
+        }
+        let Source::File { path } = &photo.source else { return Err("no file on disk".into()) };
+        let from = Path::new(path);
+        let (Some(dir), Some(name)) = (from.parent(), from.file_name()) else { return Err("no file on disk".into()) };
+        if !self.seen.insert(path.clone()) {
+            return Ok(());
+        }
+        let Some(into) = into(dir)? else { return Ok(()) };
+        if !from.is_file() {
+            return Err("missing or offline".into());
+        }
+        let to = into.join(name);
+        // (a link that leads nowhere is a name taken too)
+        if to.symlink_metadata().is_ok() || !self.taken.insert(to.to_string_lossy().to_lowercase()) {
+            return Err(format!("{} already has a file of that name", into.display()));
+        }
+        self.plans.push(RenamePlan {
+            id: photo.id.0,
+            from: photo.file_name.clone(),
+            to: photo.file_name.clone(),
+            from_path: Some(path.clone()),
+            to_path: Some(to.to_string_lossy().into_owned()),
+        });
+        Ok(())
+    }
+
+    /// Move the files, as one undo step.
+    fn run(self, s: &mut Session, label: &dyn Fn(usize) -> String) -> Result<Value> {
+        let moved = self.plans.len();
+        if moved > 0 {
+            let _task = s.activity.start("move", &format!("Moving {moved} photo{}", if moved == 1 { "" } else { "s" }), crate::activity::Cancel::No);
+            s.apply_file_plans(&RealFs, &self.plans, label)?;
+        }
+        Ok(json!({"moved": moved, "stayed": self.stay}))
+    }
+}
+
+/// `photo.moveRejects`: the rejected photos among `ids` (default: those shown) into the `Rejects` folder beside each.
+fn move_rejects(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "photo.moveRejects";
+    s.refuse_while_trashing(C)?;
+    let ids: Vec<PhotoId> = match photo_ids(p, C)? {
+        Some(ids) => ids,
+        None => s.visible().to_vec(),
+    };
+    // a file stays while a virtual copy of it, or the photo it is a copy of, is not rejected
+    let wanted: HashSet<&str> =
+        s.catalog.photos().filter(|photo| photo.in_library() && photo.flag != Flag::Reject).filter_map(|photo| file(&photo.source)).collect();
+    let mut moves = Moves::default();
+    for id in ids {
+        let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
+        if photo.flag != Flag::Reject {
+            continue;
+        }
+        moves.add(photo, |dir| {
+            if is_rejects(dir) {
+                Ok(None)
+            } else if file(&photo.source).is_some_and(|path| wanted.contains(path)) {
+                Err("another photo of the same file is not rejected".into())
+            } else {
+                Ok(Some(dir.join(FOLDER)))
+            }
+        });
+    }
+    let mut made = Vec::new();
+    let (plans, stay) = (std::mem::take(&mut moves.plans), &mut moves.stay);
+    for plan in plans {
+        let Some(dir) = plan.to_path.as_deref().and_then(|to| Path::new(to).parent()) else { continue };
+        if !dir.is_dir() {
+            if let Err(e) = std::fs::create_dir(dir) {
+                stay.push(json!({"id": plan.id, "name": plan.from, "reason": format!("could not create {}: {e}", dir.display())}));
+                continue;
+            }
+            made.push(dir.to_path_buf());
+        }
+        moves.plans.push(plan);
+    }
+    let done = moves.run(s, &|n| format!("Move {n} Reject{} to “{FOLDER}”", if n == 1 { "" } else { "s" }));
+    if done.is_err() {
+        // (only an empty folder can be removed this way: one that a file did reach stays)
+        for dir in made {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    done
+}
+
+/// `photo.returnRejects`: the photos of `ids` (default: the selection) that are in a `Rejects` folder, back beside it.
+fn return_rejects(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "photo.returnRejects";
+    s.refuse_while_trashing(C)?;
+    let mut moves = Moves::default();
+    for id in s.targets(p)? {
+        let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
+        moves.add(photo, |dir| Ok(is_rejects(dir).then(|| dir.parent().map(Path::to_path_buf)).flatten()));
+    }
+    moves.run(s, &|n| format!("Move {n} Photo{} Back from “{FOLDER}”", if n == 1 { "" } else { "s" }))
+}
+
+fn file(source: &Source) -> Option<&str> {
+    match source {
+        Source::File { path } => Some(path),
+        Source::Demo { .. } => None,
+    }
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "photo.moveRejects",
+            "Move Rejects to a Folder",
+            ["Photo", "Set Flag"],
+            None,
+            "{ids?} — move the files of the rejected photos (default: of the photos shown; others of `ids` are ignored) with their XMP sidecars into a `Rejects` folder inside the folder each is in, made when needed, and relink them. Never overwrites. A photo stays, with the reason, when it is missing or offline, when `Rejects` has a file of its name, when a virtual copy of it isn't rejected, or when it isn't in the library. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            always,
+            move_rejects
+        ),
+        cmd!(
+            "photo.returnRejects",
+            "Move Back from Rejects Folder",
+            ["Photo", "Set Flag"],
+            None,
+            "{ids?} — move the files of the photos (default: the selection) that are in a `Rejects` folder, whatever their flag is now, with their XMP sidecars back into the folder that holds it, and relink them. Never overwrites; photos elsewhere are ignored; what can't move stays, with the reason. One undo step → {moved: files, stayed: [{id, name, reason}]}",
+            always,
+            return_rejects
+        ),
+    ]
+}
