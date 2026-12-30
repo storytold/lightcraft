@@ -4,13 +4,16 @@
 //!
 //! The record is `exports.jsonl` in the library: one line per export, the last one of a path counts. Losing it costs
 //! nothing but that Update leaves the files it named alone. Without a library on disk it lasts as long as the session.
+//! Its first line ([`Header`]) says that it is LightCraft's, and which record it is. A file of that name without one is
+//! another program's: it stays as it is, and the library's exports are known only as long as the library is open.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{OpenedFolder, PhotoId, safe_file};
 use lightcraft_preview::{Hash128, hash_bytes};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +27,10 @@ const KEPT: usize = 50_000;
 const SHORTEN_AT: u64 = 64 << 20;
 /// The most of a record that is read.
 const MAX_READ: u64 = 256 << 20;
+/// [`Header::lightcraft_exports`] of the records written and read here.
+const FORMAT: u32 = 1;
+/// The most that is read of a file to find its [`Header`], several times as long as one is.
+const MAX_HEADER: u64 = 1024;
 
 /// What an export was made from.
 #[derive(Clone, Copy, Debug)]
@@ -223,32 +230,130 @@ struct Known {
     read_to: ReadTo,
 }
 
+/// The first line of a record.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Header {
+    /// [`FORMAT`].
+    lightcraft_exports: u32,
+    /// The record's own, also once it is shortened.
+    id: String,
+    /// Another one each time the record is shortened: one who read it before sees by it that they have to read all of it,
+    /// also when the same exports stand in the same places again.
+    written: String,
+}
+
+impl Header {
+    fn line(id: &str) -> std::io::Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(&Self { lightcraft_exports: FORMAT, id: id.to_owned(), written: unique() })?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
+    /// The [`Self::id`] of the record `file`; `None` when it isn't one.
+    fn id_in(file: &mut File) -> std::io::Result<Option<String>> {
+        let mut line = Vec::new();
+        std::io::BufReader::new(file.take(MAX_HEADER)).read_until(b'\n', &mut line)?;
+        let header = line.strip_suffix(b"\n").and_then(|line| serde_json::from_slice::<Self>(line).ok());
+        Ok(header.filter(|header| header.lightcraft_exports == FORMAT).map(|header| header.id))
+    }
+}
+
+/// A library's [`FILE`]: the one with this [`Header::id`], in the folder that the library was opened from. An export may run
+/// long after it was prepared, when another library is at that path, or another file.
+#[derive(Clone, Debug)]
+struct Journal {
+    folder: OpenedFolder,
+    id: String,
+}
+
+impl Journal {
+    /// The record in the `folder` of the open library, made if there is none. It must be the one with `id`, once that is known.
+    fn open_or_new(folder: OpenedFolder, id: Option<&str>) -> std::io::Result<Self> {
+        folder.check()?;
+        let path = folder.path().join(FILE);
+        let open = || safe_file::open_regular(&path, OpenOptions::new().read(true));
+        let mut file = match open()? {
+            Some(file) => file,
+            None => {
+                let header = Header::line(&id.map_or_else(unique, str::to_owned))?;
+                // (with its header from the start, and never over a file that came there meanwhile)
+                match safe_file::write_new_group_durable(&[(path.as_path(), header.as_slice())]) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                    _ => open()?.ok_or_else(gone)?,
+                }
+            }
+        };
+        match Header::id_in(&mut file)? {
+            Some(found) if id.is_none_or(|id| id == found) => Ok(Self { folder, id: found }),
+            Some(_) => Err(replaced(&path)),
+            None => {
+                let why = "is no record of exports that this version of LightCraft knows, so it stays as it is; move it away to have one kept";
+                Err(std::io::Error::other(format!("{} {why}", path.display())))
+            }
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.folder.path().join(FILE)
+    }
+
+    /// The record's file, if there is one. What is read from it or added to it is this record's, whatever gets its path
+    /// later.
+    fn open(&self, options: &OpenOptions) -> std::io::Result<Option<File>> {
+        self.folder.check()?;
+        let path = self.path();
+        let Some(mut file) = safe_file::open_regular(&path, options)? else { return Ok(None) };
+        if Header::id_in(&mut file)?.as_ref() != Some(&self.id) {
+            return Err(replaced(&path));
+        }
+        Ok(Some(file))
+    }
+}
+
+fn gone() -> std::io::Error {
+    std::io::Error::other("the library's record of exports is gone")
+}
+
+fn replaced(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{} is not the record that the library had when it was open", path.display()))
+}
+
 /// The library's exports, as [`Self::refresh`] found them, and where to record new ones.
 #[derive(Clone, Debug, Default)]
 pub struct KnownExports {
-    /// [`FILE`]. A library that isn't on disk has only [`Self::known`], for as long as it is open.
-    file: Option<PathBuf>,
+    /// [`FILE`], or why there is none. A library that isn't on disk has only [`Self::known`], for as long as it is open.
+    journal: Option<Result<Journal, String>>,
     known: Arc<Mutex<Known>>,
     /// What couldn't be added to [`FILE`]. It counts as long as the library is open, and is added with the next export: else
     /// the photo that had a file before would still count as its owner.
     unsaved: Arc<Mutex<Exports>>,
 }
 
+/// The record, or why there is none as an error.
+fn usable(journal: &Result<Journal, String>) -> std::io::Result<&Journal> {
+    journal.as_ref().map_err(|why| std::io::Error::other(why.clone()))
+}
+
 impl KnownExports {
     /// Read what was added to the library's record. The first time that is all of it, which takes a moment: on the export's
-    /// own thread.
+    /// own thread. A record that can't be read, or isn't the library's any more, says nothing about any file, so what was
+    /// read before doesn't count either.
     pub(super) fn refresh(&self) {
-        let Some(file) = &self.file else { return };
+        let Some(journal) = &self.journal else { return };
         let mut known = lock(&self.known);
         let Known { exports, read_to } = &mut *known;
-        match read_and_shorten(file, read_to) {
+        match usable(journal).and_then(|journal| read_and_shorten(journal, read_to)) {
             Ok(added) => {
                 if added.anew {
                     *exports = Exports::default();
                 }
                 added.exports.into_iter().for_each(|written| exports.add(written));
             }
-            Err(e) => log::warn!("{}: {e}; Update leaves files alone whose export it can't find there", file.display()),
+            Err(e) => {
+                (*exports, *read_to) = Default::default();
+                log::warn!("{FILE}: {e}; Update leaves files alone whose export it can't find there");
+            }
         }
         lock(&self.unsaved).in_order().for_each(|written| exports.add(written.clone()));
     }
@@ -299,12 +404,12 @@ impl KnownExports {
     /// last of a path counts. That is the library the batch was prepared in, whichever is open by now. Not being able to is
     /// no failure of the export: once the library is opened again, Update then leaves these files alone, and says so.
     pub(super) fn save(&self, export: Written) {
-        if let Some(file) = &self.file {
+        if let Some(journal) = &self.journal {
             let mut unsaved = lock(&self.unsaved);
             unsaved.add(export.clone());
-            match append(file, unsaved.in_order()) {
+            match usable(journal).and_then(|journal| append(journal, unsaved.in_order())) {
                 Ok(()) => *unsaved = Exports::default(),
-                Err(e) => log::warn!("{}: {e}; the files just exported are known only until LightCraft closes", file.display()),
+                Err(e) => log::warn!("{FILE}: {e}; the files just exported are known only until LightCraft closes"),
             }
         }
         lock(&self.known).exports.add(export);
@@ -316,6 +421,8 @@ impl KnownExports {
 pub(crate) struct ExportRecord {
     /// The library ([`crate::Session::library_generation`]).
     library: u64,
+    /// [`KnownExports::journal`], once files to be published were prepared ([`crate::Session::open_export_record`]).
+    journal: Option<Result<Journal, String>>,
     /// The exports of a library that isn't on disk, so has no [`FILE`].
     known: Arc<Mutex<Known>>,
     /// [`KnownExports::unsaved`].
@@ -329,12 +436,12 @@ struct ReadTo {
     at: u64,
     /// That line. It isn't there any more when the record was deleted and has grown again.
     line: Vec<u8>,
-    /// The record's first line, another one each time it is shortened ([`shortened_now`]).
+    /// The record's first line, another one each time it is shortened ([`Header::written`]).
     first: Vec<u8>,
 }
 
 impl ReadTo {
-    fn is_in(&self, file: &mut std::fs::File) -> std::io::Result<bool> {
+    fn is_in(&self, file: &mut File) -> std::io::Result<bool> {
         let mut has = |line: &[u8], at| {
             let mut there = vec![0; line.len()];
             file.seek(SeekFrom::Start(at))?;
@@ -360,21 +467,17 @@ struct Added {
     whole: bool,
 }
 
-/// The exports in the record at `file` after what was read before, `to`, or all of them when the record was written again
+/// The exports in the record `journal` after what was read before, `to`, or all of them when the record was written again
 /// since. A line that can't be read (cut off by a crash) is passed over, and a last one without its end is left for later:
 /// another process may be writing it.
-fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
-    read_up_to(MAX_READ, file, to)
+fn read(journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
+    read_up_to(MAX_READ, journal, to)
 }
 
-fn read_up_to(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
-    let mut opened = match std::fs::File::open(file) {
-        Ok(opened) => opened,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            *to = ReadTo::default();
-            return Ok(Added { anew: true, ..Added::default() });
-        }
-        Err(e) => return Err(e),
+fn read_up_to(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
+    let Some(mut opened) = journal.open(OpenOptions::new().read(true))? else {
+        *to = ReadTo::default();
+        return Ok(Added { anew: true, ..Added::default() });
     };
     let anew = to.at == 0 || !to.is_in(&mut opened)?;
     let mut now = if anew { ReadTo::default() } else { to.clone() };
@@ -415,30 +518,38 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
     Ok(out)
 }
 
-/// The first line of a record that is shortened now, which no other has: one who read the record before sees by it that they
-/// have to read all of it, also when the same exports stand in the same places again.
-fn shortened_now() -> Vec<u8> {
+/// A name that nothing else has.
+fn unique() -> String {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{{\"shortened\":\"{now:x}-{:x}-{count:x}\"}}\n", std::process::id()).into_bytes()
+    format!("{now:x}-{:x}-{count:x}", std::process::id())
 }
 
 /// Held while the record is changed: an export's thread may shorten it as another export is added.
 static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
-fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
-    read_and_shorten_with(MAX_READ, file, to, &lightcraft_catalog::safe_file::write_atomic)
+fn read_and_shorten(journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
+    let write = |path: &Path, lines: &[u8]| {
+        let mut fill = |new: &mut dyn Write| {
+            new.write_all(lines)?;
+            new.flush()?;
+            // (looked at again when the shorter one is ready to take its place)
+            journal.open(OpenOptions::new().read(true))?.map(drop).ok_or_else(gone)
+        };
+        safe_file::write_atomic_with(path, &mut fill).map(drop)
+    };
+    read_and_shorten_with(MAX_READ, journal, to, &write)
 }
 
 /// All that is new in the record, read `limit` bytes at a time. When a part can't be read, `to` stays: the next read has all of it.
-fn read_all(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
+fn read_all(limit: u64, journal: &Journal, to: &mut ReadTo) -> std::io::Result<Added> {
     let mut now = to.clone();
-    let mut all = read_up_to(limit, file, &mut now)?;
+    let mut all = read_up_to(limit, journal, &mut now)?;
     while !all.whole {
         let at = now.at;
-        let mut next = read_up_to(limit, file, &mut now)?;
+        let mut next = read_up_to(limit, journal, &mut now)?;
         if !next.anew {
             let again: HashSet<&str> = next.exports.iter().map(|written| written.path.as_str()).collect();
             all.exports.retain(|written| !again.contains(written.path.as_str()));
@@ -457,26 +568,34 @@ fn read_all(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> 
 
 /// [`read_and_shorten`], reading `limit` bytes at a time, with `write` for the shorter record. When it fails, the long one is
 /// as good. One that can't be read to its end stays as it is, as the shorter one would lack that.
-fn read_and_shorten_with(limit: u64, file: &Path, to: &mut ReadTo, write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Added> {
+fn read_and_shorten_with(
+    limit: u64,
+    journal: &Journal,
+    to: &mut ReadTo,
+    write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<Added> {
     let _changing = lock(&CHANGING);
-    let added = read_all(limit, file, to)?;
+    let added = read_all(limit, journal, to)?;
     if !added.anew || !added.whole || added.lines <= 2 * added.exports.len() + 1000 {
         return Ok(added);
     }
-    if let Err(e) = write(file, &[shortened_now(), to_lines(&added.exports)?].concat()) {
-        log::warn!("{}: can't be shortened: {e}", file.display());
+    let path = journal.path();
+    if let Err(e) = write(&path, &[Header::line(&journal.id)?, to_lines(&added.exports)?].concat()) {
+        log::warn!("{}: can't be shortened: {e}", path.display());
         return Ok(added);
     }
     *to = ReadTo::default();
-    read(file, to)
+    read(journal, to)
 }
 
-fn append<'a>(file: &Path, exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<()> {
-    if std::fs::metadata(file).is_ok_and(|m| m.len() > SHORTEN_AT) {
-        read_and_shorten(file, &mut ReadTo::default())?;
+/// Add `exports` to the record. One that isn't there is made only when the next files are prepared
+/// ([`crate::Session::open_export_record`]): the folder may be another library's by now.
+fn append<'a>(journal: &Journal, exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<()> {
+    if std::fs::metadata(journal.path()).is_ok_and(|m| m.len() > SHORTEN_AT) {
+        read_and_shorten(journal, &mut ReadTo::default())?;
     }
     let _changing = lock(&CHANGING);
-    let mut opened = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    let mut opened = journal.open(OpenOptions::new().read(true).append(true))?.ok_or_else(gone)?;
     // (a line cut off by a crash ends here, so it spoils no other)
     let mut lines = vec![b'\n'];
     lines.extend(to_lines(exports)?);
@@ -484,16 +603,33 @@ fn append<'a>(file: &Path, exports: impl IntoIterator<Item = &'a Written>) -> st
 }
 
 impl crate::Session {
-    /// The record of the open library's exports.
-    pub(super) fn known_exports(&mut self) -> KnownExports {
+    /// Find the open library's record, or make it, before files to be published are prepared: the library is open, so what
+    /// is in its folder is its own. That may no longer be so when they are written.
+    pub(super) fn open_export_record(&mut self) {
+        let Some(library) = self.library.as_ref().filter(|l| l.on_disk) else { return };
+        let folder = library.folder.clone().map_or_else(|| OpenedFolder::at(&library.dir), Ok);
+        let record = &mut self.export_record().journal;
+        let id = record.as_ref().and_then(|journal| journal.as_ref().ok()).map(|journal| journal.id.clone());
+        let opened = folder.and_then(|folder| Journal::open_or_new(folder, id.as_deref()));
+        // (one that was found stays the library's: whoever uses it looks whether it is there)
+        if opened.is_ok() || id.is_none() {
+            *record = Some(opened.map_err(|e| e.to_string()));
+        }
+    }
+
+    fn export_record(&mut self) -> &mut ExportRecord {
         let library = self.library_generation();
         if self.export_record.library != library {
             self.export_record = ExportRecord { library, ..Default::default() };
         }
-        let ExportRecord { known, unsaved, .. } = &self.export_record;
-        let file = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(FILE));
-        let known = if file.is_some() { Arc::default() } else { known.clone() };
-        KnownExports { file, known, unsaved: unsaved.clone() }
+        &mut self.export_record
+    }
+
+    /// The record of the open library's exports.
+    pub(super) fn known_exports(&mut self) -> KnownExports {
+        let ExportRecord { journal, known, unsaved, .. } = self.export_record();
+        let known = if journal.is_some() { Arc::default() } else { known.clone() };
+        KnownExports { journal: journal.clone(), known, unsaved: unsaved.clone() }
     }
 }
 
@@ -503,6 +639,46 @@ mod tests {
 
     fn written(path: &str, made_from: u128) -> Written {
         Written::new(PhotoId(1), MadeFrom { hash: Hash128(made_from), proxy: false }, &[(path, b"x")]).unwrap()
+    }
+
+    fn journal(library: &Path) -> std::io::Result<Journal> {
+        OpenedFolder::at(library).and_then(|folder| Journal::open_or_new(folder, None))
+    }
+
+    fn known_in(library: &Path) -> KnownExports {
+        KnownExports { journal: Some(journal(library).map_err(|e| e.to_string())), ..Default::default() }
+    }
+
+    /// Another program's file under the record's name keeps every byte, also when it comes there later: nothing is added to
+    /// it, and it isn't shortened. The exports are known as long as the library is open.
+    #[test]
+    fn a_file_that_is_no_record_of_ours_stays_as_it_is() {
+        let dir = crate::tests::TestDir::new("export-record-foreign");
+        let file = dir.join(FILE);
+        let ours = journal(&dir).unwrap();
+        let header = std::fs::read(&file).unwrap();
+        // (long enough to be shortened)
+        let long = b"{}\n".repeat(1100);
+        let marked = [b"\xEF\xBB\xBF".as_slice(), header.as_slice()].concat();
+        let of_another_library = [Header::line("another").unwrap(), long.clone()].concat();
+        let endless = vec![b' '; 1 << 20];
+        let cut = &header[..header.len() - 1];
+        let all: [&[u8]; 7] = [&long, b"", b"{}", &marked, cut, &endless, &of_another_library];
+        for theirs in all {
+            std::fs::write(&file, theirs).unwrap();
+            assert!(append(&ours, &[written("a.jpg", 1)]).is_err());
+            assert!(read_and_shorten(&ours, &mut ReadTo::default()).is_err());
+            assert!(std::fs::read(&file).unwrap() == theirs);
+        }
+
+        // there before the first export
+        std::fs::write(&file, &long).unwrap();
+        let known = known_in(&dir);
+        known.refresh();
+        known.save(written("a.jpg", 1));
+        known.refresh();
+        assert_eq!(known.get("a.jpg"), Some(written("a.jpg", 1)));
+        assert!(std::fs::read(&file).unwrap() == long);
     }
 
     /// On a disk that takes `SHOT.xmp` for `shot.xmp`, the names of another photo's export are taken in either spelling.
@@ -562,17 +738,19 @@ mod tests {
     #[test]
     fn an_export_that_could_not_be_recorded_counts_and_is_recorded_later() {
         let dir = crate::tests::TestDir::new("export-record-unsaved");
-        let file = dir.join("library").join(FILE);
-        let one = KnownExports { file: Some(file.clone()), ..Default::default() };
+        let library = dir.join("library");
+        let file = library.join(FILE);
+        let one = known_in(&library);
         one.save(written("a.jpg", 1));
         assert!(!file.exists());
         let next = KnownExports { known: Arc::default(), ..one };
         next.refresh();
         assert_eq!(next.get("a.jpg"), Some(written("a.jpg", 1)));
 
-        std::fs::create_dir_all(dir.join("library")).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let next = KnownExports { journal: known_in(&library).journal, ..next };
         next.save(written("b.jpg", 2));
-        let reopened = KnownExports { file: Some(file), ..Default::default() };
+        let reopened = known_in(&library);
         reopened.refresh();
         assert_eq!([reopened.get("a.jpg"), reopened.get("b.jpg")], [Some(written("a.jpg", 1)), Some(written("b.jpg", 2))]);
         assert!(lock(&next.unsaved).all.is_empty());
@@ -582,61 +760,63 @@ mod tests {
     fn the_last_export_of_a_path_counts_and_a_cut_line_spoils_no_other() {
         let dir = crate::tests::TestDir::new("export-record");
         let file = dir.join(FILE);
-        let all = || read(&file, &mut ReadTo::default()).unwrap();
-        let cut = |line: &[u8]| std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(line).unwrap();
-        append(&file, &[written("a.jpg", 1), written("b.jpg", 1)]).unwrap();
+        let journal = journal(&dir).unwrap();
+        let all = || read(&journal, &mut ReadTo::default()).unwrap();
+        let cut = |line: &[u8]| OpenOptions::new().append(true).open(&file).unwrap().write_all(line).unwrap();
+        append(&journal, &[written("a.jpg", 1), written("b.jpg", 1)]).unwrap();
         cut(b"{\"path\":\"c");
-        append(&file, &[written("a.jpg", 2)]).unwrap();
+        append(&journal, &[written("a.jpg", 2)]).unwrap();
         assert_eq!(all().exports, [written("b.jpg", 1), written("a.jpg", 2)]);
 
         // a line another process is still writing is read once it is whole, and nothing is read twice
         let mut to = ReadTo::default();
-        read(&file, &mut to).unwrap();
+        read(&journal, &mut to).unwrap();
         let line = to_lines(&[written("c.jpg", 1)]).unwrap();
         cut(&line[..20]);
-        assert_eq!(read(&file, &mut to).unwrap().exports, []);
+        assert_eq!(read(&journal, &mut to).unwrap().exports, []);
         cut(&line[20..]);
-        assert_eq!(read(&file, &mut to).unwrap().exports, [written("c.jpg", 1)]);
-        assert_eq!(read(&file, &mut to).unwrap().exports, []);
+        assert_eq!(read(&journal, &mut to).unwrap().exports, [written("c.jpg", 1)]);
+        assert_eq!(read(&journal, &mut to).unwrap().exports, []);
 
         // most of a long record no longer counting, it is written again without that
-        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
+        append(&journal, &vec![written("a.jpg", 3); 1100]).unwrap();
         // a disk without room for the shorter record: what the long one says still counts, and it is read on from there
         let mut long = ReadTo::default();
-        let kept = read_and_shorten_with(MAX_READ, &file, &mut long, &|_, _| Err(std::io::Error::other("disk full"))).unwrap();
+        let kept = read_and_shorten_with(MAX_READ, &journal, &mut long, &|_, _| Err(std::io::Error::other("disk full"))).unwrap();
         assert_eq!(kept.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
-        assert!(!read(&file, &mut long).unwrap().anew);
+        assert!(!read(&journal, &mut long).unwrap().anew);
         // one longer than is read at once keeps its end
         let length = std::fs::metadata(&file).unwrap().len();
-        append(&file, &[written("d.jpg", 1), written("b.jpg", 1)]).unwrap();
+        append(&journal, &[written("d.jpg", 1), written("b.jpg", 1)]).unwrap();
         let all_of_it = [written("c.jpg", 1), written("a.jpg", 3), written("d.jpg", 1), written("b.jpg", 1)];
-        let write = lightcraft_catalog::safe_file::write_atomic;
-        assert_eq!(read_and_shorten_with(length, &file, &mut ReadTo::default(), &write).unwrap().exports, all_of_it);
+        let write = safe_file::write_atomic;
+        assert_eq!(read_and_shorten_with(length, &journal, &mut ReadTo::default(), &write).unwrap().exports, all_of_it);
         assert_eq!((all().exports, all().lines), (all_of_it.to_vec(), 5));
         // and stays as it is when that can't be read
-        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
+        append(&journal, &vec![written("a.jpg", 3); 1100]).unwrap();
         let length = std::fs::metadata(&file).unwrap().len();
         cut(&vec![b'x'; length as usize + 1]);
-        assert!(!read_and_shorten_with(length, &file, &mut ReadTo::default(), &|_, _| panic!("written")).unwrap().whole);
+        assert!(!read_and_shorten_with(length, &journal, &mut ReadTo::default(), &|_, _| panic!("written")).unwrap().whole);
         std::fs::remove_file(&file).unwrap();
-        append(&file, &[written("b.jpg", 1), written("c.jpg", 1)]).unwrap();
-        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
-        let shortened = read_and_shorten(&file, &mut ReadTo::default()).unwrap();
+        Journal::open_or_new(journal.folder.clone(), Some(&journal.id)).unwrap();
+        append(&journal, &[written("b.jpg", 1), written("c.jpg", 1)]).unwrap();
+        append(&journal, &vec![written("a.jpg", 3); 1100]).unwrap();
+        let shortened = read_and_shorten(&journal, &mut ReadTo::default()).unwrap();
         assert_eq!(shortened.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
         assert_eq!((all().exports, all().lines), (shortened.exports, 4), "its first line and the three exports");
 
         // one who had read more than that reads all of it, also once it is longer again than what they read
-        append(&file, &vec![written("b.jpg", 4); 20]).unwrap();
+        append(&journal, &vec![written("b.jpg", 4); 20]).unwrap();
         assert!(std::fs::metadata(&file).unwrap().len() > to.at);
-        let added = read(&file, &mut to).unwrap();
+        let added = read(&journal, &mut to).unwrap();
         assert!(added.anew);
         assert_eq!(added.exports, [written("c.jpg", 1), written("a.jpg", 3), written("b.jpg", 4)]);
 
         // and when it was shortened again and the last line they read is back in its place
         let before = std::fs::read(&file).unwrap();
         let exports = &before[to.first.len()..];
-        std::fs::write(&file, [shortened_now().as_slice(), exports].concat()).unwrap();
-        assert!(read(&file, &mut to).unwrap().anew);
-        assert!(!read(&file, &mut to).unwrap().anew);
+        std::fs::write(&file, [Header::line(&journal.id).unwrap().as_slice(), exports].concat()).unwrap();
+        assert!(read(&journal, &mut to).unwrap().anew);
+        assert!(!read(&journal, &mut to).unwrap().anew);
     }
 }

@@ -358,6 +358,7 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
+    session.open_export_record();
     session.prepare_settled(ids, |session| {
         ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
     })

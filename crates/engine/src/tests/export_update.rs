@@ -419,6 +419,62 @@ fn an_export_is_recorded_in_the_library_it_was_started_in() {
     assert_eq!(reasons(&export(&mut s, &ids, &out, json!({})).0), [Some("upToDate")]);
 }
 
+/// While an export waits, another library, or its record, comes to the path of the one it was started in. The same photo
+/// number and file there are no reason to replace that library's export, nor does this one's go into its record.
+#[test]
+fn an_export_goes_by_no_other_library_s_record() {
+    let dir = TestDir::new("export-update-swapped");
+    for swapped in ["library", "record", "library without a record"] {
+        let folder = dir.join(swapped);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (library, other, out) = (folder.join("library"), folder.join("other"), folder.join("out"));
+        std::fs::write(folder.join("shot.jpg"), picture(90, "jpeg")).unwrap();
+        let open = |library: &Path| {
+            let mut s = Session::new().with_fs();
+            s.open_library(library, false).unwrap();
+            s.execute("library.import", &json!({"paths": [folder.join("shot.jpg").to_string_lossy()]})).unwrap();
+            let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+            (s, ids)
+        };
+        let (mut s, ids) = open(&library);
+        export(&mut s, &ids, &out, json!({}));
+        expose(&mut s, ids[0], 1.5);
+        let options = ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "conflict": "update"}));
+        let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+        let [items, later] = [(); 2].map(|()| prepare_batch(&mut s, &ids, &options).unwrap());
+        s.close_library().unwrap();
+        drop(s);
+
+        let (mut s, their_ids) = open(&other);
+        assert_eq!(their_ids, ids);
+        if swapped != "library without a record" {
+            let (files, _) = export(&mut s, &ids, &out, json!({"conflict": "overwrite", "quality": 40}));
+            assert!(files[0]["path"].is_string(), "{files:?}");
+        }
+        s.close_library().unwrap();
+        drop(s);
+        let record = |library: &Path| std::fs::read(library.join("exports.jsonl")).ok();
+        let (exported, theirs) = (std::fs::read(out.join("shot.jpg")).unwrap(), record(&other));
+        if swapped == "record" {
+            std::fs::copy(other.join("exports.jsonl"), library.join("exports.jsonl")).unwrap();
+        } else {
+            std::fs::rename(&library, folder.join("away")).unwrap();
+            std::fs::rename(&other, &library).unwrap();
+        }
+
+        let run = |items| run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+        let files = run(items);
+        assert_eq!(reasons(&files), [Some("unknown")], "{swapped}: {files:?}");
+        assert!(std::fs::read(out.join("shot.jpg")).unwrap() == exported, "{swapped}");
+
+        // with nothing in its place the photo is written
+        std::fs::remove_file(out.join("shot.jpg")).unwrap();
+        let files = run(later);
+        assert!(files[0]["path"].is_string(), "{swapped}: {files:?}");
+        assert!(record(&library) == theirs, "{swapped}");
+    }
+}
+
 /// The record is the library's: it is there after a restart, and an original replaced on disk makes its export out of date.
 #[test]
 fn update_knows_the_library_s_exports_after_it_is_opened_again() {

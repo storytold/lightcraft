@@ -326,14 +326,17 @@ With `skip`, a collision returns a `{"skipped": path}` entry.
 
 `update` exports a set again without touching what needn't be. The library keeps a record of the files its exports wrote
 (`exports.jsonl`: the path, a hash of the content, and a hash of what it was made from: the edit, options, metadata,
-original file and LightCraft version). An existing file is
+original file and LightCraft version). Its first line, `{"lightcraftExports":1,"id":…}`, marks it as LightCraft's. Another
+program's file of that name is never changed, and the library's exports are then remembered only while it is open: move
+that file away to have the record kept. An existing file is
 
 - replaced when an export of this library wrote it for the same photo, it still has that content, and the photo would
   now come out differently;
 - left alone when it is up to date, without rendering the photo: `{"skipped": path, "reason": "upToDate"}`;
 - kept when it isn't as the export wrote it (`"reason": "changed"`), or no export of this library is known to have
-  written it (`"unknown"`: also files exported before the record existed, or from another library). A session without a
-  library on disk remembers its exports only until it ends.
+  written it (`"unknown"`: also files exported before the record existed, or from another library, and every file when the
+  record can't be read, or another one is in its place by the time the export runs). A session without a library on disk
+  remembers its exports only until it ends.
 
 A file this library exported from another photo counts as taken, so the name gets a number as with `unique`.
 The result of every export has `counts: {written, upToDate, skipped, failed}`; `skipped` doesn't include the files
