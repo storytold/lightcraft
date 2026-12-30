@@ -3295,11 +3295,12 @@ impl Session {
     }
 
     /// "Constrain Crop" keeps the stored crop inside the warped photo, as Lightroom does (issue
-    /// #1927): turning it on, or an edit that changes the warp (Geometry, Upright, lens corrections
-    /// that move pixels, their sections' eyes) while it is on, shrinks the crop about its centre until no blank corner
-    /// is left, so the Crop tool shows what the render keeps. Where the warp takes the crop's centre off the photo, the
-    /// crop moves to a part of itself that is on it ([`lightcraft_pipeline::geometry::Frame::stored_crop`]). An edit of
-    /// the crop itself is left as drawn (the render still constrains it).
+    /// #1927): turning it on, or an edit that changes where the warp puts the photo's pixels (Geometry, Upright, lens
+    /// corrections that move them, their sections' eyes) while it is on, shrinks the crop about its centre until no
+    /// blank corner is left, so the Crop tool shows what the render keeps. Where no such shrink does (the warp takes the
+    /// crop's centre off the photo), the crop moves to a part of itself that is on it, and stays as asked where none is
+    /// found ([`lightcraft_pipeline::geometry::Frame::stored_crop`]). An edit of the crop itself is left as drawn (the
+    /// render still constrains it).
     pub(crate) fn fit_constrained_crop(&self, id: PhotoId, d: DevelopSettings) -> DevelopSettings {
         self.fit_carried_crop(id, d, &Value::Null)
     }
@@ -3324,7 +3325,7 @@ impl Session {
         if !turned_on && frame.same_mapping(&frame_of(before)) {
             return d;
         }
-        // where no part of the crop shows only the photo, it stays as asked (the render constrains it)
+        // where no part of the crop is found to show only the photo, it stays as asked (the render constrains it)
         if let Some(rect) = frame.stored_crop(&d.crop.geometry) {
             d.crop.geometry.rect = rect;
         }

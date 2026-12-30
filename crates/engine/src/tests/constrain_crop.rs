@@ -286,8 +286,8 @@ fn an_offset_past_the_crops_centre_moves_the_crop_onto_the_photo() {
     assert!(smaller(corner, whole));
 }
 
-/// A DNG's lens warp can keep every point where it is: its strength is no change of the warp, and a crop drawn by hand
-/// stays.
+/// A DNG's lens warp can keep every point where it is, on its own or by one stage undoing another: its strength is no
+/// change of the warp, and a crop drawn by hand stays.
 #[test]
 fn an_identity_lens_warp_leaves_a_hand_drawn_crop() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
@@ -300,7 +300,13 @@ fn an_identity_lens_warp_leaves_a_hand_drawn_crop() {
     let mut stages = [None; WARP_STAGES];
     stages[0] = Some(EmbeddedWarpStage { planes: [k; 3], center: centre, radius: 0.6, reciprocal: true });
     let chain = EmbeddedLens { stages, ..EmbeddedLens::default() };
-    for lens in [plain, chain] {
+    // one stage doubles every point's distance from the centre, the other halves it
+    k[0] = 2.0;
+    for (stage, reciprocal) in stages.iter_mut().zip([false, true]) {
+        *stage = Some(EmbeddedWarpStage { planes: [k; 3], center: centre, radius: 0.6, reciprocal });
+    }
+    let cancelling = EmbeddedLens { stages, ..EmbeddedLens::default() };
+    for lens in [plain, chain, cancelling] {
         let mut s = Session::with_demo();
         let id = s.active().unwrap();
         s.catalog.apply(lightcraft_catalog::Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();

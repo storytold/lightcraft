@@ -107,31 +107,6 @@ impl Warp {
             || (self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.warp.is_some() || l.has_stages()))
     }
 
-    /// The part that moves pixels: without the gains, and without a lens correction that has no effect (turned down to
-    /// nothing, or with coefficients that keep every point where it is, as some DNGs carry).
-    pub(crate) fn mapping(&self) -> Warp {
-        let lens = self
-            .lens
-            .filter(|_| self.lens_dist != 0.0)
-            .map(|l| EmbeddedLens {
-                warp: l.warp.filter(|w| w.planes.iter().any(|k| *k != [1.0, 0.0, 0.0, 0.0, 0.0, 0.0])),
-                // identity: `kr0` is 1, the other radial and the tangential terms are 0, whatever the valid radii
-                stages: l.stages.map(|st| st.filter(|st| st.planes.iter().any(|k| k[0] != 1.0 || k[1..17].iter().any(|c| *c != 0.0)))),
-                vignette: None,
-                ..l
-            })
-            .filter(|l| l.warp.is_some() || l.has_stages());
-        Warp {
-            lens,
-            lens_dist: if lens.is_some() { self.lens_dist } else { 0.0 },
-            persp: self.persp,
-            persp_inv: self.persp_inv,
-            k1: self.k1,
-            ca: self.ca,
-            ..Warp::identity(self.w, self.h)
-        }
-    }
-
     /// Whether the embedded lens warp is a `WarpRectilinear2` chain, whose degree-14 polynomials are ill-conditioned
     /// in `f32` (terms of 1e5 cancelling to 1): a renderer that works in `f32` must sample on the CPU.
     pub fn needs_f64(&self) -> bool {

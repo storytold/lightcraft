@@ -32,21 +32,36 @@ fn limiting_warp(warp: Option<&Warp>, with_persp: bool) -> Option<std::borrow::C
     o.moves_pixels().then_some(std::borrow::Cow::Owned(o))
 }
 
+/// How far inside each edge of an `ow × oh` photo the point `p` of a crop (its own 0..1 coordinates, `a` maps them to
+/// transformed pixels) is read from on plane `ch`, as shares of the photo's size; negative past the edge.
+fn edge_margins(wp: &Warp, a: &Affine, ow: f64, oh: f64, p: Point, ch: usize) -> [f64; 4] {
+    let s = wp.to_source(a.apply(p), ch);
+    let (x, y) = (s.x / ow, s.y / oh);
+    [x + 1e-6, 1.0 + 1e-6 - x, y + 1e-6, 1.0 + 1e-6 - y]
+}
+
+/// The points a part of a crop is tested at: its boundary, as offsets from its centre for a part of size 1.
+fn outline() -> impl Iterator<Item = Vec2> {
+    (0..=48).flat_map(|i| {
+        let u = i as f64 / 48.0 - 0.5;
+        [(u, -0.5), (u, 0.5), (-0.5, u), (0.5, u)].map(|(x, y)| Vec2::new(x, y))
+    })
+}
+
+/// The colour planes to test.
+fn planes(wp: &Warp) -> &'static [usize] {
+    if wp.per_channel() { &[0, 1, 2] } else { &[1] }
+}
+
 /// Whether a part of `crop` on an `ow × oh` photo shows only the photo through `wp`: the part `t` times the crop's size
 /// about `c`, in the crop's own 0..1 coordinates.
 fn crop_fits<'a>(wp: &'a Warp, crop: &CropGeometry, ow: f64, oh: f64) -> impl Fn(Point, f64) -> bool + 'a {
-    let planes: &[usize] = if wp.per_channel() { &[0, 1, 2] } else { &[1] };
+    let planes = planes(wp);
     let a = crop.output_to_source(ow, oh, 1.0, 1.0);
     move |c: Point, t: f64| {
-        (0..=48).all(|i| {
-            let u = i as f64 / 48.0;
-            [(u, 0.0), (u, 1.0), (0.0, u), (1.0, u)].iter().all(|&(x, y)| {
-                let p = Point::new(c.x + t * (x - 0.5), c.y + t * (y - 0.5));
-                planes.iter().all(|&ch| {
-                    let s = wp.to_source(a.apply(p), ch);
-                    s.x >= -1e-6 * ow && s.y >= -1e-6 * oh && s.x <= ow * (1.0 + 1e-6) && s.y <= oh * (1.0 + 1e-6)
-                })
-            })
+        outline().all(|d| {
+            let p = Point::new(c.x + t * d.x, c.y + t * d.y);
+            planes.iter().all(|&ch| edge_margins(wp, &a, ow, oh, p, ch).iter().all(|m| *m >= 0.0))
         })
     }
 }
@@ -60,22 +75,13 @@ fn largest_fit(fits: impl Fn(f64) -> bool, mut lo: f64, mut hi: f64, steps: u32)
     lo
 }
 
-/// The part of a crop to keep, as its centre and scale in the crop's own coordinates ([`crop_fits`]): the crop shrunk
-/// about its centre, else the largest part found elsewhere in it. `None` when none of at least [`MIN_FIT`] is found.
-fn fitting_part(fits: impl Fn(Point, f64) -> bool) -> Option<(Point, f64)> {
-    let middle = Point::new(0.5, 0.5);
-    if fits(middle, 1.0) {
-        return Some((middle, 1.0));
-    }
-    let t = largest_fit(|t| fits(middle, t), 0.0, 1.0, 30);
-    if t >= MIN_FIT {
-        return Some((middle, t));
-    }
-    const N: u32 = 64;
+/// The largest part of at least [`MIN_FIT`] that `fits` ([`crop_fits`]) about the centres of a grid over the crop.
+fn largest_on_grid(fits: impl Fn(Point, f64) -> bool) -> Option<(Point, f64)> {
+    const N: u32 = 32;
     let at = |i: u32| f64::from(i) / f64::from(N);
     let mut centres: Vec<Point> = (1..N).flat_map(|i| (1..N).map(move |j| Point::new(at(i), at(j)))).collect();
     // nearest the crop's centre first, so that of parts alike in size the nearest is kept
-    centres.sort_by(|a, b| a.dist(middle).total_cmp(&b.dist(middle)));
+    centres.sort_by(|a, b| a.dist(Point::new(0.5, 0.5)).total_cmp(&b.dist(Point::new(0.5, 0.5))));
     let mut best: Option<(Point, f64)> = None;
     for c in centres {
         // the largest part about `c` that stays within the crop, and the size it must reach to be kept
@@ -87,6 +93,101 @@ fn fitting_part(fits: impl Fn(Point, f64) -> bool) -> Option<(Point, f64)> {
         }
     }
     best
+}
+
+/// The largest part of `crop` of at least [`MIN_FIT`] that shows only the photo, wherever in the crop it is, as its
+/// centre and scale ([`crop_fits`]). `None` when none is found.
+///
+/// A grid of centres, then an ellipsoid search over centre and scale for a larger part. Through a perspective warp the
+/// parts that fit are a convex set, so the search finds the largest however thin the strip of photo left in the crop
+/// is, which the grid can step over. A lens warp bends the edges and can make the set non-convex, which the grid is
+/// for: a part returned still fits, but a larger one, or a very thin one, may be missed.
+fn largest_part(wp: &Warp, crop: &CropGeometry, ow: f64, oh: f64) -> Option<(Point, f64)> {
+    let planes = planes(wp);
+    let a = crop.output_to_source(ow, oh, 1.0, 1.0);
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    // centre x, centre y, scale; the ellipsoid `q` about `x` starts around all of 0..1 of each
+    let mut x = [0.5; 3];
+    let mut q = [[0.75, 0.0, 0.0], [0.0, 0.75, 0.0], [0.0, 0.0, 0.75]];
+    let mut best = largest_on_grid(crop_fits(wp, crop, ow, oh));
+    for _ in 0..600 {
+        let [cx, cy, t] = x;
+        // `cut` points into the half of the ellipsoid to drop
+        let cut = if t < best.map_or(MIN_FIT, |(_, t)| t) {
+            [0.0, 0.0, -1.0]
+        } else if cx - t / 2.0 < 0.0 {
+            [-1.0, 0.0, 0.5]
+        } else if cx + t / 2.0 > 1.0 {
+            [1.0, 0.0, 0.5]
+        } else if cy - t / 2.0 < 0.0 {
+            [0.0, -1.0, 0.5]
+        } else if cy + t / 2.0 > 1.0 {
+            [0.0, 1.0, 0.5]
+        } else {
+            // the point of the part that reaches furthest past the photo
+            let mut worst: Option<(f64, Vec2, usize, usize)> = None;
+            for d in outline() {
+                let p = Point::new(cx + t * d.x, cy + t * d.y);
+                for &ch in planes {
+                    for (edge, m) in edge_margins(wp, &a, ow, oh, p, ch).into_iter().enumerate() {
+                        if (m < 0.0 || m.is_nan()) && worst.is_none_or(|w| m < w.0) {
+                            worst = Some((m, d, ch, edge));
+                        }
+                    }
+                }
+            }
+            match worst {
+                // towards the photo: up the margin's slope
+                Some((_, d, ch, edge)) => {
+                    let margin = |dx: f64, dy: f64| edge_margins(wp, &a, ow, oh, Point::new(cx + t * d.x + dx, cy + t * d.y + dy), ch)[edge];
+                    let h = 1e-6;
+                    let (gx, gy) = (margin(h, 0.0) - margin(-h, 0.0), margin(0.0, h) - margin(0.0, -h));
+                    [-gx, -gy, -(gx * d.x + gy * d.y)]
+                }
+                // it fits, and is the largest yet: only larger ones are of interest now
+                None => {
+                    best = Some((Point::new(cx, cy), t));
+                    [0.0, 0.0, -1.0]
+                }
+            }
+        };
+        let length = dot(cut, cut).sqrt();
+        let cut = cut.map(|v| v / length);
+        let qc = q.map(|row| dot(row, cut));
+        let width = dot(cut, qc);
+        // narrowed down to nothing (or no slope to follow)
+        if !(width.is_finite() && width > 1e-18) {
+            break;
+        }
+        let u = qc.map(|v| v / width.sqrt());
+        x = std::array::from_fn(|i| x[i] - u[i] / 4.0);
+        q = std::array::from_fn(|i| std::array::from_fn(|j| 9.0 / 8.0 * (q[i][j] - 0.5 * u[i] * u[j])));
+    }
+    best
+}
+
+/// The part of a crop to keep, as its centre and scale in the crop's own coordinates ([`crop_fits`]): the crop shrunk
+/// about its centre, else the largest part found elsewhere in it, as near that centre as it can slide. `None` when none
+/// of at least [`MIN_FIT`] is found.
+fn fitting_part(wp: &Warp, crop: &CropGeometry, ow: f64, oh: f64) -> Option<(Point, f64)> {
+    let fits = crop_fits(wp, crop, ow, oh);
+    let middle = Point::new(0.5, 0.5);
+    if fits(middle, 1.0) {
+        return Some((middle, 1.0));
+    }
+    let t = largest_fit(|t| fits(middle, t), 0.0, 1.0, 30);
+    if t >= MIN_FIT {
+        return Some((middle, t));
+    }
+    let (mut c, t) = largest_part(wp, crop, ow, oh)?;
+    // parts alike in size can lie anywhere along a strip: slide this one back towards the middle, one axis at a time
+    for _ in 0..4 {
+        for axis in [0, 1] {
+            let goal = if axis == 0 { Point::new(middle.x, c.y) } else { Point::new(c.x, middle.y) };
+            c = if fits(goal, t) { goal } else { c.lerp(goal, largest_fit(|l| fits(c.lerp(goal, l), t), 0.0, 1.0, 30)) };
+        }
+    }
+    Some((c, t))
 }
 
 /// The geometric frame of a render.
@@ -183,21 +284,41 @@ impl Frame {
     }
 
     /// Whether both frames show each pixel of the photo at the same place, crop and flips aside: what a control changes
-    /// that only brightens the photo, or has no effect now (its section or the lens profile is off), is the same.
+    /// that only brightens the photo, or has no effect now (its section or the lens profile is off), is the same, and so
+    /// are lens warps that move nothing, on their own or by undoing each other. Compared where the warps put a grid of
+    /// points, not by their coefficients.
     pub fn same_mapping(&self, other: &Frame) -> bool {
-        let mapping = |f: &Frame| f.warp.as_ref().map(Warp::mapping).filter(Warp::moves_pixels);
-        (self.orient, self.ow, self.oh) == (other.orient, other.ow, other.oh) && mapping(self) == mapping(other)
+        if (self.orient, self.ow, self.oh) != (other.orient, other.ow, other.oh) {
+            return false;
+        }
+        if self.warp == other.warp {
+            return true;
+        }
+        let identity = Warp::identity(self.ow, self.oh);
+        let (a, b) = (self.warp.as_ref().unwrap_or(&identity), other.warp.as_ref().unwrap_or(&identity));
+        let near = 1e-6 * self.ow.max(self.oh);
+        // (bits first: a broken warp's infinite or NaN positions are the same where both have them)
+        let same = |x: f64, y: f64| x.to_bits() == y.to_bits() || (x - y).abs() <= near;
+        const N: u32 = 32;
+        (0..=N).all(|i| {
+            (0..=N).all(|j| {
+                let p = Point::new(self.ow * f64::from(i) / f64::from(N), self.oh * f64::from(j) / f64::from(N));
+                (0..3).all(|ch| {
+                    let (s, t) = (a.to_source(p, ch), b.to_source(p, ch));
+                    same(s.x, t.x) && same(s.y, t.y)
+                })
+            })
+        })
     }
 
     /// The crop "Constrain Crop" stores for `requested` on this frame's warp, perspective included: `requested` shrunk
     /// about its centre until it shows only the photo, or, where no such shrink does (its centre is off the warped
-    /// photo), the largest part of it of the same shape that does. `None` when no part of it does: the render's smallest
-    /// shrink must not be stored, as the render would shrink it a second time.
+    /// photo), the largest part of it of the same shape found to (`largest_part`). `None` when none of at least the
+    /// render's smallest shrink is found: that shrink must not be stored, as the render would shrink it a second time.
     pub fn stored_crop(&self, requested: &CropGeometry) -> Option<Rect> {
         let crop = requested.bounded(self.ow, self.oh);
         let Some(wp) = limiting_warp(self.warp.as_ref(), true) else { return Some(crop.rect) };
-        let fits = crop_fits(&wp, &crop, self.ow, self.oh);
-        let (about, t) = fitting_part(fits)?;
+        let (about, t) = fitting_part(&wp, &crop, self.ow, self.oh)?;
         if t >= 1.0 {
             return Some(crop.rect);
         }
@@ -912,6 +1033,29 @@ mod tests {
         assert!(w <= 12_000.0 && h <= 8_000.0, "{w} x {h}");
         // an untouched photo is its own size
         assert_eq!(crate::native_output_size(6000, 4000, &DevelopSettings::default()), (6000.0, 4000.0));
+    }
+
+    /// An Offset that takes the crop's centre off the photo: Constrain Crop stores a part of the crop that is on it,
+    /// and the render keeps that part as stored, down to a strip just as tall as the smallest part.
+    #[test]
+    fn a_crop_stored_past_an_offset_is_the_one_rendered() {
+        let mut s = DevelopSettings::default();
+        s.geometry.constrain_crop = true;
+        // what is left of an 8000 × 2000 photo at the top: 990, 50 and 40 px (2% of its height)
+        for offset_y in [50.5, 97.5, 98.0] {
+            s.geometry.offset_y = offset_y;
+            s.crop.geometry.rect = Rect::UNIT;
+            let rect = Frame::new(8000, 2000, &s, false).stored_crop(&s.crop.geometry).unwrap();
+            // in the middle of the strip, as near the crop's centre as it can be
+            assert!((rect.center().x - 0.5).abs() < 1e-3 && rect.center().y < 0.5, "{offset_y}: {rect:?}");
+            s.crop.geometry.rect = rect;
+            let drawn = Frame::new(8000, 2000, &s, true).crop.rect;
+            let apart = [drawn.x0 - rect.x0, drawn.y0 - rect.y0, drawn.x1 - rect.x1, drawn.y1 - rect.y1];
+            assert!(apart.iter().all(|d| d.abs() < 1e-6), "{offset_y}: stored {rect:?}, drawn {drawn:?}");
+        }
+        // less than the smallest part is left
+        s.geometry.offset_y = 98.5;
+        assert_eq!(Frame::new(8000, 2000, &s, false).stored_crop(&CropGeometry::default()), None);
     }
 
     #[test]
