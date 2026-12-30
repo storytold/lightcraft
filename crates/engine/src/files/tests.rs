@@ -2436,9 +2436,10 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
 
 /// Setting up an export happens on the window's thread. When the file the preview was allowed for is noted already, as the
 /// Export dialog's worker does, the raw isn't read there, but by the export: which still finds another file at its place.
+/// Copy Active Photo notes the file itself, and doesn't read it there either.
 #[test]
 fn setting_up_an_export_does_not_read_a_file_noted_before() {
-    use crate::export::{BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_batch};
+    use crate::export::{BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_batch, prepare_copy};
     use std::time::{Duration, UNIX_EPOCH};
     let dir = std::env::temp_dir().join(format!("lc-preview-only-noted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2463,7 +2464,7 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         format: ExportFormat::Png,
         resize: Some(Resize::long_edge(16)),
         allow_preview_only: true,
-        preview_only_photos: Some(vec![id]),
+        preview_only_photos: Some(std::sync::Arc::new([id].into())),
         preview_only_files: noted.into(),
         ..Default::default()
     };
@@ -2480,6 +2481,30 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         match waiting.run() {
             Ok(_) => assert!(!replaced, "another file was exported"),
             Err(e) => assert!(replaced && e.contains("headers.cr3"), "{e}"),
+        }
+    }
+
+    // (only written, so the drive can give the time of its last change as its modification time)
+    let fresh = dir.join("fresh.cr3");
+    std::fs::write(&fresh, &imported).unwrap();
+    let modified = std::fs::metadata(&fresh).unwrap().modified().unwrap();
+    let mut s = crate::Session::new().with_fs();
+    let report = crate::import::import_with(&mut s, &[fresh.to_string_lossy().into_owned()], &headers).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_none(), "a real sparse import");
+    let shown = ExportOptions { preview_only_photos: None, preview_only_files: Default::default(), ..allowed };
+    for replaced in [false, true] {
+        BEFORE_HASH.set(Some(Box::new(|| ())));
+        let waiting = prepare_copy(&mut s, id, &shown).unwrap();
+        assert!(BEFORE_HASH.take().is_some(), "the file was read while the copy was set up");
+        if replaced {
+            std::fs::rename(&fresh, dir.join("aside.cr3")).unwrap();
+            std::fs::write(&fresh, &other).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&fresh).unwrap().set_modified(modified).unwrap();
+        }
+        match waiting.clipboard_image(Default::default()) {
+            Ok(image) => assert!(!replaced && image.is_some(), "another file was copied"),
+            Err(e) => assert!(replaced && e.contains("fresh.cr3"), "{e}"),
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -2523,7 +2548,7 @@ fn allowing_the_preview_covers_a_header_only_import_found_to_need_it_by_the_expo
 
     let refused = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), ..Default::default() };
     assert!(prepare_export(&mut s, id, &refused, 1).unwrap().run().is_err(), "it needs permission");
-    for ids in [None, Some(vec![id])] {
+    for ids in [None, Some(std::sync::Arc::new([id].into()))] {
         let allowed = ExportOptions { allow_preview_only: true, preview_only_photos: ids.clone(), ..refused.clone() };
         if let Err(e) = prepare_export(&mut s, id, &allowed, 1).unwrap().run() {
             panic!("allowed for {ids:?}: {e}");
@@ -2586,9 +2611,10 @@ fn an_export_asks_before_it_uses_an_embedded_preview_kept_in_memory() {
     show(&mut s);
     let error = export_photo(&mut s, id, &refused, 1).err().expect("exported without asking");
     assert!(error.contains("warm.cr3"), "{error}");
-    let for_another = ExportOptions { preview_only_photos: Some(vec![lightcraft_catalog::PhotoId(id.0 + 1)]), ..allowed.clone() };
+    let only = |id: u64| Some(std::sync::Arc::new([lightcraft_catalog::PhotoId(id)].into()));
+    let for_another = ExportOptions { preview_only_photos: only(id.0 + 1), ..allowed.clone() };
     assert!(export_photo(&mut s, id, &for_another, 1).is_err());
-    export_photo(&mut s, id, &ExportOptions { preview_only_photos: Some(vec![id]), ..allowed }, 1).unwrap();
+    export_photo(&mut s, id, &ExportOptions { preview_only_photos: only(id.0), ..allowed }, 1).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

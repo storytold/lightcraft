@@ -97,8 +97,8 @@ pub struct PreviewUse {
 /// `None`: not known, so no file can be told to be the one allowed.
 enum Known {
     Now(Option<Hash128>),
-    /// Which `file` was allowed is known already ([`allowed_files`]), so its bytes are read only when they are asked for,
-    /// on the export's worker: the window's thread, which sets the export up, must not wait for a whole raw.
+    /// Which `file` was allowed is known already ([`allowed_files`], [`prepare_copy`]), so its bytes are read only when they
+    /// are asked for, on the export's worker: the window's thread, which sets the export up, must not wait for a whole raw.
     Later {
         photo: Arc<Photo>,
         file: String,
@@ -191,8 +191,8 @@ impl ExportOptions {
 
 /// The hash of the bytes of a photo's file that the library took in without reading all of them (a Lightroom import
 /// describes a raw from its headers), read when its embedded JPEG is allowed, or later when it is known which file was
-/// `allowed` ([`allowed_files`]). `None` when the file can't be read, is not that one, or is not the one imported any more
-/// by its size or modification time.
+/// `allowed` ([`allowed_files`], [`prepare_copy`]). `None` when the file can't be read, is not that one, or is not the one
+/// imported any more by its size or modification time.
 fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
     use std::io::Read;
     let Source::File { path } = &p.source else { return None };
@@ -213,9 +213,32 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
         change();
     }
     let hash = crate::cmd::missing::hash_reader((&file).take(p.file_size))?;
-    let is_allowed = || allowed.is_none_or(|then| stamp(&file).as_deref().unwrap_or(&hash) == then);
+    let is_allowed = || {
+        allowed.is_none_or(|then| match identity(&file) {
+            Some((now, tells)) => now == then || (!tells && hash == then),
+            None => hash == then,
+        })
+    };
     // (asked again: the file can be written in place while it is read)
     if is_imported() && is_allowed() { Hash128::parse(&hash) } else { None }
+}
+
+/// [`super::prepare_export`] for a photo copied from the window, on the window's thread. A raw the library has no hash of can
+/// be on a slow drive: which file it has now is only noted here, and the worker reads it if its embedded JPEG is needed.
+/// That JPEG is refused when it can't be told which file it is ([`identity`]).
+pub fn prepare_copy(session: &mut crate::Session, id: PhotoId, o: &ExportOptions) -> Result<super::PreparedExport, String> {
+    let mut o = o.clone();
+    if o.allows_preview_of(id)
+        && !o.preview_only_files.contains_key(&id)
+        && let Some(p) = session.catalog.photo(id)
+        && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some())
+        && crate::cmd::missing::stored_hash(p).is_none()
+        && let Source::File { path } = &p.source
+    {
+        let now = crate::read_file::open_regular(path).ok().and_then(|file| identity(&file));
+        Arc::make_mut(&mut o.preview_only_files).insert(id, now.map(|(file, _)| file).unwrap_or_default());
+    }
+    super::prepare_export(session, id, &o, 1)
 }
 
 /// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]; empty for one that can't be read, which no
@@ -240,20 +263,29 @@ fn which_file(path: &str, stamp: impl FnOnce(&std::fs::File) -> Option<String>) 
 /// `None` where the drive doesn't record it (FAT and exFAT: no such time, or the modification time again), so that only
 /// the bytes tell.
 fn stamp(file: &std::fs::File) -> Option<String> {
+    identity(file).filter(|(_, tells)| *tells).map(|(stamp, _)| stamp)
+}
+
+/// The [`stamp`] of `file`, and whether its time is known to be that of any change. When it is the modification time, the
+/// drive may record no other, or nothing but the file's bytes was changed last. `None` where the drive gives neither a time
+/// that tells nor an id of the file.
+fn identity(file: &std::fs::File) -> Option<(String, bool)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let now = file.metadata().ok()?;
         let changed = (now.ctime(), now.ctime_nsec());
-        (changed != (now.mtime(), now.mtime_nsec())).then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
+        Some((format!("{} {} {changed:?}", now.dev(), now.ino()), changed != (now.mtime(), now.mtime_nsec())))
     }
     #[cfg(windows)]
     {
         use lightcraft_catalog::safe_file::{open_file_change_time, open_file_id};
         use std::os::windows::fs::MetadataExt;
         let modified = file.metadata().ok()?.last_write_time();
-        let changed = open_file_change_time(file).filter(|at| u64::try_from(*at) != Ok(modified))?;
-        Some(format!("{:?} {changed}", open_file_id(file)))
+        let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified);
+        let id = open_file_id(file);
+        // (two files can have the same modification time, so that alone doesn't tell which one it is)
+        (changed.is_some() || id.is_some()).then(|| (format!("{id:?} {}", changed.unwrap_or(modified)), changed.is_some()))
     }
     #[cfg(not(any(unix, windows)))]
     {

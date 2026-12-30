@@ -582,7 +582,10 @@ impl ExportOptions {
             photos_album: s("photosAlbum").map_or(d.photos_album, |a| a.trim().to_string()),
             hdr_transfer: s("hdrTransfer").and_then(HdrCurve::parse).unwrap_or(d.hdr_transfer),
             allow_preview_only: p.get(ALLOW_PREVIEW_ONLY).is_some_and(|v| v.as_bool().unwrap_or(v.is_array())),
-            preview_only_photos: p.get(ALLOW_PREVIEW_ONLY).and_then(Value::as_array).map(|ids| ids.iter().filter_map(allowed_photo).collect()),
+            preview_only_photos: p
+                .get(ALLOW_PREVIEW_ONLY)
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(allowed_photo).collect::<std::collections::HashSet<_>>().into()),
             preview_only_files: p
                 .get(ALLOW_PREVIEW_ONLY)
                 .and_then(Value::as_array)
