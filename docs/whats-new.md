@@ -575,7 +575,8 @@
   the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back (with filters on, a click on the
   label in Detail clears those too). Nothing is saved: they also return when LightCraft restarts or opens another
   library (issue #7338).
-- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`.
+- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`. In Compare
+  and Survey `library.select` refuses a hidden photo.
 - Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
   where Delete could take away a mask of its own.
 - **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.

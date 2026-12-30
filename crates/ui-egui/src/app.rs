@@ -649,6 +649,7 @@ impl LightcraftApp {
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
+        panels::compare::check_selection(self, id, &params)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale

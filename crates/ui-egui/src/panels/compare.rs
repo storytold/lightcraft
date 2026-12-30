@@ -40,6 +40,16 @@ pub fn refuse_hidden(app: &LightcraftApp, id: PhotoId) -> Result<(), String> {
     if app.session.is_hidden(id) { Err(format!("photo {} is hidden: show the hidden photos again first (library.showHidden)", id.0)) } else { Ok(()) }
 }
 
+/// Compare and Survey don't show a hidden photo, so a script can't select one there: the selection would become other
+/// photos than it asked for, and its next command would act on those.
+pub(crate) fn check_selection(app: &LightcraftApp, command: &str, params: &Value) -> Result<(), String> {
+    if command != "library.select" || !culling(app) {
+        return Ok(());
+    }
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten().chain(params.get("active"));
+    ids.filter_map(Value::as_u64).try_for_each(|id| refuse_hidden(app, PhotoId(id)))
+}
+
 /// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
 /// selected photo, else against its neighbour in the view.
 pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
@@ -198,8 +208,8 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     photos
 }
 
-/// Automation can select a photo that is hidden (`photo.hide`). Compare and Survey don't show it, so there it leaves the
-/// selection, and a photo on screen is active in its place: what is rated, edited or deleted is one that shows.
+/// A photo hidden (`photo.hide`) in Compare or Survey, or selected by automation before one of them opened, isn't shown
+/// there. It leaves the selection, and a photo on screen is active in its place: what is rated, edited or deleted is one that shows.
 pub(crate) fn deselect_hidden(app: &mut LightcraftApp) {
     let selection = &app.session.selection;
     if !culling(app) || !selection.ids.iter().chain(&selection.active).any(|id| app.session.is_hidden(*id)) {

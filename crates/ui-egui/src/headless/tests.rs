@@ -817,12 +817,38 @@ fn a_hidden_active_photo_is_not_rated_in_the_comparisons() {
             assert_eq!(r["ok"], true, "{r}");
             h.request("ui.key", json!({"key": "3"}), t);
             rated(&mut h, 3);
-            // selected in the view, and rated before another frame is drawn
-            h.app.run("library.select", select).unwrap();
+            // in the view itself it can't be selected
+            assert!(h.app.run("library.select", select).is_err());
             let _ = crate::menubar::run_item(&mut h.app, "photo.rate", json!({"rating": 4}));
             rated(&mut h, 4);
         }
     }
+}
+
+/// In Compare a script that selects a hidden photo is refused: nothing else is selected in its place, for the script's next
+/// command to act on.
+#[test]
+fn a_hidden_photo_cannot_be_selected_beside_the_compared_pair() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let mut run = |command: &str, params: serde_json::Value| h.request("engine.execute", json!({"command": command, "params": params}), t);
+    run("photo.hide", json!({"ids": [ids[2]]}));
+    run("library.select", json!({"ids": ids[..2]}));
+    run("view.compare", json!({}));
+    run("library.select", json!({"ids": [ids[0]]}));
+    let selection = |r: serde_json::Value| r["result"]["selection"].clone();
+    let before = selection(run("library.state", json!({})));
+    assert!(before.to_string().contains(&ids[0].to_string()), "{before}");
+    for select in [json!({"ids": [ids[2]]}), json!({"ids": [ids[0], ids[2]]}), json!({"ids": [ids[2]], "mode": "add"})] {
+        let r = run("library.select", select.clone());
+        assert_eq!(r["ok"], false, "{select}: {r}");
+        assert_eq!(selection(run("library.state", json!({}))), before, "{select}");
+    }
+    run("photo.delete", json!({}));
+    let deleted = ids.iter().map(|id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().deleted);
+    assert_eq!(deleted.collect::<Vec<_>>(), [true, false, false]);
 }
 
 /// Esc in the search field gives back the search from before the edit, and the filter with it.
