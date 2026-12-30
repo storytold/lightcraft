@@ -339,7 +339,7 @@ mod tests {
         let preview = crate::smart::PreviewPath::new(&dir, &p);
         let mut candidates = preview.load_candidates();
         let (target, target_compat) = candidates.next().unwrap();
-        let (legacy, legacy_compat) = candidates.last().unwrap();
+        let (legacy, legacy_compat) = candidates.next().unwrap();
         assert_ne!(target, legacy);
 
         let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
@@ -391,8 +391,12 @@ mod tests {
         let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
         let mut bytes = crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.4; 3]), Some(&facts)).unwrap();
         // Keep valid framing and facts header, corrupt only the JPEG payload bytes.
-        let jpeg = bytes.iter().enumerate().filter(|&(_, byte)| *byte == b'\n').nth(1).unwrap().0 + 1;
-        let end = bytes.len() - 2;
+        let nl1 = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let nl2 = nl1 + 1 + bytes[nl1 + 1..].iter().position(|&b| b == b'\n').unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&bytes[nl1 + 1..nl2]).unwrap();
+        let tail = header.get("tail").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+        let jpeg = nl2 + 1;
+        let end = bytes.len() - tail - 2;
         bytes[jpeg + 2..end].fill(0);
         std::fs::write(&target, &bytes).unwrap();
         assert!(crate::smart::compatible_header(&target, target_compat));
