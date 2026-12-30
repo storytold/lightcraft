@@ -644,7 +644,7 @@ mod tests {
         // and it stays on the photo when it is moved, with that source for a later change of mode
         moved.points[0] = Point::new(0.2, 0.2);
         let moved = attach_edited(&fill, &moved, &frame).unwrap();
-        assert!(moved.on_photo && !near(moved.points[0], Point::new(0.2, 0.2)), "{moved:?}");
+        assert!(moved.on_photo && (moved.points[0].x - 0.2).abs() > 1e-6, "{moved:?}");
         assert_eq!(moved.source_offset, source_offset);
     }
 
