@@ -174,32 +174,33 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if resp.drag_started()
-        && let Some((spot, source, ..)) = press.and_then(hit)
+        && let Some(p0) = press
+        && let Some((spot, source, ..)) = hit(p0)
     {
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
+        app.gesture = Some(Gesture::SpotMove { spot, source, last: map.norm(p0), held: HeldSpot::of(app, spot) });
     }
-    if let Some(Gesture::SpotMove { spot, source, mut held }) = app.gesture.clone() {
+    if let Some(Gesture::SpotMove { spot, source, last, mut held }) = app.gesture.clone() {
         // The spot is known by its place in the list. An undo, or a script, may have put another one there (issue
         // #7122), or ended the drag's undo step: then the drag is over, though the button is still down.
         if let Some(h) = held.take_if(|h| !h.holds(app, spot)) {
             if app.session.interaction_serial() == Some(h.interaction) {
                 let _ = app.run("develop.endInteraction", json!({}));
             }
-            app.gesture = Some(Gesture::SpotMove { spot, source, held: None });
+            app.gesture = Some(Gesture::SpotMove { spot, source, last, held: None });
         }
         if held.is_some()
-            && resp.dragged()
+            && (resp.dragged() || resp.drag_stopped())
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-            let dn = [n.x - n0.x, n.y - n0.y];
+            let n = map.norm(q);
+            let dn = [n.x - last.x, n.y - last.y];
             if dn != [0.0, 0.0] {
                 let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
-                app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
+                app.gesture = Some(Gesture::SpotMove { spot, source, last: n, held: HeldSpot::of(app, spot) });
             }
         }
         if resp.drag_stopped() {
@@ -413,5 +414,57 @@ pub(super) fn eye_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         })
     {
         app.ui.eye = i;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_a_spot_pin_includes_movement_before_drag_started() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.install_framework(&ctx);
+        app.ui.tool = "heal".into();
+        app.ui.tool_overlay = ToolOverlay::Always;
+        app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
+        let canvas = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let frame = lightcraft_pipeline::geometry::Frame::new(100, 100, &DevelopSettings::default(), true);
+        let map = CanvasMap::new(&frame, canvas);
+        let id = app.session.active().unwrap();
+        let mut run = |events: &[egui::Event]| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), events: events.to_vec(), ..Default::default() }, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let resp = ui.interact(canvas, egui::Id::unique("test-spot-canvas"), egui::Sense::click_and_drag());
+                    let d = (*app.session.develop_of(id).unwrap()).clone();
+                    remove_overlay(&mut app, ui, &resp, &map, &d);
+                });
+            });
+            output.textures_delta.clear();
+        };
+
+        let p0 = map.screen(Point::new(0.5, 0.5));
+        let p_mid = egui::pos2(p0.x + 4.0, p0.y + 2.0);
+        let p1 = egui::pos2(p0.x + 20.0, p0.y + 12.0);
+        let p2 = egui::pos2(p0.x + 30.0, p0.y + 20.0);
+        let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+        run(&[egui::Event::PointerMoved(p0)]);
+        run(&[btn(p0, true)]);
+        run(&[egui::Event::PointerMoved(p_mid)]);
+        run(&[egui::Event::PointerMoved(p1)]);
+        run(&[egui::Event::PointerMoved(p2)]);
+        run(&[btn(p2, false)]);
+
+        let after = app.session.develop_of(id).unwrap().spots[0].points[0];
+        let expected = map.norm(p2);
+        assert!(
+            (after.x - expected.x).abs() < 1e-6 && (after.y - expected.y).abs() < 1e-6,
+            "spot pin should track press origin through drag: got {after:?}, expected {expected:?}"
+        );
+        assert!(app.gesture.is_none());
     }
 }

@@ -1036,86 +1036,108 @@ fn run(
         let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
         let fault = take_fault();
-        // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
-        let stop = |reason: &str| if fault.is_some() { mark_broken_here(reason) } else { mark_broken(reason) };
         let _ = ctx::take_failure(); // nothing left over from an earlier render on this thread
         let mut declined = false;
         let (r, scoped) = {
             let _scope = ctx::RenderScope::new(gpu);
             let errors = ctx::ErrorScopes::push(gpu);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                render::render(gpu, src, info, s, req, ext.as_deref(), fault, display, &mut declined)
+                // (never pending: a readback blocks natively)
+                pollster::block_on(render::render(gpu, src, info, s, req, ext.as_deref(), fault, display, &mut declined))
             }));
-            (r, errors.pop())
+            (r, pollster::block_on(errors.pop()))
         };
         // a render only the CPU does, found out from its plan: nothing reached the device, so this is neither a failure
         // nor a successful render
         if declined {
             return Err(Fallback::NotTried);
         }
-        // An error the device raised explains the readback failures that follow it; a buffer
-        // over the limit explains the errors its placeholder raises.
-        let failure = match (ctx::take_failure(), scoped) {
-            (Some(f), _) if f.kind == ctx::FailKind::Limit => Some(f),
-            (f, scoped) => scoped.or(f),
+        let Ok(r) = r else {
+            log::error!("gpu: render failed; using the CPU pipeline from now on");
+            stop("a GPU render panicked", fault);
+            let _ = ctx::take_failure();
+            let reason = "a GPU render panicked; the GPU is not used again".to_string();
+            record_fallback(reason.clone());
+            return Err(Fallback::Failed(reason));
         };
-        let reason = match (r, failure) {
-            (Err(_), _) => {
-                log::error!("gpu: render failed; using the CPU pipeline from now on");
-                stop("a GPU render panicked");
-                "a GPU render panicked; the GPU is not used again".to_string()
-            }
-            (Ok(r), Some(f)) => {
-                // the view's cached device stages may hold results of the failed passes
-                if let Some(e) = &ext {
-                    e.clear();
-                }
-                let what = match &r {
-                    Some(Output::Image(r)) => match &r.deep {
-                        Some(deep) => format!("{}×{}", deep.width, deep.height),
-                        None => format!("{}×{}", r.image.width, r.image.height),
-                    },
-                    Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
-                    None => "GPU render".into(),
-                };
-                let reason = match f.kind {
-                    ctx::FailKind::Fatal | ctx::FailKind::Incomplete => {
-                        if f.kind == ctx::FailKind::Incomplete && fault.is_none() {
-                            record_incomplete(&f.reason);
-                        }
-                        stop(&f.reason);
-                        format!("{what}: {}; the GPU is not used again", f.reason)
-                    }
-                    ctx::FailKind::OutOfMemory => {
-                        // an upload that ran out of memory left a zeroed buffer; the shared source
-                        // may be one, and the next render of the photo would reuse it
-                        render::release_shared_source();
-                        gpu.trim(0);
-                        format!("{what}: {}", f.reason)
-                    }
-                    ctx::FailKind::Limit | ctx::FailKind::Blank => format!("{what}: {}", f.reason),
-                };
-                log::warn!("gpu: rendering on the CPU instead: {reason}");
-                if render::profiling() {
-                    eprintln!("  gpu fallback to the CPU: {reason}");
-                }
-                reason
-            }
-            // a device error on another thread or a lost device during the render
-            (Ok(Some(_)), None) if BROKEN.load(Ordering::Relaxed) => {
-                format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
-            }
-            (Ok(Some(r)), None) => {
-                marked.succeeded();
-                return Ok(r);
-            }
-            // every path of `render::render` that gives up records a failure first; should one
-            // not, the CPU renders it rather than nothing
-            (Ok(None), None) => "GPU render: no image came back".to_string(),
-        };
-        record_fallback(reason.clone());
-        Err(Fallback::Failed(reason))
+        let r = conclude(gpu, r, scoped, ext.as_deref(), fault);
+        if r.is_ok() {
+            marked.succeeded();
+        }
+        r
     }
+}
+
+/// Stop using the GPU. A simulated failure does so on this thread only (see `BROKEN_HERE`).
+#[cfg(not(target_arch = "wasm32"))]
+fn stop(reason: &str, fault: Option<Fault>) {
+    if fault.is_some() { mark_broken_here(reason) } else { mark_broken(reason) }
+}
+
+/// A render that ran: its output, or why the CPU must render it instead. `scoped` is what the
+/// error scopes around it caught.
+#[cfg(not(target_arch = "wasm32"))]
+fn conclude(
+    gpu: &ctx::Gpu,
+    r: Option<Output>,
+    scoped: Option<ctx::Failure>,
+    ext: Option<&GpuStages>,
+    fault: Option<Fault>,
+) -> Result<Output, Fallback> {
+    // An error the device raised explains the readback failures that follow it; a buffer
+    // over the limit explains the errors its placeholder raises.
+    let failure = match (ctx::take_failure(), scoped) {
+        (Some(f), _) if f.kind == ctx::FailKind::Limit => Some(f),
+        (f, scoped) => scoped.or(f),
+    };
+    let reason = match (r, failure) {
+        (r, Some(f)) => {
+            // the view's cached device stages may hold results of the failed passes
+            if let Some(e) = ext {
+                e.clear();
+            }
+            let what = match &r {
+                Some(Output::Image(r)) => match &r.deep {
+                    Some(deep) => format!("{}×{}", deep.width, deep.height),
+                    None => format!("{}×{}", r.image.width, r.image.height),
+                },
+                Some(Output::Display { frame, .. }) => format!("{}×{}", frame.width, frame.height),
+                None => "GPU render".into(),
+            };
+            let reason = match f.kind {
+                ctx::FailKind::Fatal | ctx::FailKind::Incomplete => {
+                    if f.kind == ctx::FailKind::Incomplete && fault.is_none() {
+                        record_incomplete(&f.reason);
+                    }
+                    stop(&f.reason, fault);
+                    format!("{what}: {}; the GPU is not used again", f.reason)
+                }
+                ctx::FailKind::OutOfMemory => {
+                    // an upload that ran out of memory left a zeroed buffer; the shared source
+                    // may be one, and the next render of the photo would reuse it
+                    render::release_shared_source();
+                    gpu.trim(0);
+                    format!("{what}: {}", f.reason)
+                }
+                ctx::FailKind::Limit | ctx::FailKind::Blank => format!("{what}: {}", f.reason),
+            };
+            log::warn!("gpu: rendering on the CPU instead: {reason}");
+            if render::profiling() {
+                eprintln!("  gpu fallback to the CPU: {reason}");
+            }
+            reason
+        }
+        // a device error on another thread or a lost device during the render
+        (Some(_), None) if BROKEN.load(Ordering::Relaxed) => {
+            format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
+        }
+        (Some(r), None) => return Ok(r),
+        // every path of `render::render` that gives up records a failure first; should one
+        // not, the CPU renders it rather than nothing
+        (None, None) => "GPU render: no image came back".to_string(),
+    };
+    record_fallback(reason.clone());
+    Err(Fallback::Failed(reason))
 }
 
 /// Tests: parse and validate a WGSL module with naga, as wgpu does before it hands a shader to the driver. Needs no

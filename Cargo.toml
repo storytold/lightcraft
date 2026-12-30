@@ -269,6 +269,10 @@ opt-level = 1
 [profile.dev.package.lightcraft-mcp]
 opt-level = 1
 
+# `cargo xtask web` compresses the bundle in xtask itself: at 0 brotli takes over twice as long.
+[profile.dev.package.xtask]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
