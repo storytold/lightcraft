@@ -55,7 +55,9 @@ fn edited_point(app: &LightcraftApp, ui: &egui::Ui, at: Pos2) -> Option<[f32; 2]
 fn handle(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, number: u8, at: Pos2, (img, visible): (Rect, Rect)) -> Pos2 {
     let hit = Rect::from_center_size(at, vec2(18.0, 18.0));
     // (the keyboard's stand-in is a control of its own, so this one takes no focus and no Tab stop)
-    let resp = ui.interact(hit, Id::unique(("lc-pixel-pin", number)), Sense::CLICK | Sense::DRAG);
+    // Named after its photo and library: a drag still held when another photo comes up must not go on with that one's point.
+    let id = Id::unique(("lc-pixel-pin", app.session.library_generation(), photo, number));
+    let resp = ui.interact(hit, id, Sense::CLICK | Sense::DRAG);
     let key = key(number);
     let to = dragged(ui, &resp, at).or_else(|| {
         let (dx, dy) = canvas_keys::read_keys(ui, &key).delta?;

@@ -372,6 +372,41 @@ fn the_mouse_moves_and_removes_a_point() {
     assert_eq!(said.and_then(|node| node.live()), Some(egui::accesskit::Live::Polite), "said, as it happens away from the focus");
 }
 
+/// A drag belongs to the photo it started on: with the button still held when another photo comes up, that photo's point
+/// of the same number stays where it is.
+#[test]
+fn a_drag_does_not_go_on_with_another_photos_point() {
+    let mut h = edit_panel();
+    let photos = h.app.session.visible_cloned();
+    done(&mut h, "library.select", json!({"ids": [photos[1].0]}));
+    h.settle(SETTLE);
+    done(&mut h, "view.pixelPins", json!({"add": [0.3, 0.3]}));
+    let other = at(&points(&mut h)[0]);
+    done(&mut h, "library.select", json!({"ids": [photos[0].0]}));
+    h.settle(SETTLE);
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    let start = at(&points(&mut h)[0]);
+    let pointer = |h: &mut Headless, events: Value| {
+        let r = h.request("ui.pointer", json!({"events": events}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": start[0], "y": start[1]}, {"kind": "drag", "x": 0.6, "y": 0.55}, {"kind": "drag", "x": 0.65, "y": 0.6}]),
+    );
+    let dragged = at(&done(&mut h, "view.pixelPins", json!({}))["points"][0]);
+    assert!(dragged[0] > start[0] && dragged[1] > start[1], "{start:?} then {dragged:?}");
+    done(&mut h, "library.select", json!({"ids": [photos[1].0]}));
+    h.step();
+    assert!(widget(&h, "canvas:pixelPin:1").is_some(), "the other photo's ring shows while the button is held");
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.7, "y": 0.7}, {"kind": "drag", "x": 0.75, "y": 0.75}]));
+    pointer(&mut h, json!([{"kind": "up", "x": 0.75, "y": 0.75}]));
+    assert!(near(at(&points(&mut h)[0]), other), "the other photo's point stays");
+    done(&mut h, "library.select", json!({"ids": [photos[0].0]}));
+    assert!(near(at(&points(&mut h)[0]), dragged), "and the dragged one where the drag left it");
+}
+
 /// The keyboard: chosen from the strip's menu a point gets the focus, the arrows move it, Delete removes it, and a
 /// Delete that is still held then does not reach the photo.
 #[test]
