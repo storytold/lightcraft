@@ -17,6 +17,24 @@ pub(crate) struct MovingSidecarRead<'a> {
     destination: &'a str,
 }
 
+/// The read record ([`Photo::sidecar_read_profile`]) that an op gives each photo it gives one.
+pub(crate) type SidecarRecords = HashMap<PhotoId, Option<String>>;
+
+pub(crate) fn sidecar_records(op: &Op) -> SidecarRecords {
+    let mut records = HashMap::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops.iter().rev()),
+            Op::SetSidecarReadProfile { id, profile } => {
+                records.insert(*id, profile.clone());
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
 /// rename once. No file-system calls.
 pub fn rename_photos(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> Vec<std::sync::Arc<Photo>> {
@@ -285,11 +303,12 @@ impl Session {
         };
         ops.extend(self.moved_sidecar_records(reads, &completed_destinations(&completed), None));
         let op = Op::Batch { ops };
+        let records = sidecar_records(&op);
         if n > 0
             && let Err(err) = self.commit(&label(n), op)
         {
             let partial = matches!(err, EngineError::Catalog(CatalogError::PartlyApplied { .. }));
-            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, !partial);
+            let (moved_back, corrections) = self.move_back_after_rejection(fs, completed, targets, &records, !partial);
             // (a step left by a partly applied batch finishes its rollback on undo: the moves it makes follow these
             // decisions; a step that was not committed is not there to take them)
             if partial && let Some(rest) = self.undo.last().map(|step| step.op.clone()) {
@@ -350,17 +369,7 @@ impl Session {
         if reads.is_empty() {
             return Vec::new();
         }
-        let mut planned = HashMap::new();
-        let mut pending: Vec<_> = history.into_iter().collect();
-        while let Some(op) = pending.pop() {
-            match op {
-                Op::Batch { ops } => pending.extend(ops.iter().rev()),
-                Op::SetSidecarReadProfile { id, profile } => {
-                    planned.insert(*id, profile);
-                }
-                _ => {}
-            }
-        }
+        let planned = history.map(sidecar_records).unwrap_or_default();
         reads
             .into_iter()
             .filter_map(|read| {
@@ -373,7 +382,7 @@ impl Session {
                 if let Some(there) = &there {
                     self.found_sidecar_renamed(read.photo.id, &read.ending, there);
                 }
-                crate::sidecar::sidecar_moved(&read.photo, planned.get(&read.photo.id).copied(), |_| there)
+                crate::sidecar::sidecar_moved(&read.photo, planned.get(&read.photo.id), |_| there)
             })
             .collect()
     }
@@ -396,17 +405,20 @@ impl Session {
     /// never attempted. Compare both outcomes with the actual catalog paths.
     /// A new command with no partial step needs its own undo entry. Otherwise
     /// the existing recovery step takes the inverses of the logged corrections.
+    /// `records` are the rejected op's read records: a file that stays at its
+    /// destination has its sidecar there too.
     pub(crate) fn move_back_after_rejection(
         &mut self,
         fs: &dyn MoveFs,
         completed: Vec<CompletedMove<'_>>,
         targets: Vec<(PhotoId, impl AsRef<str>, impl AsRef<str>)>,
+        records: &SidecarRecords,
         undoable: bool,
     ) -> (std::result::Result<(), BatchMoveError>, Vec<Op>) {
         let origins: HashMap<_, _> = completed.iter().map(|m| (m.to, m.from)).collect();
         let mut result = reverse_completed(fs, completed);
         let returned = result.as_ref().err().map(|e| e.stuck.iter().map(|(to, _)| to.as_str()).collect::<HashSet<_>>());
-        let mut fixes = Vec::new();
+        let (mut fixes, mut read) = (Vec::new(), Vec::new());
         for (id, to, planned_name) in targets {
             let to = to.as_ref();
             let Some(&from) = origins.get(to) else { continue };
@@ -414,6 +426,9 @@ impl Session {
             let Source::File { path } = &photo.source else { continue };
             let back = returned.as_ref().is_none_or(|paths| paths.contains(to));
             let actual = if back { from } else { to };
+            if !back && let Some(profile) = records.get(&id).filter(|profile| **profile != photo.sidecar_read_profile) {
+                read.push(Op::SetSidecarReadProfile { id, profile: profile.clone() });
+            }
             if path == actual {
                 continue;
             }
@@ -431,16 +446,19 @@ impl Session {
             let source = Source::File { path: actual.to_owned() };
             fixes.push(if back { Op::Relink { id, file_name, source, format: None, kind: None } } else { Op::SetFile { id, file_name, source } });
         }
-        if fixes.is_empty() {
+        if fixes.is_empty() && read.is_empty() {
             return (result, Vec::new());
         }
-        let label = format!("Rename {} Photo{} (partly)", fixes.len(), if fixes.len() == 1 { "" } else { "s" });
+        let n = fixes.len().max(1);
+        let label = format!("Rename {n} Photo{} (partly)", if n == 1 { "" } else { "s" });
+        fixes.append(&mut read);
         let corrections = match self.record_file_correction(Op::Batch { ops: fixes }, undoable.then_some(&label)) {
             Ok(mut ops) => {
                 // A returned file already has its catalog-only restoration
                 // in the remaining rollback. Never point it back at a path
-                // it has left. Only stranded files need extra physical moves.
-                ops.retain(|op| matches!(op, Op::SetFile { .. }));
+                // it has left. Only stranded files need extra physical moves,
+                // and the read records of their sidecars go back with them.
+                ops.retain(|op| matches!(op, Op::SetFile { .. } | Op::SetSidecarReadProfile { .. }));
                 ops
             }
             Err(err) => {

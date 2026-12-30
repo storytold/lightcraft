@@ -2629,6 +2629,39 @@ fn a_save_to_the_other_sidecar_leaves_the_one_that_was_read_read() {
     assert_eq!(title("photo.xmp"), None, "cleared in the one that was read");
 }
 
+/// The same photo, but another library saved `photo.jpg.xmp`: the first save there keeps the title that this library never
+/// read. From then on the sidecar is this library's too, so a title it gave is cleared there.
+#[test]
+fn another_librarys_sidecar_under_the_other_name_is_unread_until_it_is_saved() {
+    let dir = super::TestDir::new("other-librarys-other-sidecar");
+    let theirs = dir.join("theirs");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let import = |file: &Path| {
+        super::xmp::write_jpeg_xmp(file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+        (s, ids)
+    };
+    let full = json!({"autoWrite": true, "naming": "full"});
+    std::fs::write(dir.join("photo.xmp"), lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }, None))
+        .unwrap();
+    let (mut s, ids) = import(&dir.join("photo.jpg"));
+    let (mut other, other_ids) = import(&theirs.join("photo.jpg"));
+    other.execute("library.xmpPreferences", &full).unwrap();
+    other.execute("photo.setMeta", &json!({"ids": other_ids, "title": "Teton dawn"})).unwrap();
+    let saved = dir.join("photo.jpg.xmp");
+    std::fs::copy(theirs.join("photo.jpg.xmp"), &saved).unwrap();
+    let title = || lightcraft_meta::parse_xmp(&std::fs::read_to_string(&saved).unwrap()).unwrap().metadata.title;
+    s.execute("library.xmpPreferences", &full).unwrap();
+    for rating in [4, 5] {
+        s.execute("photo.rate", &json!({"ids": ids, "rating": rating})).unwrap();
+        assert_eq!(title().as_deref(), Some("Teton dawn"), "never read");
+    }
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    assert_eq!(title(), None, "cleared in the one this library saved");
+}
+
 /// A sidecar read at import over LightCraft's own settings in the file counts as read: clearing the title it gave clears
 /// it there.
 #[test]

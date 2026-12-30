@@ -2136,6 +2136,41 @@ fn a_rejected_batch_returns_each_packet_to_its_photo() {
     }
 }
 
+/// A batch the catalog rejects, whose files can't all be moved back: `a.jpg` stays at `b.jpg`, with its sidecar as
+/// `b.jpg.xmp` because `b.xmp` would be `b.cr3`'s, and the library still knows it as the one that was read (review of #6787).
+#[test]
+fn a_file_that_a_rejected_batch_leaves_moved_has_still_read_its_sidecar() {
+    let fs = FakeFs::new(false, &[("p/a.jpg", "A"), ("p/a.xmp", "A edits"), ("p/b.cr3", "B"), ("p/c.jpg", "C")]);
+    let path = |name: &str| Path::new("p").join(name).to_string_lossy().into_owned();
+    let mut s = Session::new();
+    for (id, name) in [(1, "a.jpg"), (2, "b.cr3"), (3, "c.jpg")] {
+        let mut photo = file_photo(id, &path(name));
+        if name == "b.cr3" {
+            photo.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        photo.sidecar_read_profile = Some(if id == 1 { ".xmp/lc.color".into() } else { String::new() });
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |id, from: &str, to: &str, name: &str| RenamePlan {
+        id,
+        from: from.into(),
+        to: name.into(),
+        from_path: Some(path(from)),
+        to_path: Some(path(to)),
+    };
+    let ending = |s: &Session| {
+        let photo = s.catalog.photo(PhotoId(1)).unwrap();
+        crate::sidecar::sidecar_read(photo).and_then(|(_, ending)| ending).and_then(|ending| ending.beside(photo.library_file().unwrap()))
+    };
+    assert_eq!(ending(&s), Some(PathBuf::from(path("a.xmp"))));
+    // (the way back starts at `b.jpg`; the catalog refuses the empty name)
+    fs.fail.borrow_mut().push("p/b.jpg".into());
+    s.apply_rename_with(&fs, &[plan(1, "a.jpg", "b.jpg", "b.jpg"), plan(3, "c.jpg", "d.jpg", "")]).unwrap_err();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().library_file(), Some(path("b.jpg").as_str()));
+    assert!(fs.exists(Path::new(&path("b.jpg.xmp"))), "{:?}", fs.listing());
+    assert_eq!(ending(&s), Some(PathBuf::from(path("b.jpg.xmp"))));
+}
+
 /// Issue #4718: the same for an undo the catalog rejects.
 #[test]
 fn a_rejected_undo_returns_each_packet_to_its_photo() {
@@ -2176,7 +2211,7 @@ fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeare
         let source = Source::File { path: to.clone() };
         let rejected = s.commit("Rename", Op::SetFile { id, file_name: String::new(), source: source.clone() });
         assert!(matches!(rejected, Err(EngineError::Catalog(_))));
-        let error = s.move_back_after_rejection(&fs, completed, vec![(id, &to, "")], true).0.unwrap_err();
+        let error = s.move_back_after_rejection(&fs, completed, vec![(id, &to, "")], &HashMap::new(), true).0.unwrap_err();
         let reason = if missing { "no such packet" } else { "changed" };
         assert!(error.message.contains(packet) && error.message.contains(reason), "{error:?}");
         assert_eq!(fs.listing(), before);

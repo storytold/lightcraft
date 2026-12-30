@@ -3003,7 +3003,8 @@ impl Session {
                     self.remember_committed_develop(remaining, true);
                     self.pending_log.push(op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
+                let (moved_back, mut corrections) =
+                    self.move_back_after_rejection(fs, completed, rename::file_sources(op), &rename::sidecar_records(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
