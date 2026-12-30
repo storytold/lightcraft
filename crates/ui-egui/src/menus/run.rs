@@ -1537,6 +1537,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.pixel_values = show;
             Ok(json!({"show": show, "format": app.ui.pixel_format}))
         }
+        "view.pixelPins" => crate::pixel_pins::command(app, p),
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
