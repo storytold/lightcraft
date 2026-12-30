@@ -29,6 +29,11 @@ pub async fn start() -> Result<String, String> {
     made.as_ref().map(|g| g.info.name.clone()).map_err(Clone::clone)
 }
 
+/// Why the GPU is not used again after a failure, if it had one. Being switched off ([`crate::set_enabled`]) is none.
+pub fn stopped() -> Option<String> {
+    crate::stopped_reason()
+}
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Turn;

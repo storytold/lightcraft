@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
+use crate::render::OffloadGpu;
 
 /// The longest pre-filled issue link: GitHub and browsers cut longer ones.
 pub const MAX_URL: usize = 8000;
@@ -322,10 +323,24 @@ const GPU_STARTING: &str = "starting…";
 /// What the GPU row says once the device has been tried: the adapter, or why there is none. Never creates the device.
 fn gpu_text() -> String {
     let gpu = (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten();
-    gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
+    gpu.unwrap_or_else(|| no_gpu(lightcraft_engine::gpu::unavailable_reason()))
+}
+
+fn no_gpu(why: Option<String>) -> String {
+    match why {
         Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
         None => "none (CPU rendering)".into(),
-    })
+    }
+}
+
+/// [`gpu_text`] where render workers draw (a browser), as of now: [`rows_now`] doesn't follow them.
+fn offload_gpu_text(state: OffloadGpu) -> String {
+    match state {
+        OffloadGpu::On(name) => name,
+        OffloadGpu::Off => no_gpu(None),
+        OffloadGpu::Starting => no_gpu(Some(crate::i18n::tr(GPU_STARTING).to_string())),
+        OffloadGpu::Failed(why) => no_gpu(Some(why)),
+    }
 }
 
 /// Whether `rows` (taken when System Info or Report a Bug opened) still say that the GPU is starting.
@@ -357,14 +372,17 @@ pub fn watch_gpu(ctx: &egui::Context, rows: &[(String, String)]) {
 /// The System Info rows (Help ▸ System Info…), also the system part of a bug report.
 pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
     let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let gpu = if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::creation_refused().is_none() {
+    let offload = app.renderer.offload_gpu();
+    let gpu_on = if offload.is_some() { app.ui.settings.web_gpu } else { app.ui.settings.gpu };
+    let gpu = if let Some(state) = offload {
+        offload_gpu_text(state)
+    } else if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::creation_refused().is_none() {
         // an empty window starts no device: start it, as the Performance page does
         lightcraft_engine::gpu::warm_up();
         crate::i18n::tr(GPU_STARTING).to_string()
     } else {
         gpu_text()
     };
-    let gpu_on = if app.renderer.offload_gpu().is_some() { app.ui.settings.web_gpu } else { app.ui.settings.gpu };
     let mb = |b: u64| format!("{:.0} MB", b as f64 / (1u64 << 20) as f64);
     let mut rows = vec![
         ("Version".to_string(), crate::channel::display_version()),

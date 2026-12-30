@@ -49,6 +49,8 @@ fn render_workers_use_the_gpu_only_once_it_is_ticked() {
         assert_eq!(r["ok"], true, "{r}");
         h.settle(T);
         assert_eq!(on.get(), ticked);
+        let rows = crate::bug_report::system_rows(&mut h.app);
+        assert_eq!(rows.iter().any(|(k, v)| k == "GPU" && v == "WebGPU"), ticked, "bug reports name the GPU that draws: {rows:?}");
         assert!(h.app.ui.settings.gpu, "the desktop's choice is left alone");
     }
 }

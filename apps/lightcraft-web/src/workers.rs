@@ -21,7 +21,6 @@ use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::media::{RenderJob, RenderResult, SourceLevel};
 use lightcraft_engine::pipeline::Rendered;
 use lightcraft_engine::pipeline::upright::Solved;
-use lightcraft_gpu::Fallback;
 use lightcraft_preview::{Hash128, PreviewCache};
 use lightcraft_raster::{Histogram, Rgba8};
 use lightcraft_ui_egui::render::{OffloadGpu, RenderOffload, Slot};
@@ -184,11 +183,10 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
                 set(&out, "gpu", &true.into());
                 r
             }
-            Err(why) => {
-                if let Fallback::Failed(_) = why
-                    && !lightcraft_gpu::enabled()
-                {
-                    report_gpu(scope, Err(lightcraft_gpu::unavailable_reason().unwrap_or_default()));
+            Err(_) => {
+                // (also when it was not tried: the device may have been lost between two jobs)
+                if let Some(why) = lightcraft_gpu::web::stopped() {
+                    report_gpu(scope, Err(why));
                 }
                 prepared.render(&job)?
             }
