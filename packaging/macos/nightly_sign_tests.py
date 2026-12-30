@@ -464,7 +464,8 @@ class Build(unittest.TestCase):
     def test_unsigned_archive_has_launcher_layout_and_keeps_all_notices(self):
         f = Fixture(self)
         fonts = {"fixture-one": b"generated font notice one", "fixture-two": b"generated font notice two"}
-        archive = f.package(fonts)
+        # craft-fonts has an Inter licence too; the app's own OFL-Inter.txt is the only one that ships.
+        archive = f.package({**fonts, "inter": b"generated craft-fonts Inter notice"})
         source = HERE.parents[1]
         resources = f"{APP}/Contents/Resources"
         icon = "lightcraft-nightly.icns"
