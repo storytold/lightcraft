@@ -1076,10 +1076,11 @@ mod tests {
                     "read_file.rs::open_regular_unchecked",
                     "lightroom_sqlite.rs::open_private",
                     // rollback/cleanup helpers gated by `FileId`, `HeldOriginal::open`, `hash_file`, or `open_input_paired`
-                    "import_move.rs::remove_ours",
-                    "import_move.rs::remove_orphan",
+                    "import_move.rs::remove",
                     "import_move.rs::copy_verified_paired",
                     "import_move.rs::finish_unidentified_copy",
+                    // removes retired Immich temp staging folders; all `immich.*` commands are in `REFUSED`
+                    "import/leftovers.rs::remove_all",
                     // `#[cfg(test)] impl Scratch` temp-dir helper in `trash.rs`
                     "trash.rs::claim",
                     "trash.rs::drop",

@@ -66,6 +66,12 @@ pub fn is_hidden_path(path: &Path) -> bool {
     hidden_with_metadata(path, || std::fs::symlink_metadata(path))
 }
 
+/// [`is_hidden_path`] for a path whose own metadata (not a link's target's) the caller has
+/// already read, so the attribute costs no second read.
+pub(crate) fn is_hidden_with(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    hidden_with_metadata(path, || Ok(metadata.clone()))
+}
+
 fn hidden_with_metadata(path: &Path, metadata: impl FnOnce() -> std::io::Result<std::fs::Metadata>) -> bool {
     if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
         return true;
