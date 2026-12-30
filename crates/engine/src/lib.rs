@@ -3109,6 +3109,17 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Numbers, None)
     }
 
+    /// A vignette center named earlier in the drag is in the frame of that step, so a later step from `now` to `next` that
+    /// turns the photo turns it here. One the photo had before the drag turns when the drag ends.
+    fn turn_center_named_in_drag(&self, now: &DevelopSettings, next: &mut DevelopSettings) {
+        if self.interaction.as_ref().is_some_and(|i| i.names_center)
+            && next.vignette.center == now.vignette.center
+            && let Some(turn) = orientation_change(now.orientation, next.orientation)
+        {
+            next.vignette.center = next.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(turn, c));
+        }
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
@@ -3143,6 +3154,9 @@ impl Session {
                 i.auto_failed_at = None;
             }
             let mut shown = settings;
+            if !vignette_center {
+                self.turn_center_named_in_drag(&shown_now, &mut shown);
+            }
             if let Some(photo) = self.catalog.photo(id)
                 && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
             {

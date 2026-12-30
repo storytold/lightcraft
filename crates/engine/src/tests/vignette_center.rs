@@ -36,6 +36,18 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     s.execute("develop.merge", &json!({"settings": {"orientation": "Rotate90", "vignette": {"center": at}}})).unwrap();
     s.end_interaction().unwrap();
     assert_eq!(center(&s, a), Some(at), "also as one step of a drag");
+    // one named in a drag turns with the steps after it, as it does without a drag
+    let ends = [false, true].map(|drag| {
+        if drag {
+            s.begin_interaction("Merge").unwrap();
+        }
+        for settings in [json!({"orientation": "Normal", "vignette": {"center": at}}), json!({"orientation": "Rotate90"})] {
+            s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+        }
+        s.end_interaction().unwrap();
+        center(&s, a).unwrap()
+    });
+    assert!(ends[0] != at && (ends[0].x - ends[1].x).abs() < 1e-9 && (ends[0].y - ends[1].y).abs() < 1e-9, "{ends:?}");
     s.execute("develop.merge", &json!({"settings": {"orientation": "Normal"}})).unwrap();
     s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
     s.execute("develop.copy", &json!({"groups": ["vignette"]})).unwrap();
