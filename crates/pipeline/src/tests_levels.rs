@@ -214,14 +214,14 @@ fn a_grey_does_not_darken_as_exposure_rises() {
                 [dark * (bright / dark as f32).powf(at); 3]
             });
             for (name, info) in raws() {
-                // (process, Whites, Highlights and by how many levels a grey may darken in half a stop)
+                // (process, Whites, Highlights and by how many levels a grey may be darker than at any lower Exposure)
                 for (process, whites, highlights, allowed) in [
                     (Process::V51, 100.0, 0.0, 1),
                     (Process::V51, 50.0, 0.0, 1),
                     (Process::V51, 0.0, 0.0, 1),
                     (Process::V50, 100.0, 0.0, 1),
-                    (Process::V51, 100.0, -100.0, 3),
-                    (Process::V51, 100.0, 100.0, 3),
+                    (Process::V51, 100.0, -100.0, 6),
+                    (Process::V51, 100.0, 100.0, 6),
                 ] {
                     let mut s = on(process, whites, 0.0);
                     s.light.highlights = highlights;
@@ -233,7 +233,10 @@ fn a_grey_does_not_darken_as_exposure_rises() {
                             [8, 60, 120, 190].map(|x| img.get(x, 50)[1])
                         })
                         .collect();
-                    let darker = levels.windows(2).find(|w| w[0].iter().zip(&w[1]).any(|(&before, &after)| before > after.saturating_add(allowed)));
+                    let darker = (1..levels.len()).find_map(|to| {
+                        let drops = |from: &&[u8; 4]| from.iter().zip(&levels[to]).any(|(&before, &after)| before > after.saturating_add(allowed));
+                        levels[..to].iter().find(drops).map(|from| (from, levels[to]))
+                    });
                     assert!(
                         darker.is_none(),
                         "{name}, {process:?}, Whites {whites}, Highlights {highlights}, {dark} to {bright}, ramp {ramp}: {darker:?}"

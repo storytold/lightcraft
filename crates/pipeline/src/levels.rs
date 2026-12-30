@@ -101,7 +101,8 @@ impl FrameTones {
     pub(crate) fn white_gain(&self, amount: f64, ev: f32, highlights: f32, curve_ev: f32, default_curve: bool) -> Option<f64> {
         let reach = |at: f64| self.reach((at as f32).copysign(ev), highlights, curve_ev).map(f64::from);
         let [below, above] = if default_curve { GAIN_PER_EV } else { [GAIN_PER_EV_FLAT; 2] };
-        let (stops, up) = (f64::from(ev.abs()), ev > 0.0);
+        // (the slider ends at 5; a file could hold any number)
+        let (stops, up) = (f64::from(ev.abs()).min(10.0), ev > 0.0);
         let (mut at, mut from) = (0.0, reach(0.0)?);
         let mut gain = white_gain(amount, from);
         while at < stops {
