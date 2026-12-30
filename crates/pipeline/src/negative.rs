@@ -501,6 +501,22 @@ mod tests {
         img
     }
 
+    /// What `earlier_processes_convert_as_they_did` expects: Standard, then Portra 400 edited.
+    const PINNED_A: [[f32; 3]; 5] = [
+        [0.0031889002, 0.0033492416, 0.00349676],
+        [0.09207726, 0.10159425, 0.11098391],
+        [0.3550675, 0.39731786, 0.43850172],
+        [0.84584093, 0.9227565, 0.98761964],
+        [1.0, 1.0, 1.0],
+    ];
+    const PINNED_B: [[f32; 3]; 5] = [
+        [7.6458906e-5, 0.00021351558, 2.0436526e-5],
+        [0.05200165, 0.06206683, 0.05641032],
+        [0.33608925, 0.39858562, 0.3667024],
+        [0.9982356, 0.9995371, 0.9635153],
+        [0.99824756, 0.99954027, 0.9637641],
+    ];
+
     fn advanced() -> Negative {
         Negative { enabled: true, advanced: true, ..Negative::default() }
     }
@@ -710,6 +726,25 @@ mod tests {
         let lower = render(&|s| s.light.exposure = -1.0);
         let x = (0..256).find(|x| hdr[*x] > 1.2).unwrap();
         assert!((lower[x] / hdr[x] - 0.5).abs() < 0.02, "{} {}", lower[x], hdr[x]);
+    }
+
+    /// Photos converted before [`CARRIED_FROM`] keep their look: every earlier process gives the positive that
+    /// main gave when V48 was the latest, for tones from black to past white.
+    #[test]
+    fn earlier_processes_convert_as_they_did() {
+        let scans = [0.02f32, 0.3, 0.6, 0.95, 1.3].map(|u| scan_of([0.9 * u, u, 1.05 * u]));
+        let portra = Negative { preset: "Portra 400".into(), range: 5.0, exposure: 0.5, glow: 30.0, blacks: -10.0, ..advanced() };
+        let cases: [(Negative, [[f32; 3]; 5]); 2] = [(Negative { enabled: true, ..Negative::default() }, PINNED_A), (portra, PINNED_B)];
+        for process in Process::ALL.into_iter().filter(|p| *p < CARRIED_FROM) {
+            for (negative, pinned) in &cases {
+                let s = DevelopSettings { process: process.version(), negative: negative.clone(), ..Default::default() };
+                let convert = pixel_converter(&s);
+                for (scan, want) in scans.iter().zip(pinned) {
+                    let got = convert(*scan);
+                    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 2e-5), "{process:?} {}: {got:?}, not {want:?}", negative.preset);
+                }
+            }
+        }
     }
 
     /// Update to Current Process changes the positive, so nothing cached of the old one is reused.

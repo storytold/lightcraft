@@ -169,6 +169,12 @@ coloured and toned. A preset carries what belongs to the film (the contrast of e
 mask colour, a tone profile, a colour model, warmth and toning); the measurement carries what belongs
 to the scan. Without a measurement the preset's typical mask colour stands in for the film base. A scan with no tonal range to measure (a blank frame of film base) is converted this way, so its film base can still be picked.
 
+Tones the conversion puts above white are kept, up to 4 stops, from process V53 on. Lower **Exposure** or **Highlights** in
+Edit to bring them back. The render of the photo rolls them off into white, from 88 % of white in linear light; an HDR edit
+shows them brighter than SDR white instead. **Whites** in Edit acts after that roll-off. Up to V48 the conversion cuts them,
+and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
+changes its look.
+
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping and white balance, so the measurement, the selectors and the
 conversion all read the same scan values, and the automatic adjustments (Auto, auto white balance and

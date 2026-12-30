@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A converted negative keeps its highlights for the Edit panel
+- Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
+  back. They roll off softly into white, and an HDR edit shows them as highlights.
+- Dynamic Range is worked out from each scan until you move it. It was 3 stops for every scan, which flattened most.
+- Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
+- Backlit photos start darker than before. Exposure in Edit lifts them.
+- This is process V53. Photos converted before keep their look until you choose Update to Current Process.
+
 ### Convert Negative keeps the scene's color by default
 - A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
   also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
