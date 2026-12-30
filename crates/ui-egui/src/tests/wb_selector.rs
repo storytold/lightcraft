@@ -271,3 +271,40 @@ fn a_pick_beside_the_photo_changes_nothing() {
     }
     assert_eq!(wrong, [], "(tool, whether the gesture was on the photo)");
 }
+
+/// A targeted drag whose tool is put away while the button is held doesn't come back: a later drag from beside the photo
+/// used to go on with it, at the point it was pressed on.
+#[test]
+fn a_targeted_drag_left_by_its_tool_is_not_taken_up_from_beside_the_photo() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_image("drag-left", |_, _| [150, 128, 110, 255]);
+    let mut h = detail(&lib);
+    let photo = h.app.session.active().expect("an active photo");
+    let image = rect_of(&h, "canvas:image").expect("the photo on screen");
+    let unedited = h.app.session.develop_of(photo);
+    h.app.ui.tool = "tat:lum".into();
+    h.step();
+    for (kind, y) in [("down", 0.6), ("move", 0.5), ("move", 0.4)] {
+        let r = h.request("ui.pointer", json!({"events": [{"kind": kind, "x": 0.5, "y": y}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    }
+    let dragged = h.app.session.develop_of(photo);
+    assert_ne!(dragged, unedited, "the drag adjusts the photo");
+    h.app.run("view.back", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "");
+    h.step();
+    h.request("ui.pointer", json!({"events": [{"kind": "up", "x": 0.5, "y": 0.4}]}), T);
+    h.step();
+
+    h.app.ui.tool = "tat:lum".into();
+    h.step();
+    let (x, y) = (image.left() - 12.0, image.center().y);
+    let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 60.0, "steps": 4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.develop_of(photo), dragged);
+    // what it did up to there is one step
+    assert!(h.app.session.interaction.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.develop_of(photo), unedited);
+}

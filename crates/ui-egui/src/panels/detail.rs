@@ -1963,6 +1963,12 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
 /// in one interaction = one undo step).
 fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement, target: &str) {
+    // A drag whose tool was put away under it (Back, Esc) never saw its release: it is finished before another begins,
+    // so a press beside the photo doesn't go on with it.
+    if resp.drag_started() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
+        app.gesture = None;
+        app.end_drag();
+    }
     // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
         && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
