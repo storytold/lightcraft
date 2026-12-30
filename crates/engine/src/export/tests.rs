@@ -1737,6 +1737,20 @@ fn a_ten_bit_heic_reports_the_quality_of_its_size_limit() {
     assert!(bytes.len() < free.len() && quality.is_some_and(|q| q < 100), "{quality:?}");
 }
 
+/// A build without HEIC refuses it however it is named, when the params are read: before anything is loaded.
+#[test]
+fn heic_named_by_the_path_alone_is_refused_without_the_writer() {
+    if ExportFormat::Heic.available() {
+        return;
+    }
+    for path in ["out.heic", "out.HEIF"] {
+        for fallback in [ExportFormat::Jpeg, ExportFormat::Png] {
+            let err = ExportOptions::from_params_or(&serde_json::json!({"path": path}), fallback).unwrap_err().to_string();
+            assert!(err.contains("not available"), "{path}: {err}");
+        }
+    }
+}
+
 /// Issue #181: a command about to export refuses what `from_json` would silently default —
 /// unknown keys (naming the nearest known one) and values of the wrong kind or range.
 #[test]

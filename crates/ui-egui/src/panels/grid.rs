@@ -2114,7 +2114,7 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
             if row.show(ui) {
                 let o = lightcraft_engine::export::ExportOptions::from_json(&p.params);
                 let r = app.run("app.export", json!({"preset": p.name, "background": true}));
-                preset_export_done(app, ui.ctx(), r, o.limit_kb.map(|_| o.quality));
+                preset_export_done(app, ui.ctx(), r, crate::export_task::SizeLimit::of(&o));
             }
         }
     });
@@ -2123,9 +2123,14 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
 /// ran here (no background writer) says it now, with the photos that failed and its `warning`, which this toast would
-/// otherwise replace, and the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size
+/// otherwise replace, and the quality a size limit settled on. `limit_from` is the preset's format and quality when it sets a size
 /// limit. The completion toast also reports possible transparency loss from Smart Previews.
-pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
+pub(crate) fn preset_export_done(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    r: Result<Value, String>,
+    limit_from: Option<crate::export_task::SizeLimit>,
+) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
@@ -2138,7 +2143,7 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
                 crate::export_task::export_summary(files, None, n, false, limit_from)
             } else {
                 let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-                if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                if let Some(note) = limit_from.and_then(|l| crate::export_task::limit_quality_note(files, l)) {
                     m += " · ";
                     m += &note;
                 }

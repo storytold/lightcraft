@@ -910,6 +910,23 @@ fn render(args: &[String]) -> Result<(), String> {
     if Path::new(&input).is_dir() {
         return Err(format!("render: `{input}` is a folder; render takes one photo file (to export several, use `run` with app.export)"));
     }
+    // the export options are checked before the photo is loaded
+    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
+    let mut p = json!({"quality": quality});
+    if let Some(n) = size {
+        p["longEdge"] = json!(n);
+    }
+    for (k, v) in opts {
+        p[k] = v;
+    }
+    if p.get("format").is_none() {
+        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+        ExportFormat::parse(&ext)
+            .ok_or_else(|| format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .heic .dng or --opt format=…)"))?;
+        // given before validating, so `bitDepth` is checked against the format written (issue #1952)
+        p["format"] = json!(ext);
+    }
+    let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     let mut s = file_session();
     let abs = expand_paths(std::slice::from_ref(&input));
     let r = s.execute("library.import", &json!({"paths": abs})).map_err(|e| e.to_string())?;
@@ -931,22 +948,6 @@ fn render(args: &[String]) -> Result<(), String> {
     if !values.is_empty() {
         run(&mut s, "develop.set", json!({"values": values}))?;
     }
-    use lightcraft_engine::export::{ExportFormat, ExportOptions, export_photo};
-    let mut p = json!({"quality": quality});
-    if let Some(n) = size {
-        p["longEdge"] = json!(n);
-    }
-    for (k, v) in opts {
-        p[k] = v;
-    }
-    if p.get("format").is_none() {
-        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        ExportFormat::parse(&ext)
-            .ok_or_else(|| format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .heic .dng or --opt format=…)"))?;
-        // given before validating, so `bitDepth` is checked against the format written (issue #1952)
-        p["format"] = json!(ext);
-    }
-    let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let e = export_photo(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, 1)?;
