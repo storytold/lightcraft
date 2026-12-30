@@ -675,6 +675,9 @@ pub struct Renderer {
     /// The context the pool's workers wake (see [`Self::wake_pool_for`]).
     #[cfg(not(target_arch = "wasm32"))]
     woken: Option<egui::Context>,
+    /// Existence alone doesn't change when a cloud client downloads a placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    local_originals: lightcraft_engine::availability::Availability,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
     queue: Vec<Queued>,
@@ -926,6 +929,8 @@ impl Renderer {
             pool: JobPool::new(threads),
             #[cfg(not(target_arch = "wasm32"))]
             woken: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_originals: Default::default(),
             thumb_inputs: HashMap::new(),
             profiles_seen: None,
             cameras_seen: HashMap::new(),
@@ -1036,6 +1041,33 @@ impl Renderer {
             } else if let Some(pixel) = t.first_pixel {
                 t.tex.set_partial([0, 0], egui::ColorImage::filled([1, 1], pixel), options);
             }
+        }
+    }
+
+    /// Only recheck provisional pictures a view asks for. A metadata worker answers and
+    /// wakes the window; until then the old picture stays, even across a resize.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn follow_download(&mut self, session: &Session, id: PhotoId) {
+        if self.thumb(id).and_then(|t| t.quick) != Some(QuickSource::Previous) {
+            return;
+        }
+        let Some(lightcraft_catalog::Source::File { path }) = session.catalog.photo(id).map(|p| &p.source) else { return };
+        let Some(ctx) = &self.woken else { return };
+        if !self.local_originals.is_background() {
+            let online_only = session.media.online_only;
+            self.local_originals.set_probe(Arc::new(move |path| {
+                let path = std::path::Path::new(path);
+                path.is_file() && !online_only(path)
+            }));
+            let wake = ctx.clone();
+            self.local_originals.run_in_background(Arc::new(move || wake.request_repaint_of(egui::ViewportId::ROOT)));
+        }
+        if self.local_originals.known(path) == Some(true) {
+            self.local_originals.invalidate(path);
+            session.media.availability.found(path);
+            self.retry_online_only(Some(id));
+        } else {
+            ctx.request_repaint_after(lightcraft_engine::availability::RECHECK);
         }
     }
 
@@ -1227,6 +1259,14 @@ impl Renderer {
             self.pool.reprioritize(|s, p| if *s == slot { None } else { Some(p) });
             self.queue.retain(|q| q.slot != slot);
         }
+        // The old bucket is now a stand-in. Keep it visible during the lookup or
+        // on a cache miss, without mistaking it for a full render that won the race.
+        if self.textures.get(&slot).is_some_and(|t| t.key != key)
+            && let Some(old) = self.textures.remove(&slot)
+        {
+            self.textures.insert(Slot::ThumbQuick(photo.id), old);
+            self.forget_quick_note(photo.id);
+        }
         self.remember_thumb(photo, bucket, key, true, priority);
         self.embedded_thumbs.insert(photo.id, (Arc::downgrade(photo), bucket, key));
     }
@@ -1239,6 +1279,15 @@ impl Renderer {
             {
                 self.thumb_inputs.remove(&id);
             }
+        }
+        // A different bucket changes the key even when the edit is unchanged.
+        // Leave the smaller stand-in visible if the larger picture isn't kept.
+        let same_edit = self
+            .thumb_inputs
+            .get(&photo.id)
+            .is_some_and(|(old, size, requested, ..)| old.as_ptr() == Arc::as_ptr(photo) && (*size != bucket || *requested == key));
+        if !same_edit {
+            self.discard_previous_thumb(photo.id, Some(key));
         }
         self.thumb_inputs.insert(photo.id, (Arc::downgrade(photo), bucket, key, quick, priority));
     }
@@ -1961,6 +2010,10 @@ impl Renderer {
         self.shown_ids.clear();
         self.epoch = lightcraft_preview::next_tick();
         self.preview_generation = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.local_originals = Default::default();
+        }
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
         self.embedded_thumbs.clear();
@@ -2181,6 +2234,7 @@ impl Renderer {
         }
         let old = self.catalog_rev;
         let touched = catalog.touched_since(old);
+        self.discard_previous_thumbs(touched.as_deref());
         let missing = |id| photo_file_missing(catalog, files, id);
         let mut retry = Vec::new();
         for (slot, f) in self.failed.iter_mut() {
@@ -2995,6 +3049,9 @@ impl Renderer {
                 self.pending.remove(&slot);
             }
             slot = self.stand_in_slot(slot, &r);
+            if self.discard_stale_online_only(session, slot, &r, source.as_ref()) {
+                continue;
+            }
             if slot == Slot::Main && r.rendered.is_ok() {
                 // (opening a photo downloads an online-only original: its grid cell can have its thumbnail now)
                 self.retry_online_only(Some(r.photo));
@@ -3024,18 +3081,6 @@ impl Renderer {
                         }
                     });
                     x
-                }
-                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => {
-                    // asked before the original was fetched or its previews built: the grid asks again
-                    self.decided(|| {
-                        format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
-                    });
-                    self.failed.remove(&slot);
-                    self.quick_tried.remove(&slot);
-                    if let Slot::Thumb(id) = slot {
-                        self.forget_quick_note(id);
-                    }
-                    continue;
                 }
                 Err(_) if deferred => {
                     self.leave_unreadable_preview(slot, r.photo, source.as_ref());
@@ -3259,11 +3304,63 @@ impl Renderer {
         any
     }
 
+    /// A preview build or download can overtake either a cloud-only miss or
+    /// a provisional cache hit. The latter must still match the edit, too.
+    fn discard_stale_online_only(&mut self, session: &Session, slot: Slot, r: &RenderResult, source: Option<&lightcraft_catalog::Source>) -> bool {
+        let previous = r.quick == Some(QuickSource::Previous);
+        if !previous && r.rendered.as_ref().err().map(String::as_str) != Some(lightcraft_engine::media::ONLINE_ONLY) {
+            return false;
+        }
+        let same_edit = || {
+            self.thumb_inputs
+                .get(&r.photo)
+                .zip(session.catalog.photo(r.photo))
+                .is_some_and(|((old, _, key, ..), photo)| *key == r.key && old.as_ptr() == Arc::as_ptr(photo))
+        };
+        if !self.online_only_is_stale(r.photo, r.request_id) && (!previous || same_edit()) {
+            return false;
+        }
+        self.decided(|| format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source)));
+        self.failed.remove(&slot);
+        self.quick_tried.remove(&slot);
+        if let Slot::Thumb(id) = slot {
+            self.forget_quick_note(id);
+        }
+        true
+    }
+
+    /// These pixels can stand in only until the edit changes or a current
+    /// render becomes available. A quick RAW request also remembers its key.
+    fn discard_previous_thumb(&mut self, id: PhotoId, keep: Option<u64>) {
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            if self.textures.get(&slot).is_some_and(|t| t.quick == Some(QuickSource::Previous) && Some(t.key) != keep) {
+                self.textures.remove(&slot);
+                self.forget_quick_note(id);
+            }
+        }
+    }
+
+    fn discard_previous_thumbs(&mut self, changed: Option<&[PhotoId]>) {
+        // A single edit or a loupe render need not scan the whole grid.
+        let all;
+        let ids = match changed {
+            Some(ids) => ids,
+            None => {
+                all = self.textures.values().filter(|t| t.quick == Some(QuickSource::Previous)).map(|t| t.photo).collect::<Vec<_>>();
+                &all
+            }
+        };
+        for &id in ids {
+            self.discard_previous_thumb(id, None);
+        }
+    }
+
     /// Ask again for the thumbnails whose last answer was only that the original is online only and no picture of it
     /// was kept ([`lightcraft_engine::media::ONLINE_ONLY`]): a build of previews fills the thumbnail cache without
     /// changing the catalog, so the failure remembered for the unchanged catalog would keep the cell on its cloud.
     /// `photo`: only that photo's (it was just opened, so downloaded); `None`: every photo's.
     pub fn retry_online_only(&mut self, photo: Option<PhotoId>) {
+        self.discard_previous_thumbs(photo.as_ref().map(std::slice::from_ref));
         let slots: Vec<Slot> = self
             .failed
             .iter()

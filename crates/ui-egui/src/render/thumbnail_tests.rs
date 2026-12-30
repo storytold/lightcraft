@@ -3470,6 +3470,120 @@ fn native_small_main_stays_linear_in_fit() {
     delta.clear();
 }
 
+#[test]
+fn a_quick_grid_fallback_stays_provisional_if_the_file_goes_online_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let (mut app, _, ctx) = raw_quick_fixture();
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    // The preview and the decision to try a small render see a local file.
+    // By the time the render itself checks, the original is online only.
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    app.session.media.online_only = |_| CHECKS.fetch_add(1, SeqCst) >= 2;
+    app.renderer.poll(&ctx, &mut app.session);
+    let id = PhotoId(1);
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let old = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let image = lightcraft_raster::Rgba8 { width: 4, height: 2, data: vec![[220, 20, 20, 255]; 8] };
+    job.cache.unwrap().0.put(old, Arc::new(image));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(4), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(CHECKS.load(SeqCst), 3);
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+    app.renderer.retry_online_only(Some(id));
+    assert!(app.renderer.thumb(id).is_none());
+}
+
+#[test]
+fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
+    use lightcraft_raster::Rgba8;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let id = PhotoId(1);
+    for (raw, prior) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+        let (mut app, _, ctx) = if raw { raw_quick_fixture() } else { fixture() };
+        app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+        app.session.media.availability.set_probe(Arc::new(|_| true));
+        app.session.media.online_only = |_| true;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let calls = reads.clone();
+        app.session.media.file_loader = Some(Arc::new(move |_, _, _| {
+            calls.fetch_add(1, SeqCst);
+            Err("unexpected file read".into())
+        }));
+        let calls = reads.clone();
+        app.session.media.preview_loader = Some(Arc::new(move |_, _| {
+            calls.fetch_add(1, SeqCst);
+            None
+        }));
+        app.renderer.poll(&ctx, &mut app.session);
+        let job = app.session.grid_thumb_job(id, 256).unwrap();
+        assert_eq!(app.session.quick_thumb_job(&job).is_some(), raw);
+        let (cache, current) = job.cache.unwrap();
+        let old = job.cache_only.unwrap().previous.unwrap()[prior].0;
+        let tile = |colour| Arc::new(Rgba8 { width: 256, height: 128, data: vec![colour; 256 * 128] });
+        cache.put(old, tile([220, 20, 20, 255]));
+        let frame = |app: &mut crate::LightcraftApp| {
+            request(app);
+            let jobs = app.renderer.pool.run_inline(4);
+            app.renderer.poll(&ctx, &mut app.session);
+            jobs
+        };
+        assert_eq!(frame(&mut app), 1);
+        assert_eq!(frame(&mut app), 0);
+        let pixel = app.renderer.thumb(id).unwrap().first_pixel.unwrap();
+        assert!(pixel.r() > pixel.b());
+        assert!(app.renderer.thumb_of_current(app.session.catalog.photo(id).unwrap()).is_none());
+        assert!(cache.get(current).is_none());
+
+        // The larger bucket has no kept picture. Keep the smaller one while
+        // asking for it and after the online-only answer, until the edit changes.
+        let resize = |app: &mut crate::LightcraftApp, edge| {
+            crate::panels::grid::request_thumb(app, id, edge, 10);
+            assert_eq!(app.renderer.thumb(id).and_then(|t| t.first_pixel), Some(pixel));
+            let jobs = app.renderer.pool.run_inline(4);
+            app.renderer.poll(&ctx, &mut app.session);
+            assert_eq!(app.renderer.thumb(id).and_then(|t| t.first_pixel), Some(pixel));
+            assert!(app.renderer.thumb_of_current(app.session.catalog.photo(id).unwrap()).is_none());
+            jobs
+        };
+        assert_eq!(resize(&mut app, 512), 1);
+        assert_eq!(resize(&mut app, 512), 0);
+        for edge in [256, 512] {
+            resize(&mut app, edge);
+            assert_eq!(resize(&mut app, edge), 0);
+        }
+
+        let mut settings = (*app.session.catalog.photo(id).unwrap().develop).clone();
+        settings.light.exposure += 1.0;
+        let undo = app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(settings), label: "edit".into(), edited: None }).unwrap();
+        frame(&mut app);
+        assert!(app.renderer.thumb(id).is_none());
+        app.session.catalog.apply(undo).unwrap();
+        app.renderer.poll(&ctx, &mut app.session);
+        frame(&mut app);
+        assert_eq!(app.renderer.thumb(id).unwrap().first_pixel, Some(pixel));
+
+        // A restored original or a completed Build Previews can replace the
+        // stand-in without changing the catalog. Ignore an older reply in flight.
+        app.renderer.retry_online_only(Some(id));
+        assert!(app.renderer.thumb(id).is_none());
+        request(&mut app);
+        assert_eq!(app.renderer.pool.run_inline(4), 1);
+        cache.put(current, tile([20, 20, 220, 255]));
+        app.renderer.retry_online_only(None);
+        app.renderer.poll(&ctx, &mut app.session);
+        assert_eq!(frame(&mut app), 1);
+        let pixel = app.renderer.thumb(id).unwrap().first_pixel.unwrap();
+        assert!(pixel.b() > pixel.r());
+        assert_eq!(frame(&mut app), 0);
+        assert_eq!(reads.load(SeqCst), 0);
+    }
+}
+
 /// A cell that failed only because its original is online only is asked again after a build of previews (which fills
 /// the thumbnail cache without touching the catalog); a cell that failed for another reason is not.
 #[test]
@@ -3862,4 +3976,72 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     assert_eq!(app.renderer.thumb_jobs_built, 2, "the changed profile's thumbnail is asked for again");
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn previous_grid_texture_retries_an_external_download() {
+    use lightcraft_raster::Rgba8;
+    let path = std::env::temp_dir().join(format!("lc-hydration-{}-{}.jpg", std::process::id(), lightcraft_preview::next_tick()));
+    let mut p = (*photo()).clone();
+    p.source = Source::File { path: path.to_string_lossy().into_owned() };
+    let id = p.id;
+    std::fs::write(&path, []).unwrap();
+    let (mut app, _, ctx) = fixture_with(Session::new(), p);
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.online_only = |path| path.metadata().unwrap().len() == 0;
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let old = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let (cache, current) = job.cache.unwrap();
+    cache.put(old, Arc::new(Rgba8::new(256, 128)));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(1), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+    std::fs::write(&path, b"downloaded").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < until && cache.get(current).is_none() {
+        request(&mut app);
+        app.renderer.pool.run_inline(1);
+        app.renderer.poll(&ctx, &mut app.session);
+        std::thread::yield_now();
+    }
+    std::fs::remove_file(path).unwrap();
+    assert!(cache.get(current).is_some(), "the grid itself asks for the downloaded original");
+    assert_ne!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+}
+
+#[test]
+fn resizing_a_cached_raw_thumbnail_prefers_a_current_camera_preview() {
+    use lightcraft_raster::Rgba8;
+    let (mut app, _, ctx) = raw_quick_fixture();
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.session.media.online_only = |_| true;
+    app.renderer.poll(&ctx, &mut app.session);
+    let id = PhotoId(1);
+    let tile = |edge, colour| Arc::new(Rgba8 { width: edge, height: edge / 2, data: vec![colour; edge * (edge / 2)] });
+    let (cache, small) = app.session.grid_thumb_job(id, 128).unwrap().cache.unwrap();
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let previous = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let large = app.session.grid_thumb_job(id, 384).unwrap();
+    let camera = app.session.quick_thumb_job(&large).unwrap().embedded_cache.unwrap().1;
+    cache.put(small, tile(128, [10, 20, 200, 255]));
+    cache.put(previous, tile(256, [200, 20, 10, 255]));
+    cache.put(camera, tile(384, [10, 200, 20, 255]));
+    let finish = |app: &mut crate::LightcraftApp| {
+        assert_eq!(app.renderer.pool.run_inline(4), 1);
+        app.renderer.poll(&ctx, &mut app.session);
+        app.renderer.thumb(id).unwrap().first_pixel.unwrap()
+    };
+    crate::panels::grid::request_thumb(&mut app, id, 128, 10);
+    let first = finish(&mut app);
+    assert!(first.b() > first.r());
+    request(&mut app);
+    assert_eq!(app.renderer.thumb(id).unwrap().first_pixel, Some(first));
+    let resized = finish(&mut app);
+    assert!(resized.g() > resized.r() && resized.g() > resized.b(), "{resized:?}");
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Embedded));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(4), 0);
 }

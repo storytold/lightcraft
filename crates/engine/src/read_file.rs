@@ -38,9 +38,39 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+// A worker can open the original for hashing before it reaches a test's decoder.
+#[cfg(test)]
+fn open_counts() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, usize>> {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+    static OPENS: Mutex<BTreeMap<std::path::PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    OPENS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn count_opens(path: &Path, during: impl FnOnce()) -> usize {
+    struct Watch<'a>(&'a Path);
+    impl Drop for Watch<'_> {
+        fn drop(&mut self) {
+            open_counts().remove(self.0);
+        }
+    }
+
+    open_counts().insert(path.to_owned(), 0);
+    let watch = Watch(path);
+    during();
+    let count = open_counts()[path];
+    drop(watch);
+    count
+}
+
 /// Opens `path` for reading without waiting for a FIFO's writer (a FIFO is refused by [`read_open`], not waited on). A
 /// regular file is unaffected by the flag.
 pub(crate) fn open_for_read(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+    #[cfg(test)]
+    if let Some(count) = open_counts().get_mut(path.as_ref()) {
+        *count += 1;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

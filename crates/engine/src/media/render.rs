@@ -83,21 +83,63 @@ pub struct OriginalKeys {
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
 pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
 
+/// The requested size and (when different) the largest one.
+type ThumbKeys = (Hash128, Option<Hash128>);
+
+/// Additional current keys the grid can try before an earlier version.
+pub(super) struct LargerThumb {
+    pub original: Option<Hash128>,
+    pub smart: Option<Hash128>,
+    pub embedded: Hash128,
+}
+
 /// What a grid thumbnail job needs to leave an online-only original unread ([`RenderJob::cache_only`]).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CacheOnly {
     /// Whether the original is online only.
     pub check: OnlineOnlyCheck,
     /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
     /// job for a smaller size whose own picture is not kept.
     pub larger: Option<Hash128>,
+    /// Grid only, largest first. Excludes the render already covered by `larger`.
+    pub(super) grid_larger: Option<Arc<[LargerThumb]>>,
+    /// Grid only: the last two render versions for this edit and source, newest first.
+    /// The vignette and reflection changes each invalidated the cache.
+    pub previous: Option<[ThumbKeys; 2]>,
+    /// Unsalted originals when the job was built for a Smart Preview.
+    pub(super) previous_original: Option<Arc<[ThumbKeys; 2]>>,
+    /// Only when the camera JPEG's decoder identity differs from the sensor's (#7278).
+    pub(super) previous_camera: Option<Arc<[ThumbKeys; 2]>>,
 }
 
 impl CacheOnly {
-    /// The picture kept at the larger size, shrunk to `edge`.
-    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
-        let img = cache.get(self.larger?)?;
-        fit_cached(&img, edge, edge)
+    /// Prefer even a larger current render over a previous one. Never promote
+    /// previous pixels to the current cache key.
+    pub(super) fn kept(&self, cache: &PreviewCache, edge: usize, camera: bool) -> Option<(Rgba8, QuickSource)> {
+        let larger = |key| fit_cached(cache.get(key)?.as_ref(), edge, edge);
+        if let Some(image) = self.larger.and_then(larger) {
+            return Some((image, QuickSource::Cached));
+        }
+        if let Some(keys) = &self.grid_larger {
+            if let Some(image) = keys.iter().find_map(|k| k.original.and_then(larger).or_else(|| k.smart.and_then(larger))) {
+                return Some((image, QuickSource::Cached));
+            }
+            if camera && let Some(image) = keys.iter().find_map(|k| larger(k.embedded)) {
+                return Some((image, QuickSource::Embedded));
+            }
+        }
+        let read = |(key, large): ThumbKeys| cache.get(key).map(Arc::unwrap_or_clone).or_else(|| large.and_then(larger));
+        self.previous?.into_iter().enumerate().find_map(|(i, own)| {
+            let original = self.previous_original.as_ref().map(|keys| keys[i]);
+            let image = read(own).or_else(|| original.and_then(read)).or_else(|| {
+                if !camera {
+                    return None;
+                }
+                let (key, large) = self.previous_camera.as_ref().map(|keys| keys[i]).or(original).unwrap_or(own);
+                read((super::quick::embedded_thumb_key(key), large.map(super::quick::embedded_thumb_key)))
+            })?;
+            Some((image, QuickSource::Previous))
+        })
     }
 }
 
@@ -541,14 +583,15 @@ impl RenderJob {
                 solved_upright: None,
             };
         }
-        if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
+        if let (Some(only), lightcraft_catalog::Source::File { path }) = (&self.cache_only, &self.origin)
             && (only.check)(std::path::Path::new(path))
         {
             if let Some((cache, _)) = &self.cache
-                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+                && let Some((image, source)) = only.kept(cache, self.request.max_w.max(self.request.max_h), false)
             {
                 let histogram = Histogram::of_srgb8(&image);
-                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), ..self.failed(String::new()) };
+                let quick = (source == QuickSource::Previous).then_some(source);
+                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None, alpha: None }), quick, ..self.failed(String::new()) };
             }
             return self.failed(ONLINE_ONLY.to_string());
         }

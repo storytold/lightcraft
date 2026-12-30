@@ -213,6 +213,41 @@ fn raw_smart_build_requires_facts_from_the_fresh_original() {
 }
 
 #[test]
+fn opening_refresh_leaves_an_online_only_original_for_an_explicit_build() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut x = Lib::new("online-only", true);
+    let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    let mut bytes = write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    let (start, end, mut head) = header(&bytes);
+    head["look_version"] = json!(crate::camera_preview::LOOK_VERSION - 1);
+    bytes.splice(start..end, head.to_string().bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    x.s.media.online_only = |p| p.ends_with("sensor.dng");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = reads.clone();
+    let loader = x.s.media.file_loader.clone().unwrap();
+    x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        loader(path, edge, options)
+    }));
+    let original = x.file.clone();
+    let opens = crate::read_file::count_opens(&original, || {
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    });
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(opens, 0, "even hashing the original can download it");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(x.status());
+
+    let opens = crate::read_file::count_opens(&original, || assert_eq!(x.build()["refreshed"], 1));
+    assert!(opens > 0);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(!crate::smart::is_stale(&path));
+}
+
+#[test]
 fn a_damaged_proxy_with_an_offline_original_does_not_repeat_the_opening_scan() {
     let mut x = Lib::new("offline-damaged", true);
     let path = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());

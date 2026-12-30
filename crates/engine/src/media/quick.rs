@@ -8,6 +8,8 @@ use super::{Arc, Deserialize, Hash128, Hasher128, Histogram, Photo, PhotoId, Pre
 pub enum QuickSource {
     /// The photo's own develop render for its current settings (cached view or thumbnail render).
     Cached,
+    /// Grid-only stand-in from an earlier render version, never a current render.
+    Previous,
     /// The camera's embedded JPEG (unedited raws).
     Embedded,
     /// A thumbnail-level develop render made for the occasion.
@@ -112,10 +114,9 @@ impl QuickJob {
             let image = match kept {
                 Some(img) => Some(Arc::unwrap_or_clone(img)),
                 None if cache_only() => {
-                    // what Build Previews kept at a larger size, shrunk
-                    let larger = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept_larger(cache, *edge));
-                    if let Some(image) = larger {
-                        return done(rendered(image), Some(QuickSource::Cached));
+                    let kept = self.cache_only.as_ref().zip(self.cached.first()).and_then(|((only, _), (cache, _))| only.kept(cache, *edge, true));
+                    if let Some((image, source)) = kept {
+                        return done(rendered(image), Some(source));
                     }
                     None
                 }
@@ -153,7 +154,9 @@ impl QuickJob {
         if let Some(job) = self.small.filter(|_| !cache_only()) {
             let r = job.run();
             if r.rendered.is_ok() || embedded_fallback.is_none() {
-                return RenderResult { request_id, key, quick: Some(QuickSource::Small), ..r };
+                // The file can become an online-only placeholder between checks.
+                let quick = if r.quick == Some(QuickSource::Previous) { QuickSource::Previous } else { QuickSource::Small };
+                return RenderResult { request_id, key, quick: Some(quick), ..r };
             }
         }
         if let Some(image) = embedded_fallback {

@@ -400,6 +400,7 @@ pub(super) fn quick_name(q: lightcraft_engine::media::QuickSource) -> &'static s
     use lightcraft_engine::media::QuickSource;
     match q {
         QuickSource::Cached => "cached",
+        QuickSource::Previous => "previous",
         QuickSource::Embedded => "embedded",
         QuickSource::Small => "small",
     }

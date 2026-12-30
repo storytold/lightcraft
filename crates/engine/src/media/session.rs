@@ -5,6 +5,12 @@ use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef,
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
+#[derive(Clone, Copy)]
+struct Thumbnail {
+    edge: usize,
+    grid: bool,
+}
+
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
 pub(super) fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
@@ -134,11 +140,22 @@ impl crate::Session {
     }
 
     pub(crate) fn queued_thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        self.make_thumb_job(id, long_edge, false)
+    }
+
+    /// The grid alone can show a previous render until the original is available.
+    /// Other consumers (e.g. the loupe's small render) need current pixels.
+    pub fn grid_thumb_job(&mut self, id: PhotoId, long_edge: usize) -> Option<RenderJob> {
+        let job = self.make_thumb_job(id, long_edge, true)?;
+        Some(self.single_job(job))
+    }
+
+    fn make_thumb_job(&mut self, id: PhotoId, long_edge: usize, grid: bool) -> Option<RenderJob> {
         if self.catalog.photo(id).is_some_and(|p| p.is_video()) {
             return None;
         }
         let b = thumb_bucket(long_edge);
-        let mut job = self.build_job(id, b, b, false, true, Some(b))?;
+        let mut job = self.build_job(id, b, b, false, true, Some(Thumbnail { edge: b, grid }))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps, unless its look needs the
         // look's decode: such copies are in DNGs only, and looks are not)
         let for_look = self.catalog.photo(id).is_some_and(|p| self.media.for_look(p));
@@ -185,7 +202,7 @@ impl crate::Session {
         max_h: usize,
         before: bool,
         apply_crop: bool,
-        thumb_bucket: Option<usize>,
+        thumb_bucket: Option<Thumbnail>,
     ) -> Option<RenderJob> {
         self.steady_job(|s| s.build_job_once(id, max_w, max_h, before, apply_crop, thumb_bucket))
     }
@@ -203,7 +220,7 @@ impl crate::Session {
         max_h: usize,
         before: bool,
         apply_crop: bool,
-        thumb_bucket: Option<usize>,
+        thumb_bucket: Option<Thumbnail>,
     ) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
@@ -246,9 +263,9 @@ impl crate::Session {
             ^ decoder.rotate_left(43)
             ^ smart_wb.rotate_left(47)
             ^ profiles_on_screen(&p);
-        let thumb_key = |b: usize, decoder: u64| {
+        let thumb_key = |b: usize, version: u64, decoder: u64| {
             let mut k = Hasher128::new();
-            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
+            k.str(&content_key).u64(settings_hash).u64(b as u64).u64(version);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
             // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
             if salt != 0 {
@@ -265,14 +282,15 @@ impl crate::Session {
             }
             k.finish()
         };
-        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b, decoder), smart_wb)));
+        let key_for = |edge, version| Self::with_smart_wb(thumb_key(edge, version, decoder), smart_wb);
+        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), key_for(b.edge, RENDER_CACHE_VERSION)));
         // (the camera JPEG standing for an unedited raw's thumbnail never went through the sensor render: it keeps its
         // key from before the local tone mapping's, #7278)
         let camera_decoder = camera_interpretation(&p, &settings);
         let original_keys = OriginalKeys {
-            cache: thumb_bucket.filter(|_| smart_wb != 0).map(|b| thumb_key(b, decoder)),
+            cache: thumb_bucket.filter(|_| smart_wb != 0).map(|b| thumb_key(b.edge, RENDER_CACHE_VERSION, decoder)),
             view: None,
-            embedded: thumb_bucket.filter(|_| camera_decoder != decoder).map(|b| thumb_key(b, camera_decoder)),
+            embedded: thumb_bucket.filter(|_| camera_decoder != decoder).map(|b| thumb_key(b.edge, RENDER_CACHE_VERSION, camera_decoder)),
         };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
@@ -280,9 +298,36 @@ impl crate::Session {
         // answer a smaller one
         let cache_only = thumb_bucket.map(|b| {
             let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
+            let larger = |version| (b.edge < largest).then(|| key_for(largest, version));
+            let versions = [RENDER_CACHE_VERSION - 1, RENDER_CACHE_VERSION - 2];
+            let originals = |identity| {
+                Arc::new(
+                    versions.map(|version| (thumb_key(b.edge, version, identity), (b.edge < largest).then(|| thumb_key(largest, version, identity)))),
+                )
+            };
             super::render::CacheOnly {
                 check: self.media.online_only,
-                larger: (b < largest).then(|| Self::with_smart_wb(thumb_key(largest, decoder), smart_wb)),
+                larger: larger(RENDER_CACHE_VERSION),
+                grid_larger: (b.grid && b.edge < largest).then(|| {
+                    THUMB_SIZES
+                        .into_iter()
+                        .rev()
+                        .take_while(|&edge| edge > b.edge)
+                        .map(|edge| {
+                            let original = thumb_key(edge, RENDER_CACHE_VERSION, decoder);
+                            let camera = if camera_decoder == decoder { original } else { thumb_key(edge, RENDER_CACHE_VERSION, camera_decoder) };
+                            super::render::LargerThumb {
+                                original: (edge != largest || smart_wb != 0).then_some(original),
+                                smart: (edge != largest && smart_wb != 0).then(|| Self::with_smart_wb(original, smart_wb)),
+                                embedded: embedded_thumb_key(camera),
+                            }
+                        })
+                        .collect()
+                }),
+                // Keep #7278's invalidation of pre-fix sensor pixels even for a provisional image.
+                previous: b.grid.then(|| versions.map(|version| (key_for(b.edge, version), larger(version)))),
+                previous_original: (b.grid && smart_wb != 0).then(|| originals(decoder)),
+                previous_camera: (b.grid && camera_decoder != decoder).then(|| originals(camera_decoder)),
             }
         });
         Some(RenderJob {
@@ -853,7 +898,7 @@ impl crate::Session {
             embedded_on_disk: true,
             minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
-            cache_only: job.cache_only.zip(match &job.origin {
+            cache_only: job.cache_only.clone().zip(match &job.origin {
                 Source::File { path } => Some(path.clone()),
                 _ => None,
             }),
