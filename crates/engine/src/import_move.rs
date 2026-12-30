@@ -787,6 +787,8 @@ pub(crate) fn destination_intact(p: &Placed) -> Result<(), String> {
 /// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
 /// go afterwards ([`finish_sidecars`]).
 pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    // the paths first: the byte comparison opens both files, and either may be a link out of the roots
+    crate::file_access::check_write_pair(&p.src, &p.dst)?;
     // compare the bytes now: either file may have changed since the copy was verified
     destination_intact(p)?;
     if injected(Fault::FailRemove) {
