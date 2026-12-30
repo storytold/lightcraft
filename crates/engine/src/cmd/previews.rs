@@ -131,7 +131,7 @@ pub struct PreviewBuild {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) discard_retention: Option<Arc<std::sync::Mutex<DiscardRetention>>>,
     /// Raw decode fallbacks discovered by worker lanes, drained onto the catalog by [`Session`].
-    pub(crate) learned: Mutex<Vec<(lightcraft_catalog::PhotoId, lightcraft_pipeline::SourceInfo)>>,
+    pub(crate) learned: Mutex<Vec<(lightcraft_catalog::PhotoId, String, lightcraft_pipeline::SourceInfo)>>,
     /// Test-only: the gate this build's lanes wait at before a photo's first render (see
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
@@ -517,15 +517,20 @@ impl Drop for Running {
 }
 
 impl Session {
-    /// Record any raw decode fallbacks discovered by the active preview build onto the catalog.
+    /// Record any raw decode fallbacks discovered by the active preview build onto the catalog,
+    /// ignoring results whose photo was relinked to a different original meanwhile (#6872).
     pub(crate) fn drain_preview_build_learned(&mut self) {
         let learned = self
             .preview_build
             .as_ref()
             .map(|b| std::mem::take(&mut *b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
             .unwrap_or_default();
-        for (id, info) in learned {
-            self.learn_preview_only(id, &info);
+        for (id, path, info) in learned {
+            let matches_source =
+                self.catalog.photo(id).is_some_and(|p| matches!(&p.source, lightcraft_catalog::Source::File { path: now } if now == &path));
+            if matches_source {
+                self.learn_preview_only(id, &info);
+            }
         }
     }
 }
@@ -616,18 +621,27 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let photo = j.photo;
+        let expected_raw = j.info.raw;
         let reads_denoised = j.reads_denoised();
-        let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
+        let source_path = match &j.source {
+            crate::media::SourceRef::File { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let reads_file = source_path.is_some();
         let r = j.run_for_preview_build();
-        // A raw that fell back to its embedded JPEG must not be cached as a normal raw preview;
-        // report it back to the session so the catalog records `preview_only` for Detail too
-        // (recorded before checking for a missing denoised product so the fallback isn't lost).
-        if let Some(info) =
-            r.loaded.as_ref().and_then(|l| l.info.as_ref()).filter(|info| !info.raw && info.preview_only.as_deref().is_some_and(|w| !w.is_empty()))
+        // A raw that unexpectedly fell back to its embedded JPEG must not be cached as a normal
+        // raw preview; report it back with its source path so a relinked photo cannot inherit it.
+        // An already-known preview-only raw (`!expected_raw`) may cache its thumbnail and view.
+        if expected_raw
+            && let Some(info) = r
+                .loaded
+                .as_ref()
+                .and_then(|l| l.info.as_ref())
+                .filter(|info| !info.raw && info.preview_only.as_deref().is_some_and(|w| !w.is_empty()))
         {
             is_fallback = true;
-            if let Some(b) = build {
-                b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((photo, info.clone()));
+            if let (Some(b), Some(path)) = (build, &source_path) {
+                b.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((photo, path.clone(), info.clone()));
             }
         }
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the

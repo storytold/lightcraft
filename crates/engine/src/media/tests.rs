@@ -662,6 +662,56 @@ fn preview_only_fallback_is_learned_without_affecting_errors_or_non_raws() {
     assert_eq!(s.undo.len(), undo_before);
 }
 
+#[test]
+fn preview_only_relink_race_and_repeat_forced_build() {
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let old_path = "/photos/damaged_a.NEF";
+    let new_path = "/photos/healthy_b.NEF";
+    let mut raw = Photo::new(id, Source::File { path: old_path.into() }, "damaged_a.NEF", "NEF", 64, 64, "2026-01-01T00:00:00");
+    raw.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+
+    // Relink to healthy B before stale results for A are applied.
+    s.catalog
+        .apply(Op::Relink {
+            id,
+            source: Source::File { path: new_path.into() },
+            file_name: "healthy_b.NEF".into(),
+            format: None,
+            kind: Some(MediaKind::Raw),
+        })
+        .unwrap();
+
+    let fallback = SourceInfo { preview_only: Some("corrupt raw data: truncated".into()), ..Default::default() };
+    let build = Arc::new(crate::cmd::previews::PreviewBuild::default());
+    build.learned.lock().unwrap().push((id, old_path.to_owned(), fallback.clone()));
+    s.preview_build = Some(build);
+    s.drain_preview_build_learned();
+    assert_eq!(s.catalog.photo(id).unwrap().preview_only, None);
+
+    s.learn_preview_only_reason_at(id, old_path, "corrupt raw data: truncated");
+    assert_eq!(s.catalog.photo(id).unwrap().preview_only, None);
+
+    // First discovery for the current path records preview_only.
+    s.learn_preview_only_reason_at(id, new_path, "corrupt raw data: truncated");
+    assert_eq!(s.catalog.photo(id).unwrap().preview_only.as_deref(), Some("corrupt raw data: truncated"));
+
+    // Repeat forced build for an already-marked photo writes both thumbnail and view caches.
+    let thumb_cache = Arc::new(PreviewCache::memory(1024 * 1024));
+    let view_cache = Arc::new(PreviewCache::memory(1024 * 1024));
+    let thumb_key = Hash128(101);
+    let view_key = Hash128(102);
+    let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+    job.cache = Some((thumb_cache.clone(), thumb_key));
+    job.view_cache = Some((view_cache.clone(), view_key));
+    let SourceRef::File { loader, .. } = &mut job.source else { panic!("expected file source") };
+    *loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), fallback.clone()))));
+    assert!(crate::cmd::previews::run_photo(vec![job], true));
+    assert!(thumb_cache.get_memory(thumb_key).is_some(), "repeat forced build must write thumbnail cache");
+    assert!(view_cache.get_memory(view_key).is_some(), "repeat forced build must write view cache");
+}
+
 /// A loupe job with both caches whose original can't be read, so it renders from the Smart Preview in `dir`.
 #[cfg(not(target_arch = "wasm32"))]
 fn fallback_job(dir: &std::path::Path) -> RenderJob {

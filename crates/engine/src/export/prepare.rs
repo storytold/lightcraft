@@ -45,9 +45,11 @@ pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, 
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
 /// [`ExportFormat::Original`] / [`ExportFormat::Dng`]).
 pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<Exported, String> {
-    let exported = prepare_export(session, id, o, seq)?.run()?;
-    if let Some(why) = &exported.preview_only {
-        session.learn_preview_only_reason(id, why);
+    let prepared = prepare_export(session, id, o, seq)?;
+    let source_path = prepared.source_path();
+    let exported = prepared.run()?;
+    if let (Some(path), Some(why)) = (&source_path, &exported.preview_only) {
+        session.learn_preview_only_reason_at(id, path, why);
     }
     Ok(exported)
 }
@@ -70,6 +72,18 @@ pub struct PreparedExport {
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
+}
+
+impl PreparedExport {
+    pub(super) fn source_path(&self) -> Option<String> {
+        match &self.work {
+            Work::Render(r) => match &r.job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.clone()),
+                _ => None,
+            },
+            Work::File { path, .. } => Some(path.clone()),
+        }
+    }
 }
 
 const SMART_PREVIEW_TRANSPARENCY: &str =
@@ -863,11 +877,14 @@ pub fn export_batch(
     to.validate_count(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
     let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
+    let source_paths: Vec<_> = items.iter().map(PreparedExport::source_path).collect();
     let mut placer = super::place::Placer::new(o, to, write, disk, true);
     let lanes = super::batch::export_parallelism(items.len());
     let files = run_batch_with(items, &mut placer, &mut |_, _| true, lanes);
-    for (id, why) in placer.preview_only {
-        session.learn_preview_only_reason(id, &why);
+    for (at, id, why) in placer.preview_only {
+        if let Some(path) = source_paths.get(at).and_then(Option::as_deref) {
+            session.learn_preview_only_reason_at(id, path, &why);
+        }
     }
     let history: Vec<_> = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
     if let Err(e) = session.record_history_exports(history) {

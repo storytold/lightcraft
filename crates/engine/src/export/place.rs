@@ -158,7 +158,7 @@ pub(super) struct Placer<'a> {
     /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
-    pub(super) preview_only: Vec<(lightcraft_catalog::PhotoId, String)>,
+    pub(super) preview_only: Vec<(usize, lightcraft_catalog::PhotoId, String)>,
     /// How many photos were placed so far (their results arrive in the order of the batch's items).
     placed: usize,
     /// The positions in the batch of the items whose looks were written.
@@ -432,7 +432,7 @@ impl<'a> Placer<'a> {
                 }
                 if let Some(why) = &e.preview_only {
                     entry["previewOnly"] = json!(why);
-                    self.preview_only.push((photo, why.clone()));
+                    self.preview_only.push((position, photo, why.clone()));
                 }
                 if let Some(why) = &e.location_removed {
                     entry["locationRemoved"] = json!(why);

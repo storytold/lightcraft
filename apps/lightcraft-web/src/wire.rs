@@ -345,6 +345,12 @@ impl WorkerCore {
 
     /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
     pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Rendered, String> {
+        self.render_with_fallback(job, original).map(|(rendered, _)| rendered)
+    }
+
+    /// Like [`WorkerCore::render`], also returning the fallback reason when a RAW full decode
+    /// unexpectedly fell back to its embedded preview so callers don't cache it under a RAW key.
+    pub fn render_with_fallback(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<String>), String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
@@ -373,11 +379,18 @@ impl WorkerCore {
             Some(max_edge) => SourceRef::Fit { from: Box::new(src), max_edge }.load_source()?,
             None => src,
         };
+        let expected_raw = job.info().raw;
+        let preview_only = expected_raw
+            .then(|| {
+                src.info.as_ref().filter(|info| !info.raw).and_then(|info| info.preview_only.as_deref()).filter(|w| !w.is_empty()).map(str::to_owned)
+            })
+            .flatten();
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
         if let Some(input) = job.curve_input {
             let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
-            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input)
+                .map(|rendered| (rendered, preview_only));
         }
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
         lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
@@ -392,7 +405,7 @@ impl WorkerCore {
         if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok(rendered)
+        Ok((rendered, preview_only))
     }
 }
 

@@ -110,7 +110,7 @@ impl Headless {
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let PublishedBatch { files, history } = run_batch_with_history(
+        let PublishedBatch { files, history, preview_only } = run_batch_with_history(
             items,
             &opts,
             &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
@@ -122,6 +122,7 @@ impl Headless {
                 !cancelled
             },
         );
+        self.session.learn_preview_only_facts(&preview_only);
         // The files are written whatever happens to their History boundaries: a failed save is reported
         // beside the files (`notSaved`), not instead of them.
         let saved = self.session.record_history_exports(history).err();

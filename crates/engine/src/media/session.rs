@@ -1079,6 +1079,22 @@ impl crate::Session {
         self.learn_preview_only_reason(id, &why);
     }
 
+    /// Like [`Self::learn_preview_only_reason`], but only applies when `id` still points to `path`,
+    /// preventing a stale worker result from tainting a relinked photo (#6872).
+    pub fn learn_preview_only_reason_at(&mut self, id: PhotoId, path: &str, why: &str) {
+        let matches_source = self.catalog.photo(id).is_some_and(|p| matches!(&p.source, Source::File { path: now } if now == path));
+        if matches_source {
+            self.learn_preview_only_reason(id, why);
+        }
+    }
+
+    /// Record source-keyed preview-only fallback facts discovered by an export batch (#6872).
+    pub fn learn_preview_only_facts(&mut self, facts: &[crate::export::PreviewOnlyFact]) {
+        for fact in facts {
+            self.learn_preview_only_reason_at(fact.photo, &fact.path, &fact.reason);
+        }
+    }
+
     /// Record a preview-only fallback reason `why` for raw photo `id` (shared by render and
     /// export paths). Bookkeeping, not an undo step.
     pub(crate) fn learn_preview_only_reason(&mut self, id: PhotoId, why: &str) {

@@ -196,7 +196,7 @@ fn successful_file_publication_protects_the_prepared_look_across_replay() {
     let snapshot = s.catalog.to_snapshot();
     let _ = s.drain_log();
     let undo = s.undo.len();
-    let PublishedBatch { files, history } = run_batch_with_history(batch, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    let PublishedBatch { files, history, .. } = run_batch_with_history(batch, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
     assert!(files.is_ok());
     assert!(file.is_file());
     s.record_history_exports(history).unwrap();
