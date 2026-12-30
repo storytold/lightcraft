@@ -932,8 +932,7 @@ mod integration_tests {
         let (w, h) = (2000, 1400);
         let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| [0.1 + 0.00005 * x as f32; 3]));
         let info = SourceInfo::default();
-        let mut s = DevelopSettings::default();
-        s.process = lightcraft_develop::Process::V28.version();
+        let mut s = DevelopSettings { process: lightcraft_develop::Process::V28.version(), ..Default::default() };
         s.effects.dehaze = 50.0;
         s.effects.glow.range = 100.0;
         let mut req = RenderRequest::fit(w, h);

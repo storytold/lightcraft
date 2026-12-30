@@ -938,8 +938,8 @@ impl GlowSource {
         digest.u64(src.width as u64).u64(src.height as u64);
         let mut bytes = [0; 4096];
         for channels in src.data.as_flattened().chunks(bytes.len() / 4) {
-            for (channel, word) in channels.iter().zip(bytes.chunks_exact_mut(4)) {
-                word.copy_from_slice(&channel.to_le_bytes());
+            for (channel, word) in channels.iter().zip(bytes.as_chunks_mut::<4>().0) {
+                *word = channel.to_le_bytes();
             }
             digest.bytes(&bytes[..channels.len() * 4]);
         }
