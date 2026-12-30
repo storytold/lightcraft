@@ -9,7 +9,7 @@ use lightcraft_catalog::Photo;
 use lightcraft_develop::DevelopSettings;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, cmd, has_active};
+use super::{CommandSpec, bad, cmd, has_active, index_req};
 use crate::{Result, Session};
 
 impl Session {
@@ -44,8 +44,8 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
         "version" => {
             // (several versions can have one name: `index`, as the other version commands take it, says which)
             let version = match p.get("index").filter(|i| !i.is_null()) {
-                Some(i) => {
-                    let i = i.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "`index` must be the number of a version"))?;
+                Some(_) => {
+                    let i = index_req(p, "index", C)?;
                     photo.versions.get(i).ok_or_else(|| bad(C, format!("no version {i}")))?
                 }
                 None => {

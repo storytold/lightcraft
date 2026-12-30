@@ -1749,7 +1749,7 @@ fn before_can_be_set_from_a_version_whose_name_another_one_has() {
         s.execute("version.create", &json!({"name": "Exposure"})).unwrap();
     }
     let before = |s: &Session| s.before_settings(s.catalog.photo(s.active().unwrap()).unwrap()).light.exposure;
-    for (index, exposure) in [(1, 2.0), (0, 1.0)] {
+    for (index, exposure) in [(json!(1), 2.0), (json!(0), 1.0), (json!(1.0), 2.0)] {
         s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": index})).unwrap();
         assert_eq!(before(&s), exposure);
     }
