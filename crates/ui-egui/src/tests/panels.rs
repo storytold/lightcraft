@@ -711,7 +711,8 @@ fn dragging_a_header_moves_its_section() {
     assert!(!has(&h, "sidebarSectionDrop"));
     assert_eq!(sections_drawn(&h), listed(&["folders", "albums", "local", "byDate", "keywords"]));
     // dragged below everything: last
-    let end = egui::pos2(header(&h, "keywords").center().x, widget(&h, "panel:left_panel").bottom() - 20.0);
+    // (above the room the sidebar keeps for its sideways scroll bar at the bottom: issue #7479)
+    let end = egui::pos2(header(&h, "keywords").center().x, widget(&h, "panel:left_panel").bottom() - 40.0);
     let from = header(&h, "albums").center();
     drag_between(&mut h, from, end, Vec::new());
     assert_eq!(sections_drawn(&h), listed(&["folders", "local", "byDate", "keywords", "albums"]));

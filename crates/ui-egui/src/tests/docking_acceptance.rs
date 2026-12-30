@@ -35,6 +35,18 @@ fn access_rect(h: &Headless, role: egui::accesskit::Role, label: &str) -> egui::
     let bounds = node.bounds().expect("the node has bounds");
     egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32))
 }
+/// The vertical scroll bar at the right end of `row`, at its widest, from the last settled AccessKit tree.
+fn vertical_bar_beside(h: &Headless, row: egui::Rect) -> egui::Rect {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    tree.update()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::ScrollBar)
+        .filter_map(|(_, node)| node.bounds())
+        .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+        .find(|bar| bar.height() > bar.width() && (bar.center().x - row.right()).abs() < 30.0 && bar.y_range().contains(row.center().y))
+        .unwrap_or_else(|| panic!("no vertical scroll bar beside {row:?}"))
+}
 /// The AccessKit node with `role` and `label` in the last settled tree (AccessKit must be on).
 fn access_node(h: &Headless, role: egui::accesskit::Role, label: &str) -> egui::accesskit::NodeId {
     let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
@@ -116,7 +128,9 @@ fn a_panel_opened_from_a_collapsed_column_scrolls_by_wheel_and_scrollbar() {
             let mut h = open_flyout(panel, label);
             assert!(h.app.widgets.iter().any(|(key, r)| key.starts_with(prefix) && r.bottom() > h.size.y), "{label} overflows");
             let (id, before) = h.app.widgets.iter().find(|(key, _)| key.starts_with(id)).cloned().expect("the panel's content is drawn");
-            let at = egui::pos2(before.right() - 4.0, before.center().y);
+            // on the bar: beside the row where the panel keeps room for it (the Library, issue #7479), over its end
+            // where the bar floats on the content
+            let at = egui::pos2(vertical_bar_beside(&h, before).center().x, before.center().y);
             h.app.synthetic.push(Event::PointerMoved(if wheel { before.center() } else { at }));
             for _ in 0..3 {
                 h.step();

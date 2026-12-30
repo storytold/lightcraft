@@ -20,6 +20,8 @@ mod rows;
 mod sections;
 
 #[cfg(test)]
+mod scroll_bar_tests;
+#[cfg(test)]
 mod style_tests;
 
 pub(crate) use albums::drag_auto_scroll;
@@ -60,6 +62,16 @@ pub(crate) use sections::missing_count as draw_missing_count;
 pub(crate) use sections::section_drop_before;
 use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag, sidebar_title};
 
+/// A floating scroll bar takes no room of its own and widens over the content while the pointer is on it, which
+/// covered the right end of the row highlights and the + beside a section's header (issue #7479). The sidebar keeps
+/// the room for its bars at their widest, so rows and buttons end at the same edge before them, and a bar at rest is
+/// half as wide as hovered, so it grows less.
+fn keep_room_for_scroll_bars(ui: &mut egui::Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating_allocated_width = scroll.bar_width + scroll.bar_inner_margin;
+    scroll.floating_width = scroll.floating_width.max(scroll.bar_width / 2.0);
+}
+
 /// Draw the My Photos sidebar: title and open-library name, the scrollable sources, albums,
 /// folders and sections, with the section visibility menu on the title.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -80,6 +92,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         sidebar_title(app, ui);
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
+        keep_room_for_scroll_bars(ui);
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
