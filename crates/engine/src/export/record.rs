@@ -51,6 +51,10 @@ pub struct Written {
     made_from: String,
     /// Each file's name and the hash of its content, the image first.
     files: Vec<(String, String)>,
+    /// Sidecars that earlier exports of the photo to this path wrote and this one left as they were: they are still ours,
+    /// but no part of this export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    beside: Vec<(String, String)>,
 }
 
 fn hex(hash: Hash128) -> String {
@@ -78,7 +82,7 @@ impl Written {
     pub(super) fn new(photo: PhotoId, made_from: MadeFrom, files: &[(&str, &[u8])]) -> Option<Self> {
         let (path, _) = files.first()?;
         let files = files.iter().map(|(path, bytes)| (name_of(path), hex(hash_bytes(bytes)))).collect();
-        Some(Self { path: key(path), photo, made_from: made_from.name(), files })
+        Some(Self { path: key(path), photo, made_from: made_from.name(), files, beside: Vec::new() })
     }
 
     /// The record of an export that failed between its files: `written` are there now, the others as the export `before`
@@ -89,13 +93,20 @@ impl Written {
         let others = before.into_iter().flat_map(|before| &before.files).filter(|(name, _)| now.files.iter().all(|(new, _)| new != name));
         let others: Vec<_> = others.cloned().collect();
         now.files.extend(others);
+        now.beside = before.map(|before| before.beside.clone()).unwrap_or_default();
+        now.beside.retain(|(name, _)| now.files.iter().all(|(new, _)| new != name));
         Some(now)
     }
 
-    /// The files, as [`key`] spells them.
+    /// Every file that is ours: those of this export, and the sidecars [`Self::beside`] it.
+    fn ours(&self) -> impl Iterator<Item = &(String, String)> {
+        self.files.iter().chain(&self.beside)
+    }
+
+    /// [`Self::ours`], as [`key`] spells them.
     fn paths(&self) -> impl Iterator<Item = String> {
         let folder = Path::new(&self.path).parent().unwrap_or(Path::new(""));
-        self.files.iter().map(move |(name, _)| folder.join(name).to_string_lossy().into_owned())
+        self.ours().map(move |(name, _)| folder.join(name).to_string_lossy().into_owned())
     }
 
     pub(super) fn is_of(&self, photo: PhotoId) -> bool {
@@ -113,8 +124,7 @@ impl Written {
             return false;
         }
         let name = path.file_name().map(|n| n.to_string_lossy());
-        self.files
-            .iter()
+        self.ours()
             .find(|(file, _)| name.as_deref() == Some(file.as_str()))
             .is_some_and(|(_, hash)| crate::import_move::hash_file(path).is_ok_and(|now| hex(now) == *hash))
     }
@@ -122,7 +132,7 @@ impl Written {
     /// Whether the file at `path` was written with the content `bytes` and still has it.
     pub(super) fn has(&self, path: &str, bytes: &[u8]) -> bool {
         let (name, hash) = (name_of(path), hex(hash_bytes(bytes)));
-        self.files.iter().any(|(file, written)| *file == name && *written == hash) && self.holds(Path::new(path))
+        self.ours().any(|(file, written)| *file == name && *written == hash) && self.holds(Path::new(path))
     }
 
     /// Whether nothing else has written any of `files` that are there.
@@ -257,10 +267,32 @@ impl KnownExports {
             written => written.is_some(),
         };
         let exports = &lock(&self.known).exports;
-        if !ours && (disk.exists)(image) {
-            return exports.took(image, disk, photo);
+        if (disk.exists)(image) {
+            // (also when we wrote it: another photo's export may have since, under another spelling of the name)
+            if exports.took(image, disk, photo) {
+                return true;
+            }
+            if !ours {
+                return false;
+            }
         }
         sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo))
+    }
+
+    /// `export`, with the sidecars that the photo's exports to its path wrote before and that it left there as they were.
+    pub(super) fn with_beside(&self, mut export: Written, disk: Disk<'_>) -> Written {
+        self.refresh();
+        let exports = &lock(&self.known).exports;
+        let Some((_, before)) = exports.all.get(&export.path).filter(|(_, before)| before.is_of(export.photo)) else { return export };
+        let folder = Path::new(&export.path).parent().unwrap_or(Path::new("")).to_owned();
+        for file in before.ours() {
+            let path = folder.join(&file.0);
+            let new = export.ours().any(|(name, _)| *name == file.0);
+            if !new && before.holds(&path) && !exports.took(&path.to_string_lossy(), disk, export.photo) {
+                export.beside.push(file.clone());
+            }
+        }
+        export
     }
 
     /// Record `export` in its library as soon as its files are there: another export may write the same ones next, and the
@@ -295,18 +327,23 @@ pub(crate) struct ExportRecord {
 struct ReadTo {
     /// Up to the end of the last line with an export.
     at: u64,
-    /// That line. It isn't there any more once the record was shortened, also when it has grown past it again since.
+    /// That line. It isn't there any more when the record was deleted and has grown again.
     line: Vec<u8>,
+    /// The record's first line, another one each time it is shortened ([`shortened_now`]).
+    first: Vec<u8>,
 }
 
 impl ReadTo {
     fn is_in(&self, file: &mut std::fs::File) -> std::io::Result<bool> {
-        let mut there = vec![0; self.line.len()];
-        file.seek(SeekFrom::Start(self.at.saturating_sub(there.len() as u64)))?;
-        match file.read_exact(&mut there) {
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            read => read.map(|()| there == self.line),
-        }
+        let mut has = |line: &[u8], at| {
+            let mut there = vec![0; line.len()];
+            file.seek(SeekFrom::Start(at))?;
+            match file.read_exact(&mut there) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+                read => read.map(|()| there == line),
+            }
+        };
+        Ok(has(&self.first, 0)? && has(&self.line, self.at.saturating_sub(self.line.len() as u64))?)
     }
 }
 
@@ -346,6 +383,9 @@ fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
             break;
         }
         lines += 1;
+        if now.first.is_empty() {
+            now.first.clone_from(&line);
+        }
         if let Ok(written) = serde_json::from_slice::<Written>(&line) {
             order.insert(written.path.clone(), (lines, written));
             now.at = at;
@@ -368,6 +408,15 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
     Ok(out)
 }
 
+/// The first line of a record that is shortened now, which no other has: one who read the record before sees by it that they
+/// have to read all of it, also when the same exports stand in the same places again.
+fn shortened_now() -> Vec<u8> {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{{\"shortened\":\"{now:x}-{:x}-{count:x}\"}}\n", std::process::id()).into_bytes()
+}
+
 /// Held while the record is changed: an export's thread may shorten it as another export is added.
 static CHANGING: Mutex<()> = Mutex::new(());
 
@@ -378,7 +427,7 @@ fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
     if !added.anew || added.lines <= 2 * added.exports.len() + 1000 {
         return Ok(added);
     }
-    lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&added.exports)?)?;
+    lightcraft_catalog::safe_file::write_atomic(file, &[shortened_now(), to_lines(&added.exports)?].concat())?;
     *to = ReadTo::default();
     read(file, to)
 }
@@ -434,6 +483,14 @@ mod tests {
         assert!(!taken("SHOT.png", false, other, 2), "two files on this disk");
         assert!(!taken("SHOT.png", false, one, 1), "the same photo's");
         assert!(!taken("SHOT.png", true, one, 2), "an image nobody is known to have written");
+
+        // the last export of the file counts, in whichever spelling
+        let image = |photo, name| Written::new(PhotoId(photo), made_from, &[(name, b"x")]).unwrap();
+        known.save(image(2, "SHOT.jpg"));
+        assert!(taken("shot.jpg", true, one, 1), "another photo's since");
+        assert!(!taken("shot.jpg", true, other, 1), "two files on this disk");
+        known.save(image(1, "shot.jpg"));
+        assert!(!taken("shot.jpg", true, one, 1), "ours again");
     }
 
     /// Two photos' images in one folder have one sidecar: it is the one's that wrote it last.
@@ -507,7 +564,7 @@ mod tests {
         append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
         let shortened = read_and_shorten(&file, &mut ReadTo::default()).unwrap();
         assert_eq!(shortened.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
-        assert_eq!((all().exports, all().lines), (shortened.exports, 3));
+        assert_eq!((all().exports, all().lines), (shortened.exports, 4), "its first line and the three exports");
 
         // one who had read more than that reads all of it, also once it is longer again than what they read
         append(&file, &vec![written("b.jpg", 4); 20]).unwrap();
@@ -515,5 +572,12 @@ mod tests {
         let added = read(&file, &mut to).unwrap();
         assert!(added.anew);
         assert_eq!(added.exports, [written("c.jpg", 1), written("a.jpg", 3), written("b.jpg", 4)]);
+
+        // and when it was shortened again and the last line they read is back in its place
+        let before = std::fs::read(&file).unwrap();
+        let exports = &before[to.first.len()..];
+        std::fs::write(&file, [shortened_now().as_slice(), exports].concat()).unwrap();
+        assert!(read(&file, &mut to).unwrap().anew);
+        assert!(!read(&file, &mut to).unwrap().anew);
     }
 }

@@ -130,7 +130,8 @@ fn run_scheduled(
             }
             let (photo, name, guard, source_dir, subfolder) =
                 (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone(), item.subfolder.clone());
-            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_gated(item, None))?;
+            let e = still_left(run_gated(item, None), placer.disk(), None);
+            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
         }
         return Ok(std::mem::take(&mut placer.out));
     }

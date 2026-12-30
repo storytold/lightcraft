@@ -209,6 +209,39 @@ fn update_numbers_a_photo_that_shares_its_sidecar_s_name() {
     assert_eq!(reasons(&export(&mut s, &both, &out, original).0), [Some("upToDate"); 2]);
 }
 
+/// An export as JPEG in the place of an original leaves that one's sidecar there. It is still ours: the original goes back
+/// over both, and another photo doesn't take the sidecar's name. Not once another program has changed it.
+#[test]
+fn update_knows_the_sidecar_that_a_later_export_left_there() {
+    let dir = TestDir::new("export-update-left-sidecar");
+    let out = dir.join("out");
+    let (mut s, ids, _) = one_photo(&dir);
+    std::fs::write(dir.join("shot.png"), picture(90, "png")).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("shot.png").to_string_lossy()]})).unwrap();
+    let other = s.catalog.photos().map(|p| p.id).max().unwrap();
+    let original = json!({"format": "original"});
+    export(&mut s, &ids, &out, original.clone());
+    let sidecar = std::fs::read(out.join("shot.xmp")).unwrap();
+    // (twice, by Update and over whatever is there)
+    for options in [json!({}), json!({"conflict": "overwrite", "quality": 40})] {
+        let (files, _) = export(&mut s, &ids, &out, options);
+        assert!(files[0]["path"].is_string(), "{files:?}");
+        assert_eq!(std::fs::read(out.join("shot.xmp")).unwrap(), sidecar);
+    }
+    let (files, _) = export(&mut s, &[other], &out, original.clone());
+    assert!(files[0]["path"].as_str().is_some_and(|path| path.ends_with("shot-2.png")), "{files:?}");
+
+    expose(&mut s, ids[0], 1.5);
+    let (files, _) = export(&mut s, &ids, &out, original.clone());
+    assert!(files[0]["path"].is_string(), "{files:?}");
+    assert_ne!(std::fs::read(out.join("shot.xmp")).unwrap(), sidecar);
+
+    export(&mut s, &ids, &out, json!({}));
+    std::fs::write(out.join("shot.xmp"), b"another program's").unwrap();
+    assert_eq!(reasons(&export(&mut s, &ids, &out, original).0), [Some("changed")]);
+    assert_eq!(std::fs::read(out.join("shot.xmp")).unwrap(), b"another program's");
+}
+
 /// The image is there and its sidecar failed: the next Update finishes them, it doesn't take the image for a changed one.
 #[test]
 fn update_finishes_an_export_whose_sidecar_failed() {
@@ -577,16 +610,47 @@ fn update_knows_exports_made_since_it_began() {
 
     // files nobody is known to have written were there, and the second's is its own export by its turn
     let paths = [&before[0], &files[0]].map(|file| file["path"].as_str().unwrap().to_owned());
-    std::fs::remove_file(library.join("exports.jsonl")).unwrap();
+    // (one photo has no worker beside this thread, on any computer; alone it gets the first name)
+    for (batch, expected) in [(&ids[..], &[Some("unknown"), Some("upToDate")][..]), (&ids[1..], &[Some("upToDate")])] {
+        std::fs::remove_file(library.join("exports.jsonl")).unwrap();
+        let items = prepare_batch(&mut s, batch, &update).unwrap();
+        let mut theirs = Some(prepare_batch(&mut s, &ids[1..], &over).unwrap());
+        let mut last = |at, _: &str| {
+            if at + 1 == batch.len() {
+                let exact = Destination { dir: out.to_string_lossy().into_owned(), exact: Some(paths[batch.len() - 1].clone()) };
+                let items = theirs.take().unwrap();
+                run_batch_with_history(items, &over, &exact, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+            }
+            true
+        };
+        assert_eq!(reasons(&run(items, &update, &mut last)), expected);
+    }
+}
+
+/// A sidecar nobody is known to have written becomes another photo's before this one's turn: this one is numbered.
+#[test]
+fn update_numbers_a_photo_whose_sidecar_s_name_was_taken_since() {
+    let dir = TestDir::new("export-update-sidecar-since");
+    let out = dir.join("out");
+    let (mut s, ids, _) = one_photo(&dir);
+    std::fs::write(dir.join("shot.png"), picture(90, "png")).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("shot.png").to_string_lossy()]})).unwrap();
+    let other = s.catalog.photos().map(|p| p.id).max().unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("shot.xmp"), b"another program's").unwrap();
+
+    let options = |conflict| ExportOptions::from_json(&json!({"format": "original", "conflict": conflict}));
+    let (update, over) = (options("update"), options("overwrite"));
+    let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
     let items = prepare_batch(&mut s, &ids, &update).unwrap();
-    let mut theirs = Some(prepare_batch(&mut s, &ids[1..], &over).unwrap());
-    let mut second = |at, _: &str| {
-        if at == 1 {
-            let exact = Destination { dir: out.to_string_lossy().into_owned(), exact: Some(paths[1].clone()) };
-            let items = theirs.take().unwrap();
-            run_batch_with_history(items, &over, &exact, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
-        }
+    let mut theirs = Some(prepare_batch(&mut s, &[other], &over).unwrap());
+    let mut take = |_, _: &str| {
+        let items = theirs.take().unwrap();
+        let files = run_batch_with_history(items, &over, &to, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+        assert!(files[0]["path"].as_str().is_some_and(|path| path.ends_with("shot.png")), "{files:?}");
         true
     };
-    assert_eq!(reasons(&run(items, &update, &mut second)), [Some("unknown"), Some("upToDate")]);
+    let files = run_batch_with_history(items, &update, &to, &mut write_file, Disk::native(), false, &mut take).files.unwrap();
+    assert!(files[0]["path"].as_str().is_some_and(|path| path.contains("shot-2.")), "{files:?}");
+    assert!(out.join("shot-2.xmp").exists());
 }

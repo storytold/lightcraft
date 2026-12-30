@@ -205,14 +205,17 @@ pub(super) struct LeftAlone {
 
 impl LeftAlone {
     /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date
-    /// unchanged and the others still of no known export: photos before it may take long.
+    /// unchanged and the others still of no known export, nor with a name that another photo's took: photos before it may
+    /// take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
         if self.why == Left::UpToDate {
             self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
         } else {
             let known = &self.item.known;
             known.refresh();
-            self.files.iter().any(|f| (disk.exists)(f)) && self.files.first().is_none_or(|image| known.get(image).is_none())
+            self.files.iter().any(|f| (disk.exists)(f))
+                && self.files.first().is_none_or(|image| known.get(image).is_none())
+                && !known.of_another(&self.files, disk, self.item.photo)
         }
     }
 }
@@ -595,9 +598,9 @@ impl<'a> Placer<'a> {
         let requested = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_owned);
         let mut file = requested.clone();
         // (while the folder is locked, so that the record has two exports of a file in the order they wrote it)
-        let mut record = |files: &[String]| {
+        let mut record = |files: &[String], over: bool| {
             if let Some(written) = Written::new(photo, made_from, &contents(files, &e)) {
-                self.known.save(written);
+                self.known.save(if over { self.known.with_beside(written, self.disk) } else { written });
                 self.recorded += 1;
             }
         };
@@ -649,14 +652,14 @@ impl<'a> Placer<'a> {
                         }
                         // the same after all: the file keeps its date, and the record says what it is up to date with
                         if written.complete(&file) && written.same_content(&contents(&files, &e)) {
-                            record(&files);
+                            record(&files, true);
                             return Ok(Err(Left::UpToDate));
                         }
                     }
                     if let Some(publish) = self.disk.publish_new.filter(|_| !replace) {
                         match publish_group(publish, &file, &files[1..], &e) {
                             Ok(()) => {
-                                record(&files);
+                                record(&files, false);
                                 return Ok(Ok(files));
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -666,7 +669,7 @@ impl<'a> Placer<'a> {
                         let new = contents(&files, &e);
                         match put_group(self.write, &new, known.filter(|_| self.disk.publish_new.is_some())) {
                             Put::All => {
-                                record(&files);
+                                record(&files, busy);
                                 return Ok(Ok(files));
                             }
                             Put::Changed => return Ok(Err(Left::Changed)),
