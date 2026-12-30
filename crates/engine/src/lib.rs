@@ -2267,9 +2267,15 @@ impl Session {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
+        // Trash steps, folder moves, partially applied file steps, lossless conversions and mask
+        // component-shift steps stay on their own.
         if entries.iter().any(|e| {
-            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
+            e.folder.is_some()
+                || !e.retry_inverse.is_empty()
+                || !e.retry_sidecars.is_empty()
+                || e.trash.is_some()
+                || e.preserve_faces.is_some()
+                || e.mask_shift.is_some()
         }) {
             return;
         }
@@ -2615,7 +2621,7 @@ impl Session {
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
         self.reconcile_view();
-        let mask_shift = e.mask_shift.map(|shift| self.apply_component_shift(shift.reversed()));
+        let mask_shift = e.mask_shift.take().map(|shift| self.apply_component_shift(shift));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
@@ -2765,7 +2771,7 @@ impl Session {
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
         self.reconcile_view();
-        let mask_shift = e.mask_shift.map(|shift| self.apply_component_shift(shift.reversed()));
+        let mask_shift = e.mask_shift.take().map(|shift| self.apply_component_shift(shift));
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;

@@ -1132,6 +1132,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op" => "Change Component Mode",
                     a => return Err(bad(c, format!("unknown action {a:?} (invert|duplicate|delete|rename|op)"))),
                 };
+                // Finish any open interaction before a structural component edit so request-key
+                // shifts always pair with their own undo entry.
+                if matches!(action.as_str(), "duplicate" | "delete") && s.interaction.is_some() {
+                    s.end_interaction()?;
+                }
                 // (an interaction follows the component that comes or goes by its place: see `Session::component_edit`)
                 s.component_edit = match action.as_str() {
                     // (`k` is not checked yet: the edit below refuses one that names no component)
@@ -1173,12 +1178,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     |s, id, gone| match action.as_str() {
                         "duplicate" => {
+                            let before = s.snapshot_component_requests(id, mid);
                             s.shift_subject_requests_on_insert(id, mid, k + 1);
-                            Some(crate::segment::ComponentShift::Insert { photo: id, mask: mid, at: k + 1 })
+                            Some(s.component_shift_from(id, mid, before))
                         }
                         "delete" => {
+                            let before = s.snapshot_component_requests(id, mid);
                             s.shift_subject_requests_on_remove(id, mid, k, gone);
-                            (!gone).then_some(crate::segment::ComponentShift::Remove { photo: id, mask: mid, comp: k })
+                            (!gone).then(|| s.component_shift_from(id, mid, before))
                         }
                         _ => None,
                     },
