@@ -43,8 +43,8 @@ mod webp;
 
 pub use encode::{
     ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HEIC_AVAILABLE, HLG_REFERENCE_PEAK_NITS, HdrTransfer, PngCompression,
-    Samples, TiffCompression, encode_avif, encode_avif_hdr, encode_avif_pq, encode_heic, encode_jpeg, encode_png, encode_png_pq, encode_png_with,
-    encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
+    Samples, TiffCompression, encode_avif, encode_avif_hdr, encode_avif_pq, encode_heic, encode_heic_gain_map, encode_jpeg, encode_png,
+    encode_png_pq, encode_png_with, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
 };
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};

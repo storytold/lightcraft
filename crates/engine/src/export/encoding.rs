@@ -254,37 +254,58 @@ fn finish_deep<'a>(img: &'a DeepImage, alpha: Option<&mut Plane>, o: &ExportOpti
 /// and the HDR rendition `hdr` (float linear, same space and size). The gain map is measured
 /// against the base as written, so its 8-bit rounding is handed back by the map.
 pub fn encode_gain_map_jpeg(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    encode_gain_map_with_quality(sdr, hdr, o, meta).map(|(bytes, _)| bytes)
+    let o = ExportOptions { format: ExportFormat::Jpeg, ..o.clone() };
+    encode_gain_map_with_quality(sdr, None, hdr, &o, meta).map(|(bytes, _)| bytes)
 }
 
-/// [`encode_gain_map_jpeg`], with the JPEG quality a file-size limit settled on (None without one).
+/// The gain map file of `o.format` (JPEG or HEIC), with the quality a file-size limit settled on (None without one).
+/// `deep` is the SDR rendition at 16 bits, the base of a 10-bit HEIC; every other base is `sdr`.
 pub(super) fn encode_gain_map_with_quality(
     sdr: &Rgba8,
+    deep: Option<&DeepImage>,
     hdr: &DeepImage,
     o: &ExportOptions,
     meta: Option<&Metadata>,
 ) -> Result<(Vec<u8>, Option<u8>), String> {
     use lightcraft_codecs::gainmap;
-    let base = finish_8bit(sdr, o);
+    let space = o.effective_space();
+    let trc = space.trc();
+    // the base as the SDR export writes it: its samples, and the light they stand for
+    let deep = deep.filter(|_| o.effective_depth() != OutputDepth::U8).map(|d| finish_deep(d, None, o));
+    let deep = match deep.as_deref() {
+        Some(DeepImage { width, height, samples: DeepSamples::U16(v), .. }) => Some((*width, *height, v)),
+        _ => None,
+    };
+    let eight = deep.is_none().then(|| finish_8bit(sdr, o));
+    let (base, sdr_lin, w, h): (EncodeImage, Vec<[f32; 3]>, usize, usize) = match (&eight, deep) {
+        (_, Some((w, h, v))) => {
+            let lin = v.as_chunks::<3>().0.iter().map(|p| p.map(|c| trc.decode(f32::from(c) / 65535.0))).collect();
+            (EncodeImage::new(w as u32, h as u32, 3, Samples::U16(v)), lin, w, h)
+        }
+        (Some(img), None) => {
+            let lin = img.data.iter().map(|p| [0, 1, 2].map(|c| trc.decode(p[c] as f32 / 255.0))).collect();
+            (EncodeImage::rgba8(img), lin, img.width, img.height)
+        }
+        (None, None) => return Err("HDR export needs an SDR render".into()),
+    };
     let hdr = finish_deep(hdr, None, o);
     let DeepSamples::F32(hv) = &hdr.samples else {
         return Err("HDR export needs a float HDR render".into());
     };
-    let (w, h) = (base.width, base.height);
-    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
+    if (hdr.width, hdr.height) != (w, h) || sdr_lin.len() < w * h || hv.len() < w * h * 3 {
         return Err("HDR and SDR renders differ in size".into());
     }
-    let space = o.effective_space();
-    let trc = space.trc();
-    let sdr_lin: Vec<[f32; 3]> = base.data.iter().map(|p| [0, 1, 2].map(|c| trc.decode(p[c] as f32 / 255.0))).collect();
     let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
     let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
     let profile = icc::write_named(named_space(space));
     let exif = meta.map(lightcraft_meta::write_exif);
     let xmp = meta.map(|m| lightcraft_meta::write_xmp(m, None));
     let em = EncodeMeta { icc: Some(&profile), exif: exif.as_deref(), xmp: xmp.as_deref(), ppi: Some(o.ppi) };
+    if o.format == ExportFormat::Heic {
+        return encode_with_limit(o, |q| encode::encode_heic_gain_map(&base, &map, &gm, q, &em));
+    }
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
-    encode_with_limit(o, |q| gainmap::encode_jpeg(&EncodeImage::rgba8(&base), &map, &gm, q, sub, &em))
+    encode_with_limit(o, |q| gainmap::encode_jpeg(&base, &map, &gm, q, sub, &em))
 }
 
 /// The codecs' name of an output space (for its ICC profile).

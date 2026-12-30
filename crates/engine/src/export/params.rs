@@ -692,13 +692,14 @@ impl ExportOptions {
         }
     }
 
-    /// Whether these options write HDR files (for photos edited in HDR): JPEG (gain map), AVIF,
+    /// Whether these options write HDR files (for photos edited in HDR): JPEG or HEIC (gain map), AVIF,
     /// PNG or JPEG XL (PQ) or 32-bit float TIFF with [`ExportOptions::hdr`].
     pub fn hdr_output(&self) -> bool {
         self.hdr
             && matches!(
                 (self.format, self.bit_depth),
-                (ExportFormat::Jpeg | ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl, _) | (ExportFormat::Tiff, Some(32))
+                (ExportFormat::Jpeg | ExportFormat::Heic | ExportFormat::Avif | ExportFormat::Png | ExportFormat::Jxl, _)
+                    | (ExportFormat::Tiff, Some(32))
             )
     }
 

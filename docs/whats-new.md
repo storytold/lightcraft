@@ -6,7 +6,9 @@
 - Export has a **HEIC** format, in the builds that open HEIC: 8- or 10-bit, in any of the export color spaces, with the
   photo's metadata and a small thumbnail for file browsers. **Limit file size** works for it as for JPEG (issue #1723).
 - HEIC stores color at half resolution (4:2:0) and has no transparency here: transparent areas are white. The
-  **Resolution (ppi)** value is not written into HEIC files. HDR photos are written as SDR.
+  **Resolution (ppi)** value is not written into HEIC files.
+- **HDR output** works for HEIC as for JPEG: the file is the SDR picture plus a gain map, so it looks right in viewers that
+  ignore the map and brighter where they read it.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders

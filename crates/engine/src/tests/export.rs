@@ -1310,6 +1310,34 @@ fn hdr_jpeg_export_writes_a_gain_map_and_sdr_edits_stay_plain() {
     assert!(!gainmap::is_gain_map_jpeg(&export_photo(&mut s, id, &o, 1).unwrap().bytes));
 }
 
+/// HEIC has the same HDR choice as JPEG: the SDR picture, as the SDR export writes it, plus a tone map item over it.
+#[test]
+fn hdr_heic_export_writes_a_gain_map_over_the_sdr_picture() {
+    use crate::export::ExportFormat;
+    if !ExportFormat::Heic.available() {
+        return;
+    }
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    let tone_mapped = |bytes: &[u8]| bytes.windows(4).any(|w| w == b"tmap");
+    for depth in [8, 10] {
+        let o = ExportOptions::from_json(&json!({"format": "heic", "longEdge": 640, "bitDepth": depth, "hdr": true}));
+        assert!(o.hdr_output());
+        s.execute("develop.hdr", &json!({"enabled": false})).unwrap();
+        let sdr = export_photo(&mut s, id, &o, 1).unwrap();
+        assert!(!tone_mapped(&sdr.bytes), "no HDR edit, no gain map");
+        s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+        let hdr = export_photo(&mut s, id, &o, 1).unwrap();
+        assert!(tone_mapped(&hdr.bytes), "{depth}-bit");
+        // the base is the SDR rendition (the edit changes nothing below white in this comparison's tolerance)
+        let a = lightcraft_codecs::decode(&hdr.bytes, Default::default()).unwrap();
+        let b = lightcraft_codecs::decode(&sdr.bytes, Default::default()).unwrap();
+        assert_eq!((a.width, a.height, a.bit_depth), (b.width, b.height, depth));
+        let diff = a.image.data.iter().zip(&b.image.data).map(|(p, q)| (p[1] - q[1]).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 0.02, "{depth}-bit: base differs from the SDR export by {diff}");
+    }
+}
+
 #[test]
 fn hdr_float_tiff_keeps_highlights_above_white() {
     let mut s = Session::with_demo();

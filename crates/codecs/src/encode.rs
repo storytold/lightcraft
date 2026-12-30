@@ -420,10 +420,32 @@ const HEIC_THUMBNAIL: u32 = 320;
 /// thumbnail; alpha is dropped and `meta.ppi` is not written. 8-bit samples, or 16-bit ones of which 10 bits are kept. `quality` 1..=100. Returns [`Error::Encode`] without
 /// a profile, for other samples, on wasm32 or when built without the `heif` feature ([`HEIC_AVAILABLE`]).
 pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    heic(img, quality, meta, None)
+}
+
+/// [`encode_heic`] of the SDR rendition `base` with its HDR gain map (ISO 21496-1, a `tmap` item), measured by
+/// [`crate::gainmap::compute`] in the primaries of `meta.icc`: a reader that knows gain maps shows the HDR rendition,
+/// any other shows `base`.
+pub fn encode_heic_gain_map(
+    base: &EncodeImage,
+    gain: &crate::gainmap::GainImage,
+    map: &crate::gainmap::GainMapMeta,
+    quality: u8,
+    meta: &EncodeMeta,
+) -> Result<Vec<u8>> {
+    heic(base, quality, meta, Some((gain, map)))
+}
+
+fn heic(
+    img: &EncodeImage,
+    quality: u8,
+    meta: &EncodeMeta,
+    gain: Option<(&crate::gainmap::GainImage, &crate::gainmap::GainMapMeta)>,
+) -> Result<Vec<u8>> {
     img.validate()?;
     #[cfg(all(feature = "heif", not(target_arch = "wasm32")))]
     {
-        use craft_heif::encode::{Colour, Depth, EncodeOptions, Pixels, encode};
+        use craft_heif::encode::{Colour, Depth, EncodeOptions, GainMap, Pixels, encode};
         // (`validate`: there are at least this many samples)
         let samples = img.width as usize * img.height as usize * usize::from(img.channels);
         fn rgb<T: Copy>(v: &[T], channels: u8) -> Result<std::borrow::Cow<'_, [T]>> {
@@ -438,6 +460,7 @@ pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<
         options.exif = meta.exif;
         options.xmp = meta.xmp.map(str::as_bytes);
         options.thumbnail = HEIC_THUMBNAIL;
+        options.gain_map = gain.map(|(image, map)| GainMap::new(image, map));
         match img.samples {
             Samples::U8(v) => encode(img.width, img.height, Pixels::Rgb8(&rgb(&v[..samples], img.channels)?), &options),
             Samples::U16(v) => {
@@ -450,7 +473,7 @@ pub fn encode_heic(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<
     }
     #[cfg(not(all(feature = "heif", not(target_arch = "wasm32"))))]
     {
-        let _ = (quality, meta);
+        let _ = (quality, meta, gain);
         Err(Error::Encode("HEIC export is not available in this build".into()))
     }
 }
