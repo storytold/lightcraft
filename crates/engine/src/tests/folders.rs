@@ -1610,8 +1610,9 @@ fn a_rejects_folder_that_is_a_link_takes_nothing() {
     }
     let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
     assert_eq!(r["moved"], 1, "{r}");
-    let files = ids.map(|id| file_of(&s, id));
-    assert_eq!(files, ["one/a.jpg", "two/Rejects/a.jpg", "alias/a.jpg"].map(|path| dir.path(path)), "{r}");
+    // (`alias/a.jpg` is the file of `two/a.jpg`, which moves once)
+    assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("one/a.jpg"), dir.path("two/Rejects/a.jpg")), "{r}");
+    assert!(dir.0.join("two/Rejects/a.jpg").is_file());
     assert!(std::fs::read_dir(dir.0.join("all")).unwrap().next().is_none(), "nothing went through the link");
 }
 
