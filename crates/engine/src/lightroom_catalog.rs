@@ -69,20 +69,19 @@ fn number(r: &Row, k: &str) -> i64 {
     r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
 }
 
-pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
-    number(r, k)
+/// Read SQLite image IDs exactly and keep the numeric fallback for non-integer values.
+fn image_id(r: &Row, k: &str) -> i64 {
+    r.get(k).and_then(Value::as_i64).unwrap_or_else(|| number(r, k))
 }
 /// The photo a side-table row (captions, develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
 /// its `image` as a whole number, or `None` when that is missing, NULL, text, a fraction or outside the 64-bit integer range. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
 fn image_of(r: &Row) -> Option<i64> {
     let n = r.get("image")?.as_number()?;
-    let f = n.as_f64()?;
-    // An integer goes through f64 as [`number`] takes a photo's `id_local`, so a row and its photo get the same key
-    // past 2^53 too (read exactly, the row would miss its rounded photo and be lost without a warning).
-    if n.is_i64() {
-        return Some(f as i64);
+    if let Some(id) = n.as_i64() {
+        return Some(id);
     }
+    let f = n.as_f64()?;
     // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
 }
@@ -366,6 +365,10 @@ pub enum Original {
 }
 
 impl CatalogPhoto {
+    pub(crate) fn master_id(&self) -> i64 {
+        image_id(&self.image, "masterImage")
+    }
+
     /// Whether the original is a file here; only a [`Original::Local`] path is looked at.
     pub fn original_is_file(&self) -> bool {
         self.original == Original::Local && Path::new(&self.path).is_file()
@@ -481,12 +484,8 @@ fn validate(data: &CatalogImport) -> Result<(), String> {
         return Err("duplicate source photo ids".into());
     }
     for photo in &data.photos {
-        let master = number(&photo.image, "masterImage");
-        if master != 0
-            && (master == photo.source_id
-                || !photos.contains_key(&master)
-                || photos.get(&master).is_some_and(|p| number(&p.image, "masterImage") != 0))
-        {
+        let master = photo.master_id();
+        if master != 0 && (master == photo.source_id || !photos.contains_key(&master) || photos.get(&master).is_some_and(|p| p.master_id() != 0)) {
             return Err(format!("invalid virtual copy master for {}", photo.source_id));
         }
     }
@@ -529,9 +528,9 @@ fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn xmp(v: Option<&Value>) -> Result<String, String> {
+fn xmp(v: Option<Value>) -> Result<String, String> {
     match v {
-        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::String(s)) => Ok(s),
         Some(Value::Array(a)) if !a.is_empty() => {
             let b: Vec<u8> = a.iter().filter_map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok())).collect();
             let size = b.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_be_bytes).ok_or("truncated XMP header")?;
@@ -737,7 +736,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     };
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
-    let metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
+    let mut metadata: HashMap<_, _> = by_image("Adobe_AdditionalMetadata", metadata_rows, &mut warnings).into_iter().collect();
     let keyword_rows = table_if_read("AgLibraryKeyword", &["id_local", "name"], &mut warnings)?;
     let names_read = keyword_rows.is_some();
     let keyword_rows: HashMap<_, _> = keyword_rows.unwrap_or_default().into_iter().map(|r| (number(&r, "id_local"), r)).collect();
@@ -839,7 +838,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
     let mut image_ids = HashSet::new();
     for image in table("Adobe_images", true, &mut out.warnings)? {
         ensure_read_active(cancel)?;
-        let id = number(&image, "id_local");
+        let id = image_id(&image, "id_local");
         if !image_ids.insert(id) {
             return Err(format!("Adobe_images: duplicate source photo id {id}"));
         }
@@ -873,7 +872,7 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
         {
             out.warnings.push(format!("image {id}: {photo_path} is not opened: {why}; listed as missing and not added"));
         }
-        let packet = match xmp(metadata.get(&id).and_then(|r| r.get("xmp"))) {
+        let packet = match xmp(metadata.remove(&id).and_then(|mut row| row.remove("xmp"))) {
             Ok(s) => s,
             Err(e) => {
                 out.warnings.push(format!("image {id}: {e}"));
@@ -915,7 +914,7 @@ fn drop_copies_of(data: &mut CatalogImport, masters: &HashSet<i64>) {
     }
     let mut skipped = Vec::new();
     data.photos.retain(|p| {
-        let master = number(&p.image, "masterImage");
+        let master = p.master_id();
         // 0 marks a master, never a copy
         if master == 0 || !masters.contains(&master) {
             return true;
@@ -950,7 +949,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     let refused: HashSet<i64> = data
         .photos
         .iter()
-        .filter(|p| number(&p.image, "masterImage") == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
+        .filter(|p| p.master_id() == 0 && !crate::open_path::is_media(Path::new(&p.path)) && !is_catalog_video(p))
         .map(|p| p.source_id)
         .collect();
     if refused.is_empty() {
@@ -958,7 +957,7 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     }
     let mut warnings = Vec::new();
     data.photos.retain(|p| {
-        let master = number(&p.image, "masterImage");
+        let master = p.master_id();
         // `masterImage` is 0 for a master, so a refused id of 0 (a malformed catalog) must not
         // take every master of the catalog with it
         if master != 0 {
@@ -2048,7 +2047,7 @@ pub(crate) struct LightroomApply {
 
 impl LightroomApply {
     pub(crate) fn new(mut data: CatalogImport, photos: &[CatalogPhoto], update_existing: bool, index: ImportIndex) -> Self {
-        let copy_masters = photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
+        let copy_masters = photos.iter().map(CatalogPhoto::master_id).filter(|id| *id != 0).collect();
         let refused = photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
         let mut seen = HashSet::new();
         let repeated_paths = photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect();
@@ -2115,7 +2114,7 @@ impl LightroomApply {
         let mut added = AddedRecords::default();
         for mut mapped in photos {
             let src = &mapped.src;
-            let master = number(&src.image, "masterImage");
+            let master = src.master_id();
             let path = key(&src.path);
             if master == 0 && missing_sources.contains(&path) && !self.rows.missing_listed.contains(&path) && missing_listed.insert(path.clone()) {
                 missing.push(src.path.clone());
@@ -2587,7 +2586,7 @@ fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: Appl
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
     let mut photos = std::mem::take(&mut data.photos);
-    photos.sort_by_key(|p| number(&p.image, "masterImage") != 0);
+    photos.sort_by_key(|p| p.master_id() != 0);
     let mut apply = LightroomApply::new(data, &photos, update_existing, index.clone());
     apply.preflight(&s.catalog)?;
     let photos = photos

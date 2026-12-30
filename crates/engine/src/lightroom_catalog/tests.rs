@@ -1553,9 +1553,9 @@ fn compressed_xmp_is_bounded_and_settings_are_data_only() {
     let packet = b"<x:xmpmeta>example</x:xmpmeta>";
     let mut encoded = (packet.len() as u32).to_be_bytes().to_vec();
     encoded.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet, 6));
-    assert_eq!(xmp(Some(&json!(encoded))).unwrap(), String::from_utf8_lossy(packet));
+    assert_eq!(xmp(Some(json!(encoded))).unwrap(), String::from_utf8_lossy(packet));
     encoded[0] = 0xff;
-    assert!(xmp(Some(&json!(encoded))).is_err());
+    assert!(xmp(Some(json!(encoded))).is_err());
     let MappedSettings { partial, .. } = mapped_settings(
         "s = { Exposure2012 = 0.75, ToneCurvePV2012 = {0,0,128,150,255,255} }",
         crate::crs::Target::RawAbsolute,
@@ -4028,8 +4028,7 @@ fn caption_rows_without_a_photo_id_go_to_no_photo() {
     assert_eq!(missing.warnings, ["skipping optional Lightroom table AgLibraryIPTC: it has no image column"]);
 }
 
-/// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
-/// the same way and still find it, with no warning, as before this check existed.
+/// Photo IDs and their side-table references preserve the full SQLite integer range.
 #[test]
 fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -4050,6 +4049,7 @@ fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
         std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
         let catalog = read(&path).unwrap();
         let photo = &catalog.photos[0];
+        assert_eq!(photo.source_id, id);
         assert_eq!(
             (photo.keywords.as_slice(), photo.settings.as_str(), photo.snapshots.len()),
             (&["Own".to_string()][..], "s = { Exposure2012 = 0.5 }", 1),
@@ -4059,6 +4059,84 @@ fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
         let mut s = crate::Session::new();
         s.execute("library.importLightroom", &json!({"path": path})).unwrap();
         assert_eq!(album_named(&s, "Own album").photos.len(), 1, "{id}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn adjacent_large_photo_ids_keep_their_own_metadata_and_virtual_copies() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    const FIRST: i64 = 9_007_199_254_740_992;
+    const SECOND: i64 = 9_007_199_254_740_993;
+    const COPY: i64 = SECOND + 1;
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-adjacent-ids-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    let path = dir.join("adjacent.lrcat");
+    std::fs::write(dir.join("Photos/test.ARW"), b"first original").unwrap();
+    std::fs::write(dir.join("Photos/second.jpg"), b"second original").unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables[2].2.push(vec![I(2), I(1), T("second.jpg".into())]);
+    tables[3] = (
+        "Adobe_images",
+        "id_local INTEGER PRIMARY KEY, id_global, rootFile, masterImage, fileFormat, fileWidth, fileHeight",
+        vec![
+            vec![I(FIRST), T("first".into()), I(1), N, T("ARW".into()), I(20), I(10)],
+            vec![I(SECOND), T("second".into()), I(2), N, T("JPEG".into()), I(20), I(10)],
+            vec![I(COPY), T("copy".into()), I(2), I(SECOND), T("JPEG".into()), I(20), I(10)],
+        ],
+    );
+    let settings = ["s = { Exposure2012 = 0.5 }", "s = { Exposure2012 = 1.75 }"];
+    let packets = ["First XMP", "Second XMP"].map(|title| {
+        format!(
+            r##"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <rdf:Description><dc:title><rdf:Alt><rdf:li xml:lang="x-default">{title}</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF>"##
+        )
+    });
+    // A row for the first photo comes last, so a rounded key would overwrite the second photo's metadata.
+    let side_rows = |first: &str, second: &str| vec![vec![N, I(SECOND), T(second.into())], vec![N, I(FIRST), T(first.into())]];
+    tables.extend([
+        ("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text", side_rows(settings[0], settings[1])),
+        ("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", side_rows(&packets[0], &packets[1])),
+        ("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, image, caption", side_rows("First caption", "Second caption")),
+        ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name", vec![vec![N, T("First keyword".into())], vec![N, T("Second keyword".into())]]),
+        ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(SECOND), I(2)], vec![N, I(FIRST), I(1)]]),
+        ("Adobe_libraryImageDevelopHistoryStep", "id_local INTEGER PRIMARY KEY, image, name", side_rows("First step", "Second step")),
+        ("Adobe_libraryImageDevelopSnapshot", "id_local INTEGER PRIMARY KEY, image, name", side_rows("First snapshot", "Second snapshot")),
+        ("AgLibraryCollection", "id_local INTEGER PRIMARY KEY, name", vec![vec![N, T("First album".into())], vec![N, T("Second album".into())]]),
+        ("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(FIRST)], vec![N, I(2), I(SECOND)]]),
+    ]);
+    for skip_first in [false, true] {
+        if skip_first {
+            tables[2].2.remove(0);
+        }
+        std::fs::write(&path, native_catalog_by_rowid(&tables)).unwrap();
+        let catalog = read(&path).unwrap();
+        let found: Vec<_> = catalog.photos.iter().map(|p| p.source_id).collect();
+        assert_eq!(found, if skip_first { vec![SECOND, COPY] } else { vec![FIRST, SECOND, COPY] });
+        let expected_skips = if skip_first { vec![SkippedImage { image: FIRST, reason: SkipReason::MissingFile }] } else { Vec::new() };
+        assert_eq!(catalog.skipped, expected_skips);
+        for (index, (id, label)) in [(FIRST, "First"), (SECOND, "Second")].into_iter().enumerate().skip(usize::from(skip_first)) {
+            let photo = catalog.photos.iter().find(|photo| photo.source_id == id).unwrap();
+            assert_eq!(photo.settings, settings[index]);
+            assert_eq!(photo.xmp, packets[index]);
+            assert_eq!(photo.caption, format!("{label} caption"));
+            assert_eq!(photo.keywords, [format!("{label} keyword")]);
+            assert_eq!(photo.history.iter().map(|row| text(row, "name")).collect::<Vec<_>>(), [format!("{label} step")]);
+            assert_eq!(photo.snapshots.iter().map(|row| text(row, "name")).collect::<Vec<_>>(), [format!("{label} snapshot")]);
+        }
+        let mut session = crate::Session::new();
+        let inspection = session.execute("library.inspectLightroom", &json!({"path": path, "typesOnly": true})).unwrap();
+        assert_eq!(inspection["photos"], found.len());
+        assert_eq!(inspection["skipped"], json!(expected_skips));
+        session.media.file_probe =
+            Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "JPEG".into(), width: 20, height: 10, ..Default::default() })));
+        let report = session.execute("library.importLightroom", &json!({"path": path, "fileTypes": ["jpg"]})).unwrap();
+        let master = PhotoId(report["mapping"][SECOND.to_string()].as_u64().unwrap());
+        let copy = PhotoId(report["mapping"][COPY.to_string()].as_u64().unwrap());
+        assert_eq!(report["skipped"], json!(expected_skips));
+        assert_eq!(session.catalog.photo(copy).unwrap().copy_of, Some(master));
+        assert_eq!(album_named(&session, "Second album").photos, [master]);
+        assert!(album_named(&session, "First album").photos.is_empty());
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4118,8 +4196,7 @@ fn a_side_table_row_names_a_photo_only_by_a_whole_number() {
     assert_eq!(image(json!(0)), Some(0));
     assert_eq!(image(json!(2.0)), Some(2));
     assert_eq!(image(json!(-3)), Some(-3));
-    // as `number` reads a photo's `id_local`: rounded through f64, saturating at i64::MAX
-    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_992));
+    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_993));
     assert_eq!(image(json!(i64::MAX)), Some(i64::MAX));
     for bad in [json!(null), json!(2.5), json!("2"), json!(1e19), json!(-1e19), json!(u64::MAX)] {
         assert_eq!(image(bad.clone()), None, "{bad}");
