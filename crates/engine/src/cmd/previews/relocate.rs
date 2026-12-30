@@ -104,8 +104,10 @@ fn clear(
     handle.set_cancellable(existing == Existing::Discard);
     spawn(move || {
         // (the old folder is no longer written to: what changed there while it was copied is final)
-        let mut failed = crate::smart::refresh_changed(&copies);
-        let (handled, more) = crate::smart::migrate_tracked(&from, &to, existing, &|done, total| go(&handle, done, total));
+        let stale = crate::smart::refresh_changed(&copies);
+        let keep: Vec<PathBuf> = stale.iter().map(|(src, _)| src.clone()).collect();
+        let (handled, more) = crate::smart::migrate_tracked(&from, &to, existing, &keep, &|done, total| go(&handle, done, total));
+        let mut failed: Vec<String> = stale.into_iter().map(|(_, why)| why).collect();
         failed.extend(more);
         *lock(&out) = Some((handled, failed));
     })?;

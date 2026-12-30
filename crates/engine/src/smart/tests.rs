@@ -1661,3 +1661,109 @@ fn our_previews_cut_short_inside_the_magic_are_ours() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+/// A complete smart preview whose pixels are `v`.
+fn complete(v: f32) -> Vec<u8> {
+    encode(&Rgb32f::filled(8, 8, [v; 3]), None).unwrap()
+}
+
+/// Put `bytes` at `path` as a new file (as an atomic write does).
+fn replace(path: &Path, bytes: &[u8]) {
+    let spare = path.with_extension("new");
+    std::fs::write(&spare, bytes).unwrap();
+    std::fs::rename(&spare, path).unwrap();
+}
+
+/// Where [`place_copies`] puts the flat preview `name` in `to`.
+fn placed_at(to: &Path, name: &str) -> PathBuf {
+    to.join(&name[..2]).join(name)
+}
+
+#[test]
+fn calling_off_a_move_keeps_a_copy_written_again_meanwhile() {
+    let base = temp("calloff");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    for (d, v) in [('1', 0.2), ('2', 0.4)] {
+        std::fs::write(a.join(flat(d)), complete(v)).unwrap();
+    }
+    let placement = place_copies(&a, &b, &|_, _| true);
+    assert_eq!((placement.copies.len(), placement.unplaced.len()), (2, 0), "{placement:?}");
+    // another session using the new folder writes one of them again
+    let newer = complete(0.9);
+    replace(&placed_at(&b, &flat('1')), &newer);
+    remove_copies(&placement.copies);
+    assert_eq!(std::fs::read(placed_at(&b, &flat('1'))).unwrap(), newer, "its write stays");
+    assert!(!placed_at(&b, &flat('2')).exists(), "the copy made goes");
+    assert_eq!(stats(&a).0, 2, "the old folder is as it was");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_preview_that_cannot_be_read_keeps_the_old_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("unreadable-src");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let locked = a.join(flat('1'));
+    std::fs::write(&locked, complete(0.2)).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // (a privileged account reads it anyway: nothing to test then)
+    if std::fs::File::open(&locked).is_err() {
+        let placement = place_copies(&a, &b, &|_, _| true);
+        assert_eq!(placement.unplaced.len(), 1, "it may be a complete preview, so it is reported: {placement:?}");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_newer_preview_whose_copy_cannot_be_updated_stays_in_the_old_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("stale-copy");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let src = a.join(flat('1'));
+    std::fs::write(&src, complete(0.2)).unwrap();
+    let placement = place_copies(&a, &b, &|_, _| true);
+    let newer = complete(0.9);
+    replace(&src, &newer);
+    // the copy's folder no longer takes writes
+    let shard = placed_at(&b, &flat('1')).parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(shard.join("probe"), b"x").is_err() {
+        let stale = refresh_changed(&placement.copies);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        let keep: Vec<PathBuf> = stale.into_iter().map(|(p, _)| p).collect();
+        migrate_tracked(&a, &b, Existing::Move, &keep, &|_, _| true);
+        assert_eq!(std::fs::read(&src).unwrap(), newer, "the newer preview is not removed");
+    }
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_preview_already_in_the_new_folder_is_updated_when_the_old_one_changes() {
+    let base = temp("there-already");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    let src = a.join(flat('1'));
+    std::fs::write(&src, complete(0.2)).unwrap();
+    let there = placed_at(&b, &flat('1'));
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::write(&there, complete(0.2)).unwrap();
+    let placement = place_copies(&a, &b, &|_, _| true);
+    let newer = complete(0.9);
+    replace(&src, &newer);
+    assert!(refresh_changed(&placement.copies).is_empty());
+    assert_eq!(std::fs::read(&there).unwrap(), newer, "the new folder gets the newer preview");
+    // a stop leaves what was there before the move
+    remove_copies(&placement.copies);
+    assert!(there.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}

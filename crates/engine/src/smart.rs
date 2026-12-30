@@ -959,12 +959,13 @@ impl Existing {
 /// `from` under a name no identity test recognises (a share under another host name, a second
 /// mount), and then the file found at the destination is the preview itself (issue #6896).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
-    migrate_tracked(from, to, what, &|_, _| true)
+    migrate_tracked(from, to, what, &[], &|_, _| true)
 }
 
 /// [`migrate`] on a worker: `go(done, total)` is called before each preview and stops it when it returns false; the
-/// previews not reached stay in `from`.
-pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, go: &dyn Fn(usize, usize) -> bool) -> (usize, Vec<String>) {
+/// previews not reached stay in `from`. The previews named in `keep` (newer than their copy, which could not be
+/// brought up to date: [`refresh_changed`]) stay in `from` too.
+pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, keep: &[PathBuf], go: &dyn Fn(usize, usize) -> bool) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
     let (mut previews, aside) = scan(from);
     // previews set aside that can't go back: handled first, as one is in the way of its name's proof
@@ -1007,6 +1008,9 @@ pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, go: &dyn F
             failed.push(format!("{}: {err}", src.display()));
             continue;
         }
+        if keep.contains(&src) {
+            continue;
+        }
         let r = match what {
             Existing::Discard => remove_if_second_copy(&src, &[&mirror, &dst]),
             _ => {
@@ -1039,6 +1043,7 @@ pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, go: &dyn F
 }
 
 /// Size, modification time and (on Unix) file identity: whether a file was replaced since it was looked at.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
     len: u64,
@@ -1047,6 +1052,7 @@ pub(crate) struct Stamp {
     file: (u64, u64),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     Some(Stamp {
@@ -1060,16 +1066,21 @@ fn stamp(path: &Path) -> Option<Stamp> {
     })
 }
 
-/// A second copy [`place_copies`] made, with both files as they were then.
+/// A preview's second copy in the new folder, as [`place_copies`] found or made it, with both files as they were then.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct Placed {
     src: PathBuf,
     dst: PathBuf,
     src_stamp: Option<Stamp>,
     dst_stamp: Option<Stamp>,
+    /// [`place_copies`] made it (else a complete preview was there already, which a stop leaves).
+    made: bool,
 }
 
-/// What [`place_copies`] did: the copies made, and the complete previews that have no copy in `to` (why not).
+/// What [`place_copies`] did: the second copies (made, or there already), and the previews that have none in `to`
+/// (why not).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub(crate) struct Placement {
     pub(crate) copies: Vec<Placed>,
@@ -1081,9 +1092,10 @@ pub(crate) struct Placement {
 /// their previews there until the folder setting changes; [`migrate`] then removes the first copies. A complete
 /// preview already at the name (`from` itself under another name included) is that preview. A damaged one of ours is
 /// replaced. A complete preview that gets no copy (a write that fails on a full or unplugged drive, a file at its name
-/// that isn't ours) is listed in `unplaced`, and the folder must not change while there is one. Damaged previews in
-/// `from`, files there that aren't ours and previews a crash set aside are left for [`migrate`], which moves or
-/// reports them. `go(done, total)` is called before each preview and stops it when it returns false.
+/// that isn't ours) is listed in `unplaced`, and so is a file in `from` that can't be read to tell (it may be a
+/// complete preview): the folder must not change while there is one. Damaged previews in `from`, files there that
+/// aren't ours and previews a crash set aside are left for [`migrate`], which moves or reports them. `go(done, total)` is called before each preview and stops it when it returns false.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> bool) -> Placement {
     let (previews, _) = scan(from);
     let total = previews.len();
@@ -1093,14 +1105,20 @@ pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> 
             break;
         }
         let Some((name, shard)) = src.file_name().and_then(|n| n.to_str()).and_then(|n| Some((n, n.get(..2)?))) else { continue };
-        if !matches!(held(src), Ok(Held::Complete)) {
-            continue;
+        match held(src) {
+            Ok(Held::Complete) => {}
+            // never usable, or not ours ([`held`]): [`migrate`] moves or reports it
+            Ok(Held::Damaged | Held::Free) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                out.unplaced.push(format!("{}: {e}", src.display()));
+                continue;
+            }
         }
         let dst = to.join(shard).join(name);
         let src_stamp = stamp(src);
         match place_one(src, &dst, to) {
-            Ok(true) => out.copies.push(Placed { src: src.clone(), dst_stamp: stamp(&dst), dst, src_stamp }),
-            Ok(false) => {}
+            Ok(made) => out.copies.push(Placed { src: src.clone(), dst_stamp: stamp(&dst), dst, src_stamp, made }),
             Err(e) => out.unplaced.push(format!("{}: {e}", src.display())),
         }
     }
@@ -1108,6 +1126,7 @@ pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> 
 }
 
 /// A second copy of `src` at `dst` → whether one was made (false: a complete preview is there already).
+#[cfg(not(target_arch = "wasm32"))]
 fn place_one(src: &Path, dst: &Path, to: &Path) -> std::io::Result<bool> {
     let parent = dst.parent().unwrap_or(to);
     // only the shard, as in [`migrate`]
@@ -1134,30 +1153,39 @@ fn place_one(src: &Path, dst: &Path, to: &Path) -> std::io::Result<bool> {
 
 /// After the setting changed, before [`migrate`] removes the first copies: a preview in the old folder replaced while
 /// its copy was being made (a repair, a conversion's proxy) is the newer one, so it replaces its copy, unless the copy
-/// changed too (then that one is newer still) → what could not be done.
-pub(crate) fn refresh_changed(copies: &[Placed]) -> Vec<String> {
-    let mut failed = Vec::new();
+/// changed too (then that one is newer still) → the previews whose copy could not be brought up to date, with why:
+/// they stay in the old folder ([`migrate_tracked`]'s `keep`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refresh_changed(copies: &[Placed]) -> Vec<(PathBuf, String)> {
+    let mut stale = Vec::new();
     for c in copies {
         if stamp(&c.src) == c.src_stamp || stamp(&c.dst) != c.dst_stamp || !matches!(held(&c.src), Ok(Held::Complete)) {
             continue;
         }
         if let Err(e) = std::fs::read(&c.src).and_then(|b| lightcraft_catalog::safe_file::write_atomic(&c.dst, &b)) {
-            failed.push(format!("{}: {e}", c.src.display()));
+            stale.push((c.src.clone(), format!("{}: newer than its copy, which could not be updated, so it is kept: {e}", c.src.display())));
         }
     }
-    failed
+    stale
 }
 
-/// Take away the copies [`place_copies`] made for a move that was called off, and the shards left empty.
+/// Take away the copies [`place_copies`] made for a move that was called off, and the shards left empty. A copy
+/// replaced since (another session using that folder wrote it again), or one that can't be checked, stays.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn remove_copies(copies: &[Placed]) {
-    for c in copies {
+    let made: Vec<&Placed> = copies.iter().filter(|c| c.made).collect();
+    for c in &made {
+        let now = stamp(&c.dst);
+        if now.is_none() || now != c.dst_stamp {
+            continue;
+        }
         if let Err(e) = std::fs::remove_file(&c.dst)
             && !missing(&e)
         {
             log::warn!("smart previews: {}: {e}", c.dst.display());
         }
     }
-    let shards: std::collections::BTreeSet<&Path> = copies.iter().filter_map(|c| c.dst.parent()).collect();
+    let shards: std::collections::BTreeSet<&Path> = made.iter().filter_map(|c| c.dst.parent()).collect();
     for shard in shards {
         // (only an empty one goes)
         let _ = std::fs::remove_dir(shard);
