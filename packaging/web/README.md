@@ -81,8 +81,8 @@ This is the format of [craft-fonts](https://github.com/storytold/craft-fonts)' `
   first time text needs one of its scripts, in place of LightCraft's own font for it. The first font listed for a
   script is used, then the next, then LightCraft's own for the characters they lack. Latin, Greek and Cyrillic (`Latn`, `Grek`, `Cyrl`)
   are drawn in Inter, and a font listed only for those is ignored. The Georgian interface is the exception: its rows take
-  their height from the Georgian font, so that font comes before Inter there and also draws the Latin letters, digits and
-  punctuation it has. List one without them to keep Inter for those.
+  their height from a Georgian font, so a font listed for `Geor` comes before Inter there too and can draw Latin
+  letters, digits and punctuation as well. List one without them to keep Inter for those.
 - **Supported codes:** `Arab`, `Armn`, `Beng`, `Deva`, `Ethi`, `Geor`, `Gujr`, `Guru`, `Hebr`, `Khmr`, `Knda`, `Laoo`,
   `Mlym`, `Mong`, `Mymr`, `Orya`, `Sinh`, `Syrc`, `Taml`, `Telu`, `Thaa`, `Thai` and `Tibt`; for Chinese, Japanese and
   Korean `Hans`, `Hant`, `Hant-HK`, `Jpan` and `Kore`, or their parts `Hani`, `Hira`, `Kana`, `Hang` and `Bopo`; `Zsym`

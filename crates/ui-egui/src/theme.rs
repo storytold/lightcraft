@@ -1898,7 +1898,9 @@ mod tests {
             let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
             let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
             set_language(Locale::En);
-            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese: web_chinese_test_face() };
+            // (without Chinese characters, also in a build that has the app's own font for them: that one draws them first)
+            let chinese = Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/Inter-Regular.ttf")));
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese };
             page.install();
             page
         }
