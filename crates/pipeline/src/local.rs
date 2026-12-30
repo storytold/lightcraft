@@ -756,7 +756,7 @@ fn frame_range_uncached(
     // export with transparency.
     let proxy = info.alpha_of(src.image()).map(|alpha| straight_proxy(src, alpha, frame, w, h));
     let own = proxy.as_ref().map(|p| prepared(p.0.clone()));
-    let cover = proxy.as_ref().map(|p| p.1.map(|a| if crate::geometry::visible(a) { a } else { 0.0 }));
+    let cover = proxy.as_ref().map(|p| &p.1);
     // A source decoded for a look lacks part of the photo's starting colour, and its channels may lie below 0. The light is
     // that of the completed colour, whatever the look and its amount (review on #6877).
     let starting = crate::looks::Starting::of(s, info);
@@ -836,13 +836,19 @@ fn frame_proxy(src: Src<'_>, frame: &Frame, w: usize, h: usize) -> Arc<Rgb32f> {
     CACHE.get(src, (frame.clone(), w, h), || Arc::new(frame.sample(src.image(), w, h)))
 }
 
-/// [`frame_proxy`] of a transparent source in its own colours, with its alpha.
+/// [`frame_proxy`] of a transparent source in its own colours, and how much each of its pixels counts.
 fn straight_proxy(src: Src<'_>, alpha: &Arc<Plane>, frame: &Frame, w: usize, h: usize) -> Arc<(Rgb32f, Plane)> {
     static CACHE: SourceCache<(Frame, usize, usize, u64), Arc<(Rgb32f, Plane)>> = SourceCache::new(FRAME_PROXIES_KEPT);
     CACHE.get(src, (frame.clone(), w, h, id_of(alpha)), || {
-        let (mut img, alpha) = frame.sample_with_alpha(src.image(), alpha, w, h);
-        crate::geometry::bleed_colour(&mut img, &alpha);
-        Arc::new((img, alpha))
+        let (own, alpha) = frame.sample_with_alpha(src.image(), alpha, w, h);
+        let share = alpha.map(crate::geometry::counted);
+        let mut img = own.clone();
+        // (only pixels that count in full pass their colour on)
+        crate::geometry::bleed_colour(&mut img, &share.map(f32::floor));
+        for ((c, own), share) in img.data.iter_mut().zip(&own.data).zip(&share.data) {
+            *c = [0, 1, 2].map(|i| c[i] + share * (own[i] - c[i]));
+        }
+        Arc::new((img, alpha.zip_map(&share, |a, share| a * share)))
     })
 }
 
@@ -1009,6 +1015,34 @@ mod tests {
             assert_eq!(light(&src, last, false), kept);
             // read as opaque, the same pixels are a photo with a white band
             assert!(!near(light(&src, 1.0, true), kept), "alpha {last}: kept from the transparency before");
+        }
+    }
+
+    /// A background next to nothing is seen of starts to count little by little, however large it is: a 16-bit file's alpha of
+    /// 64 is the first that gives it colours of its own, and Shadows does to a small opaque subject what it did at 63 (review on
+    /// #6877).
+    #[test]
+    fn a_faint_background_fades_into_the_light_of_a_transparent_photo() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+        s.light.shadows = 100.0;
+        let subject = |x: usize, y: usize| (224..288).contains(&x) && (160..224).contains(&y);
+        let render = |bands: [f32; 2], alpha: u16| {
+            let a = f32::from(alpha) / 65535.0;
+            let photo = |x: usize, y: usize| if subject(x, y) { 0.01 } else { bands[x / 64 % 2] * a + 1.0 - a };
+            let src = Arc::new(Rgb32f::from_fn(512, 384, |x, y| [photo(x, y); 3]));
+            let alpha = Arc::new(Plane::from_fn(512, 384, |x, y| if subject(x, y) { 1.0 } else { a }));
+            let info = SourceInfo { alpha: Some(alpha), ..Default::default() };
+            let frame = crate::frame_for(&src, &info, &s, true);
+            let light = frame_range(Src::Shared(&src), &info, &s, Measured { size: (384, 288), ..whole(&frame) }).unwrap().light.unwrap();
+            let image = crate::render(&src, &info, &s, &crate::RenderRequest::fit(512, 384)).image;
+            ([light.dark, light.light, light.top], image.get(256, 192)[1])
+        };
+        let apart = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        for bands in [[0.002, 0.02], [0.6, 0.9]] {
+            let [(below, dim), (above, same), (seen, _)] = [63, 64, 257].map(|alpha| render(bands, alpha));
+            assert!(apart(below, above) < 0.02 && apart(below, seen) > 0.3, "{bands:?}: {below:?}, {above:?} and {seen:?}");
+            assert!(dim.abs_diff(same) <= 1, "{bands:?}: the subject jumps from {dim} to {same}");
         }
     }
 

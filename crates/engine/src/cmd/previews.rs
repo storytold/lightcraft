@@ -1538,25 +1538,35 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 /// What a photo's proxy can be out of date for: the camera-look fit, when the photo takes the per-file camera look
 /// (`camera_preview::file_local_look`, [`lightcraft_catalog::Photo::fitted_look`]), and the raw decode
 /// ([`crate::smart::SOURCE_VERSION`]), when it is a raw developed from its sensor data
-/// ([`lightcraft_catalog::Photo::develops_raw`]). Every photo can also be stale for Compact encoding, and one whose
-/// camera has measured looks ([`crate::camera_looks::for_photo`]) for the encoding that stores their colour facts.
+/// ([`lightcraft_catalog::Photo::develops_raw`]). Every photo can also be stale for Compact encoding, one whose
+/// camera has measured looks ([`crate::camera_looks::for_photo`]) for the encoding that stores their colour facts, and one
+/// that is rendered in another format than JPEG for the encoding that keeps the picture its light is measured on.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 struct Ages {
     look: bool,
     source: bool,
     measured: bool,
+    light: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw(), measured: !crate::camera_looks::for_photo(p).is_empty() }
+        Ages {
+            look: preview_fitted_look(p),
+            source: p.develops_raw(),
+            measured: !crate::camera_looks::for_photo(p).is_empty(),
+            // (all formats but JPEG)
+            light: crate::export::can_carry_alpha(&p.format),
+        }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
-    /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode.
+    /// fit, or an older encoding, [`crate::smart::is_stale_for`]), for the raw decode or for the picture of the light.
     fn stale(self, path: &std::path::Path) -> bool {
-        crate::smart::is_stale_for(path, self.look, self.measured) || (self.source && crate::smart::source_stale(path))
+        crate::smart::is_stale_for(path, self.look, self.measured)
+            || (self.source && crate::smart::source_stale(path))
+            || (self.light && crate::smart::light_stale(path))
     }
 }
 
@@ -2289,7 +2299,7 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
-/// Refresh existing proxies for the Compact encoding, preview-fitted look, and raw-source versions.
+/// Refresh existing proxies for the Compact encoding, the picture of the photo's light, preview-fitted look, and raw-source versions.
 /// Every file photo can need an encoding refresh. Vendor raws and DNGs can need a look refresh,
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
 /// versions and reads available originals. Photos with an offline or online-only original keep their existing proxies
@@ -2979,7 +2989,7 @@ mod smart_provenance_tests {
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
             SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
-        let ages = Ages { look: true, source: true, measured: true };
+        let ages = Ages { look: true, source: true, measured: true, light: false };
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
@@ -3370,7 +3380,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let target = crate::smart::sharded_file_path(&dir, &photo);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let ages = Ages { look: true, source: true, measured: true };
+        let ages = Ages { look: true, source: true, measured: true, light: false };
         for replace in [false, true] {
             for existing in [None, Some(b"broken".to_vec()), Some(old.clone())] {
                 std::fs::write(&database, DB).unwrap();
@@ -3489,7 +3499,7 @@ mod smart_provenance_tests {
             retire.fetch_add(1, Ordering::SeqCst);
             Ok((image.clone(), Default::default()))
         }));
-        let ages = Ages { look: true, source: true, measured: true };
+        let ages = Ages { look: true, source: true, measured: true, light: false };
         let photos: Vec<_> = (1..=3).map(|n| rendered_photo(&dir, n, &format!("{n}.jpg"))).collect();
         let jobs = photos
             .iter()
@@ -3566,7 +3576,7 @@ mod smart_provenance_tests {
             });
             (loader, entered_rx, go_tx, calls)
         };
-        let ages = Ages { look: true, source: true, measured: true };
+        let ages = Ages { look: true, source: true, measured: true, light: false };
         let (build_loader, build_entered, build_go, build_calls) = gated(image.clone());
         let (scan_loader, scan_entered, scan_go, scan_calls) = gated(image.clone());
         let mut session = crate::Session::new();

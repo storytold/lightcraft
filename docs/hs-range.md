@@ -129,7 +129,10 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    takes for Highlights is measured before both too. Both stages move a tone by what they do to its luminance.
 
    A transparent photo reaches the pipeline flattened onto white. Its light and its ends are measured on its own colours,
-   each by its alpha, and not on that white. Every output does so, whether it keeps the transparency or not. Highlights
+   each by its alpha, and not on that white. Every output does so, whether it keeps the transparency or not. Where alpha
+   is under 1/1024 there is no colour to recover, and the pixel does not count. From there on it counts little by little,
+   while its colour goes over from that of its neighbours to its own, and in full from four times that alpha, just under
+   the least an 8-bit file holds (`geometry::counted`). So a large faint background never comes in all at once. Highlights
    still takes its range, and Dehaze its haze map, from the flattened pixels, as on V41. With one of the two set, how
    transparent a part is can reach Shadows in the rest through them.
 
@@ -149,15 +152,24 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    Highlights keeps V18's rule: exports render it as on V41, and previews now come closer to them.
 
    The sources of a raw differ too. Thumbnails, previews and small exports are developed from blocks of its photosites,
-   larger exports from each of them, and small clipped lights come out of that differently. So every decode of a raw
-   also develops one picture of this size in the same way (`SourceInfo::metering`), and from it Shadows takes the
-   photo's light, its two ends, what Dehaze does to them and how strong the Highlights before it is. The picture is made
-   from the blocks of a thumbnail, but only those that are clipped on average are rebuilt as highlights. In a thumbnail
-   one small light turns its whole block white, which would put the light of a night scene up to a stop off that of its
-   export. Denoised photos are measured on it too, because noise averages out at this size. Highlights itself, Dehaze
-   itself and the difference between the channels' mean and luminance still come from the output's own source, so in a
-   raw full of small lights a preview's Highlights can still differ from its export's, as on V41. Rendered photos and
-   offline smart previews have no such picture and are measured on their own source throughout.
+   larger exports from each of them. Small clipped lights come out of that differently, and rows and columns at the bottom
+   and right edge that fill no block are missing. So every decode of a raw also develops one picture of this size in the
+   same way (`SourceInfo::metering`), and from it Shadows takes the photo's light, its two ends, what Dehaze does to them
+   and how strong the Highlights before it is. The picture is made from the blocks of a thumbnail, but only those that are
+   clipped on average are rebuilt as highlights. In a thumbnail one small light turns its whole block white, which would
+   put the light of a night scene up to a stop off that of its export. What fills no such block at the edge, less than
+   1/500 of the long edge, counts for the light of no output. Denoised photos are measured on the picture too, because
+   noise averages out at this size. Highlights itself, Dehaze itself and the difference between the channels' mean and
+   luminance still come from the output's own source, so in a raw full of small lights a preview's Highlights can still
+   differ from its export's, as on V41. Rendered photos have no such picture and are measured on their own source
+   throughout.
+
+   A smart preview, which stands in for a photo while its file is offline, holds 8-bit pixels flattened onto white: too
+   little for the light of a transparent or a very dark photo. So it keeps such a picture too (`smart::encode_metering`):
+   that of a raw, or one made from the photo's own colours and alpha. It is stored in stops, and Shadows follows the same
+   light as online. At the dark end of a very dark photo the lift can still differ, because the pixels that it lifts have
+   only those 8 bits. Smart previews from before are rebuilt for the picture once their originals are online. Those of
+   JPEGs stay, as such a file holds hardly more than they do.
 
    Two kinds of thumbnails only come close to their exports, because they are not developed from the same samples in the
    same way: those of a DNG that keeps smaller copies of its raw image (Lightroom's merges) in the grid, and those of a

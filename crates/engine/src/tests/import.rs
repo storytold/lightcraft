@@ -5523,6 +5523,30 @@ fn a_proxy_with_an_older_encoding_is_refreshed_without_the_camera_look() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Review of #6877: a proxy without the picture that the photo's light is measured on is rebuilt where the file can hold more than
+/// 8 bits on white, and kept for a JPEG.
+#[test]
+fn a_proxy_without_the_picture_of_the_light_is_rebuilt() {
+    let dir = temp_dir("smart-light");
+    write_png(&dir.join("a.png"), 3);
+    let grey = lightcraft_raster::Rgba8 { width: 48, height: 32, data: vec![[90, 90, 90, 255]; 48 * 32] };
+    let jpeg = lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&grey), 90, Default::default(), &Default::default()).unwrap();
+    std::fs::write(dir.join("b.jpg"), jpeg).unwrap();
+    std::fs::create_dir(dir.join("Smart Previews")).unwrap();
+    for (name, refreshed) in [("a.png", 1), ("b.jpg", 0)] {
+        let mut s = Session::new().with_fs();
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        s.execute("library.import", &json!({"paths": [dir.join(name).to_string_lossy()]})).unwrap();
+        let photo = s.catalog.photos().next().unwrap().clone();
+        let mut build = || s.execute("library.smartPreviews", &json!({"id": photo.id.0})).unwrap()["refreshed"].clone();
+        assert_eq!(build(), 0);
+        let file = crate::smart::sharded_file_path(&dir.join("Smart Previews"), &photo);
+        edit_smart_header(&file, |h| h["enc"] = json!(6));
+        assert_eq!(build(), refreshed, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #1534 (review): a cached proxy source is not the original. After an offline edit rendered
 /// from a stale proxy, Build Smart Previews read that cached source back and refreshed the proxy
 /// from itself, stamping its older look as current. A stale refresh reads the original only, so an

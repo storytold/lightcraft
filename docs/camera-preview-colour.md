@@ -569,7 +569,9 @@ raw's decode give different pixels at preview size** (the demosaic, highlight re
 render cache version covers renders and in-memory sources, not proxies. Every raw developed from its sensor data goes
 stale for it, with or without the per-file look (DNG proxies too); the opening scan and Build Smart Previews treat it
 as they treat the look version, with a `source-version` marker of its own. Version 1 is #1328's white-balanced
-demosaic. When both versions change in one release the scan runs once, and a rebuilt proxy carries both.
+demosaic, and version 4 adds the picture that the photo's light is measured on
+([hs-range.md](hs-range.md#shadows-process-v42)); encode version 7 does so for rendered photos other than JPEGs.
+When both versions change in one release the scan runs once, and a rebuilt proxy carries both.
 
 A proxy whose look or source version, or whose encode version (`enc`), is newer than this build's is never rewritten,
 even when another of its versions is older: not by the opening refresh, and not by Build Smart Previews (it counts as

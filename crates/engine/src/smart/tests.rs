@@ -756,6 +756,31 @@ fn proraw_tone_travels_with_the_proxy() {
     assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
+/// The picture of the light comes back with all its stops, from those that 8-bit sRGB has no step for to those above white, and
+/// with the transparency of the photo. A damaged one, or one larger than any that is written, is left out.
+#[test]
+fn the_picture_of_the_light_keeps_its_stops() {
+    let of = |img: &Rgb32f, alpha: Option<&Image<f32>>| {
+        encode_metering(img, &SourceInfo { alpha: alpha.map(|a| Arc::new(a.clone())), ..Default::default() }).unwrap()
+    };
+    let bands = Rgb32f::from_fn(PROXY_EDGE, 24, |_, y| [[0.0001, 0.03, 8.0][y / 8]; 3]);
+    let opaque = of(&bands, None);
+    for (got, want) in decode_metering(&opaque).unwrap().image.data.iter().zip(&bands.data) {
+        assert!((got[1] / want[1]).log2().abs() < 0.05, "{} for {}", got[1], want[1]);
+    }
+    let alpha = Image::from_fn(PROXY_EDGE, 24, |x, _| [1.0, 0.25, 0.002, 0.0][x * 4 / PROXY_EDGE]);
+    let clear = Rgb32f::from_fn(PROXY_EDGE, 24, |x, y| [bands.get(x, y)[1].min(1.0) * alpha.get(x, y) + 1.0 - alpha.get(x, y); 3]);
+    let back = decode_metering(&of(&clear, Some(&alpha))).unwrap();
+    assert!(back.alpha.unwrap().data.iter().zip(&alpha.data).all(|(got, want)| (got - want).abs() < 1e-4));
+    assert!(back.image.data.iter().zip(&clear.data).all(|(got, want)| (got[1] / want[1] - 1.0).abs() < 0.01));
+    let large = Rgba8::new(PROXY_EDGE + 1, PROXY_EDGE);
+    let large = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&large), &Default::default()).unwrap();
+    let large = craft_mime::transfer::base64(&large);
+    for damaged in ["", "no base64 !", &opaque[..opaque.len() / 2], &large] {
+        assert!(decode_metering(damaged).is_none(), "{} characters", damaged.len());
+    }
+}
+
 /// Versions 5 and 6 only add the colour facts of a camera with measured looks, so a version 4 proxy of any other photo
 /// is still current, and an older one is stale for every photo.
 #[test]

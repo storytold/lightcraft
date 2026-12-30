@@ -3,7 +3,7 @@ use super::preview::{fit_box, load_embedded_preview};
 use super::probe::preview_reason;
 use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
 use crate::media::{RawDecode, SourceLevel};
-use lightcraft_pipeline::hs_range::PROXY_EDGE;
+use lightcraft_pipeline::{Metering, hs_range::PROXY_EDGE};
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
 ///
@@ -372,7 +372,7 @@ fn load_bytes_now(
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
-                metering: metering.map(Arc::new),
+                metering: metering.map(|image| Metering { image: Arc::new(image), alpha: None }),
             },
             used_reduced,
         ));
