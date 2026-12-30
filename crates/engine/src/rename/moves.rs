@@ -756,13 +756,17 @@ fn sidecar_conflict(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, packe
 /// photo when it is safe to advise renaming `there` to `<owner>.xmp` (matching [`sidecar_conflict`]).
 fn staying_stem_owner<'a>(fs: &dyn MoveFs, moves: &[(String, String)], to: &str, there: &Path, owners: &'a DestinationOwners) -> Option<&'a str> {
     let owner = owners.stem_owners.get(&crate::sidecar::stem_key(to))?.as_str();
-    if !sidecars(owner).into_iter().any(|(sc, kind, _)| kind == SidecarNaming::Stem && (sc == there || fs.same_file(&sc, there))) {
+    let owner_lookup = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: true, region_frame: Default::default() };
+    let active = owner_lookup.candidates(owner).find(|p| fs.exists(p))?;
+    if active != there && !fs.same_file(&active, there) {
         return None;
     }
     let own = crate::sidecar::SidecarLookup { naming: SidecarNaming::Full, owns_stem: false, region_frame: Default::default() };
     let target = crate::sidecar::sidecar_path(owner, SidecarNaming::Full).to_string_lossy().into_owned();
     let target_key = crate::sidecar::stem_key(&target);
-    if moves.iter().any(|(from, dst)| crate::sidecar::same_stem(from, to) || crate::sidecar::same_stem(dst, &target))
+    if moves
+        .iter()
+        .any(|(from, dst)| crate::sidecar::same_stem(from, to) || crate::sidecar::same_stem(from, &target) || crate::sidecar::same_stem(dst, &target))
         || Path::new(owner).extension().is_none()
         || owners.shared_targets.contains(&target_key)
         || own.candidates(owner).any(|p| fs.exists(&p))

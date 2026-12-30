@@ -1918,6 +1918,29 @@ fn full_naming_undo_advises_renaming_another_photos_stem_packet() {
             .message;
     assert!(error_shared.contains("safe place") && error_shared.contains("/b.xmp"), "{error_shared}");
     assert!(!error_shared.contains("b.cr3.xmp"), "{error_shared}");
+
+    // When `b.cr3` has both `b.xmp` (active) and `b.XMP`, don't promote `b.XMP` over `b.xmp`.
+    let fs_lower_active = FakeFs::new(
+        false,
+        &[("/a.jpg", "J"), ("/a.jpg.xmp", "full"), ("/a.XMP", "J edits"), ("/b.cr3", "R"), ("/b.xmp", "active"), ("/b.XMP", "lo")],
+    );
+    let error_lower =
+        move_all_guarded(&fs_lower_active, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_lower.contains("safe place") && error_lower.contains("/b.XMP"), "{error_lower}");
+    assert!(!error_lower.contains("b.cr3.xmp"), "{error_lower}");
+
+    // When a departing photo (`b.cr3.jpg` -> `c.jpg`) shares the proposed target stem (`b.cr3.xmp`)
+    // and `b.cr3.xmp` is absent, keep generic advice so the retry doesn't move `b.cr3`'s sidecar.
+    let fs_departing = FakeFs::new(false, &[("/a.jpg", "J"), ("/a.xmp", "J edits"), ("/b.cr3", "R"), ("/b.xmp", "R edits"), ("/b.cr3.jpg", "J2")]);
+    let batch_moves = [("/a.jpg".into(), "/b.jpg".into()), ("/b.cr3.jpg".into(), "/c.jpg".into())];
+    let error_departing =
+        move_all_guarded(&fs_departing, &batch_moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
+            .unwrap_err()
+            .message;
+    assert!(error_departing.contains("safe place") && error_departing.contains("/b.xmp"), "{error_departing}");
+    assert!(!error_departing.contains("b.cr3.xmp"), "{error_departing}");
 }
 
 #[test]
