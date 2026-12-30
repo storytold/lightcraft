@@ -106,12 +106,14 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     let on_photo = |p: &Pos2| over_photo(&target, *p) && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id));
     // Hand turns and turns after Space-up use their own event position.
     let initial_pointer = pointer;
-    let mut hand_turn = false;
+    let mut presses = 0;
+    let mut hand_turn = None;
     let hover = raw.events.iter().rev().find_map(pointer_motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
     let mut change = pending.unwrap_or(ReleasedNotches { pass, photo: app.session.active(), panel: app.ui.right, ..Default::default() });
-    let (mut space_held, now) =
+    let (initially_held, now) =
         ctx.input(|i| (app.space_hand.is_some() && i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
+    let mut space_held = initially_held;
     // A turn we remove below belongs to the tool, even if egui still
     // carries a smoothed tail from an earlier hand zoom.
     if raw.events.iter().any(crate::space_hand::fresh_scroll) {
@@ -128,6 +130,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             released |= space_held;
             space_held = false;
         } else if crate::shortcuts::hand_press(app, e) {
+            presses += 1;
             space_held = true;
         }
         // egui routes by final hover. A turn outside the photo cannot become
@@ -142,7 +145,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             && matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Move, .. })
             && brush_delta(e, line).is_some_and(|(size, _)| size != 0.0)
         {
-            hand_turn = true;
+            hand_turn = Some(presses);
             crate::space_hand::capture_wheel(app, ctx, at);
         }
         if brush
@@ -172,17 +175,24 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     });
     // egui sums a batch into a single delta. A competing sidebar turn or a
     // swipe before the press must not cancel or amplify a reserved hand turn.
-    if hand_turn {
+    if let Some(mut presses_left) = hand_turn {
         let mut point = initial_pointer;
-        let mut before_press = app.space_hand.is_none();
+        // The hand can outlive key-up. Replay the same key state up to the
+        // press owning the last notch, leaving later swipes alone.
+        let mut held = initially_held;
         raw.events.retain(|e| {
             if let Some(pos) = pointer_motion(e) {
                 point = pos;
             }
-            if crate::shortcuts::hand_press(app, e) {
-                before_press = false;
+            if presses_left > 0 {
+                if crate::space_hand::space_up(e) {
+                    held = false;
+                } else if crate::shortcuts::hand_press(app, e) {
+                    held = true;
+                    presses_left -= 1;
+                }
             }
-            !crate::space_hand::fresh_scroll(e) || (!before_press && point.filter(on_photo).is_some())
+            !crate::space_hand::fresh_scroll(e) || (held && point.filter(on_photo).is_some())
         });
     }
     if change.size != 0.0 || change.feather != 0.0 {

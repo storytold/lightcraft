@@ -2376,25 +2376,45 @@ fn a_release_notch_cannot_map_remove_spots_through_the_uncropped_view() {
 #[test]
 fn a_wheel_turn_after_space_down_is_independent_of_an_earlier_swipe() {
     use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
-    let run = |prior: Option<egui::Event>| {
-        let mut h = over_brush();
-        let size = h.app.ui.remove_size;
-        if let Some(movement) = prior {
-            h.events.extend([stationary_start(egui::Modifiers::NONE), movement]);
-        }
-        h.events.extend([space_key(true), scroll(1., Move, Wheel)]);
-        h.step();
-        let initial = h.app.ui.zoom;
-        h.events.push(space_key(false));
-        for _ in 0..35 {
+    enum Start {
+        Idle,
+        Retained,
+        Release,
+        TurnAndRelease,
+    }
+    for start in [Start::Idle, Start::Retained, Start::Release, Start::TurnAndRelease] {
+        let run = |prior: Option<egui::Event>| {
+            let mut h = over_brush();
+            let size = h.app.ui.remove_size;
+            if !matches!(start, Start::Idle) {
+                space(&mut h, "down");
+                if !matches!(start, Start::Release) {
+                    h.events.push(scroll(1., Move, Wheel));
+                }
+                h.events.push(space_key(false));
+                if matches!(start, Start::Retained) {
+                    h.step();
+                    assert!(h.app.space_hand.is_some());
+                }
+            }
+            let before = h.app.ui.zoom;
+            if let Some(movement) = prior {
+                h.events.extend([stationary_start(egui::Modifiers::NONE), movement]);
+            }
+            h.events.extend([space_key(true), scroll(1., Move, Wheel)]);
             h.step();
+            let initial = h.app.ui.zoom;
+            assert_ne!(initial, before);
+            h.events.push(space_key(false));
+            for _ in 0..35 {
+                h.step();
+            }
+            assert_eq!(h.app.ui.remove_size, size);
+            (initial, h.app.ui.zoom)
+        };
+        let wheel = run(None);
+        for movement in [trackpad_move(0., 16.), trackpad_move(0., -16.), trackpad_move(16., 0.)] {
+            assert_eq!(run(Some(movement)), wheel);
         }
-        assert_eq!(h.app.ui.remove_size, size);
-        (initial, h.app.ui.zoom)
-    };
-    let wheel = run(None);
-    assert_ne!(wheel.0, Zoom::Percent(200.));
-    for movement in [trackpad_move(0., 16.), trackpad_move(0., -16.), trackpad_move(16., 0.)] {
-        assert_eq!(run(Some(movement)), wheel);
     }
 }
