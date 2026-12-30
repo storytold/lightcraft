@@ -578,7 +578,9 @@ fn gpu_software(
     } else {
         Err(format!("tests failed in {}", outcome.failed.iter().map(|(label, how)| format!("{label} ({how})")).collect::<Vec<_>>().join(", ")))
     };
-    let skips = ci_report::finish_run_skip_log(root, "gpu-software", &log).map(|text| ci_report::unexpected_gpu_skips(&text, root));
+    let log = ci_report::finish_run_skip_log(root, "gpu-software", &log);
+    let skipped = log.as_deref().ok().map(ci_report::skipped_tests);
+    let skips = log.map(|text| ci_report::unexpected_gpu_skips(&text, root));
     let result = match (ran, &skips) {
         (Err(e), _) => Err(e),
         (Ok(()), Err(e)) => Err(e.clone()),
@@ -600,6 +602,8 @@ fn gpu_software(
         // why the skips are unknown, when the log couldn't be read
         "reason": skips.as_ref().err().map(|e| ci_report::sanitize(e, root)),
         "unexpected_skips": skips.unwrap_or_default(),
+        // from this run's own log: the skip list may lack them
+        "skipped": skipped,
     });
     result
 }

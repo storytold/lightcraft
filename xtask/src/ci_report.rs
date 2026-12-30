@@ -284,6 +284,14 @@ pub fn unexpected_gpu_skips(text: &str, root: &Path) -> Vec<String> {
     out
 }
 
+/// The tests in the skip log `text`, as `[binary, test]`: what the report's `software` entry holds as
+/// `skipped`, so that [`ran_on_software`] doesn't depend on the step's shared skip log, which the
+/// run's skips may not have reached ([`finish_run_skip_log`]).
+pub fn skipped_tests(text: &str) -> BTreeSet<[String; 2]> {
+    let field = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_owned();
+    text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).map(|v| [field(&v, "binary"), field(&v, "test")]).collect()
+}
+
 /// GPU skips that a `--hardware` run may record on a device the tests did get, by reason: what
 /// these tests need is not there on every adapter (all in `crates/gpu/src/ctx.rs`, which points
 /// back here). Any other GPU skip, "no GPU device" among them, means a test ran without the
@@ -526,14 +534,15 @@ pub fn counts_by_need(skips: &[Skip]) -> Vec<(String, usize)> {
 
 /// When the `gpu-software` step passed: how many `lightcraft-gpu` tests that skipped for a GPU in the
 /// test step it then ran, so the skip list doesn't read as if nothing had checked them. A test that
-/// skipped there too is not one of them.
+/// skipped there too (the entry's `skipped`, from [`skipped_tests`]) is not one of them.
 fn ran_on_software(report: &Value, skips: &[Skip]) -> Option<String> {
     if report["software"]["status"].as_str() != Some("ok") {
         return None;
     }
-    let of = |s: &Skip| (s.binary.clone(), s.test.clone());
+    let of = |s: &Skip| [s.binary.clone(), s.test.clone()];
     let in_step = |s: &&Skip, step: &str| s.steps.iter().any(|x| x == step);
-    let still: BTreeSet<_> = skips.iter().filter(|s| in_step(s, "gpu-software")).map(of).collect();
+    // no list: which tests ran is unknown, so none is said to have
+    let still: BTreeSet<[String; 2]> = serde_json::from_value(report["software"]["skipped"].clone()).ok()?;
     let ours = |s: &&Skip| s.need == "gpu" && s.location.replace('\\', "/").starts_with("crates/gpu/");
     let ran = skips.iter().filter(|s| ours(s) && in_step(s, "test")).map(of).filter(|t| !still.contains(t)).collect::<BTreeSet<_>>().len();
     (ran > 0).then(|| format!("{ran} lightcraft-gpu tests that skipped for a GPU in the test step then ran in gpu-software, on the software adapter"))
@@ -1083,7 +1092,7 @@ mod tests {
     fn the_skips_that_ran_on_the_software_adapter_are_said() {
         let skip = |test: &str, need: &str, location: &str, step: &str| json!({"need": need, "reason": step, "test": test, "binary": "it", "location": location, "steps": [step]});
         let mut report = json!({
-            "software": {"backend": "vulkan", "adapter": "llvmpipe", "status": "ok"},
+            "software": {"backend": "vulkan", "adapter": "llvmpipe", "status": "ok", "skipped": [["it", "lost"], ["it", "sam"]]},
             "skips": [
                 skip("equivalence::a", "gpu", "crates/gpu/tests/it/equivalence.rs:1", "test"),
                 skip("equivalence::b", "gpu", "crates\\gpu\\tests\\it\\equivalence.rs:2", "test"),
@@ -1100,6 +1109,28 @@ mod tests {
         assert!(summary_md(&report).contains(said), "{}", summary_md(&report));
         report["software"]["status"] = json!("fail");
         assert!(!summary_text(&report).contains("then ran in gpu-software") && !summary_md(&report).contains("then ran in gpu-software"));
+    }
+
+    /// A test that skipped in the test step and again in `gpu-software` isn't said to have run there,
+    /// also when that step's skips couldn't be added to the shared log the skip list is read from.
+    #[test]
+    fn a_test_skipped_twice_is_not_said_to_have_run_when_its_second_skip_cant_be_archived() {
+        let root = tmp("software-skips-not-archived");
+        let skip =
+            |test: &str| json!({"need": "gpu", "reason": "software adapter", "test": test, "binary": "it", "location": "crates/gpu/src/ctx.rs:1"});
+        prepare(&root).unwrap();
+        std::fs::write(skip_log(&root, "test"), format!("{}\n{}\n", skip("twice"), skip("once"))).unwrap();
+        let log = run_skip_log(&root, "gpu-software").unwrap();
+        std::fs::write(&log, format!("{}\n", skip("twice"))).unwrap();
+        // the shared log can't be opened for appending: a folder stands in its place
+        std::fs::create_dir_all(skip_log(&root, "gpu-software")).unwrap();
+        let text = finish_run_skip_log(&root, "gpu-software", &log).unwrap();
+        let skips = read_skips(&dir(&root), &root);
+        let report = json!({"software": {"status": "ok", "skipped": skipped_tests(&text)}, "skips": skips_json(&skips)});
+        for out in [summary_text(&report), summary_md(&report)] {
+            assert!(out.contains("1 lightcraft-gpu tests that skipped for a GPU in the test step then ran"), "{out}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
