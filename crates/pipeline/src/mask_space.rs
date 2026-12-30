@@ -126,14 +126,17 @@ pub fn attach_spot(spot: &mut Spot, frame: &Frame) {
     let f = frame.for_mask(true);
     if let (Some(_), Some(&first)) = (f.mask_warp(), spot.points.first()) {
         let points: Vec<_> = spot.points.iter().map(|p| f.norm_to_mask(*p)).collect();
-        let source = spot.source_offset.map(|o| f.norm_to_mask(first + o.to_vec()));
-        let from = spot.points.iter().copied().chain(spot.source_offset.map(|o| first + o.to_vec()));
         let returns = |p: Point, on: Point| shown_at(&f, on).is_some_and(|q| p.dist(q) < 1e-3);
-        if !from.zip(points.iter().chain(&source)).all(|(p, on)| returns(p, *on)) {
+        let source = spot.source_offset.map(|o| first + o.to_vec()).map(|p| (p, f.norm_to_mask(p)));
+        let source_returns = source.is_none_or(|(p, on)| returns(p, on));
+        // (a fill reads no source, so that one can't keep it off the photo)
+        if !spot.points.iter().zip(&points).all(|(p, on)| returns(*p, *on)) || !(source_returns || spot.mode == SpotMode::Fill) {
             return;
         }
         spot.size *= warp_scale(&f, first);
-        spot.source_offset = source.map(|s| Point::new(s.x - points[0].x, s.y - points[0].y));
+        if let Some((_, s)) = source.filter(|_| source_returns) {
+            spot.source_offset = Some(Point::new(s.x - points[0].x, s.y - points[0].y));
+        }
         spot.points = points;
     }
     spot.on_photo = true;
@@ -188,6 +191,10 @@ fn shown_at(f: &Frame, p: Point) -> Option<Point> {
 pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Option<Spot> {
     let mut on = edited.clone();
     attach_spot(&mut on, frame);
+    // (the source of a fill that the image shows nowhere came as it is on the photo)
+    if own.on_photo && on.on_photo && edited.mode == SpotMode::Fill && edited.source_offset == own.source_offset {
+        on.source_offset = own.source_offset;
+    }
     if !own.on_photo || on.points.len() == own.points.len() {
         return Some(on);
     }
@@ -632,7 +639,13 @@ mod tests {
         // a fill reads no source, so it needs none in the picture
         let source_offset = Some(Point::new(-0.46, -0.46));
         let fill = Spot { mode: SpotMode::Fill, points: vec![target], source_offset, on_photo: true, ..Default::default() };
-        assert_eq!(spot_on_frame(&fill, &frame).points.len(), 1);
+        let mut moved = spot_on_frame(&fill, &frame).into_owned();
+        assert_eq!(moved.points.len(), 1);
+        // and it stays on the photo when it is moved, with that source for a later change of mode
+        moved.points[0] = Point::new(0.2, 0.2);
+        let moved = attach_edited(&fill, &moved, &frame).unwrap();
+        assert!(moved.on_photo && !near(moved.points[0], Point::new(0.2, 0.2)), "{moved:?}");
+        assert_eq!(moved.source_offset, source_offset);
     }
 
     /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where
