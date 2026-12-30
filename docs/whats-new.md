@@ -537,7 +537,7 @@
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
 ### See where you are in the photos
-The bottom bar shows which photo of the current view is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
 
 ## 0.24.0 (2026-12-24)
 

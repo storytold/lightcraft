@@ -124,11 +124,13 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     }
     let with_copy = room >= centre_width;
     let w = if with_copy { centre_width } else { PILL_W };
-    // room the controls don't need goes to the photo count before them ([`active_position`])
-    let count = count_size(app, ui).x + 12.0;
+    // Room the controls don't need goes to the photo count before them ([`active_position`]). It is sized for the whole
+    // library: rating and flagging can change the view's total, and must not move the buttons under the pointer.
+    let count = count_size(ui, app.session.catalog.len()).x + 12.0;
     let from = if room - w >= count { from + count } else { from };
     // where it sits with room to spare (slightly left of centre), kept between the side groups
-    let left = (full.center().x - 60.0 - PILL_W / 2.0).clamp(from, to - w);
+    // (not `clamp`, which panics should rounding put `from` past `to - w`)
+    let left = (full.center().x - 60.0 - PILL_W / 2.0).max(from).min(to - w);
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let pill = Rect::from_min_size(pos2(left, full.center().y - 15.0), vec2(PILL_W, 30.0));
     ui.painter().rect_filled(pill, 15.0, t.canvas);
@@ -209,26 +211,26 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     Some(pill)
 }
 
-/// The room [`active_position`] takes: enough for any photo of the view (a digit can be wider than another), so stepping
-/// through the photos moves nothing.
-fn count_size(app: &mut LightcraftApp, ui: &egui::Ui) -> egui::Vec2 {
-    let total = app.session.visible_shared().1.len().to_string();
+/// The room [`active_position`] takes for up to `total` photos: enough for any digits (one can be wider than another),
+/// so stepping through the photos moves nothing.
+fn count_size(ui: &egui::Ui, total: usize) -> egui::Vec2 {
+    let digits = total.to_string().len();
     let font = Tokens::role(ui, TypeRole::Label);
     let size = |digit: u8| {
-        let widest = char::from(digit).to_string().repeat(total.len());
-        ui.painter().layout_no_wrap(format!("{widest} / {total}"), font.clone(), egui::Color32::WHITE).size()
+        let widest = char::from(digit).to_string().repeat(digits);
+        ui.painter().layout_no_wrap(format!("{widest} / {widest}"), font.clone(), egui::Color32::WHITE).size()
     };
     (b'0'..=b'9').map(size).fold(egui::Vec2::ZERO, egui::Vec2::max)
 }
 
-/// "612 / 1807": which photo of the view the active one is, in the order the Sort button beside it sets. Shown
-/// only where there is room between `from` and `to`.
+/// "612 / 1807": which photo of the grid and filmstrip the active one is, in the order the Sort button beside it sets.
+/// Shown only where there is room between `from` and `to`.
 fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     let (generation, ids) = app.session.visible_shared();
     let Some(at) = app.session.active().and_then(|id| app.session.visible_position(generation, &ids, id)) else { return };
     let (font, ink) = (Tokens::role(ui, TypeRole::Label), Tokens::get(ui.ctx()).text_label);
     let total = ids.len();
-    let size = count_size(app, ui);
+    let size = count_size(ui, total);
     // (half a point for the rounding of the room `centre` left)
     if to - from + 0.5 < size.x {
         return;
@@ -239,7 +241,7 @@ fn active_position(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from:
     if measuring(ui) {
         return;
     }
-    let tip = crate::i18n::tr("Position of the active photo in this view");
+    let tip = crate::i18n::tr("Position of the active photo in the grid and filmstrip");
     let target = crate::panels::detail::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip_in_name(tip);
     let shown = crate::panels::detail::host::target(ui, "active-position", rect, target);
     // the arrow keys change the photo wherever the focus is, and nothing else says so
@@ -1024,6 +1026,33 @@ mod tests {
             }
         }
         assert!(with > 0 && without > 0, "shown in a wide window, left out of a narrow one: {with}, {without}");
+    }
+
+    /// Flagging a photo out of a filtered view can shorten its total: the controls stay under the pointer.
+    #[test]
+    fn flagging_a_photo_out_of_the_view_moves_no_control() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let ids: Vec<u64> = app.session.visible().iter().map(|id| id.0).collect();
+        app.run("library.select", json!({"ids": ids})).unwrap();
+        app.run("photo.flag", json!({"flag": "none"})).unwrap();
+        app.run("library.select", json!({"ids": &ids[10..]})).unwrap();
+        app.run("photo.flag", json!({"flag": "pick"})).unwrap();
+        app.run("library.filter", json!({"flag": "none"})).unwrap();
+        app.run("library.select", json!({"ids": [ids[0]]})).unwrap();
+        // every few points from a narrow window to a wide one, so the pill's left limit is among them
+        let widths = || (300..1500).step_by(4);
+        let controls = |app: &mut LightcraftApp, width: u16| {
+            let mut controls = shown(app, f32::from(width)).0;
+            controls.retain(|(id, _)| id != "activePosition");
+            controls
+        };
+        assert_eq!(app.session.visible().len(), 10);
+        let before: Vec<_> = widths().map(|width| controls(&mut app, width)).collect();
+        app.run("photo.flag", json!({"flag": "pick"})).unwrap();
+        assert_eq!(app.session.visible().len(), 9, "the flagged photo left the view");
+        for (width, before) in widths().zip(before) {
+            assert_eq!(controls(&mut app, width), before, "at {width}");
+        }
     }
 
     #[test]
