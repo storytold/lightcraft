@@ -560,9 +560,10 @@
 **If file exists** in the Export dialog has a fourth choice, **Update** (#7309). Exporting a set again then renders and
 replaces only the photos whose edit, metadata or export options changed since. Files that are up to date are left alone,
 and so is any file that another program changed or that this library didn't export. The message at the end says how many
-were exported, up to date and kept. It works in export presets, and as `conflict: "update"` in the CLI and automation,
-whose results now count written, up to date, skipped and failed files. The library keeps the record this needs from the
-first export with this version, so files exported earlier are kept until they are exported once more.
+were exported, up to date and kept. It works in export presets, as `conflict=update` in the CLI and as
+`"conflict": "update"` in automation, whose results now count written, up to date, skipped and failed files. The library
+keeps the record this needs from the first export with this version: files exported earlier are kept as they are until
+you export them once more with **Overwrite**.
 
 ## 0.24.0 (2026-12-24)
 

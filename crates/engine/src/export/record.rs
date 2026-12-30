@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_preview::{Hash128, hash_bytes};
@@ -18,7 +18,7 @@ use super::place::{Disk, fold_key};
 
 /// The record's file in the library.
 pub const FILE: &str = "exports.jsonl";
-/// The most exports remembered; the oldest go first.
+/// The most exports remembered; the oldest go first. (A few more in memory, so that not every new one looks for the oldest.)
 const KEPT: usize = 50_000;
 /// A record longer than this, some 200,000 exports, is shortened to what still counts before more is added.
 const SHORTEN_AT: u64 = 64 << 20;
@@ -92,6 +92,12 @@ impl Written {
         Some(now)
     }
 
+    /// The files, as [`key`] spells them.
+    fn paths(&self) -> impl Iterator<Item = String> {
+        let folder = Path::new(&self.path).parent().unwrap_or(Path::new(""));
+        self.files.iter().map(move |(name, _)| folder.join(name).to_string_lossy().into_owned())
+    }
+
     pub(super) fn is_of(&self, photo: PhotoId) -> bool {
         self.photo == photo
     }
@@ -137,156 +143,220 @@ impl Written {
     }
 }
 
-/// Where a library's exports are recorded.
-#[derive(Clone, Debug)]
-enum Store {
-    /// [`FILE`].
-    File(PathBuf),
-    /// A library that isn't on disk has this for as long as it is open.
-    Memory(Arc<Mutex<HashMap<String, Written>>>),
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Default for Store {
-    fn default() -> Self {
-        Self::Memory(Arc::default())
-    }
+/// The last export of each path.
+#[derive(Debug, Default)]
+struct Exports {
+    /// By [`Written::path`], each with its number in the order they were made.
+    all: HashMap<String, (u64, Written)>,
+    made: u64,
+    /// The files of [`Self::all`] by [`fold_key`]: the path, and the number and photo of an export that wrote it. Two photos'
+    /// exports may have one sidecar.
+    files: HashMap<String, Vec<(String, u64, PhotoId)>>,
 }
 
-/// The library's exports, as [`Self::read`] found them, and where to record new ones.
-#[derive(Clone, Debug, Default)]
-pub struct KnownExports {
-    store: Store,
-    known: Arc<HashMap<String, Written>>,
-    /// How much of [`FILE`] that is.
-    read_to: u64,
-    /// Every file of [`Self::known`] and the photo it is of, by [`fold_key`]. Built when it is first asked for.
-    names: Arc<OnceLock<Names>>,
-}
-
-type Names = HashMap<String, Vec<(String, PhotoId)>>;
-
-impl KnownExports {
-    /// Read the library's record, on the export's own thread: a long one takes a moment.
-    pub(super) fn read(mut self) -> Self {
-        self.known = Arc::new(match &self.store {
-            Store::File(file) => {
-                let (all, read_to) = read_and_shorten(file).unwrap_or_else(|e| {
-                    log::warn!("{}: {e}; Update leaves the files exported before alone", file.display());
-                    Default::default()
-                });
-                self.read_to = read_to;
-                all.into_iter().map(|written| (written.path.clone(), written)).collect()
-            }
-            Store::Memory(exports) => exports.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-        });
-        self.names = Arc::default();
-        self
-    }
-
-    pub(super) fn get(&self, path: &str) -> Option<&Written> {
-        self.known.get(&key(path))
-    }
-
-    /// The last export of `path`, also one recorded since [`Self::read`]. Only what was added is read, so this is quick.
-    pub(super) fn latest(&self, path: &str) -> Option<Written> {
-        let path = key(path);
-        let newer = match &self.store {
-            Store::File(file) => {
-                let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-                let added = read(file, self.read_to).map(|(added, _)| added).unwrap_or_else(|e| {
-                    log::warn!("{}: {e}; an export made just now may not be seen", file.display());
-                    Vec::new()
-                });
-                added.into_iter().rfind(|written| written.path == path)
-            }
-            Store::Memory(exports) => exports.lock().unwrap_or_else(PoisonError::into_inner).get(&path).cloned(),
-        };
-        newer.or_else(|| self.known.get(&path).cloned())
-    }
-
-    /// Whether `files` (the image and its sidecars) have a name that an export of another photo than `photo` took: the
-    /// image's, or that of a sidecar where there is no image.
-    pub(super) fn of_another(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> bool {
-        let Some((image, sidecars)) = files.split_first() else { return false };
-        match self.get(image) {
-            Some(written) => !written.is_of(photo),
-            None if (disk.exists)(image) => self.took(image, disk, photo),
-            None => sidecars.iter().any(|sidecar| self.took(sidecar, disk, photo)),
+impl Exports {
+    fn add(&mut self, export: Written) {
+        self.remove(&export.path);
+        self.made += 1;
+        for file in export.paths() {
+            self.files.entry(fold_key(&file)).or_default().push((file, self.made, export.photo));
+        }
+        self.all.insert(export.path.clone(), (self.made, export));
+        if self.all.len() > KEPT + KEPT / 8 {
+            self.shorten(KEPT);
         }
     }
 
-    /// Whether an export of another photo than `photo` wrote the file at `path`, also under a name in another letter case
-    /// or Unicode form that the disk takes for the same.
-    fn took(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> bool {
-        let path = key(path);
-        let names = self.names.get_or_init(|| {
-            let mut names = Names::new();
-            for written in self.known.values() {
-                let folder = Path::new(&written.path).parent().unwrap_or(Path::new(""));
-                for (name, _) in &written.files {
-                    let file = folder.join(name).to_string_lossy().into_owned();
-                    names.entry(fold_key(&file)).or_default().push((file, written.photo));
+    fn remove(&mut self, path: &str) {
+        let Some((made, old)) = self.all.remove(path) else { return };
+        for name in old.paths().map(|file| fold_key(&file)) {
+            if let Some(files) = self.files.get_mut(&name) {
+                files.retain(|(_, by, _)| *by != made);
+                if files.is_empty() {
+                    self.files.remove(&name);
                 }
             }
-            names
-        });
-        let is = |file: &str| file == path || (disk.same_file)(file, &path);
-        names.get(&fold_key(&path)).is_some_and(|files| files.iter().any(|(file, of)| *of != photo && is(file)))
+        }
+    }
+
+    /// Forget the oldest but `kept`.
+    fn shorten(&mut self, kept: usize) {
+        let extra = self.all.len().saturating_sub(kept);
+        let oldest: Vec<_> = self.in_order().take(extra).map(|written| written.path.clone()).collect();
+        oldest.iter().for_each(|path| self.remove(path));
+    }
+
+    fn in_order(&self) -> impl Iterator<Item = &Written> {
+        let mut all: Vec<_> = self.all.values().collect();
+        all.sort_unstable_by_key(|(made, _)| *made);
+        all.into_iter().map(|(_, written)| written)
+    }
+
+    /// Whether the export that last wrote the file at `path` was of another photo than `photo`, also under a name in another
+    /// letter case or Unicode form that the disk takes for the same.
+    fn took(&self, path: &str, disk: Disk<'_>, photo: PhotoId) -> bool {
+        let path = key(path);
+        let files = self.files.get(&fold_key(&path)).into_iter().flatten();
+        let last = files.filter(|(file, ..)| *file == path || (disk.same_file)(file, &path)).max_by_key(|(_, made, _)| *made);
+        last.is_some_and(|(_, _, of)| *of != photo)
+    }
+}
+
+/// [`Exports`] and how much of [`FILE`] they are.
+#[derive(Debug, Default)]
+struct Known {
+    exports: Exports,
+    read_to: ReadTo,
+}
+
+/// The library's exports, as [`Self::refresh`] found them, and where to record new ones.
+#[derive(Clone, Debug, Default)]
+pub struct KnownExports {
+    /// [`FILE`]. A library that isn't on disk has only [`Self::known`], for as long as it is open.
+    file: Option<PathBuf>,
+    known: Arc<Mutex<Known>>,
+    /// What couldn't be added to [`FILE`]. It counts as long as the library is open, and is added with the next export: else
+    /// the photo that had a file before would still count as its owner.
+    unsaved: Arc<Mutex<Exports>>,
+}
+
+impl KnownExports {
+    /// Read what was added to the library's record. The first time that is all of it, which takes a moment: on the export's
+    /// own thread.
+    pub(super) fn refresh(&self) {
+        let Some(file) = &self.file else { return };
+        let mut known = lock(&self.known);
+        let Known { exports, read_to } = &mut *known;
+        match read_and_shorten(file, read_to) {
+            Ok(added) => {
+                if added.anew {
+                    *exports = Exports::default();
+                }
+                added.exports.into_iter().for_each(|written| exports.add(written));
+            }
+            Err(e) => log::warn!("{}: {e}; Update leaves files alone whose export it can't find there", file.display()),
+        }
+        lock(&self.unsaved).in_order().for_each(|written| exports.add(written.clone()));
+    }
+
+    /// The last export of `path`.
+    pub(super) fn get(&self, path: &str) -> Option<Written> {
+        lock(&self.known).exports.all.get(&key(path)).map(|(_, written)| written.clone())
+    }
+
+    /// Whether `files` (the image and its sidecars) have a name that an export of another photo than `photo` took: the
+    /// image's, or that of a sidecar unless the image is there and no export is known to have written it.
+    pub(super) fn of_another(&self, files: &[String], disk: Disk<'_>, photo: PhotoId) -> bool {
+        let Some((image, sidecars)) = files.split_first() else { return false };
+        let ours = match self.get(image) {
+            Some(written) if !written.is_of(photo) => return true,
+            written => written.is_some(),
+        };
+        let exports = &lock(&self.known).exports;
+        if !ours && (disk.exists)(image) {
+            return exports.took(image, disk, photo);
+        }
+        sidecars.iter().any(|sidecar| exports.took(sidecar, disk, photo))
     }
 
     /// Record `export` in its library as soon as its files are there: another export may write the same ones next, and the
     /// last of a path counts. That is the library the batch was prepared in, whichever is open by now. Not being able to is
-    /// no failure of the export: a later Update then leaves these files alone, and says so.
+    /// no failure of the export: once the library is opened again, Update then leaves these files alone, and says so.
     pub(super) fn save(&self, export: Written) {
-        match &self.store {
-            Store::File(file) => {
-                if let Err(e) = append(file, &[export]) {
-                    log::warn!("{}: {e}; Update will leave the files just exported alone", file.display());
-                }
-            }
-            Store::Memory(exports) => {
-                exports.lock().unwrap_or_else(PoisonError::into_inner).insert(export.path.clone(), export);
+        if let Some(file) = &self.file {
+            let mut unsaved = lock(&self.unsaved);
+            unsaved.add(export.clone());
+            match append(file, unsaved.in_order()) {
+                Ok(()) => *unsaved = Exports::default(),
+                Err(e) => log::warn!("{}: {e}; the files just exported are known only until LightCraft closes", file.display()),
             }
         }
+        lock(&self.known).exports.add(export);
     }
 }
 
-/// The exports of a library that isn't on disk, so has no [`FILE`].
+/// What the open library's exports share.
 #[derive(Debug, Default)]
 pub(crate) struct ExportRecord {
     /// The library ([`crate::Session::library_generation`]).
     library: u64,
-    exports: Arc<Mutex<HashMap<String, Written>>>,
+    /// The exports of a library that isn't on disk, so has no [`FILE`].
+    known: Arc<Mutex<Known>>,
+    /// [`KnownExports::unsaved`].
+    unsaved: Arc<Mutex<Exports>>,
 }
 
-/// The exports in the record at `file` after its first `from` bytes, in the order they were made, and how many lines those
-/// are. All of them when it is shorter: it was written again since. A line that can't be read (cut off by a crash) is passed
-/// over.
-fn read(file: &Path, from: u64) -> std::io::Result<(Vec<Written>, usize)> {
+/// How much of a record was read.
+#[derive(Clone, Debug, Default)]
+struct ReadTo {
+    /// Up to the end of the last line with an export.
+    at: u64,
+    /// That line. It isn't there any more once the record was shortened, also when it has grown past it again since.
+    line: Vec<u8>,
+}
+
+impl ReadTo {
+    fn is_in(&self, file: &mut std::fs::File) -> std::io::Result<bool> {
+        let mut there = vec![0; self.line.len()];
+        file.seek(SeekFrom::Start(self.at.saturating_sub(there.len() as u64)))?;
+        match file.read_exact(&mut there) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            read => read.map(|()| there == self.line),
+        }
+    }
+}
+
+/// What [`read`] found.
+#[derive(Debug, Default)]
+struct Added {
+    /// The last export of each path, in the order they were made.
+    exports: Vec<Written>,
+    /// How many lines were read.
+    lines: usize,
+    /// It is all the record has, not only what was added to it.
+    anew: bool,
+}
+
+/// The exports in the record at `file` after what was read before, `to`, or all of them when the record was written again
+/// since. A line that can't be read (cut off by a crash) is passed over, and a last one without its end is left for later:
+/// another process may be writing it.
+fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
     let mut opened = match std::fs::File::open(file) {
         Ok(opened) => opened,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *to = ReadTo::default();
+            return Ok(Added { anew: true, ..Added::default() });
+        }
         Err(e) => return Err(e),
     };
-    if from > 0 && from <= opened.metadata()?.len() {
-        opened.seek(SeekFrom::Start(from))?;
-    }
+    let anew = to.at == 0 || !to.is_in(&mut opened)?;
+    let mut now = if anew { ReadTo::default() } else { to.clone() };
+    opened.seek(SeekFrom::Start(now.at))?;
+    let mut at = now.at;
     let mut reader = std::io::BufReader::new(opened.take(MAX_READ));
     let (mut order, mut lines, mut line) = (HashMap::new(), 0usize, Vec::new());
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        at += reader.read_until(b'\n', &mut line)? as u64;
+        if !line.ends_with(b"\n") {
             break;
         }
         lines += 1;
         if let Ok(written) = serde_json::from_slice::<Written>(&line) {
             order.insert(written.path.clone(), (lines, written));
+            now.at = at;
+            now.line.clone_from(&line);
         }
     }
+    *to = now;
     let mut all: Vec<_> = order.into_values().collect();
     all.sort_unstable_by_key(|(line, _)| *line);
     let extra = all.len().saturating_sub(KEPT);
-    Ok((all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines))
+    Ok(Added { exports: all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines, anew })
 }
 
 fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<Vec<u8>> {
@@ -301,26 +371,23 @@ fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Resu
 /// Held while the record is changed: an export's thread may shorten it as another export is added.
 static CHANGING: Mutex<()> = Mutex::new(());
 
-/// [`read`] all of it, and write the record again without what no longer counts when that is most of it. Also returns how
-/// long it is.
-fn read_and_shorten(file: &Path) -> std::io::Result<(Vec<Written>, u64)> {
-    let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    // (before it is read: what another process adds meanwhile is then read twice, not missed)
-    let mut length = std::fs::metadata(file).map_or(0, |m| m.len());
-    let (all, lines) = read(file, 0)?;
-    if lines > 2 * all.len() + 1000 {
-        let short = to_lines(&all)?;
-        lightcraft_catalog::safe_file::write_atomic(file, &short)?;
-        length = short.len() as u64;
+/// [`read`], and write the record again without what no longer counts when that is most of it.
+fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
+    let _changing = lock(&CHANGING);
+    let added = read(file, to)?;
+    if !added.anew || added.lines <= 2 * added.exports.len() + 1000 {
+        return Ok(added);
     }
-    Ok((all, length))
+    lightcraft_catalog::safe_file::write_atomic(file, &to_lines(&added.exports)?)?;
+    *to = ReadTo::default();
+    read(file, to)
 }
 
-fn append(file: &Path, exports: &[Written]) -> std::io::Result<()> {
+fn append<'a>(file: &Path, exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<()> {
     if std::fs::metadata(file).is_ok_and(|m| m.len() > SHORTEN_AT) {
-        read_and_shorten(file)?;
+        read_and_shorten(file, &mut ReadTo::default())?;
     }
-    let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _changing = lock(&CHANGING);
     let mut opened = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // (a line cut off by a crash ends here, so it spoils no other)
     let mut lines = vec![b'\n'];
@@ -333,13 +400,12 @@ impl crate::Session {
     pub(super) fn known_exports(&mut self) -> KnownExports {
         let library = self.library_generation();
         if self.export_record.library != library {
-            self.export_record = ExportRecord { library, exports: Arc::default() };
+            self.export_record = ExportRecord { library, ..Default::default() };
         }
-        let store = match self.library.as_ref().filter(|l| l.on_disk) {
-            Some(l) => Store::File(l.dir.join(FILE)),
-            None => Store::Memory(self.export_record.exports.clone()),
-        };
-        KnownExports { store, ..Default::default() }
+        let ExportRecord { known, unsaved, .. } = &self.export_record;
+        let file = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(FILE));
+        let known = if file.is_some() { Arc::default() } else { known.clone() };
+        KnownExports { file, known, unsaved: unsaved.clone() }
     }
 }
 
@@ -356,7 +422,8 @@ mod tests {
     fn a_name_in_another_letter_case_is_taken_when_the_disk_says_so() {
         let made_from = MadeFrom { hash: Hash128(1), proxy: false };
         let ours = Written::new(PhotoId(1), made_from, &[("shot.jpg", b"x"), ("shot.xmp", b"y")]).unwrap();
-        let known = KnownExports { known: Arc::new([(ours.path.clone(), ours)].into()), ..Default::default() };
+        let known = KnownExports::default();
+        known.save(ours);
         let (one, other): (&dyn Fn(&str, &str) -> bool, &dyn Fn(&str, &str) -> bool) = (&|_, _| true, &|_, _| false);
         let taken = |image: &str, exists: bool, same_file, photo| {
             let files = [image.to_owned(), "SHOT.xmp".to_owned()];
@@ -369,28 +436,84 @@ mod tests {
         assert!(!taken("SHOT.png", true, one, 2), "an image nobody is known to have written");
     }
 
+    /// Two photos' images in one folder have one sidecar: it is the one's that wrote it last.
+    #[test]
+    fn a_sidecar_is_the_photo_s_that_wrote_it_last() {
+        let made_from = MadeFrom { hash: Hash128(1), proxy: false };
+        let export = |photo, image| Written::new(PhotoId(photo), made_from, &[(image, b"x".as_slice()), ("shot.xmp", b"y")]).unwrap();
+        let disk = Disk { publish_new: None, exists: &|_| true, same_file: &|_, _| false };
+        let known = KnownExports::default();
+        let taken = |image: &str, photo| known.of_another(&[image.to_owned(), "shot.xmp".to_owned()], disk, PhotoId(photo));
+        known.save(export(1, "shot.jpg"));
+        assert!(!taken("shot.jpg", 1));
+        known.save(export(2, "shot.png"));
+        assert!(taken("shot.jpg", 1), "its image is there as it was, its sidecar is the other's now");
+        assert!(!taken("shot.png", 2));
+        known.save(export(1, "shot.jpg"));
+        assert!(!taken("shot.jpg", 1) && taken("shot.png", 2));
+    }
+
+    #[test]
+    fn the_oldest_exports_are_forgotten_first() {
+        let mut exports = Exports::default();
+        ["a.jpg", "b.jpg", "c.jpg", "a.jpg"].into_iter().for_each(|path| exports.add(written(path, 1)));
+        exports.shorten(2);
+        assert_eq!(exports.in_order().collect::<Vec<_>>(), [&written("c.jpg", 1), &written("a.jpg", 1)]);
+        assert_eq!(exports.files.len(), 2);
+    }
+
+    /// The record can't be written: the export counts while the library is open, and is in the record after the next one.
+    #[test]
+    fn an_export_that_could_not_be_recorded_counts_and_is_recorded_later() {
+        let dir = crate::tests::TestDir::new("export-record-unsaved");
+        let file = dir.join("library").join(FILE);
+        let one = KnownExports { file: Some(file.clone()), ..Default::default() };
+        one.save(written("a.jpg", 1));
+        assert!(!file.exists());
+        let next = KnownExports { known: Arc::default(), ..one };
+        next.refresh();
+        assert_eq!(next.get("a.jpg"), Some(written("a.jpg", 1)));
+
+        std::fs::create_dir_all(dir.join("library")).unwrap();
+        next.save(written("b.jpg", 2));
+        let reopened = KnownExports { file: Some(file), ..Default::default() };
+        reopened.refresh();
+        assert_eq!([reopened.get("a.jpg"), reopened.get("b.jpg")], [Some(written("a.jpg", 1)), Some(written("b.jpg", 2))]);
+        assert!(lock(&next.unsaved).all.is_empty());
+    }
+
     #[test]
     fn the_last_export_of_a_path_counts_and_a_cut_line_spoils_no_other() {
-        let dir = std::env::temp_dir().join(format!("lc-export-record-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::TestDir::new("export-record");
         let file = dir.join(FILE);
-        let _ = std::fs::remove_file(&file);
+        let all = || read(&file, &mut ReadTo::default()).unwrap();
+        let cut = |line: &[u8]| std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(line).unwrap();
         append(&file, &[written("a.jpg", 1), written("b.jpg", 1)]).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"path\":\"c").unwrap();
+        cut(b"{\"path\":\"c");
         append(&file, &[written("a.jpg", 2)]).unwrap();
-        let (all, lines) = read(&file, 0).unwrap();
-        assert_eq!(all, [written("b.jpg", 1), written("a.jpg", 2)]);
+        assert_eq!(all().exports, [written("b.jpg", 1), written("a.jpg", 2)]);
+
+        // a line another process is still writing is read once it is whole, and nothing is read twice
+        let mut to = ReadTo::default();
+        read(&file, &mut to).unwrap();
+        let line = to_lines(&[written("c.jpg", 1)]).unwrap();
+        cut(&line[..20]);
+        assert_eq!(read(&file, &mut to).unwrap().exports, []);
+        cut(&line[20..]);
+        assert_eq!(read(&file, &mut to).unwrap().exports, [written("c.jpg", 1)]);
+        assert_eq!(read(&file, &mut to).unwrap().exports, []);
 
         // most of a long record no longer counting, it is written again without that
         append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
-        let (shortened, length) = read_and_shorten(&file).unwrap();
-        assert_eq!(shortened, [written("b.jpg", 1), written("a.jpg", 3)]);
-        assert!(read(&file, 0).unwrap().1 < lines);
-        assert_eq!(read(&file, 0).unwrap().0, shortened);
+        let shortened = read_and_shorten(&file, &mut ReadTo::default()).unwrap();
+        assert_eq!(shortened.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
+        assert_eq!((all().exports, all().lines), (shortened.exports, 3));
 
-        // what is added after a read is found from there on
-        append(&file, &[written("b.jpg", 4)]).unwrap();
-        assert_eq!(read(&file, length).unwrap().0, [written("b.jpg", 4)]);
-        let _ = std::fs::remove_dir_all(&dir);
+        // one who had read more than that reads all of it, also once it is longer again than what they read
+        append(&file, &vec![written("b.jpg", 4); 20]).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().len() > to.at);
+        let added = read(&file, &mut to).unwrap();
+        assert!(added.anew);
+        assert_eq!(added.exports, [written("c.jpg", 1), written("a.jpg", 3), written("b.jpg", 4)]);
     }
 }

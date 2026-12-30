@@ -543,3 +543,50 @@ fn update_keeps_a_file_that_another_photo_took_with_the_same_content() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+/// Another export of the library puts a file in a photo's place after Update looked there: Update knows whose it is.
+#[test]
+fn update_knows_exports_made_since_it_began() {
+    let dir = TestDir::new("export-update-since");
+    let (library, out) = (dir.join("library"), dir.join("out"));
+    let sources = [("a.jpg", 90), ("b.jpg", 160)].map(|(name, shade)| {
+        std::fs::write(dir.join(name), picture(shade, "jpeg")).unwrap();
+        dir.join(name).to_string_lossy().into_owned()
+    });
+    let mut s = Session::new().with_fs();
+    s.open_library(&library, false).unwrap();
+    s.execute("library.import", &json!({"paths": sources})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    let options = |conflict| ExportOptions::from_json(&json!({"format": "jpeg", "longEdge": 48, "naming": "Same", "conflict": conflict}));
+    let (update, over) = (options("update"), options("overwrite"));
+    let to = Destination { dir: out.to_string_lossy().into_owned(), exact: None };
+    let run = |items, options: &ExportOptions, then: &mut dyn FnMut(usize, &str) -> bool| {
+        run_batch_with_history(items, options, &to, &mut write_file, Disk::native(), false, then).files.unwrap()
+    };
+
+    // nothing was there, and now the first photo's file is: the second gets another name
+    let mut theirs = Some(prepare_batch(&mut s, &ids[..1], &over).unwrap());
+    let items = prepare_batch(&mut s, &ids[1..], &update).unwrap();
+    let mut before = Vec::new();
+    let mut first = |_, _: &str| {
+        before = run(theirs.take().unwrap(), &over, &mut |_, _| true);
+        true
+    };
+    let files = run(items, &update, &mut first);
+    assert!(files[0]["path"].is_string() && files[0]["path"] != before[0]["path"], "{files:?}");
+
+    // files nobody is known to have written were there, and the second's is its own export by its turn
+    let paths = [&before[0], &files[0]].map(|file| file["path"].as_str().unwrap().to_owned());
+    std::fs::remove_file(library.join("exports.jsonl")).unwrap();
+    let items = prepare_batch(&mut s, &ids, &update).unwrap();
+    let mut theirs = Some(prepare_batch(&mut s, &ids[1..], &over).unwrap());
+    let mut second = |at, _: &str| {
+        if at == 1 {
+            let exact = Destination { dir: out.to_string_lossy().into_owned(), exact: Some(paths[1].clone()) };
+            let items = theirs.take().unwrap();
+            run_batch_with_history(items, &over, &exact, &mut write_file, Disk::native(), false, &mut |_, _| true).files.unwrap();
+        }
+        true
+    };
+    assert_eq!(reasons(&run(items, &update, &mut second)), [Some("unknown"), Some("upToDate")]);
+}

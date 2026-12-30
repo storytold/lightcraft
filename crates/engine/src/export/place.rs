@@ -205,12 +205,14 @@ pub(super) struct LeftAlone {
 
 impl LeftAlone {
     /// Whether the files the photo wasn't made for are still there when its turn comes, those that were up to date
-    /// unchanged: photos before it may take long.
+    /// unchanged and the others still of no known export: photos before it may take long.
     pub(super) fn holds(&self, disk: Disk<'_>) -> bool {
         if self.why == Left::UpToDate {
             self.stamps.iter().all(Option::is_some) && stamps(&self.files) == self.stamps
         } else {
-            self.files.iter().any(|f| (disk.exists)(f))
+            let known = &self.item.known;
+            known.refresh();
+            self.files.iter().any(|f| (disk.exists)(f)) && self.files.first().is_none_or(|image| known.get(image).is_none())
         }
     }
 }
@@ -503,7 +505,7 @@ impl<'a> Placer<'a> {
         if self.o.conflict != Conflict::Update {
             return;
         }
-        self.known = std::mem::take(&mut self.known).read();
+        self.known.refresh();
         let is_separator = path_separator(self.disk);
         let mut taken = Names::default();
         for item in items {
@@ -526,7 +528,7 @@ impl<'a> Placer<'a> {
                 if self.known.of_another(&files, self.disk, item.photo) {
                     continue;
                 }
-                let written = self.known.get(&file).cloned();
+                let written = self.known.get(&file);
                 taken.add_left(&files, if written.is_some() { Left::UpToDate } else { Left::Unknown });
                 item.found = Some(Found { files, written });
                 break;
@@ -613,31 +615,34 @@ impl<'a> Placer<'a> {
                 if files.iter().any(|p| self.taken.has(self.disk, p)) {
                     continue;
                 }
+                let locked = || match self.disk.publish_new {
+                    Some(_) => prepare_folder(Path::new(&file)).map_err(|err| format!("{file}: {err}")),
+                    None => Ok(None),
+                };
+                // Update decides on the files and the record as the export before this one left them.
+                let update = conflict == Conflict::Update;
+                let _lock = if update { locked()? } else { None };
                 let busy =
                     files.iter().any(|p| (self.disk.exists)(p)) || (exact.is_some() && files.iter().any(|p| guard.check(Path::new(p)).is_err()));
-                let known = match self.known.get(&file) {
-                    _ if conflict != Conflict::Update || !busy => None,
-                    _ if self.known.of_another(&files, self.disk, photo) => continue,
-                    None => return Ok(Err(Left::Unknown)),
-                    known => known,
-                };
+                let mut known = None;
+                if update && busy {
+                    self.known.refresh();
+                    if self.known.of_another(&files, self.disk, photo) {
+                        continue;
+                    }
+                    known = self.known.get(&file);
+                    if known.is_none() {
+                        return Ok(Err(Left::Unknown));
+                    }
+                }
+                let known = known.as_ref();
                 let replace = conflict == Conflict::Overwrite || known.is_some();
                 if !busy || replace {
-                    let _lock = if self.disk.publish_new.is_some() {
-                        prepare_folder(Path::new(&file)).map_err(|err| format!("{file}: {err}"))?
-                    } else {
-                        None
-                    };
+                    let _lock = if update { None } else { locked()? };
                     // Recheck the whole group after probing and waiting for other writers.
                     for f in &files {
                         guard.check(Path::new(f))?;
                     }
-                    // (an export of another photo may have taken the file since the record was read)
-                    let latest = known.and_then(|_| self.known.latest(&file));
-                    if latest.as_ref().is_some_and(|written| !written.is_of(photo)) {
-                        continue;
-                    }
-                    let known = latest.as_ref();
                     if let Some(written) = known {
                         if !written.untouched(&files) {
                             return Ok(Err(Left::Changed));
@@ -672,7 +677,8 @@ impl<'a> Placer<'a> {
                             // What was written is recorded, so that a later Update can finish it.
                             Put::Stopped(done, err) => {
                                 files.iter().for_each(|f| self.taken.add(f));
-                                let before = self.known.latest(&file).filter(|before| before.is_of(photo));
+                                self.known.refresh();
+                                let before = self.known.get(&file).filter(|before| before.is_of(photo));
                                 if let Some(written) = Written::unfinished(photo, &new[..done], before.as_ref()) {
                                     self.known.save(written);
                                 }
