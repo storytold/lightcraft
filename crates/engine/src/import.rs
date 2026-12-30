@@ -42,6 +42,8 @@ mod defaults;
 mod files;
 mod filter;
 mod job;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod leftovers;
 mod naming;
 mod negative_read;
 mod reads;

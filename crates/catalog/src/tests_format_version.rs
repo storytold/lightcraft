@@ -154,6 +154,58 @@ fn mask_curve_survives_open_op_and_snapshot() {
     assert_eq!(reread.photo(id).unwrap().develop.masks[0].curve, want);
 }
 
+/// A library of format `from` with a folder label (a record without `made`) opens as it was and is
+/// rewritten in the current format; a folder made afterwards is saved with it. A build of format
+/// `from` then refuses the library by the rule `newer_snapshot_is_refused_untouched` tests.
+fn folder_records_library_is_upgraded(from: u32) {
+    let (mut base, _, _) = legacy_parts();
+    let op = base.folder_label_op("/p", Some(ColorLabel::Red));
+    base.apply(op).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{from},\"seq\":3,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    m.set(LOG, Vec::new());
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(from));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!(c.folder_color_label("/p"), Some(ColorLabel::Red));
+    assert!(!c.holds_made_folder("/p"), "no folder was made in a v{from} library");
+    let made = c.folder_made_op("/p/new");
+    c.apply(made.clone()).unwrap();
+    j.append(&[made]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let (_, reopened, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert!(reopened.holds_made_folder("/p/new"));
+    assert_eq!(reopened.folder_color_label("/p"), Some(ColorLabel::Red));
+    // a build of format `from` refuses a snapshot above it
+    assert!(snapshot_version(&m) > u64::from(from));
+}
+
+#[test]
+fn v12_library_with_folder_records_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(12);
+}
+
+#[test]
+fn v13_library_with_folder_records_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(13);
+}
+
+/// Format 38 introduced a mask's Curve. A format 38 library with a folder label still
+/// upgrades and keeps the label when a new folder is made.
+#[test]
+fn v38_library_written_without_made_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(38);
+}
+
+/// Format 40 is the last one written before `FolderRecord.made`: such a library has no `made`
+/// and is upgraded on open.
+#[test]
+fn v40_library_written_without_made_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(40);
+}
+
 #[test]
 fn versionless_log_only_library_is_upgraded() {
     let mut c = Catalog::new();
@@ -714,6 +766,42 @@ fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
 }
 
 #[test]
+fn a_made_folder_is_protected_while_the_library_is_in_its_old_format() {
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":40,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let labelled = catalog.folder_label_op("/p", Some(ColorLabel::Red));
+    catalog.apply(labelled.clone()).unwrap();
+    let made = catalog.folder_made_op("/p/new");
+    let batch = Op::Batch { ops: vec![catalog.folder_made_op("/p/other")] };
+    catalog.apply(made.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[labelled.clone(), made.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_made) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &labelled), "a label alone stays readable");
+    for (line, op) in [(protected_made, &made), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.holds_made_folder("/p/new") && reopened.holds_made_folder("/p/other"));
+}
+
+#[test]
 fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     use lightcraft_develop::Bokeh;
     let files = MemStore::new();
@@ -1079,6 +1167,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
+        41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
         _ => None,
     }
 }
