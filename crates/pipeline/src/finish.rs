@@ -509,6 +509,9 @@ pub struct FinishParams {
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
     pub rgb_tone: bool,
+    /// A converted negative's roll-off into white ends the tone map, whose table is then open above white
+    /// ([`ROLLOFF_KNEE`]).
+    pub rolloff: bool,
     /// Process V41's Vibrance on a raw, on the scene's light right before the tone map (`ops.vibrance` is then 0).
     pub vibrance: Option<crate::vibrance_stage::VibranceStage>,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path (from V31 with even Blacks, also on a
@@ -696,6 +699,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone,
             rgb_tone,
+            rolloff: rolls_off(s, info, peak),
             vibrance,
             light: crate::light_v3::LightOps::new(s, info),
             cube,
@@ -1031,9 +1035,38 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
+            None if rolls_off(s, info, peak) => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, OPEN_PEAK),
             None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
         },
     }
+}
+
+/// Where a converted negative's roll-off into white starts, as a fraction of white (about 95 % in sRGB).
+pub const ROLLOFF_KNEE: f32 = 0.88;
+
+/// The peak of a tone table that does not clip at white: far past what a conversion keeps, so the table's own shoulder
+/// below its peak changes nothing there.
+const OPEN_PEAK: f32 = 4096.0;
+
+/// Whether a render of `s` ends in [`roll_off`]: a photo converted with its tones above white
+/// ([`crate::negative::carried`]), whose tone map would clip them at white. A raw's tone curve has a roll-off of its
+/// own, and an HDR render keeps them up to its peak.
+fn rolls_off(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> bool {
+    peak <= 1.0 && !info.raw && crate::negative::carried(s)
+}
+
+/// The end of a converted negative's tone map: a colour `d` that the tone map left unclipped, brought under white. Up
+/// to [`ROLLOFF_KNEE`] it is unchanged; past it the largest channel approaches white and never reaches it, and the
+/// others keep their ratio to it, so tones past white stay apart and keep their hue. The knee joins with slope 1.
+#[inline]
+fn roll_off(d: [f32; 3]) -> [f32; 3] {
+    let top = d[0].max(d[1]).max(d[2]);
+    if top <= ROLLOFF_KNEE {
+        return d;
+    }
+    let (over, room) = (top - ROLLOFF_KNEE, 1.0 - ROLLOFF_KNEE);
+    let k = (ROLLOFF_KNEE + room * over / (over + room)) / top;
+    d.map(|v| v * k)
 }
 
 /// The curve stage of `s` ([`crate::curve_stage`]). Apple ProRAW's chain applies Whites itself (`crate::proraw`), so
@@ -1950,6 +1983,9 @@ fn luminance_tone(fp: &FinishParams, c: [f32; 3], neutral_chroma: bool) -> [f32;
     if k != 1.0 {
         let o = output_luma();
         d = d.map(|v| o + (v - o) * k);
+    }
+    if fp.rolloff {
+        return roll_off(d);
     }
     let mx = d[0].max(d[1]).max(d[2]);
     if mx > peak {

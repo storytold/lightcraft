@@ -681,6 +681,37 @@ mod tests {
         assert_eq!(tone(old, "Portra 400", ""), tone(new, "Portra 400", ""));
     }
 
+    /// The render of a converted ramp whose tones run past white: under white and still apart in SDR, over it in HDR,
+    /// and in both the same where the roll-off has not started.
+    #[test]
+    fn a_converted_photo_rolls_off_into_white_in_sdr_only() {
+        let src = Rgb32f::from_fn(256, 8, |x, _| scan_of([x as f32 / 220.0; 3]));
+        let render = |edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = DevelopSettings::default();
+            s.negative.enabled = true;
+            edit(&mut s);
+            let depth = if s.hdr.enabled { crate::OutputDepth::F32Hdr } else { crate::OutputDepth::F32Linear };
+            let req = crate::RenderRequest { depth, ..crate::RenderRequest::fit(256, 8) };
+            let deep = crate::render(&src, &crate::SourceInfo::default(), &s, &req).deep.unwrap();
+            let crate::DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+            (0..256).map(|x| v[(4 * 256 + x) * 3 + 1]).collect::<Vec<_>>()
+        };
+        let sdr = render(&|_| {});
+        let hdr = render(&|s| s.hdr.enabled = true);
+        let knee = crate::finish::ROLLOFF_KNEE;
+        assert!(sdr.iter().all(|v| *v < 1.0));
+        let bright: Vec<_> = (0..256).filter(|x| hdr[*x] > 1.0).collect();
+        assert!(bright.len() > 20, "the ramp runs past white");
+        assert!(bright.windows(2).all(|w| sdr[w[1]] > sdr[w[0]]), "SDR keeps them apart");
+        for x in (0..256).filter(|x| sdr[*x] < 0.98 * knee) {
+            assert!((sdr[x] - hdr[x]).abs() < 2e-3, "at {x}: {} {}", sdr[x], hdr[x]);
+        }
+        // lowering Exposure in Edit gives the tones past white as the conversion made them, half as bright
+        let lower = render(&|s| s.light.exposure = -1.0);
+        let x = (0..256).find(|x| hdr[*x] > 1.2).unwrap();
+        assert!((lower[x] / hdr[x] - 0.5).abs() < 0.02, "{} {}", lower[x], hdr[x]);
+    }
+
     /// Update to Current Process changes the positive, so nothing cached of the old one is reused.
     #[test]
     fn a_process_that_converts_another_way_has_another_cache_key() {
