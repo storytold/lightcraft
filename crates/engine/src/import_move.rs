@@ -47,13 +47,58 @@ pub(crate) struct PlacedSidecar {
     pub stem: bool,
 }
 
-/// Which file a path held when an import made it: its size and modification time, and on Unix its inode too. It tells most
-/// other files apart without a read, not all: a program can write as many bytes into the same file and set the time back.
-/// So nothing is removed on it alone: the content is compared too ([`rollback`], [`remove_written`]).
+/// What the file system tells of the file a path names, read once: its metadata, which file it is, and when it last
+/// changed in any way. On Windows the last two are told only to an open handle, so the file is opened for its
+/// attributes (shared for reading, writing and deleting, as `std` opens files there: nothing waits for it).
+struct OnDisk {
+    meta: fs::Metadata,
+    /// The volume and the file on it, as the file system numbers them: device and inode on Unix, the volume serial
+    /// number and file ID on Windows. `None` where they can't be read.
+    file: Option<(u64, u128)>,
+    /// When the file last changed in any way, as the file system records it apart from the dates a program can set:
+    /// the status change time on Unix, the change time on Windows. `None` where it isn't recorded.
+    changed: Option<i128>,
+}
+
+impl OnDisk {
+    /// The file at `path`: the link itself, or with `follow` the file it leads to.
+    fn at(path: &Path, follow: bool) -> io::Result<OnDisk> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_READ_ATTRIBUTES: u32 = 0x80;
+            // (a folder opens too; a link is opened itself unless it is followed)
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let flags = if follow { FILE_FLAG_BACKUP_SEMANTICS } else { FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT };
+            let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(flags).open(path)?;
+            let meta = file.metadata()?;
+            let id = lightcraft_catalog::safe_file::open_file_id(&file).map(|(volume, id)| (volume, u128::from_le_bytes(id)));
+            let changed = lightcraft_catalog::safe_file::open_file_change_time(&file).map(i128::from);
+            Ok(OnDisk { meta, file: id, changed })
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = if follow { fs::metadata(path)? } else { fs::symlink_metadata(path)? };
+            #[cfg(unix)]
+            let (file, changed) = {
+                use std::os::unix::fs::MetadataExt;
+                (Some((meta.dev(), u128::from(meta.ino()))), Some(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec())))
+            };
+            #[cfg(not(unix))]
+            let (file, changed) = (None, None);
+            Ok(OnDisk { meta, file, changed })
+        }
+    }
+}
+
+/// Which file a path held when an import made it: the file system's number for it ([`OnDisk::file`]), its size and its
+/// modification time. Where the file system gives no number, only size and time tell files apart, which two copies of
+/// one photo share. Even with one, a program can write as many bytes into the same file and set the time back: so
+/// nothing is removed on it alone, the content is compared too ([`rollback`], [`remove_written`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileId {
-    #[cfg(unix)]
-    inode: (u64, u64),
+    file: Option<(u64, u128)>,
     size: u64,
     modified: Option<std::time::SystemTime>,
 }
@@ -61,16 +106,110 @@ pub(crate) struct FileId {
 impl FileId {
     /// The identity of the file at `path`, as it is now (`None`: it can't be read).
     pub(crate) fn of(path: &Path) -> Option<FileId> {
-        let m = fs::symlink_metadata(path).ok()?;
-        Some(FileId {
-            #[cfg(unix)]
-            inode: {
-                use std::os::unix::fs::MetadataExt;
-                (m.dev(), m.ino())
-            },
-            size: m.len(),
-            modified: m.modified().ok(),
-        })
+        OnDisk::at(path, false).ok().map(|d| FileId::from(&d))
+    }
+
+    /// The identity of the file `path` leads to, through any links (`None`: it can't be read).
+    pub(crate) fn followed(path: &Path) -> Option<FileId> {
+        FileId::read(path).ok()
+    }
+
+    /// [`FileId::followed`], with why it can't be read.
+    pub(crate) fn read(path: &Path) -> io::Result<FileId> {
+        OnDisk::at(path, true).map(|d| FileId::from(&d))
+    }
+
+    fn from(d: &OnDisk) -> FileId {
+        let file = d.file.filter(|_| !injected(Fault::NoFileIds));
+        FileId { file, size: d.meta.len(), modified: d.meta.modified().ok() }
+    }
+
+    /// Its size and modification time.
+    pub(crate) fn size_and_time(&self) -> (u64, Option<std::time::SystemTime>) {
+        (self.size, self.modified)
+    }
+
+    /// Is it known to be the same file as `other`: both carry the file system's number, and it is the same?
+    pub(crate) fn surely_same(&self, other: &FileId) -> bool {
+        self.file.is_some() && self.file == other.file
+    }
+}
+
+/// A file as a comparison saw it: which file it is ([`FileId`], with its size and modification time), when it last
+/// changed in any way and when it was created. A file replaced, rewritten or truncated at the same path since has
+/// another one, but where the file system records no change time ([`Stamp::tells_rewrites`]) a rewrite that sets the
+/// dates back keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    id: FileId,
+    changed: Option<i128>,
+    created: Option<std::time::SystemTime>,
+    /// The entry itself is a regular file (not a link, folder or device).
+    regular: bool,
+}
+
+impl Stamp {
+    /// The file at `path` as it is now (`None`: it can't be read).
+    pub(crate) fn of(path: &Path) -> Option<Stamp> {
+        Stamp::read(path).ok()
+    }
+
+    /// [`Stamp::of`], with why it can't be read.
+    fn read(path: &Path) -> io::Result<Stamp> {
+        let d = OnDisk::at(path, false)?;
+        let changed = d.changed.filter(|_| !injected(Fault::NoChangeTime));
+        Ok(Stamp { id: FileId::from(&d), changed, created: d.meta.created().ok(), regular: d.meta.is_file() })
+    }
+
+    /// Does it change with every write, whatever dates the writer sets afterwards?
+    fn tells_rewrites(&self) -> bool {
+        self.changed.is_some()
+    }
+}
+
+/// The files a Move compared before removing an original (the original, its copy, its backup), each as it was
+/// throughout the comparison, and the pairs compared byte for byte. [`remove_source`] looks at each again right before
+/// the original goes.
+#[derive(Debug, Default)]
+pub(crate) struct Compared {
+    files: Vec<(PathBuf, Stamp)>,
+    pairs: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Compared {
+    /// Run `compare` on `a` and `b` (which finds whether they hold the same bytes); each must be the same file,
+    /// unchanged, before and after it.
+    fn around(a: &Path, b: &Path, compare: impl FnOnce() -> Result<(), String>) -> Result<Compared, String> {
+        let before = [Stamp::of(a), Stamp::of(b)];
+        compare()?;
+        let mut files = Vec::with_capacity(2);
+        for (path, before) in [a, b].into_iter().zip(before) {
+            match before {
+                Some(stamp) if Stamp::of(path).as_ref() == Some(&stamp) => files.push((path.to_path_buf(), stamp)),
+                _ => return Err(format!("{} changed while it was compared: the original is kept", path.display())),
+            }
+        }
+        Ok(Compared { files, pairs: vec![(a.to_path_buf(), b.to_path_buf())] })
+    }
+
+    pub(crate) fn extend(&mut self, other: Compared) {
+        self.files.extend(other.files);
+        self.pairs.extend(other.pairs);
+    }
+
+    /// The first file that is not the one compared any more (replaced, changed or gone). A pair with a file whose stamp
+    /// can't tell a rewrite (no change time where it is) is compared byte for byte again, between two looks at the stamps.
+    fn changed_since(&self) -> Option<&Path> {
+        let moved = || self.files.iter().find(|(path, stamp)| Stamp::of(path).as_ref() != Some(stamp)).map(|(path, _)| path.as_path());
+        if let Some(path) = moved() {
+            return Some(path);
+        }
+        let blind = |path: &Path| self.files.iter().any(|(p, stamp)| p == path && !stamp.tells_rewrites());
+        let differ = self.pairs.iter().find(|(a, b)| (blind(a) || blind(b)) && !same_bytes(a, b).unwrap_or(false));
+        if let Some((a, _)) = differ {
+            return Some(a.as_path());
+        }
+        moved()
     }
 }
 
@@ -94,6 +233,11 @@ pub(crate) enum Fault {
     /// Each copy takes a little longer and notes the thread it ran on ([`copy_threads`]), to see
     /// an import's copies run side by side.
     Slow,
+    /// The file system records no change time, as on some Windows volumes: a [`Stamp`] can't tell a rewrite that set the
+    /// dates back.
+    NoChangeTime,
+    /// The file system numbers no files: a [`FileId`] is only a size and a time.
+    NoFileIds,
 }
 
 #[cfg(test)]
@@ -482,6 +626,11 @@ pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
     p.sidecars.iter().try_for_each(|sc| sidecar_backup_intact(sc, backup))
 }
 
+/// [`backup_intact`], with the photo's copy and its backup as they were compared, for [`remove_source`].
+pub(crate) fn backup_compared(p: &Placed, backup: &Path) -> Result<Compared, String> {
+    Compared::around(&p.dst, backup, || backup_intact(p, backup))
+}
+
 /// The backup of a placed sidecar, beside its photo's (`backup`), as [`backup_intact`] checks it.
 fn sidecar_backup_intact(sc: &PlacedSidecar, backup: &Path) -> Result<(), String> {
     let dir = backup.parent().unwrap_or(backup);
@@ -492,7 +641,7 @@ fn same_backup(placed: &Path, copy: &Path) -> Result<(), String> {
     if lightcraft_catalog::safe_file::same_file_identity(placed, copy) == Some(true) {
         return Err(format!("the backup copy {} is the placed file itself", copy.display()));
     }
-    match same_bytes(placed, copy) {
+    match surviving_copy(placed, copy) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("the backup copy {} changed", copy.display())),
         Err(e) => Err(format!("the backup copy {} can't be read: {e}", copy.display())),
@@ -654,6 +803,11 @@ impl Written {
 /// original still holds what the import read. A file another process changed or put there since is left where it is, and so
 /// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
 pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
+    remove_written_claimed(files, &mut |remove| remove())
+}
+
+/// [`remove_written`], each removal run by `claim` (which may refuse it: the file stays).
+pub(crate) fn remove_written_claimed(files: &[Written], claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool) -> Vec<PathBuf> {
     let stays = |w: &&Written| {
         if w.original.temporary && fs::symlink_metadata(&w.original.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return !remove_orphan(w);
@@ -661,7 +815,7 @@ pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
         let same = |original: &mut File| {
             hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.content.is_some_and(|c| hash_open_file(original).is_ok_and(|h| h == c))
         };
-        !remove_ours(&w.path, Some(&w.made), &w.original.path, same, &mut |remove| remove())
+        !remove_ours(&w.path, Some(&w.made), &w.original.path, same, claim)
     };
     files.iter().filter(stays).map(|w| w.path.clone()).collect()
 }
@@ -685,17 +839,34 @@ fn remove_orphan(w: &Written) -> bool {
     removed
 }
 
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
-/// destination is still there with the same bytes. `Err` = the source was kept (why). Its sidecars
-/// go afterwards ([`finish_sidecars`]).
-pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+/// Before a placed photo's source is removed (its catalog record is committed and saved): is the
+/// destination still there with the same bytes? `Err` = the source must be kept (why). `Ok`: the
+/// original and its copy as compared, for [`remove_source`]; its sidecars go afterwards ([`finish_sidecars`]).
+pub(crate) fn verify_copy(p: &Placed) -> Result<Compared, String> {
     // compare the bytes now: either file may have changed since the copy was verified
-    let same = match (fs::metadata(&p.src), fs::metadata(&p.dst)) {
-        (Ok(s), Ok(d)) => s.is_file() && d.is_file() && same_bytes(&p.src, &p.dst).unwrap_or(false),
-        _ => false,
+    let compare = || {
+        let same = match fs::metadata(&p.src) {
+            Ok(s) => s.is_file() && surviving_copy(&p.src, &p.dst).unwrap_or(false),
+            Err(_) => false,
+        };
+        if same { Ok(()) } else { Err(format!("{} is missing or changed: the original is kept", p.dst.display())) }
     };
-    if !same {
-        return Err(format!("{} is missing or changed: the original is kept", p.dst.display()));
+    Compared::around(&p.src, &p.dst, compare)
+}
+
+/// [`verify_copy`], then [`remove_source`] (tests).
+#[cfg(test)]
+pub(crate) fn finish(p: &Placed) -> Result<(), String> {
+    let compared = verify_copy(p)?;
+    remove_source(p, &compared)
+}
+
+/// Remove a placed photo's source, once [`verify_copy`] passed: only while every file it (and a backup check)
+/// compared is still the file compared, unchanged. `Err` = it stays (why). (Path-based: this narrows the window in
+/// which another program can swap a file, it cannot close it.)
+pub(crate) fn remove_source(p: &Placed, compared: &Compared) -> Result<(), String> {
+    if let Some(path) = compared.changed_since() {
+        return Err(format!("{} changed or went away after it was compared: the original is kept", path.display()));
     }
     if injected(Fault::FailRemove) {
         return Err("could not remove the original (injected): it stays where it was".into());
@@ -713,7 +884,7 @@ pub(crate) fn finish_sidecars(p: &Placed, backup: Option<&Path>) -> Vec<(String,
     let mut kept = Vec::new();
     for sc in &p.sidecars {
         let path = sc.src.to_string_lossy().to_string();
-        if !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        if !surviving_copy(&sc.src, &sc.dst).unwrap_or(false) {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
@@ -882,12 +1053,37 @@ fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
 /// A nonblocking open alone can give immediate EOF on a FIFO. Never accept
 /// that as a verified empty copy when deciding whether to remove a source.
 fn open_input(path: &Path) -> io::Result<(File, u64)> {
+    #[cfg(test)]
+    INPUTS_OPENED.with(|c| c.set(c.get() + 1));
     let file = crate::read_file::open_for_read(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     Ok((file, meta.len()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static INPUTS_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The files the calling thread opened to read their bytes (copies, comparisons, hashes; tests only).
+#[cfg(test)]
+pub(crate) fn inputs_opened() -> usize {
+    INPUTS_OPENED.with(|c| c.get())
+}
+
+/// Is `copy` a copy of `original` that survives the original's removal: its entry itself (read without following a
+/// link) a regular file, the same entry before and after its bytes are compared with `original`'s? A hard link counts;
+/// a symbolic link does not, even to a file with the same bytes (it may lead to the original itself). `Err`: the entry
+/// can't be read, or isn't a regular file.
+fn surviving_copy(original: &Path, copy: &Path) -> io::Result<bool> {
+    let before = Stamp::read(copy)?;
+    if !before.regular {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file of its own (a link or not a regular file)"));
+    }
+    Ok(same_bytes(original, copy)? && Stamp::of(copy).as_ref() == Some(&before))
 }
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.

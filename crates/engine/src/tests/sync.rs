@@ -1421,3 +1421,34 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// While a Move's worker removes an original called `a.png` (held between its last look at the library and the unlink),
+/// Synchronize Folder's steps go in at once: a new file, a moved file relinked, a missing photo of that name removed.
+/// Only a relink that gives a photo a file of that name is refused, reported as failed ("try again") and left as it was.
+#[test]
+fn a_synchronize_waits_for_no_move_worker_and_only_a_step_naming_its_original_is_refused() {
+    let dir = Scratch::new("move-worker");
+    let mut s = library(&dir);
+    let card = PathBuf::from(dir.path("card"));
+    write_png(&dir.path("card/a.png"), 9);
+    let (_, mut cleanup) = super::import_move::commit_move_batch(&mut s, &card, Path::new(&dir.path("base")), false).unwrap();
+    let moves = cleanup.take_moves().expect("the original waits for the worker");
+    let removing = s.move_claim().removing(&card.join("a.png").to_string_lossy()).unwrap();
+    let b = s.catalog.photos().find(|p| p.file_name == "b.png").unwrap().id;
+    std::fs::rename(dir.path("trip/day1/b.png"), dir.path("trip/day1/b2.png")).unwrap();
+    std::fs::remove_file(dir.path("trip/a.png")).unwrap();
+    write_png(&dir.path("trip/c.png"), 3);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "removeMissing": true})).unwrap();
+    assert_eq!((r["imported"].as_u64(), r["relinked"].as_u64(), r["removed"].as_u64()), (Some(1), Some(1), Some(1)), "{r}");
+    assert!(r["failed"].as_array().is_none_or(Vec::is_empty), "{r}");
+    // the moved file given the original's name
+    std::fs::rename(dir.path("trip/day1/b2.png"), dir.path("trip/day1/a.png")).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "removeMissing": true})).unwrap();
+    assert_eq!((r["relinked"].as_u64(), r["removed"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert!(r["failed"].to_string().contains("Try again"), "{r}");
+    assert_eq!(s.catalog.photo(b).unwrap().source, lightcraft_catalog::Source::File { path: dir.path("trip/day1/b2.png") });
+    drop(removing);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "removeMissing": true})).unwrap();
+    assert_eq!(r["relinked"].as_u64(), Some(1), "once the removal is over: {r}");
+    drop(moves);
+}

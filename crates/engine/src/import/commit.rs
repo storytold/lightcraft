@@ -418,8 +418,12 @@ struct RedundantCopy {
 pub struct ImportCleanup {
     copies: Vec<RedundantCopy>,
     checks: HashMap<PhotoId, RestoreCheck>,
-    /// What a Move placed for photos that were not added: duplicates, and a batch whose commit failed.
+    /// Move: the originals of the batches committed so far, not yet removed.
+    moves: Option<MoveFiles>,
+    /// What a Move placed for photos that were not added: duplicates, and a batch that was not catalogued.
     placed: Vec<crate::import_move::Placed>,
+    /// What a batch that was not catalogued wrote for its photos besides: a Copy's copies, the backup copies it made.
+    written: Vec<crate::import_move::Written>,
 }
 
 /// Drain the catalog changes made since the job was started: the photos they touched, and the paths they put in use.
@@ -437,9 +441,23 @@ fn note_changes(
 }
 
 impl ImportCleanup {
+    /// Move: take the originals the committed batches left to remove ([`MoveFiles::run`], off the
+    /// UI thread). `None`: there are none.
+    pub fn take_moves(&mut self) -> Option<MoveFiles> {
+        self.moves.take()
+    }
+
+    /// A batch that was not catalogued (refused, or its commit failed): what it wrote for its photos goes back in
+    /// [`ImportCleanup::job`], on its worker, each file only while it is still the one written and no photo uses it: a
+    /// Move's placed files (their sources were never touched), a Copy's copies, the backup copies it made.
+    fn not_catalogued(&mut self, placed: impl IntoIterator<Item = crate::import_move::Placed>, written: Vec<crate::import_move::Written>) {
+        self.placed.extend(placed);
+        self.written.extend(written);
+    }
+
     /// Snapshot the catalog decision without touching the file system.
     pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
-        if self.copies.is_empty() && self.placed.is_empty() {
+        if self.copies.is_empty() && self.placed.is_empty() && self.written.is_empty() {
             return None;
         }
         let current = std::sync::Arc::downgrade(&s.cleanup_identity);
@@ -447,8 +465,14 @@ impl ImportCleanup {
         s.cleanup_changes.push(send);
         // Local, deleted and virtual photos can all reference the output.
         let placed_at = |p: &crate::import_move::Placed| normalize_import_path(&p.dst.to_string_lossy());
-        let mut candidates: std::collections::HashSet<_> =
-            self.copies.iter().map(|copy| normalize_import_path(&copy.path)).chain(self.placed.iter().map(placed_at)).collect();
+        let written_at = |w: &crate::import_move::Written| normalize_import_path(&w.path.to_string_lossy());
+        let mut candidates: std::collections::HashSet<_> = self
+            .copies
+            .iter()
+            .map(|copy| normalize_import_path(&copy.path))
+            .chain(self.placed.iter().map(placed_at))
+            .chain(self.written.iter().map(written_at))
+            .collect();
         let mut references = Vec::new();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
@@ -470,6 +494,7 @@ impl ImportCleanup {
             })
             .collect();
         let placed: Vec<_> = self.placed.into_iter().filter(|p| candidates.contains(&placed_at(p))).collect();
+        let written: Vec<_> = self.written.into_iter().filter(|w| candidates.contains(&written_at(w))).collect();
         Some(move || {
             let mut failed = Vec::new();
             // Resolve once on the worker. A Local record can refer to this
@@ -478,6 +503,7 @@ impl ImportCleanup {
                 .iter()
                 .map(|(copy, _)| Path::new(&copy.path))
                 .chain(placed.iter().map(|p| p.dst.as_path()))
+                .chain(written.iter().map(|w| w.path.as_path()))
                 .filter_map(|path| std::fs::canonicalize(path).ok())
                 .collect();
             for name in references {
@@ -511,14 +537,15 @@ impl ImportCleanup {
                     failed.push((copy.path, error));
                 }
             }
-            for p in placed {
+            let undo = placed.iter().map(TakeBack::Placed).chain(written.iter().map(TakeBack::Written));
+            for undo in undo {
                 // (a photo that is gone already may have left its sidecars: nothing in the library uses them)
-                let at = std::fs::canonicalize(&p.dst).ok();
+                let at = std::fs::canonicalize(undo.path()).ok();
                 let mut in_use = at.as_ref().is_some_and(|at| !paths.contains(at));
                 if in_use {
                     continue;
                 }
-                let left = crate::import_move::rollback_claimed(&p, &mut |remove| {
+                let left = undo.run(&mut |remove| {
                     let Some(token) = current.upgrade() else { return false };
                     let Ok(_claim) = token.lock() else { return false };
                     note_changes(&changes, &mut changed, &mut paths);
@@ -534,6 +561,31 @@ impl ImportCleanup {
             }
             failed
         })
+    }
+}
+
+/// A file a batch that was not catalogued wrote, for [`ImportCleanup::job`] to take back.
+enum TakeBack<'a> {
+    /// A Move's placed file, with its sidecars.
+    Placed(&'a crate::import_move::Placed),
+    /// A Copy's copy, or a backup copy.
+    Written(&'a crate::import_move::Written),
+}
+
+impl TakeBack<'_> {
+    fn path(&self) -> &Path {
+        match self {
+            TakeBack::Placed(p) => &p.dst,
+            TakeBack::Written(w) => &w.path,
+        }
+    }
+
+    /// Remove it (`claim` runs each removal), while it is still the file written: the files that stay.
+    fn run(&self, claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool) -> Vec<PathBuf> {
+        match self {
+            TakeBack::Placed(p) => crate::import_move::rollback_claimed(p, claim),
+            TakeBack::Written(w) => crate::import_move::remove_written_claimed(std::slice::from_ref(*w), claim),
+        }
     }
 }
 
@@ -951,6 +1003,9 @@ struct TransferBatch<'a> {
     cleanup: ImportCleanup,
     checks: &'a HashMap<PhotoId, RestoreCheck>,
     regenerate: &'a HashMap<String, PhotoId>,
+    /// The files this batch wrote into the library (copies, conversions), as named: new files, never anyone's
+    /// original, whether they become new photos or restore deleted ones.
+    fresh: std::collections::HashSet<String>,
 }
 
 impl TransferBatch<'_> {
@@ -968,6 +1023,9 @@ impl TransferBatch<'_> {
         // a raw copy that stays beside its DNG is reported whatever becomes of the photo
         if let PreparedItem::Ready(r) = &mut it {
             report.kept.extend(r.raw_left.take());
+            if normalize_import_path(&r.stored) != normalize_import_path(&r.path) {
+                self.fresh.insert(normalize_import_path(&r.stored));
+            }
         }
         Some(match it {
             PreparedItem::Ready(r) if invalid_generated_output(&r) => {
@@ -1038,12 +1096,20 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 }
 
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
-/// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
-/// taken back.
+/// a Move's sources are removed once it is saved). On a failed commit what the batch wrote is
+/// taken back by the cleanup job: a Move's placed files, a Copy's copies and the backup copies it made.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let mut cleanup = ImportCleanup::default();
-    let committed = commit_batch(s, opts, now, prepared, &mut cleanup);
-    // (also after a failed commit: a Move's placed files are taken back)
+    let mut committed = commit_batch(s, opts, now, prepared, &mut cleanup);
+    // a Move's originals, here and now (the window's import removes them on a worker instead)
+    if let Ok(report) = &mut committed
+        && let Some(moves) = cleanup.take_moves()
+    {
+        let done = moves.run(MoveThread::Session, &|| false);
+        report.moved.extend(done.moved);
+        report.kept.extend(done.kept);
+    }
+    // (also after a failed commit: what the batch wrote is taken back)
     let left = cleanup.job(s).map(|job| job()).unwrap_or_default();
     match committed {
         Ok(mut report) => {
@@ -1057,8 +1123,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
 }
 
+/// The answer to a change refused because a worker is removing a Move's original it names at this moment.
+pub(crate) fn claim_busy() -> crate::EngineError {
+    crate::EngineError::Other("An import is removing an original file this change involves. Try again in a moment.".into())
+}
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal, and taking back what a Move placed for photos
-/// that were not added, to [`ImportCleanup::job`] after the last batch (also when a commit failed).
+/// that were not added, to [`ImportCleanup::job`] after the last batch (also when a commit failed), and a Move's
+/// originals to [`ImportCleanup::take_moves`]: this reads none of the photos' files. Refused ("try again") while a
+/// worker is removing a Move's original the batch names at this moment (a restore, a promotion or an addition of a file
+/// named like it): nothing is catalogued, and what the batch wrote (a Move's placed files, a Copy's copies and the
+/// backup copies it made) is left to [`ImportCleanup::job`] to take back, as after a failed commit.
 pub fn commit_batch(
     s: &mut Session,
     opts: &ImportOptions,
@@ -1074,7 +1149,9 @@ pub fn commit_batch(
     let mut unverified_dng_paths = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
-    let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
+    let mut placed: Vec<MovePlaced> = Vec::new();
+    // what the batch wrote for its photos besides (a Copy's copies, the backup copies it made)
+    let mut written: Vec<crate::import_move::Written> = Vec::new();
     // Current converted outputs, then this batch's additions and input aliases. Keep only the
     // hashes this batch asks about, even for a library of millions of photos.
     let mut batch = TransferBatch {
@@ -1083,6 +1160,7 @@ pub fn commit_batch(
         cleanup: ImportCleanup::default(),
         checks: &prepared.restore_checks,
         regenerate: &prepared.regenerate,
+        fresh: Default::default(),
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
@@ -1163,12 +1241,14 @@ pub fn commit_batch(
             PreparedItem::Cancelled(left) => report.kept.extend(left),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, written: wrote, .. } =
+                    *r;
+                written.extend(wrote);
                 s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
-                placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
+                placed.extend(pl.map(|placed| MovePlaced { id, placed, backup: backed_up }));
                 for h in info.content_hash.iter().chain(&input_hash) {
                     batch.owners.insert(h.clone(), id);
                 }
@@ -1279,22 +1359,44 @@ pub fn commit_batch(
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
     }
-    // before `log0`: the upgrade a country code or a DNG's origin needs saves the queue, which empties it
-    let upgraded = s.prepare_additions(&ops);
-    let log0 = s.pending_log.len();
-    let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
-        ("Restore", report.restored.len())
-    } else {
-        ("Add", report.imported.len().max(1))
+    // (the copies this batch wrote are new files, no one's original: adding them, or restoring a photo to one, names no
+    // Move's original, whatever they are called)
+    let placing = Placing::new(s, std::mem::take(&mut batch.fresh));
+    let s = &mut *placing.0;
+    let op = Op::Batch { ops };
+    // Refused, before anything is saved or catalogued, while a worker is removing a Move's original this batch names
+    // (a restore, a promotion, an added file of its name): what it wrote is taken back, as after a failed commit.
+    // Otherwise none of those is removed before the worker has heard of this batch.
+    let committed = 'commit: {
+        let reserved = match s.reserve_move_names(&op) {
+            Ok(reserved) => reserved,
+            Err(e) => break 'commit Err(e),
+        };
+        let Op::Batch { ops } = op else { break 'commit Err(crate::EngineError::Other("the import batch was not a batch".into())) };
+        // before `log0`: the upgrade a country code or a DNG's origin needs saves the queue, which empties it
+        let upgraded = s.prepare_additions(&ops);
+        let log0 = s.pending_log.len();
+        let (verb, n) = if report.imported.is_empty() && !report.restored.is_empty() {
+            ("Restore", report.restored.len())
+        } else {
+            ("Add", report.imported.len().max(1))
+        };
+        if !ops.is_empty()
+            && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
+        {
+            break 'commit Err(e);
+        }
+        Ok((reserved, log0))
     };
-    if !ops.is_empty()
-        && let Err(e) = upgraded.and_then(|()| s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops }))
-    {
-        // nothing was catalogued: the cleanup takes the moves back (their sources were never touched)
-        cleanup.placed.extend(batch.cleanup.placed);
-        cleanup.placed.extend(placed.into_iter().map(|(p, _)| p));
-        return Err(e);
-    }
+    // (the reservation is held until the photos are handed to the Move's worker, below)
+    let (_reserved, log0) = match committed {
+        Ok(committed) => committed,
+        Err(e) => {
+            // nothing was catalogued, whether refused or failed
+            cleanup.not_catalogued(batch.cleanup.placed.into_iter().chain(placed.into_iter().map(|m| m.placed)), written);
+            return Err(e);
+        }
+    };
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
@@ -1309,7 +1411,7 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, log0, &mut report, cleanup);
     }
     Ok(report)
 }
@@ -1553,55 +1655,473 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
     }
 }
 
-/// Move, after the commit: save the library, then remove each source whose destination is
-/// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
-/// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
-/// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+/// A Move's photo placed at the destination: its catalog id, and its backup (where it was made, or
+/// why it wasn't, so the source stays).
+#[derive(Debug)]
+struct MovePlaced {
+    id: PhotoId,
+    placed: crate::import_move::Placed,
+    backup: Option<Result<PathBuf, String>>,
+}
+
+/// Move, after the commit: save the library, then hand the placed photos to [`ImportCleanup`], whose
+/// [`MoveFiles`] removes each source whose destination is still intact. Nothing is removed when the
+/// library can't be saved: saved is on disk, not just handed to the catalog log's thread, which
+/// looks at the folder only when it writes (issue #3240), so the log is flushed first. No photo's
+/// file is read here: the comparisons are the worker's (issue #5353).
+fn finish_moves(s: &mut Session, placed: Vec<MovePlaced>, log0: usize, report: &mut ImportReport, cleanup: &mut ImportCleanup) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
     if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
-        for (p, _) in placed {
-            let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
-            report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
+        for m in placed {
+            let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", m.placed.dst.display());
+            report.kept.push(Kept { path: m.placed.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
-    // sidecars go once every photo is finished: a pair sharing one would keep it for each other
-    let mut gone = Vec::new();
-    for (p, backup) in placed {
-        let from = p.src.to_string_lossy().to_string();
-        // a card is never wiped while the photo has one copy only: the backup is looked at again now,
-        // as the destination is (a backup drive can be unplugged while the library is saved)
-        let no_backup = match &backup {
-            Some(Err(why)) => Some(why.clone()),
-            Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
-            None => None,
-        };
-        if let Some(why) = no_backup {
-            let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
-            report.kept.push(Kept { path: from, reason });
-            continue;
-        }
-        match crate::import_move::finish(&p) {
-            Ok(()) => {
-                let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
-                report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                gone.push((p, backup.and_then(Result::ok)));
-            }
-            Err(reason) => {
-                log::warn!("import: move {from}: {reason}");
-                report.kept.push(Kept { path: from, reason });
-            }
-        }
-    }
-    for (p, backup) in &gone {
-        report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
-    }
+    // (the batch only adds its moved photos, which no sidecar follows: the sidecars written here are other photos')
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
     }
+    let moves = cleanup.moves.get_or_insert_with(|| {
+        // from here on, an undo, a removal or a relink of these photos keeps their originals
+        let (send, changes) = std::sync::mpsc::channel();
+        s.move_changes.push(send);
+        MoveFiles { placed: Vec::new(), library: std::sync::Arc::downgrade(&s.move_claim), changes, hook: None }
+    });
+    // (a change that takes one of these photos away reserves its original's name, as any change does the names of the
+    // files it gives photos: see `Session::move_names`)
+    for m in &placed {
+        s.move_waiting.photos.insert(m.id, move_key(&m.placed.src.to_string_lossy()));
+        s.move_waiting.copies.insert(normalize_import_path(&m.placed.dst.to_string_lossy()));
+    }
+    moves.placed.extend(placed);
+}
+
+/// The photos whose originals a Move still has to remove, while any [`MoveFiles`] lives, with each original's name
+/// ([`move_key`]), and the files that are no one's original: a change reserves the names of the originals it might lead
+/// to ([`Session::move_names`]), never those of these files.
+#[derive(Debug, Default)]
+pub(crate) struct MoveWaiting {
+    pub(crate) photos: HashMap<PhotoId, String>,
+    /// The files (as named) the batch being committed copied into the library: new files, never a waiting original.
+    pub(crate) placing: std::collections::HashSet<String>,
+    /// The copies of the photos whose originals wait (as named): a virtual copy of one has its file, no original.
+    pub(crate) copies: std::collections::HashSet<String>,
+}
+
+impl MoveWaiting {
+    pub(crate) fn clear(&mut self) {
+        self.photos.clear();
+        self.placing.clear();
+        self.copies.clear();
+    }
+
+    /// Is `path` a copy the batch being committed wrote, or the copy of a photo whose original waits?
+    pub(crate) fn placed(&self, path: &str) -> bool {
+        let path = normalize_import_path(path);
+        self.placing.contains(&path) || self.copies.contains(&path)
+    }
+}
+
+/// Marks the files the batch (or conversion) being committed wrote as [`MoveWaiting::placing`] for as long as it lives, and forgets
+/// them when dropped, whatever way the commit ends.
+pub(crate) struct Placing<'a>(pub(crate) &'a mut Session);
+
+impl<'a> Placing<'a> {
+    pub(crate) fn new(s: &'a mut Session, fresh: impl IntoIterator<Item = String>) -> Self {
+        s.move_waiting.placing = fresh.into_iter().map(|path| normalize_import_path(&path)).collect();
+        Placing(s)
+    }
+}
+
+impl Drop for Placing<'_> {
+    fn drop(&mut self) {
+        self.0.move_waiting.placing.clear();
+    }
+}
+
+/// How a Move's originals are named to the library's changes ([`crate::MoveClaim`]): by file name only, case-folded
+/// (the same file is named another way through a linked folder, another mount or on a case-insensitive drive).
+pub(crate) fn move_key(path: &str) -> String {
+    let path = normalize_import_path(path);
+    path.rsplit(['/', '\\']).next().unwrap_or(&path).to_lowercase()
+}
+
+/// A file a photo was given since a Move's commit, as its worker looked at it (before the original it checks is
+/// entered as being removed, or after, while nothing else waits for it).
+#[derive(Debug)]
+struct Reported {
+    /// As named.
+    path: String,
+    /// Its file name, case-folded ([`move_key`]).
+    key: String,
+    /// Which file it leads to, with its size and modification time (`None`: it could not be looked at).
+    id: Option<crate::import_move::FileId>,
+    /// Nothing is there (it leads to no file, so to no original but, by name, one it names); `false` when it could be
+    /// looked at, or the look failed another way (no permission, a drive not answering), when it might be any original.
+    missing: bool,
+}
+
+impl Reported {
+    fn look(path: &str) -> Reported {
+        let (id, missing) = match crate::import_move::FileId::read(Path::new(path)) {
+            Ok(id) => (Some(id), false),
+            Err(e) => (None, e.kind() == std::io::ErrorKind::NotFound),
+        };
+        Reported { path: normalize_import_path(path), key: move_key(path), id, missing }
+    }
+}
+
+/// At most this many rounds of resolving newly relinked paths before an original is kept (the library kept changing).
+const MOVE_RESOLVE_ROUNDS: usize = 64;
+
+/// Move: the originals of committed and saved batches, to remove once each copy (and its backup) is
+/// compared again with them, while its photo is still in the same open library with the same file.
+/// [`MoveFiles::run`] reads every file and touches no catalog: run it off the UI thread. Dropped
+/// without running, it removes nothing.
+#[derive(Debug)]
+pub struct MoveFiles {
+    placed: Vec<MovePlaced>,
+    /// What it shares with the library's changes: marked retired once the library is closed or another is opened (and
+    /// gone once nothing else holds it).
+    library: std::sync::Weak<crate::MoveClaim>,
+    /// The photos that left the library or their file since the commit, and the files photos were given, with the file
+    /// each has now.
+    changes: std::sync::mpsc::Receiver<(PhotoId, Option<String>)>,
+    /// Called as an original waits for a change under way and right before each unlink (tests hold a worker there).
+    hook: Option<MoveHook>,
+}
+
+/// Which thread runs a [`MoveFiles`]: it decides whether the run may wait for a change under way in the library (one
+/// that reserved the name of an original, [`crate::MoveClaim`]) to end. Such a change ends on the thread that owns the
+/// session, so only a thread of its own may wait for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveThread {
+    /// The thread that owns the session (the CLI, MCP, the control channel, the web): an original whose name a change
+    /// under way reserved stays, with why. It never waits.
+    Session,
+    /// A worker of its own (the window's import): such an original waits until that change was made or taken back.
+    #[cfg(not(target_arch = "wasm32"))]
+    Worker,
+}
+
+/// Where a [`MoveFiles`] run is ([`MoveFiles::hook`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveStage {
+    /// The original was compared, and a change under way reserved its name: it waits.
+    Waiting,
+    /// The original is entered as being removed, every check passed: it is unlinked next.
+    Unlink,
+}
+
+#[derive(Clone)]
+struct MoveHook(std::sync::Arc<dyn Fn(MoveStage, &Path) + Send + Sync>);
+
+impl std::fmt::Debug for MoveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MoveHook")
+    }
+}
+
+/// What [`MoveFiles::run`] did.
+#[derive(Debug, Default)]
+pub struct MovesDone {
+    pub moved: Vec<Moved>,
+    pub kept: Vec<Kept>,
+    /// How many of its originals the run is through with (removed or kept), whatever the sidecars did: after a panic
+    /// that escaped it, the rest were left in place unchecked.
+    pub checked: usize,
+}
+
+/// An original compared with its copy (and its backup), waiting for its turn to be removed.
+struct ComparedOriginal {
+    m: MovePlaced,
+    from: String,
+    compared: crate::import_move::Compared,
+    /// The names it has: as written, and through its links.
+    names: Vec<String>,
+    /// Which file it is: the link itself, and the file it leads to.
+    original: Vec<crate::import_move::FileId>,
+    /// Its file name, case-folded, with its size and modification time.
+    key: String,
+    look: Option<(u64, Option<std::time::SystemTime>)>,
+    /// Its photo's own copy, when it is known to be another file than the original: a file another photo was given
+    /// that is surely this one is no other user of the original, however its path is spelled.
+    own: Option<crate::import_move::FileId>,
+}
+
+/// The library's changes as a [`MoveFiles`] run heard of them.
+struct Heard {
+    changes: std::sync::mpsc::Receiver<(PhotoId, Option<String>)>,
+    /// The photos that left the library or their file.
+    changed: std::collections::HashSet<PhotoId>,
+    /// The files photos were given (relinked, renamed, added, restored) since the commit, as looked at.
+    reported: Vec<Reported>,
+}
+
+impl Heard {
+    /// Take in the changes reported so far, and look at the files they name. `false`: there were none.
+    fn take(&mut self) -> bool {
+        let mut fresh = Vec::new();
+        for (photo, path) in self.changes.try_iter() {
+            self.changed.insert(photo);
+            fresh.extend(path);
+        }
+        self.reported.extend(fresh.iter().map(|path| Reported::look(path)));
+        !fresh.is_empty()
+    }
+}
+
+impl MoveFiles {
+    /// The number of photos whose originals it may remove.
+    pub fn len(&self) -> usize {
+        self.placed.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.placed.is_empty()
+    }
+
+    /// Call `f` with the original's path as it waits for a change under way and right before each unlink (tests hold
+    /// a worker there).
+    #[cfg(test)]
+    pub(crate) fn hook(&mut self, f: impl Fn(MoveStage, &Path) + Send + Sync + 'static) {
+        self.hook = Some(MoveHook(std::sync::Arc::new(f)));
+    }
+
+    /// Remove each original whose copy, and backup when it has one, still holds the same bytes, and whose photo is
+    /// still in the library that imported it, with the same file. `on`: the thread this runs on. Once `stopped` says so
+    /// no further original is removed: the rest stay and are listed as kept.
+    pub fn run(self, on: MoveThread, stopped: &dyn Fn() -> bool) -> MovesDone {
+        let mut done = MovesDone::default();
+        self.run_into(on, stopped, &mut done);
+        done
+    }
+
+    /// [`MoveFiles::run`], recording into `done` as it goes, so a caller that catches a panic still knows what was
+    /// removed. An original whose name a change under way reserved ([`crate::MoveClaim`]) is passed over: the others go
+    /// first. Then, on a [`MoveThread::Worker`], it is looked at again once that change was made or taken back (and
+    /// reported here); on the [`MoveThread::Session`], whose own work that change is, it stays.
+    pub fn run_into(self, on: MoveThread, stopped: &dyn Fn() -> bool, done: &mut MovesDone) {
+        let MoveFiles { placed, library, changes, hook } = self;
+        let mut heard = Heard { changes, changed: Default::default(), reported: Vec::new() };
+        // sidecars go once every photo is finished: a pair sharing one would keep it for each other
+        let mut gone = Vec::new();
+        let mut unchecked: std::collections::VecDeque<MovePlaced> = placed.into();
+        // compared, waiting for a change under way that reserved their names
+        let mut waiting: std::collections::VecDeque<ComparedOriginal> = Default::default();
+        // how many of those were passed over in a row since one was done
+        let mut passed = 0;
+        loop {
+            let ready = if let Some(m) = unchecked.pop_front() {
+                let from = m.placed.src.to_string_lossy().to_string();
+                match crate::guard::catch("import move", || compare_move(m, stopped)) {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(unmoved)) => {
+                        let (m, reason) = *unmoved;
+                        finish_move(m, Err(reason), done, &mut gone);
+                        continue;
+                    }
+                    Err(reason) => {
+                        log::warn!("import: move {from}: {reason}");
+                        done.kept.push(Kept { path: from, reason });
+                        done.checked += 1;
+                        continue;
+                    }
+                }
+            } else if let Some(c) = waiting.pop_front() {
+                // every one left waits for a change under way: let it end
+                if passed > waiting.len() {
+                    passed = 0;
+                    let keys = waiting.iter().chain([&c]).map(|w| w.key.as_str());
+                    if !let_a_change_end(on, &library, keys) {
+                        let reason = stays(&c.m, "a change under way in the library involves it");
+                        finish_move(c.m, Err(reason), done, &mut gone);
+                        continue;
+                    }
+                }
+                c
+            } else {
+                break;
+            };
+            let outcome = crate::guard::catch("import move", || remove_compared(&ready, &library, &mut heard, stopped, hook.as_ref()));
+            match outcome {
+                Ok(None) => {
+                    if let Some(hook) = &hook {
+                        (hook.0)(MoveStage::Waiting, &ready.m.placed.src);
+                    }
+                    passed += 1;
+                    waiting.push_back(ready);
+                }
+                Ok(Some(result)) => {
+                    passed = 0;
+                    finish_move(ready.m, result, done, &mut gone);
+                }
+                Err(reason) => {
+                    passed = 0;
+                    finish_move(ready.m, Err(reason), done, &mut gone);
+                }
+            }
+        }
+        // (a removed photo's sidecars follow it even after a stop: they are compared the same way)
+        for (p, backup) in &gone {
+            match crate::guard::catch("import move", || crate::import_move::finish_sidecars(p, backup.as_deref())) {
+                Ok(kept) => done.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason })),
+                Err(why) => done.kept.extend(p.sidecars.iter().map(|sc| Kept { path: sc.src.to_string_lossy().to_string(), reason: why.clone() })),
+            }
+        }
+    }
+}
+
+/// Wait until a change under way in the library that reserved one of `keys` ended, or a moment passed (so that
+/// `stopped` is looked at again). `false`: this thread may not wait, as the change can only end on it.
+fn let_a_change_end<'k>(on: MoveThread, library: &std::sync::Weak<crate::MoveClaim>, keys: impl Iterator<Item = &'k str>) -> bool {
+    match on {
+        MoveThread::Session => {
+            let _ = (library, keys);
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        MoveThread::Worker => {
+            if let Some(claim) = library.upgrade() {
+                claim.wait_for_release(&keys.collect::<Vec<_>>(), std::time::Duration::from_millis(100));
+            }
+            true
+        }
+    }
+}
+
+/// Why an original stays, with where its photo is now.
+fn stays(m: &MovePlaced, why: &str) -> String {
+    format!("{why}: the original stays; the photo uses the copy at {}", m.placed.dst.display())
+}
+
+/// Record what became of an original.
+fn finish_move(m: MovePlaced, result: Result<(), String>, done: &mut MovesDone, gone: &mut Vec<(crate::import_move::Placed, Option<PathBuf>)>) {
+    let MovePlaced { placed: p, backup, .. } = m;
+    let from = p.src.to_string_lossy().to_string();
+    match result {
+        Ok(()) => {
+            let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
+            done.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
+            gone.push((p, backup.and_then(Result::ok)));
+        }
+        Err(reason) => {
+            log::warn!("import: move {from}: {reason}");
+            done.kept.push(Kept { path: from, reason });
+        }
+    }
+    done.checked += 1;
+}
+
+/// Compare an original with its copy, and its backup when it has one, and note which file it is. `Err`: it stays (why).
+fn compare_move(m: MovePlaced, stopped: &dyn Fn() -> bool) -> Result<ComparedOriginal, Box<(MovePlaced, String)>> {
+    let fail = |m: MovePlaced, why: &str| {
+        let reason = stays(&m, why);
+        Err(Box::new((m, reason)))
+    };
+    if stopped() {
+        return fail(m, "the import was stopped before the original was removed");
+    }
+    let p = &m.placed;
+    // a card is never wiped while the photo has one copy only: the backup is looked at again now,
+    // as the destination is (a backup drive can be unplugged while the library is saved)
+    let backup = match &m.backup {
+        Some(Err(why)) => Err(format!("it has no backup copy ({why})")),
+        Some(Ok(to)) => crate::import_move::backup_compared(p, to).map_err(|why| format!("it has no backup copy ({why})")),
+        None => Ok(crate::import_move::Compared::default()),
+    };
+    let mut compared = match backup {
+        Ok(c) => c,
+        Err(why) => return fail(m, &why),
+    };
+    match crate::import_move::verify_copy(p) {
+        Ok(c) => compared.extend(c),
+        Err(why) => return Err(Box::new((m, why))),
+    }
+    // (resolved here: the library's changes don't wait for this drive)
+    let names: Vec<String> = [Some(p.src.clone()), std::fs::canonicalize(&p.src).ok()]
+        .into_iter()
+        .flatten()
+        .map(|n| normalize_import_path(&n.to_string_lossy()))
+        .collect();
+    // which file the original is (the link itself, and the file it leads to): another photo's file is
+    // compared by identity, as a folder link, another mount or a case-insensitive drive names it another way
+    let original: Vec<crate::import_move::FileId> =
+        [crate::import_move::FileId::of(&p.src), crate::import_move::FileId::followed(&p.src)].into_iter().flatten().collect();
+    if original.is_empty() {
+        return fail(m, "it could not be looked at again");
+    }
+    let from = p.src.to_string_lossy().to_string();
+    let (key, look) = (move_key(&from), crate::import_move::FileId::followed(&p.src).map(|id| id.size_and_time()));
+    // (unlinking the original never harms the photo's own copy: another photo given it since reports it. A copy that is
+    // one file with the original, or whose identity can't be read, is not told apart from it: keep when in doubt)
+    let own = crate::import_move::FileId::followed(&p.dst).filter(|own| !original.iter().any(|o| o.surely_same(own)));
+    Ok(ComparedOriginal { m, from, compared, names, original, key, look, own })
+}
+
+/// Remove a compared original, if the library still lets it go. `None`: a change under way reserved its name; it
+/// waits for its turn.
+fn remove_compared(
+    c: &ComparedOriginal,
+    library: &std::sync::Weak<crate::MoveClaim>,
+    heard: &mut Heard,
+    stopped: &dyn Fn() -> bool,
+    hook: Option<&MoveHook>,
+) -> Option<Result<(), String>> {
+    let stays = |why: &str| Some(Err(stays(&c.m, why)));
+    if stopped() {
+        return stays("the import was stopped before the original was removed");
+    }
+    let Some(claim) = library.upgrade() else { return stays("the library was closed or another one opened") };
+    if claim.retired() {
+        return stays("the library was closed, or another library was opened");
+    }
+    // what the library reported so far, looked at before the original is entered as being removed
+    heard.take();
+    // from here until the unlink a change that names it is refused; one that reserved its name first is waited for
+    let removal = claim.removing(&c.from)?;
+    if claim.retired() {
+        return stays("the library was closed, or another library was opened");
+    }
+    // the changes made before it was entered were all reported by now
+    let mut rounds = 0;
+    while heard.take() {
+        rounds += 1;
+        if rounds > MOVE_RESOLVE_ROUNDS {
+            return stays("the library kept changing while the original was checked");
+        }
+    }
+    if heard.changed.contains(&c.m.id) {
+        return stays("the photo was undone, removed or relinked in the library");
+    }
+    // (the photo's own copy is told by which file it is, never by how its path is spelled: one file has many spellings)
+    let own = |r: &Reported| r.id.as_ref().zip(c.own.as_ref()).is_some_and(|(id, own)| id.surely_same(own));
+    let others = || heard.reported.iter().filter(|r| !own(r));
+    // the same file: by name, by identity, or (keep when in doubt: another mount of a share has other
+    // identities) by its file name, unless it is readable and differs from the original in size or time
+    let same_file = |r: &Reported| {
+        // Without stable file IDs, matching size and modification time is enough to keep the original.
+        r.id.as_ref().is_some_and(|id| c.original.iter().any(|original| original.surely_same(id) || original == id))
+    };
+    let same_name = |r: &Reported| r.key == c.key && !matches!((r.id.as_ref().map(|id| id.size_and_time()), c.look), (Some(a), Some(b)) if a != b);
+    if others().any(|r| c.names.contains(&r.path) || same_file(r) || same_name(r)) {
+        return stays("another photo in the library uses it now");
+    }
+    if others().any(|r| r.id.is_none() && !r.missing) {
+        return stays("a file another photo in the library was given could not be looked at, so it might be this one");
+    }
+    if stopped() {
+        return stays("the import was stopped before the original was removed");
+    }
+    if let Some(hook) = hook {
+        (hook.0)(MoveStage::Unlink, &c.m.placed.src);
+    }
+    let removed = crate::import_move::remove_source(&c.m.placed, &c.compared);
+    drop(removal);
+    Some(removed)
 }
 
 /// The current local time as ISO 8601 (`YYYY-MM-DDTHH:MM:SS`, UTC on targets without a clock

@@ -58,6 +58,9 @@ struct TrashLease {
     /// The session's file availability (the clone shares its cache): what a work that is dropped
     /// puts back is published to it without a session at hand.
     availability: Availability,
+    /// The names of the Move originals the files it takes might be ([`Session::reserve_move_photos`]): no Move worker
+    /// removes one of them until the moves are committed or put back (dropped last, after a put-back).
+    moves: Option<crate::MoveReservation>,
 }
 
 impl TrashLease {
@@ -71,6 +74,7 @@ impl TrashLease {
             busy: Arc::clone(&s.trash_busy),
             recovery: Arc::clone(&s.pending_trash_restores),
             availability: s.media.availability.clone(),
+            moves: None,
         })
     }
 }
@@ -415,7 +419,11 @@ impl TrashPlan {
         if named_ids.is_empty() {
             return Err(bad(c, "photos browsed in Local are not in the library: add them to My Photos first"));
         }
-        let lease = TrashLease::take(s, c)?;
+        let mut lease = TrashLease::take(s, c)?;
+        // before any file is touched, and until the catalog hears of it: a Move's original whose copy (or a backup of
+        // it) this takes is not removed meanwhile, and the worker then sees the photo leave and keeps it; refused, with
+        // nothing done, while one of them is being removed at this moment (the window's thread never waits)
+        lease.moves = s.reserve_move_photos(&named_ids)?;
         let going: HashSet<PhotoId> = named_ids.iter().copied().collect();
         let (mut named, mut no_file) = (Vec::new(), Vec::new());
         for id in &named_ids {

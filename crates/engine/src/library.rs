@@ -1241,6 +1241,11 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        // nor do the workers removing a Move's originals for the old library's photos: they keep the originals not
+        // yet removed (one whose removal is under way at this moment still goes; this does not wait for its drive)
+        self.move_claim.retire();
+        self.move_claim = std::sync::Arc::default();
+        self.forget_move_feeds();
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
@@ -1824,6 +1829,11 @@ impl Session {
             self.sync_frames = Default::default();
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
+            // a worker removing a Move's originals for the closed library's photos keeps the ones not yet removed (one
+            // whose removal is under way at this moment still goes: closing does not wait for its drive)
+            self.move_claim.retire();
+            self.move_claim = std::sync::Arc::default();
+            self.forget_move_feeds();
         }
         // Last: a busy Smart Previews folder returns its error only after the rest of the cleanup is done.
         #[cfg(not(target_arch = "wasm32"))]

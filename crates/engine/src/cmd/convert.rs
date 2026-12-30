@@ -283,6 +283,21 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_while_trashing(C)?;
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
+    // the names of the raws' files and of their Move originals, until the conversion is committed: refused here, before
+    // any DNG is written, while one of them is being removed (the DNGs it writes are new files, no one's original)
+    let raws: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            s.catalog.photo(*id).is_some_and(|ph| {
+                matches!(ph.source, Source::File { .. })
+                    && ph.kind == MediaKind::Raw
+                    && !ph.format.eq_ignore_ascii_case("DNG")
+                    && ph.copy_of.is_none()
+            })
+        })
+        .collect();
+    let _reserved = s.reserve_move_photos(&raws)?;
     let mut prepared = false;
     let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
@@ -462,7 +477,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         let n = converted.len();
         let before: Vec<_> =
             verified.iter().filter(|(_, proof)| proof.before.is_some()).filter_map(|(id, _)| s.catalog.photo(*id).cloned()).collect();
-        s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
+        let written: Vec<String> = batch.iter().filter(|plan| !plan.reused).map(|plan| plan.dng.path.clone()).collect();
+        crate::import::Placing::new(s, written)
+            .0
+            .commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
             .map_err(|e| bad(C, e.to_string()))?;
         let warnings = carry_conversion_caches(s, &before);
         if !warnings.is_empty() {

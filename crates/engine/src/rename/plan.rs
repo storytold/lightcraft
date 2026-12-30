@@ -200,6 +200,17 @@ impl Session {
                 return Err(EngineError::Other(format!("The rename plan for {from} is no longer valid. Plan the rename again.")));
             }
         }
+        // The names of the files it moves, and of the Move originals of the photos it renames, until it is committed or
+        // taken back: refused here, before any file is touched, while one of them is being removed; and none of them
+        // is removed meanwhile (the correction after a failed move back names only these)
+        let planned = plans
+            .iter()
+            .filter_map(|plan| {
+                let path = plan.to_path.clone()?;
+                Some(Op::SetFile { id: PhotoId(plan.id), file_name: plan.to.clone(), source: Source::File { path } })
+            })
+            .collect();
+        let _reserved = self.reserve_move_names(&Op::Batch { ops: planned })?;
         // A partly completed rename can already have the requested photo name. Repair
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
