@@ -15,6 +15,11 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Import: a reloaded Duplicate isn't taken for the original
+- After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
+  Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
+  counts as the original.
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).
