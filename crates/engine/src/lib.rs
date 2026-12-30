@@ -3128,8 +3128,12 @@ impl Session {
 
     /// The vignette center that `settings`, about to go on photo `id`, keep turns with the photo: from the orientation
     /// shown, or from that of the drag's start when previews turned the photo and left the center for the end
-    /// ([`Self::turn_center_named_in_drag`]), as when a rotation is committed during the drag.
-    fn turn_kept_center(&self, id: PhotoId, settings: &mut DevelopSettings) {
+    /// ([`Self::turn_center_named_in_drag`]), as when a rotation is committed during the drag. One that the edit named
+    /// (`supplied`) stays. The commit and the preset previews ([`Self::preset_applied`]) share this.
+    fn turn_kept_center(&self, id: PhotoId, settings: &mut DevelopSettings, supplied: Supplied) {
+        if supplied.vignette_center {
+            return;
+        }
         let Some(now) = self.develop_of(id).filter(|now| now.vignette.center == settings.vignette.center) else { return };
         let waiting = self.interaction.as_ref().filter(|i| i.photo == id && !i.names_center);
         let from = waiting.map_or(now.orientation, |i| i.base().orientation);
@@ -3651,9 +3655,7 @@ impl Session {
                 }
             }
         }
-        if !supplied.vignette_center {
-            self.turn_kept_center(id, &mut settings);
-        }
+        self.turn_kept_center(id, &mut settings, supplied);
         // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
         // settings, not `before`: an open interaction's original is stale once an edit is
         // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and

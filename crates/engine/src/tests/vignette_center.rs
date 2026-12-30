@@ -8,6 +8,38 @@ fn center(s: &Session, id: PhotoId) -> Option<Point> {
     s.develop_of(id).unwrap().vignette.center
 }
 
+/// Hovering a preset that turns the photo shows the point where applying it leaves it: turned along when it is the
+/// photo's own, in place when the preset names it.
+#[test]
+fn a_preset_preview_has_the_vignette_center_that_applying_gives() {
+    let mut s = Session::with_demo();
+    let id = s.visible()[0];
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
+    let at = center(&s, id).unwrap();
+    let presets = [
+        ("own", json!({"orientation": "Rotate90", "vignette": {"amount": -40.0}}), false),
+        ("named", json!({"orientation": "Rotate90", "vignette": {"center": at}}), true),
+    ];
+    for (name, settings, stays) in presets {
+        let preset = lightcraft_develop::Preset {
+            id: name.into(),
+            name: name.into(),
+            group: "User Presets".into(),
+            settings,
+            favorite: false,
+            builtin: false,
+        };
+        s.presets.push(preset.clone());
+        let preview = s.preset_applied(id, &preset, 1.0).unwrap().vignette.center;
+        s.execute("preset.apply", &json!({"id": name})).unwrap();
+        assert_eq!(preview, center(&s, id), "{name}: hover and apply");
+        assert_eq!(preview == Some(at), stays, "{name}: {preview:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(center(&s, id), Some(at));
+    }
+}
+
 /// The point stays on its content when the photo turns, and goes along with a copy; a copy without one brings the
 /// crop's centre back.
 #[test]
