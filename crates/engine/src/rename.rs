@@ -34,6 +34,7 @@ use crate::{EngineError, Result, Session};
 mod fs;
 mod moves;
 mod plan;
+mod refusal;
 mod sidecar;
 mod tokens;
 

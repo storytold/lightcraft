@@ -1399,6 +1399,51 @@ fn rejects_move_beside_their_shoot_with_their_sidecars_and_back() {
 }
 
 #[test]
+fn a_reject_whose_sidecar_cannot_move_stays_without_keeping_the_others() {
+    let dir = Scratch::new("rejects-sidecar");
+    std::fs::create_dir_all(dir.0.join("a/Rejects")).unwrap();
+    let mut s = Session::new();
+    let ids = ["x", "y"].map(|n| add_file(&mut s, &dir.path(&format!("a/{n}.jpg")), n));
+    std::fs::write(dir.0.join("a/x.xmp"), "<x/>").unwrap();
+    std::fs::write(dir.0.join("a/Rejects/x.xmp"), "<another/>").unwrap();
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"], r["stayed"].as_array().unwrap().len()), (&json!(1), &json!(ids[0].0), 1), "{r}");
+    assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("a/x.jpg"), dir.path("a/Rejects/y.jpg")));
+    assert_eq!(std::fs::read_to_string(dir.0.join("a/x.xmp")).unwrap(), "<x/>");
+    assert_eq!(std::fs::read_to_string(dir.0.join("a/Rejects/x.xmp")).unwrap(), "<another/>");
+
+    // and on the way back
+    std::fs::write(dir.0.join("a/Rejects/y.xmp"), "<y/>").unwrap();
+    std::fs::write(dir.0.join("a/y.xmp"), "<another/>").unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(ids[1].0)), "{r}");
+    assert!(dir.0.join("a/Rejects/y.jpg").is_file());
+}
+
+/// A photo and its virtual copy, both rejected, share a file that is gone: both are named.
+#[test]
+fn every_photo_of_a_file_that_stays_is_named() {
+    let dir = Scratch::new("rejects-copies");
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    let mut s = Session::new();
+    let id = add_file(&mut s, &dir.path("a/x.jpg"), "X");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        reject(&mut s, *id);
+    }
+    std::fs::remove_file(dir.0.join("a/x.jpg")).unwrap();
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.iter().chain(&ids).map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    let stayed: Vec<_> = r["stayed"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    assert_eq!(stayed, ids.iter().map(|id| id.0).collect::<Vec<_>>(), "{r}");
+}
+
+#[test]
 fn a_reject_that_cannot_move_stays_and_is_named() {
     let dir = Scratch::new("rejects-stay");
     std::fs::create_dir_all(dir.0.join("a/Rejects")).unwrap();
