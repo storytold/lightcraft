@@ -852,6 +852,60 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A copy that another program removes, replaces or writes to while it is compared with its original may leave the original
+/// as the last one: the original stays and is reported, for a Move by link, a Move by copy and a sidecar (#6848).
+#[test]
+fn a_move_keeps_an_original_whose_copy_went_away_while_they_were_compared() {
+    use crate::import_move::{COMPARED, finish, finish_sidecars, place};
+    let remove = |copy: &Path| std::fs::remove_file(copy).unwrap();
+    let replace = |copy: &Path| {
+        let tmp = copy.with_extension("tmp");
+        std::fs::write(&tmp, b"another photo").unwrap();
+        std::fs::rename(&tmp, copy).unwrap();
+    };
+    let write = |copy: &Path| std::fs::write(copy, b"another photo").unwrap();
+    let changes: [(&str, Option<fn(&Path)>); 4] =
+        [("untouched", None), ("removed", Some(remove)), ("replaced", Some(replace)), ("written", Some(write))];
+    for (fault, sidecar) in [(Fault::None, false), (Fault::None, true), (Fault::NoLink, false), (Fault::NoLink, true)] {
+        for (what, change) in changes {
+            // (a write to a hard link changes the original with it: there is nothing left to keep)
+            if fault == Fault::None && what == "written" {
+                continue;
+            }
+            let case = format!("{fault:?}, sidecar: {sidecar}, {what}");
+            let base = temp_dir(&format!("finish-race-{sidecar}-{what}"));
+            let card = base.join("card");
+            std::fs::create_dir_all(&card).unwrap();
+            std::fs::write(card.join("x.jpg"), b"photo bytes").unwrap();
+            std::fs::write(card.join("x.xmp"), xmp(2)).unwrap();
+            inject(fault);
+            let placed = place(&card.join("x.jpg"), &base.join("dest"), "x.jpg", true).unwrap();
+            inject(Fault::None);
+            // (the photo goes first, undisturbed: a sidecar stays beside a photo that is still there anyway)
+            if sidecar {
+                finish(&placed).unwrap();
+            }
+            let original = card.join(if sidecar { "x.xmp" } else { "x.jpg" });
+            let before = std::fs::read(&original).unwrap();
+
+            COMPARED.set(change.map(|change| Box::new(change) as Box<dyn FnMut(&Path)>));
+            let kept: Vec<String> = if sidecar {
+                finish_sidecars(&placed, None).into_iter().map(|(_, why)| why).collect()
+            } else {
+                finish(&placed).err().into_iter().collect()
+            };
+            COMPARED.set(None);
+            if change.is_some() {
+                assert!(kept.len() == 1 && kept[0].contains("missing or changed"), "{case}: {kept:?}");
+                assert!(std::fs::read(&original).is_ok_and(|b| b == before), "{case}: the original stays");
+            } else {
+                assert!(kept.is_empty() && !original.exists(), "{case}: {kept:?}");
+            }
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
 /// A backup copy (the `backup` param) mirrors the destination: the same folders and names the
 /// import gave the main copies — the folder template, the rename template and its numbers, and the
 /// `-1` a taken name got — not a folder of its own, and a Move's sidecars come along.
