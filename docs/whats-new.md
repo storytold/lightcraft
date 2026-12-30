@@ -577,7 +577,7 @@ so is any file that another program had changed before the export got to it or t
 message at the end says how many were exported, up to date and kept. Don't save an export from another program while
 Update runs: a change made in the moment the file is replaced is lost. It works in export presets, as
 `conflict=update` in the CLI and as `"conflict": "update"` in automation, whose results now count written, up to date,
-skipped and failed files. The library keeps the record this needs from the first export with this version: files
+skipped and failed photos. The library keeps the record this needs from the first export with this version: files
 exported earlier are kept as they are until you export them once more with **Overwrite**.
 
 ### LUT profiles look the same in every colour space
