@@ -95,8 +95,12 @@ fn served_face(entry: &ManifestEntry) -> Result<ServedFace, &'static str> {
     if !inside_site(&entry.file) {
         return Err("the file must be a relative path inside the site");
     }
-    let used = |script: &str| is_script_code(script) && !OWN_SCRIPTS.contains(&script);
-    let scripts: Vec<&'static str> = entry.scripts.iter().filter(|s| used(s)).map(|s| leak(s)).collect();
+    let mut scripts: Vec<&'static str> = Vec::new();
+    for script in entry.scripts.iter().filter_map(|tag| script_code(tag)) {
+        if !OWN_SCRIPTS.contains(&script) && !scripts.contains(&script) {
+            scripts.push(leak(script));
+        }
+    }
     if scripts.is_empty() {
         return Err("no script code (such as Arab) other than Latn, Grek and Cyrl, which LightCraft's own font draws");
     }
@@ -106,7 +110,9 @@ fn served_face(entry: &ManifestEntry) -> Result<ServedFace, &'static str> {
         style,
         scripts: scripts.leak(),
         index: entry.index,
-        url: leak(&entry.file),
+        // A file is fetched, and judged, by its URL. Each font of a collection gets one of its own, so that an index the
+        // collection doesn't have leaves the others.
+        url: leak(&if entry.index == 0 { entry.file.clone() } else { format!("{}#{}", entry.file, entry.index) }),
         size: 0,
         integrity: leak(&integrity(&entry.sha256)),
         // Which characters the file has is known once it is here ([`read_coverage`]). Until then it stands for every
@@ -142,10 +148,12 @@ fn inside_site(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-/// An ISO 15924 code, with or without a region (`Arab`, `Hant-HK`).
-fn is_script_code(tag: &str) -> bool {
+/// The script of `tag` as the font stack knows it: an ISO 15924 code. A region (`Arab-IR`) is dropped, but for the one
+/// that has letter shapes of its own there (`Hant-HK`).
+fn script_code(tag: &str) -> Option<&str> {
     let code = tag.split('-').next().unwrap_or_default();
-    code.len() == 4 && code.bytes().enumerate().all(|(i, b)| if i == 0 { b.is_ascii_uppercase() } else { b.is_ascii_lowercase() })
+    let valid = code.len() == 4 && code.bytes().enumerate().all(|(i, b)| if i == 0 { b.is_ascii_uppercase() } else { b.is_ascii_lowercase() });
+    valid.then_some(if tag == "Hant-HK" { tag } else { code })
 }
 
 /// The Subresource Integrity value of a hex SHA-256; empty (no check) for anything else.
@@ -186,6 +194,15 @@ mod tests {
         // the cut line, and the hash that checks nothing
         assert_eq!(read.warnings.len(), 2, "{:?}", read.warnings);
         assert!(read.warnings[0].starts_with("line 4:") && read.warnings[1].starts_with("line 5:"), "{:?}", read.warnings);
+    }
+
+    /// The font stack looks scripts up by their plain codes.
+    #[test]
+    fn a_region_after_the_script_does_not_hide_the_font() {
+        let scripts = |tags: &str| read_manifest(&line("A", "fonts/a.ttf", tags, SHA)).faces.first().map(|f| f.scripts.to_vec());
+        assert_eq!(scripts("Arab-IR,Arab"), Some(vec!["Arab"]));
+        assert_eq!(scripts("Hant-TW,Hant-HK"), Some(vec!["Hant", "Hant-HK"]));
+        assert_eq!(scripts("Latn-US"), None, "Inter's own");
     }
 
     #[test]

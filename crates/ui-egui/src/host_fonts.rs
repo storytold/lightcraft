@@ -49,18 +49,18 @@ impl State {
             return result;
         }
         let bytes = result.inspect_err(|e| log::warn!("lightcraft: {url}, listed in {MANIFEST_URL}, could not be loaded: {e}"))?;
-        let read: Option<Vec<Vec<u8>>> = faces.iter().map(|face| read_coverage(&bytes, face.index)).collect();
+        // the URL names the font within a collection too, so these are one font in several styles
+        let read = faces.first().and_then(|face| read_coverage(&bytes, face.index));
+        let usable = read.is_some();
+        // without a font there is nothing to draw with, so no text asks for it again
+        let coverage: &'static [u8] = read.unwrap_or_default().leak();
+        for face in faces {
+            face.coverage = coverage;
+        }
         self.changed = true;
-        let Some(read) = read else {
-            // nothing to draw with, so no text asks for it again
-            for face in faces {
-                face.coverage = &[];
-            }
+        if !usable {
             log::warn!("lightcraft: {url}, listed in {MANIFEST_URL}, is not a TrueType or OpenType font LightCraft can use");
             return Err(format!("{url} is not a usable font"));
-        };
-        for (face, coverage) in faces.into_iter().zip(read) {
-            face.coverage = coverage.leak();
         }
         Ok(bytes)
     }

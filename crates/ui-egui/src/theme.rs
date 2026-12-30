@@ -549,7 +549,8 @@ fn install_fonts_with_craft_and_os_fallback(
 
 /// Install the UI font stack with served craft-fonts faces (`fonts/ui/`) fetched on demand via
 /// `fetcher` (used on WASM; also exercised directly by tests). The fonts the web host lists (`host`) come before the
-/// app's own faces for the same script, as the host asked for them.
+/// app's served faces for the same script, as the host asked for them, and after the embedded ones: those draw their
+/// script before a host's font is there, and it isn't to change once a file arrives for some other text.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn install_fonts_with_served(
     ctx: &egui::Context,
@@ -588,8 +589,8 @@ pub(crate) fn install_fonts_with_served(
         .ui_language(language.code())
         .family(Family::monospace())
         .family(Family::named(FONT_SEMIBOLD).weight(600))
-        .served_faces(host)
         .craft_faces(&embedded)
+        .served_faces(host)
         .served_faces(served)
         .system_fonts(SystemFonts::Off);
     if let Some(fetcher) = fetcher {
@@ -1733,7 +1734,7 @@ mod tests {
         fn flush(&self) {
             let queued = self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
             for (url, done) in queued {
-                if url == self.url {
+                if url.split('#').next() == Some(self.url) {
                     done(Ok(self.bytes.to_vec()));
                 } else {
                     done(Err(format!("unexpected font URL: {url}")));
@@ -1865,12 +1866,13 @@ mod tests {
         }
     }
 
-    /// A page whose host lists a font for Arabic.
+    /// A page whose host lists fonts.
     #[cfg(not(target_arch = "wasm32"))]
     struct HostPage {
         ctx: egui::Context,
         fonts: Arc<crate::host_fonts::HostFonts>,
         fetcher: Arc<FakeFetcher>,
+        embedded: &'static [lightcraft_engine::CraftFont],
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1879,18 +1881,25 @@ mod tests {
 
         /// `file` is what the host sends for its font.
         fn new(file: &'static [u8]) -> Self {
-            let line = format!("Vazirmatn | Regular | {} | Arab,Latn | OFL-1.1 | fonts/OFL.txt | - | https://example.com", Self::URL);
-            let host = lightcraft_engine::host_fonts::read_manifest(&line).faces;
+            Self::with(file, &[("Vazirmatn", Self::URL, "Arab,Latn")], &[])
+        }
+
+        /// The host lists `fonts` (family, file, scripts), and the build has `embedded` faces.
+        fn with(file: &'static [u8], fonts: &[(&str, &str, &str)], embedded: &'static [lightcraft_engine::CraftFont]) -> Self {
+            let line = |(family, url, scripts): &(&str, &str, &str)| {
+                format!("{family} | Regular | {url} | {scripts} | OFL-1.1 | fonts/OFL.txt | - | https://example.com\n")
+            };
+            let host = lightcraft_engine::host_fonts::read_manifest(&fonts.iter().map(line).collect::<String>()).faces;
             let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
             let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
             set_language(Locale::En);
-            let page = Self { ctx: egui::Context::default(), fonts, fetcher };
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded };
             page.install();
             page
         }
 
         fn install(&self) {
-            install_fonts_with_served(&self.ctx, None, &[], &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
+            install_fonts_with_served(&self.ctx, None, self.embedded, &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
         }
 
         /// Draw `text`, regular and strong: every file asked for so far.
@@ -1927,5 +1936,38 @@ mod tests {
             assert!(OWN_ARABIC.iter().all(|face| asked.contains(&face.url)), "{asked:?}");
             assert_eq!(asked.iter().filter(|url| **url == HostPage::URL).count(), 1, "{asked:?}");
         }
+    }
+
+    /// egui panics on a font it can't read, so an index the file doesn't have must not get there with the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wrong_index_leaves_the_other_font_of_the_file() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice();
+        let page = HostPage::with(inter, &[("Vazirmatn", HostPage::URL, "Arab"), ("No Such Font", "fonts/v.ttf#9", "Hebr")], &[]);
+        page.draw("سلام שלום");
+        page.fetcher.flush();
+        page.install();
+        page.draw("سلام שלום");
+        let usable = |family: &str| page.fonts.faces().iter().filter(|f| f.family.starts_with(family)).all(|f| !f.coverage.is_empty());
+        assert!(usable("Vazirmatn") && !usable("No Such Font"), "{:?}", page.fonts.faces());
+    }
+
+    /// The font built in for a script draws it before a host's file arrives, and still does after.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_font_does_not_take_a_script_from_a_built_in_one() {
+        static THAI: &[lightcraft_engine::CraftFont] = &[lightcraft_engine::CraftFont {
+            family: "Noto Sans Thai",
+            style: "Regular",
+            scripts: &["Thai"],
+            bytes: include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
+        }];
+        let page = HostPage::with(THAI[0].bytes, &[("Vazirmatn", HostPage::URL, "Arab,Thai")], THAI);
+        page.draw("سلام");
+        page.fetcher.flush();
+        page.draw("سلام");
+        let order = page.ctx.fonts(|fonts| fonts.definitions().families[&FontFamily::Proportional].clone());
+        let place = |family: &str| order.iter().position(|name| name.starts_with(family)).unwrap_or_else(|| panic!("no {family} in {order:?}"));
+        assert!(place("Noto Sans Thai") < place("Vazirmatn"), "{order:?}");
     }
 }
