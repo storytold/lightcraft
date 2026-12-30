@@ -108,7 +108,7 @@ pub fn read_manifest(text: &str) -> HostManifest {
 }
 
 /// The families of `faces` listed only for scripts that LightCraft's own Simplified Chinese font draws: with that font
-/// loaded, they are used only for the characters it lacks.
+/// loaded, they are not downloaded until text has a character it lacks.
 pub fn behind_chinese_font(faces: &[ServedFace]) -> Vec<&'static str> {
     let mut families = Vec::new();
     for face in faces.iter().filter(|face| face.scripts.iter().all(|script| CHINESE_FONT_SCRIPTS.contains(script))) {

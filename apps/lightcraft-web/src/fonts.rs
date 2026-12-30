@@ -69,7 +69,9 @@ pub async fn host_faces(request: js_sys::Promise, chinese_font: bool) -> Vec<Ser
     let behind = behind_chinese_font(&manifest.faces);
     if chinese_font && !behind.is_empty() {
         let behind = behind.join(", ");
-        log::warn!("lightcraft: {MANIFEST_URL}: used only for characters that LightCraft's own Chinese, Japanese and Korean font lacks: {behind}");
+        log::warn!(
+            "lightcraft: {MANIFEST_URL}: not downloaded until text has a character that LightCraft's own Chinese, Japanese and Korean font lacks: {behind}"
+        );
     }
     manifest.faces
 }
