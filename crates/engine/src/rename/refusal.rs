@@ -124,6 +124,11 @@ impl XmpNames {
     }
 }
 
+/// Whether `path` is a link that leads to its file only from the folder it is in.
+pub(crate) fn relative_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && std::fs::read_link(path).is_ok_and(|target| target.is_relative())
+}
+
 /// Why the photo of the move `(from, to)` would not keep its metadata, though nothing is in the way of its files: it reads a
 /// sidecar under a name the move doesn't take along, or would read one that is at the new place already, which undo would
 /// then take back with it. `owns_stem_there`: it owns the stem sidecar of its stem at the new place.
@@ -136,6 +141,9 @@ fn sidecar_mixup(
     owns_stem_there: bool,
 ) -> Option<String> {
     let own = own_sidecars(files, from, share, &HashMap::new());
+    if let Some((link, ..)) = own.iter().find(|(sidecar, ..)| relative_link(sidecar)) {
+        return Some(format!("its XMP sidecar {} is a link that would lead nowhere from another folder", link.display()));
+    }
     let going = present_packets(files, &own, naming);
     let lookup = |owns_stem| crate::sidecar::SidecarLookup { naming, owns_stem, region_frame: Default::default() };
     let owns_stem = !matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);

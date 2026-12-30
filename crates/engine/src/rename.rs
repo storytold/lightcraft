@@ -51,6 +51,7 @@ pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_wi
 pub(crate) use plan::file_sources;
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
+pub(crate) use refusal::relative_link;
 pub(crate) use sidecar::PacketVersion;
 #[cfg(test)]
 use sidecar::RetainedPacket;

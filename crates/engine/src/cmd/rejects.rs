@@ -7,8 +7,7 @@ use lightcraft_catalog::{Catalog, Flag, Photo, PhotoId, Source, file_name_index_
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::rename::{RealFs, RenamePlan};
-use crate::sidecar::SidecarNaming;
+use crate::rename::{RealFs, RenamePlan, relative_link};
 use crate::{Result, Session};
 
 /// The folder's name on disk, in every language: moving back finds it by this name.
@@ -16,11 +15,6 @@ const FOLDER: &str = "Rejects";
 
 fn is_rejects(dir: &Path) -> bool {
     dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(FOLDER))
-}
-
-/// Whether `path` is a link that leads to its file only from the folder it is in.
-fn relative_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && std::fs::read_link(path).is_ok_and(|target| target.is_relative())
 }
 
 /// Whether a photo of the library has its file at `path`, there or missing, without regard to case.
@@ -80,8 +74,8 @@ impl Moves {
         if !from.is_file() {
             return Err("missing or offline".into());
         }
-        if relative_link(from) || crate::sidecar::sidecar_candidates(path, SidecarNaming::Stem).any(|sidecar| relative_link(&sidecar)) {
-            return Err("it or its XMP sidecar is a link that would lead nowhere from another folder".into());
+        if relative_link(from) {
+            return Err("it is a link that would lead nowhere from another folder".into());
         }
         let to = into.join(name);
         // (a link that leads nowhere is a name taken too)

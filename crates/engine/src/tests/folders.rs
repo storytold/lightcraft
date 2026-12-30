@@ -1567,6 +1567,31 @@ fn a_sidecar_in_mixed_case_stays_with_its_photo() {
     }
 }
 
+/// A raw's `a.xmp` is a link that must stay where it is: its JPEG, with a sidecar of its own, goes without it.
+#[cfg(unix)]
+#[test]
+fn a_linked_sidecar_keeps_only_the_photo_it_belongs_to() {
+    let dir = Scratch::new("rejects-linked-sidecar");
+    std::fs::create_dir_all(dir.0.join("meta")).unwrap();
+    std::fs::write(dir.0.join("meta/a.xmp"), "<raw/>").unwrap();
+    std::os::unix::fs::symlink("meta/a.xmp", dir.0.join("a.xmp")).unwrap();
+    std::fs::write(dir.0.join("a.jpg.xmp"), "<jpeg/>").unwrap();
+    let mut s = Session::new();
+    let raw = add_file(&mut s, &dir.path("a.dng"), "RAW");
+    let jpeg = add_file(&mut s, &dir.path("a.jpg"), "JPEG");
+    for id in [raw, jpeg] {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": [raw.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(raw.0)), "{r}");
+    for (command, there) in [("photo.moveRejects", "Rejects/a.jpg"), ("photo.returnRejects", "a.jpg")] {
+        let r = s.execute(command, &json!({"ids": [jpeg.0]})).unwrap();
+        assert_eq!(file_of(&s, jpeg), dir.path(there), "{command}: {r}");
+        assert_eq!(std::fs::read_to_string(dir.0.join(format!("{there}.xmp"))).unwrap(), "<jpeg/>");
+        assert_eq!(std::fs::read_to_string(dir.0.join("a.xmp")).unwrap(), "<raw/>", "{command} took the link");
+    }
+}
+
 /// A link to `originals/x.jpg` would lead to `Rejects/originals/x.jpg` from there.
 #[cfg(unix)]
 #[test]
