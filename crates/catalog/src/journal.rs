@@ -327,6 +327,7 @@ pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
 /// The format that promotes or repoints virtual copies without replacing the photo (`Op::SetCopy`).
+#[cfg(test)]
 pub(crate) const COPY_PROMOTION_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
