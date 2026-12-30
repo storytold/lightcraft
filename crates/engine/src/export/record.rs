@@ -5,7 +5,7 @@
 //! The record is `exports.jsonl` in the library: one line per export, the last one of a path counts. Losing it costs
 //! nothing but that Update leaves the files it named alone. Without a library on disk it lasts as long as the session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -354,14 +354,20 @@ struct Added {
     exports: Vec<Written>,
     /// How many lines were read.
     lines: usize,
-    /// It is all the record has, not only what was added to it.
+    /// It starts with the record's first line, and isn't only what was added to it.
     anew: bool,
+    /// It was read to its end, and doesn't go on after [`MAX_READ`].
+    whole: bool,
 }
 
 /// The exports in the record at `file` after what was read before, `to`, or all of them when the record was written again
 /// since. A line that can't be read (cut off by a crash) is passed over, and a last one without its end is left for later:
 /// another process may be writing it.
 fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
+    read_up_to(MAX_READ, file, to)
+}
+
+fn read_up_to(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
     let mut opened = match std::fs::File::open(file) {
         Ok(opened) => opened,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -374,7 +380,7 @@ fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
     let mut now = if anew { ReadTo::default() } else { to.clone() };
     opened.seek(SeekFrom::Start(now.at))?;
     let mut at = now.at;
-    let mut reader = std::io::BufReader::new(opened.take(MAX_READ));
+    let mut reader = std::io::BufReader::new(opened.take(limit));
     let (mut order, mut lines, mut line) = (HashMap::new(), 0usize, Vec::new());
     loop {
         line.clear();
@@ -392,11 +398,12 @@ fn read(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
             now.line.clone_from(&line);
         }
     }
+    let whole = reader.into_inner().limit() > 0;
     *to = now;
     let mut all: Vec<_> = order.into_values().collect();
     all.sort_unstable_by_key(|(line, _)| *line);
     let extra = all.len().saturating_sub(KEPT);
-    Ok(Added { exports: all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines, anew })
+    Ok(Added { exports: all.into_iter().skip(extra).map(|(_, written)| written).collect(), lines, anew, whole })
 }
 
 fn to_lines<'a>(exports: impl IntoIterator<Item = &'a Written>) -> std::io::Result<Vec<u8>> {
@@ -422,14 +429,36 @@ static CHANGING: Mutex<()> = Mutex::new(());
 
 /// [`read`], and write the record again without what no longer counts when that is most of it.
 fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
-    read_and_shorten_with(file, to, &lightcraft_catalog::safe_file::write_atomic)
+    read_and_shorten_with(MAX_READ, file, to, &lightcraft_catalog::safe_file::write_atomic)
 }
 
-/// [`read_and_shorten`], with `write` for the shorter record. When it fails, the long one is as good.
-fn read_and_shorten_with(file: &Path, to: &mut ReadTo, write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Added> {
+/// All that is new in the record, read `limit` bytes at a time.
+fn read_all(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
+    let mut all = read_up_to(limit, file, to)?;
+    while !all.whole {
+        let at = to.at;
+        let mut next = read_up_to(limit, file, to)?;
+        if !next.anew {
+            let again: HashSet<&str> = next.exports.iter().map(|written| written.path.as_str()).collect();
+            all.exports.retain(|written| !again.contains(written.path.as_str()));
+            all.exports.append(&mut next.exports);
+            let extra = all.exports.len().saturating_sub(KEPT);
+            next = Added { exports: all.exports.split_off(extra), lines: all.lines + next.lines, anew: all.anew, ..next };
+        }
+        all = next;
+        if to.at == at {
+            break; // (no export in all of that)
+        }
+    }
+    Ok(all)
+}
+
+/// [`read_and_shorten`], reading `limit` bytes at a time, with `write` for the shorter record. When it fails, the long one is
+/// as good. One that can't be read to its end stays as it is, as the shorter one would lack that.
+fn read_and_shorten_with(limit: u64, file: &Path, to: &mut ReadTo, write: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>) -> std::io::Result<Added> {
     let _changing = lock(&CHANGING);
-    let added = read(file, to)?;
-    if !added.anew || added.lines <= 2 * added.exports.len() + 1000 {
+    let added = read_all(limit, file, to)?;
+    if !added.anew || !added.whole || added.lines <= 2 * added.exports.len() + 1000 {
         return Ok(added);
     }
     if let Err(e) = write(file, &[shortened_now(), to_lines(&added.exports)?].concat()) {
@@ -572,9 +601,24 @@ mod tests {
         append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
         // a disk without room for the shorter record: what the long one says still counts, and it is read on from there
         let mut long = ReadTo::default();
-        let kept = read_and_shorten_with(&file, &mut long, &|_, _| Err(std::io::Error::other("disk full"))).unwrap();
+        let kept = read_and_shorten_with(MAX_READ, &file, &mut long, &|_, _| Err(std::io::Error::other("disk full"))).unwrap();
         assert_eq!(kept.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
         assert!(!read(&file, &mut long).unwrap().anew);
+        // one longer than is read at once keeps its end
+        let length = std::fs::metadata(&file).unwrap().len();
+        append(&file, &[written("d.jpg", 1), written("b.jpg", 1)]).unwrap();
+        let all_of_it = [written("c.jpg", 1), written("a.jpg", 3), written("d.jpg", 1), written("b.jpg", 1)];
+        let write = lightcraft_catalog::safe_file::write_atomic;
+        assert_eq!(read_and_shorten_with(length, &file, &mut ReadTo::default(), &write).unwrap().exports, all_of_it);
+        assert_eq!((all().exports, all().lines), (all_of_it.to_vec(), 5));
+        // and stays as it is when that can't be read
+        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
+        let length = std::fs::metadata(&file).unwrap().len();
+        cut(&vec![b'x'; length as usize + 1]);
+        assert!(!read_and_shorten_with(length, &file, &mut ReadTo::default(), &|_, _| panic!("written")).unwrap().whole);
+        std::fs::remove_file(&file).unwrap();
+        append(&file, &[written("b.jpg", 1), written("c.jpg", 1)]).unwrap();
+        append(&file, &vec![written("a.jpg", 3); 1100]).unwrap();
         let shortened = read_and_shorten(&file, &mut ReadTo::default()).unwrap();
         assert_eq!(shortened.exports, [written("b.jpg", 1), written("c.jpg", 1), written("a.jpg", 3)]);
         assert_eq!((all().exports, all().lines), (shortened.exports, 4), "its first line and the three exports");
