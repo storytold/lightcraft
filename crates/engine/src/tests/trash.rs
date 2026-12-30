@@ -3639,8 +3639,10 @@ fn marked_trash_rechecks_symlink_target_after_lazy_owner_scan() {
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let link_s = link.to_string_lossy().into_owned();
+    let other = dir.file("other/b.jpg", "other");
     let mut s = session(&dir);
     let il = add(&mut s, &link_s);
+    add(&mut s, &other);
     let marks = FileMarks::read([(PhotoId(il), Path::new(&link_s))], || false);
     let never = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[PhotoId(il)], "photo.trashFiles").unwrap();
@@ -3682,8 +3684,9 @@ fn owner_scan_cancellation_after_final_read_link_keeps_entry() {
         cancel_hook.store(true, Ordering::Relaxed);
     });
     let work = resolved.work_real(&cancel, None);
-    let err = s.finish_trash(work, "photo.trashFiles").unwrap_err().to_string();
-    assert!(err.contains("nothing was changed") || err.contains("stopped") || err.contains("cancelled"), "{err}");
+    let report = s.finish_trash(work, "photo.trashFiles").unwrap();
+    assert_eq!(report["stopped"], 1, "{report}");
+    assert_eq!(report["trashed"], 0, "{report}");
     assert!(has(&s, it), "catalog record must survive when owner scan is cancelled");
     assert!(Path::new(&target).exists());
     assert!(std::fs::symlink_metadata(&link).is_ok());
