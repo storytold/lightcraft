@@ -247,3 +247,62 @@ fn import_reads_files_off_the_ui_thread_and_can_be_cancelled() {
     assert_eq!(calls.on(ui_thread), 0, "files were never read on the UI thread");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn offline_headline_finds_a_compatible_raw_preview_under_its_old_name() {
+    use lightcraft_catalog::MediaKind;
+    use lightcraft_engine::smart;
+    let dir = std::env::temp_dir().join(format!("lc-ui-legacy-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = Source::File { path: dir.join("offline.nef").to_string_lossy().into_owned() };
+    let mut photo = Photo::new(PhotoId(1), source, "offline.nef", "NEF", 48, 32, "");
+    // A rendered image still uses the content-only name that older releases used for all photos.
+    photo.kind = MediaKind::Image;
+    let legacy = dir.join(smart::file_name(&photo));
+    photo.kind = MediaKind::Raw;
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    let bytes = smart::encode(&lightcraft_raster::Rgb32f::filled(48, 32, [0.2; 3]), Some(&info)).unwrap();
+    std::fs::write(&legacy, bytes).unwrap();
+    let mut session = Session::new().with_fs();
+    session.media.smart_dir = Some(dir.clone());
+    let app = LightcraftApp::new(session, Default::default());
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.step_until(Duration::from_secs(10), |h| crate::thumb::offline_original(&h.app, &photo) == Some(true)));
+    photo.preview_only = Some("embedded preview".into());
+    assert_eq!(crate::thumb::offline_original(&h.app, &photo), Some(false));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn smart_preview_status_checks_files_off_the_ui_thread() {
+    let calls = Calls::default();
+    let nas = Nas::asleep();
+    let app = LightcraftApp::new(offline_library(&calls, &nas), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.step();
+    let ui = std::thread::current().id();
+    let reply = h.send("engine.execute", json!({"command": "photo.smartPreview", "params": {"id": 1}})).unwrap();
+    frames_while_asleep(&mut h, &nas, 5, "Smart Preview Status");
+    assert!(reply.try_recv().is_err(), "status waits for the original probe on its worker");
+    let retry = h.send("engine.execute", json!({"command": "photo.smartPreview", "params": {"id": 1}})).unwrap();
+    frames_while_asleep(&mut h, &nas, 2, "Smart Preview Status");
+    let busy = retry.try_recv().expect("a retry cannot start another blocked probe");
+    assert_eq!(busy["ok"], false, "{busy}");
+    assert_eq!(h.app.session.activity.list().iter().filter(|row| row.label == "Smart Preview Status").count(), 1);
+    assert!(h.app.session.activity.list().iter().any(|row| row.label == "Smart Preview Status"));
+    assert_eq!(calls.on(ui), 0);
+    nas.wake();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let answer = loop {
+        h.step();
+        if let Ok(answer) = reply.try_recv() {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "the status query answered");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["result"], json!({"smartPreview": false, "originalOnline": false}));
+    assert_eq!(calls.on(ui), 0);
+    assert!(h.app.tasks.is_empty());
+}

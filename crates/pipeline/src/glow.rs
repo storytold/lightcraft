@@ -657,12 +657,18 @@ mod integration_tests {
         let mut req = RenderRequest::fit(w, h);
         req.window = Some(PixelWindow { x: 560, y: 380, w: 300, h: 260 });
         let info = SourceInfo::default();
-        let before = crate::plan(&src, &info, &s, &req);
+        let before = crate::plan_shared(&src, &info, &s, &req);
+        let cache = crate::GlowFields::default();
+        let field = crate::glow_field_in(&cache, &src, &info, &before).expect("a light field");
         let (key, planes) = (before.glow_key, before.pre_nr_key);
         s.light.exposure = 1.5;
-        let after = crate::plan(&src, &info, &s, &req);
+        let after = crate::plan_shared(&src, &info, &s, &req);
         assert!(key.is_some());
         assert_eq!((key, planes), (after.glow_key, after.pre_nr_key));
+        req.window = Some(PixelWindow { x: 900, y: 650, w: 300, h: 260 });
+        let panned = crate::plan_shared(&src, &info, &s, &req);
+        let reused = crate::glow_field_in(&cache, &src, &info, &panned).expect("a panned light field");
+        assert!(Arc::ptr_eq(&field, &reused));
     }
 
     /// The cached light field depends on the photo's native size (its noise reduction runs at that
@@ -706,25 +712,113 @@ mod integration_tests {
         assert_ne!(key(&s), key(&outliers), "the source is developed again without its hot photosites");
     }
 
-    /// Two sources with the same pixels but other facts about them (here the mattes a Lens Blur may focus by) do
-    /// not share a light field; the same facts do.
+    /// A light source missed by the old 512-pixel fingerprint must still change the field.
+    #[test]
+    fn a_borrowed_source_with_an_unsampled_lamp_gets_its_own_light_field() {
+        let (w, h) = (2000, 1400);
+        let mut src = Rgb32f::from_fn(w, h, |_, _| [0.02; 3]);
+        let sampled = crate::optics::fingerprint(&src);
+        let info = SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.effects.glow.amount = 100.0;
+        s.effects.glow.spread = 100.0;
+        s.effects.glow.range = 0.0;
+        let mut req = RenderRequest::fit(w, h);
+        let win = PixelWindow { x: 1450, y: 650, w: 100, h: 100 };
+        req.window = Some(win);
+        let cache = crate::GlowFields::default();
+        let light = |src: &Rgb32f| {
+            let p = crate::plan(src, &info, &s, &req);
+            let field = crate::glow_field_in(&cache, src, &info, &p).expect("a light field");
+            let mut black = Rgb32f::new(win.w, win.h);
+            field.add_to(&mut black, p.origin, (w, h));
+            black.get(35, 50)[0]
+        };
+        let dark = light(&src);
+        for y in 690..710 {
+            for x in 1490..1510 {
+                src.set(x, y, [3.0; 3]);
+            }
+        }
+        assert_eq!(sampled, crate::optics::fingerprint(&src), "the old fingerprint misses this lamp");
+        assert!(light(&src) > dark, "the changed source must scatter light beyond the lamp");
+    }
+
+    #[test]
+    fn editing_a_shared_source_creates_a_new_glow_revision() {
+        let mut src = Arc::new(Rgb32f::new(4, 4));
+        let weak = Arc::downgrade(&src);
+        let revision = crate::GlowSource::new(&src, Some(&weak));
+        Arc::make_mut(&mut src).set(1, 1, [3.0; 3]);
+        let changed = crate::GlowSource::new(&src, Some(&Arc::downgrade(&src)));
+        assert!(!revision.matches(&changed));
+    }
+
+    /// Different matte values can change pre-Glow Lens Blur while the RGB source is unchanged.
     #[test]
     fn a_light_field_belongs_to_the_facts_of_its_source() {
         let (w, h) = (2000, 1400);
-        let src = Rgb32f::from_fn(w, h, |x, _| [0.02 + 0.00002 * x as f32; 3]);
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| if (640..680).contains(&x) && (460..500).contains(&y) { [4.0; 3] } else { [0.02; 3] }));
         let mut s = DevelopSettings::default();
         s.effects.glow.amount = 80.0;
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 30.0;
         let mut req = RenderRequest::fit(w, h);
         req.window = Some(PixelWindow { x: 560, y: 380, w: 300, h: 260 });
+        let with_matte = |data| {
+            let mut mattes = crate::masks::Mattes::default();
+            mattes.push(crate::masks::MatteKind::Person, lightcraft_raster::Image { width: 2, height: 2, data });
+            SourceInfo { mattes: Some(Arc::new(mattes)), ..Default::default() }
+        };
+        let first = with_matte(vec![255, 0, 0, 0]);
+        let second = with_matte(vec![0, 0, 0, 255]);
+        let a = crate::plan_shared(&src, &first, &s, &req);
+        let b = crate::plan_shared(&src, &second, &s, &req);
+        assert_ne!(a.glow_key, b.glow_key);
+        assert_ne!(a.lin_key, b.lin_key, "a cached window must use the new field as well");
         let cache = crate::GlowFields::default();
-        let field = |info: &SourceInfo| crate::glow_field_in(&cache, &src, info, &crate::plan(&src, info, &s, &req)).expect("a light field");
-        let plain = SourceInfo::default();
-        let mut mattes = crate::masks::Mattes::default();
-        mattes.push(crate::masks::MatteKind::Person, lightcraft_raster::Image { width: 2, height: 2, data: vec![255, 0, 0, 0] });
-        let matted = SourceInfo { mattes: Some(Arc::new(mattes)), ..plain.clone() };
-        let first = field(&plain);
-        assert!(!Arc::ptr_eq(&first, &field(&matted)), "other mattes, another field");
-        assert!(Arc::ptr_eq(&first, &field(&plain)), "the same facts reuse the field");
+        let field = |info, p| crate::glow_field_in(&cache, &src, info, p).expect("a light field");
+        let first_field = field(&first, &a);
+        assert!(!Arc::ptr_eq(&first_field, &field(&second, &b)));
+        assert!(Arc::ptr_eq(&first_field, &field(&first, &a)));
+    }
+
+    #[test]
+    fn glow_splits_batches_by_the_area_of_grown_reads() {
+        use crate::{GLOW_TILE, GLOW_TILE_BATCH, GLOW_WHOLE_PIXELS};
+        let src = Rgb32f::new(32, 32);
+        let info = SourceInfo::default();
+        let mut s = DevelopSettings::default();
+        s.detail.nr_luminance = 100.0;
+        let edge = GLOW_TILE * GLOW_TILE_BATCH;
+        let p = crate::plan(&src, &info, &s, &RenderRequest::fit(edge, edge));
+        let batches = crate::glow_tile_batches(&p, 0).expect("grown tiles fit individually");
+        assert!(batches.iter().flatten().any(|(tile, read)| tile != read), "NR adds a read margin");
+        assert!(batches.iter().all(|batch| batch.iter().map(|(_, read)| read.w * read.h).sum::<usize>() <= GLOW_WHOLE_PIXELS));
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), (edge / GLOW_TILE).pow(2));
+        assert!(batches.len() > (edge / GLOW_TILE).pow(2) / GLOW_TILE_BATCH);
+    }
+
+    #[test]
+    fn glow_falls_back_when_a_complete_spot_read_exceeds_its_budget() {
+        use lightcraft_develop::{Spot, SpotMode};
+        use lightcraft_geom::Point;
+        let src = Rgb32f::new(80, 60);
+        let info = SourceInfo::default();
+        let (w, h) = (8000, 6000);
+        let mut s = DevelopSettings::default();
+        s.spots.push(Spot {
+            points: vec![Point::new(1000.0 / w as f64, 1000.0 / h as f64), Point::new(7000.0 / w as f64, 5000.0 / h as f64)],
+            size: 100.0 / w as f64,
+            source_offset: Some(Point::new(100.0 / w as f64, 0.0)),
+            mode: SpotMode::Clone,
+            ..Default::default()
+        });
+        let p = crate::plan(&src, &info, &s, &RenderRequest::fit(w, h));
+        let tile = PixelWindow { x: 0, y: 0, w: crate::GLOW_TILE, h: crate::GLOW_TILE };
+        let read = crate::spots::window_for_spot_reads(&s, &p.full.0, w, h, p.px_per_long, tile).expect("the whole patch fits the spot span");
+        assert!(read.w * read.h > crate::GLOW_WHOLE_PIXELS);
+        assert!(crate::glow_tile_batches(&p, 0).is_none());
     }
 
     /// A window of a frame too large to render whole takes its light from a whole-frame field that
@@ -839,6 +933,7 @@ mod integration_tests {
         let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| [0.1 + 0.00005 * x as f32; 3]));
         let info = SourceInfo::default();
         let mut s = DevelopSettings::default();
+        s.process = lightcraft_develop::Process::V28.version();
         s.effects.dehaze = 50.0;
         s.effects.glow.range = 100.0;
         let mut req = RenderRequest::fit(w, h);

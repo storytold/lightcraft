@@ -25,8 +25,8 @@ LightCraft payload in sidecars. Styles serialize as `bloom`, `diffusion`, `halat
 
 Glow runs after denoise/Lens Blur and before tone mapping on linear Rec.2020 radiance. Highlights
 are extracted before Exposure, so Range selects tones of the scene, and an Exposure edit scales the
-scattered light with the image without computing it again. It preserves HDR headroom and supports every output
-depth. Amount zero and the Effects eye off bypass the operator. Default Glow settings are omitted
+scattered light with the image. Its cached field is reused unless a Lens Blur mask or focus mask reads
+Exposure. Glow preserves HDR headroom and supports every output depth. Amount zero and the Effects eye off bypass the operator. Default Glow settings are omitted
 from serialized settings, preserving old settings hashes. Reset/copy uses explicit defaults.
 The Glow light key (`glow::key`) covers the Glow settings.
 
@@ -38,7 +38,8 @@ stamps or edge replication. Scattering reads zero radiance outside the frame.
 A peak-aware perceptual highlight knee retains saturated emitters. Glow runs on the CPU only: the GPU renderer performs a readback and
 upload when Glow is enabled. Zoom-window renders of frames up to 2.5 MP
 render the whole frame and crop it (exact). A window of a larger frame adds the light field of the
-whole frame instead: the field is computed once for the view and reused by every window
+whole frame instead: the field is cached by source revision (or the complete pixel content for a
+borrowed image), source metadata including mattes, and the upstream stages. Windows at the same scale reuse it
 (`pipeline::glow_field`). Its seed is thresholded on the frame's full-resolution radiance, read in 1024 px
 tiles through every stage before Glow (white balance, tone, defringe, spot removal, the whole frame's red-eye
 corrections, noise reduction with the whole frame's colour-noise model, lens blur). Each tile is processed on a
@@ -49,7 +50,8 @@ once; later windows reuse the cached field. All windows share one field, so tile
 the same crop of the full render the 8-bit difference is at most 3 levels (bright lamps and a 2 px lamp on a
 2.8 MP frame). Whole-frame renders are unchanged.
 
-A Lens Blur strong enough to blur (or a spot that reads too far away) cannot run on tiles. The light field then comes
+Batches hold at most 4.2 MP of reads in total, including margins and complete spot source patches.
+When one read exceeds that budget, a spot source is too far to tile, or Lens Blur emits a pass, the light field comes
 from the whole frame at once, reduced to 4.2 MP when it is larger: in a zoomed view of such a photo, a light smaller
 than that reduction glows less than it does in the export.
 

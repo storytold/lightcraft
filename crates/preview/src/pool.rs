@@ -8,6 +8,9 @@
 //! Native: a fixed set of worker threads, started on first use. wasm32 (no threads): the host
 //! calls [`JobPool::run_inline`] once per frame.
 //!
+//! A host that sleeps between frames installs a wake with [`JobPool::set_wake`]: a worker calls it
+//! after each finished job's result can be received, so the host looks at the pool only then.
+//!
 //! No worker outlives its pool by more than a deadline (issue #620: a render still inside the GPU
 //! driver while the process exits crashes there): [`JobPool::shutdown`] and dropping the pool
 //! discard the queued jobs and wait, bounded, for the running ones.
@@ -18,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Called on a worker thread when a job's result can be received (see [`JobPool::set_wake`]).
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub type Job<R> = Box<dyn FnOnce() -> R + Send>;
 
@@ -57,6 +63,8 @@ struct Shared<S, R> {
     live: Mutex<Vec<std::thread::ThreadId>>,
     #[cfg(not(target_arch = "wasm32"))]
     ended: Condvar,
+    #[cfg(not(target_arch = "wasm32"))]
+    wake: Mutex<Option<Wake>>,
 }
 
 /// How long dropping a pool waits for the jobs still running (see [`JobPool::shutdown`]).
@@ -101,6 +109,8 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 live: Mutex::new(Vec::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 ended: Condvar::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                wake: Mutex::new(None),
             }),
             tx,
             rx,
@@ -149,6 +159,14 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                         if tx.send(done).is_err() {
                             break;
                         }
+                        // free the slot now, so a job queued for it doesn't wait for the host's wake
+                        drop(_free);
+                        // after the send, so the result is there when the host wakes; the lock is
+                        // released before the call
+                        let wake = shared.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
                     }
                 });
                 match spawned {
@@ -160,6 +178,18 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 }
             }
         }
+    }
+
+    /// Call `wake` on a worker thread after each finished job's result can be received (the next
+    /// [`Self::try_recv`] returns it). It must be cheap and must not block. It replaces an earlier
+    /// one, also for jobs already running; [`Self::run_inline`] never calls it. Does nothing on wasm.
+    pub fn set_wake(&self, wake: Wake) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = wake;
     }
 
     /// Stop the pool: queued jobs are dropped, no new one starts, and the call waits up to
@@ -192,10 +222,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         }
     }
 
-    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot.
-    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
+    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot. Returns
+    /// whether it replaced one: a job for the slot that is not replaced has started (or ended).
+    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) -> bool {
         if self.stopped {
-            return; // nothing runs it any more
+            return false; // nothing runs it any more
         }
         self.start();
         self.seq += 1;
@@ -217,7 +248,9 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         if ready {
             cv.notify_one();
         }
+        let did = replaced.is_some();
         drop(replaced);
+        did
     }
 
     /// Change queued jobs' priorities: `f(slot, priority)` returns the new priority, or `None` to
@@ -356,6 +389,15 @@ fn close<S, R>(shared: &Shared<S, R>) {
     drop(queued); // outside the lock: a job may own a lot
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How many times [`stop`] waited for a worker to end on this thread (tests count them).
+    pub(crate) static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Run by [`stop`] on this thread just before it sleeps waiting for a worker, with the worker
+    /// list locked: a test ends its job here to know the sleep really began (and ended on the job).
+    pub(crate) static BEFORE_SLEEP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// [`JobPool::shutdown`]: wait up to `timeout` for the workers to end, without holding the queue
 /// lock, and never for the calling thread (a pool dropped by one of its own jobs).
 #[cfg(not(target_arch = "wasm32"))]
@@ -365,7 +407,14 @@ fn stop<S, R>(shared: &Shared<S, R>, workers: &mut Vec<std::thread::JoinHandle<(
     let t0 = std::time::Instant::now();
     let mut live = shared.live.lock().unwrap_or_else(|e| e.into_inner());
     while live.iter().any(|id| *id != me) {
+        // counted before the deadline check: a caller starved past its budget still came to wait
+        #[cfg(test)]
+        WAITS.with(|n| n.set(n.get() + 1));
         let Some(left) = timeout.checked_sub(t0.elapsed()).filter(|d| !d.is_zero()) else { break };
+        #[cfg(test)]
+        if let Some(f) = BEFORE_SLEEP.with(|h| h.borrow_mut().take()) {
+            f();
+        }
         live = shared.ended.wait_timeout(live, left).unwrap_or_else(|e| e.into_inner()).0;
     }
     let running: Vec<std::thread::ThreadId> = live.iter().copied().filter(|id| *id != me).collect();
