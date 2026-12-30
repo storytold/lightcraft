@@ -74,6 +74,12 @@ pub const SCENE_STOPS: f32 = 5.0;
 /// no mid-tones or with hardly any contrast.
 pub const AUTOMATIC_STOPS: [f32; 2] = [3.5, 7.0];
 
+/// The most density a picture on film is taken to span between its black and white points: a hundred to one in light, or
+/// eleven stops of scene at [`NEGATIVE_GAMMA`], more than a scene and the film's straight part give a negative. A scan
+/// measured past it has something opaque beside the film in it, the holder or a mask, and says nothing about the scene:
+/// the automatic Dynamic Range is then [`DISPLAY_STOPS`].
+pub const FILM_DENSITY: f32 = 2.0;
+
 /// Channel indices in the RGB triples.
 pub const RED: usize = 0;
 pub const GREEN: usize = 1;

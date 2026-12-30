@@ -44,10 +44,16 @@ impl Analysis {
 
     /// The Dynamic Range ([`crate::Params::range`]) that keeps the film's own contrast: the stops of scene the
     /// green channel's density range stands for on a film whose green layer has the given `gamma`, pulled halfway to
-    /// [`crate::SCENE_STOPS`] and kept within [`crate::AUTOMATIC_STOPS`].
+    /// [`crate::SCENE_STOPS`] and kept within [`crate::AUTOMATIC_STOPS`]. [`crate::DISPLAY_STOPS`] for a density range
+    /// past [`crate::FILM_DENSITY`], which no film gives.
     pub fn automatic_range(&self, gamma: f32) -> f32 {
         let gamma = if gamma.is_finite() && gamma > 0.05 { gamma } else { crate::NEGATIVE_GAMMA };
-        let recorded = self.relative_range(crate::GREEN).1 * crate::NEGATIVE_GAMMA / gamma;
+        // (stops of light through the film)
+        let through = self.relative_range(crate::GREEN).1 * crate::NEGATIVE_GAMMA;
+        if through * core::f32::consts::LOG10_2 > crate::FILM_DENSITY {
+            return crate::DISPLAY_STOPS;
+        }
+        let recorded = through / gamma;
         let [lo, hi] = crate::AUTOMATIC_STOPS;
         (0.5 * (crate::SCENE_STOPS + recorded)).clamp(lo, hi)
     }
@@ -174,8 +180,21 @@ mod tests {
         };
         assert!(at(3.0, 0.6) < at(5.0, 0.6) && at(5.0, 0.6) < at(7.0, 0.6));
         assert!((at(5.0, 0.6) - at(5.0, 0.8)).abs() < 1e-3, "the film's own gamma cancels out");
-        assert_eq!((at(0.5, 0.6), at(14.0, 0.6)), (crate::AUTOMATIC_STOPS[0], crate::AUTOMATIC_STOPS[1]));
+        assert_eq!((at(0.5, 0.6), at(10.0, 0.6)), (crate::AUTOMATIC_STOPS[0], crate::AUTOMATIC_STOPS[1]));
         assert!(at(5.0, 0.6) < Analysis::from_base(BASE, [0.6; 3]).automatic_range(f32::NAN), "the base alone: the film's whole range");
+    }
+
+    /// A scan that spans more density than film has (the holder was measured) says nothing about the scene.
+    #[test]
+    fn a_density_range_no_film_has_does_not_set_the_range() {
+        let at = |density: f32| {
+            let white = BASE.map(|b| b * libm::powf(10.0, -density));
+            Analysis::from_scan_values(BASE, BASE, white, Encoding::Linear).unwrap().automatic_range(0.6)
+        };
+        assert_eq!(at(crate::FILM_DENSITY - 0.05), crate::AUTOMATIC_STOPS[1], "dense film");
+        for density in [crate::FILM_DENSITY + 0.05, 3.5] {
+            assert_eq!(at(density), crate::DISPLAY_STOPS, "{density}");
+        }
     }
 
     #[test]

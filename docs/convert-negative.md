@@ -45,7 +45,8 @@ saved in a preset and undone, and previews and exports convert with the same num
      between black and white; fewer render mid-tones brighter, as lab scans do). It is automatic until you
      move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
      range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
-     to 7. Resetting the slider makes it automatic again. Up to process V48 it is 3 until you move it.
+     to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
+     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V48 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
