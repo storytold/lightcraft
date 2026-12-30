@@ -64,7 +64,8 @@ fn result_not_opened(result: &serde_json::Value) -> bool {
 }
 
 /// Whether a command that answered with a result still counts as failed for a runner of several commands: the library
-/// couldn't be saved, an export left photos out, or Edit In or Open Original didn't open every photo.
+/// couldn't be saved, an export left photos out, Edit In made no copy of a photo, or the editor of Edit In or Open
+/// Original didn't open a file. (Photos Open Original skips, such as demo photos and missing files, don't count.)
 pub fn result_failed(result: &serde_json::Value) -> bool {
     result_not_saved(result) || result_left_photos_out(result) || result_not_opened(result)
 }

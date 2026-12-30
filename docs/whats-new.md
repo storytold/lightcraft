@@ -538,9 +538,10 @@
 
 ### A batch of commands stops when the editor doesn't open
 - For agents and scripts: when **Edit In** made its copies but the editor didn't open them, or a photo got no copy, a
-  batch counted the step as done and went on. The same went for **Open Original** when only some files opened. The MCP
-  `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as failed and keep its
-  result, which names the copies. A batch stops there unless it is told to go on (issue #7405).
+  batch counted the step as done and went on. The same went for **Open Original** when the editor didn't open some of
+  the files. The MCP `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as
+  failed and keep its result, which names what was copied or opened. `command_batch` and `run` stop there unless told to
+  go on; `snapshot` goes on and exits non-zero (issue #7405).
 
 ## 0.24.0 (2026-12-24)
 
