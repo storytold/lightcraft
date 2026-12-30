@@ -117,7 +117,8 @@ fn attach_ellipse(j: [f64; 4], rx: f64, ry: f64, angle: f64) -> Option<(f64, f64
 
 /// Put heal spot `spot`, placed on the corrected image of `frame`, on the photo before the warp ([`Spot::on_photo`]), as
 /// [`attach`] does a mask. It stays a circle: its size follows the warp's scale where the spot starts. One with a place
-/// the warp takes nowhere (past the horizon of a strong perspective) is left alone.
+/// the warp takes nowhere (past the horizon of a strong perspective) is left alone, and so is one with a place far out
+/// of the picture that strong distortion folds back into it: the photo shows that content elsewhere.
 pub fn attach_spot(spot: &mut Spot, frame: &Frame) {
     if spot.on_photo {
         return;
@@ -126,7 +127,9 @@ pub fn attach_spot(spot: &mut Spot, frame: &Frame) {
     if let (Some(_), Some(&first)) = (f.mask_warp(), spot.points.first()) {
         let points: Vec<_> = spot.points.iter().map(|p| f.norm_to_mask(*p)).collect();
         let source = spot.source_offset.map(|o| f.norm_to_mask(first + o.to_vec()));
-        if !points.iter().chain(&source).all(|p| p.x.is_finite() && p.y.is_finite()) {
+        let from = spot.points.iter().copied().chain(spot.source_offset.map(|o| first + o.to_vec()));
+        let returns = |p: Point, on: Point| shown_at(&f, on).is_some_and(|q| p.dist(q) < 1e-3);
+        if !from.zip(points.iter().chain(&source)).all(|(p, on)| returns(p, *on)) {
             return;
         }
         spot.size *= warp_scale(&f, first);
@@ -569,6 +572,27 @@ mod tests {
         assert!(moved.points.iter().zip(&own.points).all(|(a, b)| a.x > b.x + 0.005 && (a.y - b.y).abs() < 0.01), "{moved:?}");
         let back = spot_on_frame(&moved, &frame);
         assert!(back.points.iter().zip(&edited.points).all(|(a, b)| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6), "{back:?}");
+    }
+
+    /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where
+    /// that place is out of sight.
+    #[test]
+    fn a_spot_reaching_far_out_of_the_picture_is_not_folded_into_it() {
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        let frame = Frame::new(300, 200, &s, false);
+        let (inside, outside) = (Point::new(0.4, 0.5), Point::new(1.5, -0.5));
+        let folded = frame.for_mask(true).norm_to_mask(outside);
+        assert!((0.0..1.0).contains(&folded.x) && (0.0..1.0).contains(&folded.y), "{folded:?}");
+        let near = Some(Point::new(0.1, 0.0));
+        let far = Some(Point::new(outside.x - inside.x, outside.y - inside.y));
+        for (points, source_offset, goes) in [(vec![inside], near, true), (vec![inside, outside], near, false), (vec![inside], far, false)] {
+            let spot = Spot { points, source_offset, ..Default::default() };
+            let mut on = spot.clone();
+            attach_spot(&mut on, &frame);
+            assert_eq!(on.on_photo, goes, "{on:?}");
+            assert!(goes || on == spot, "{on:?}");
+        }
     }
 
     #[test]

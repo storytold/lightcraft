@@ -523,3 +523,35 @@ fn an_upright_mode_alone_is_worked_out_for_a_photo_with_spots() {
     s.execute("spot.add", &json!({"points": [[0.3, 0.35]], "source": [0.1, 0.05]})).unwrap();
     assert!(set(&mut s));
 }
+
+/// The same in a drag, where a spot is moved before the drag is stored: it ends up where the drag showed it.
+#[test]
+fn a_spot_moved_in_a_drag_that_brings_an_upright_mode_stays_where_it_was_put() {
+    // straight lines, photographed with a camera held askew
+    let dir = super::TestDir::new("spot-upright-drag");
+    let (sin, cos) = 3.5_f64.to_radians().sin_cos();
+    let img = lightcraft_raster::Rgba8::from_fn(720, 480, |x, y| {
+        let (x, y) = (x as f64 - 360.0, y as f64 - 240.0);
+        let from_line = |at: f64| (at.rem_euclid(48.0) - 24.0).abs();
+        let near = from_line(x * cos - y * sin).min(from_line(x * sin + y * cos));
+        let v = (40.0 + near.min(3.0) * 60.0) as u8;
+        [v, v, v, 255]
+    });
+    let file = dir.join("lines.png");
+    std::fs::write(&file, lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("spot.add", &json!({"points": [[0.1, 0.15]], "source": [0.1, 0.05]})).unwrap();
+    let shown = |s: &Session| s.spots_on_frame(id, &s.develop_of(id).unwrap())[0].points[0];
+    let plain = shown(&s);
+    s.begin_interaction("Sync").unwrap();
+    s.execute("develop.merge", &json!({"settings": {"geometry": {"upright": "level"}}})).unwrap();
+    let corrected = shown(&s);
+    assert!(plain.dist(corrected) > 1e-3, "the photo gets a correction: {plain:?} {corrected:?}");
+    s.execute("spot.update", &json!({"index": 0, "move": [0.05, 0.02]})).unwrap();
+    let moved = shown(&s);
+    s.end_interaction().unwrap();
+    assert!(moved.dist(lightcraft_geom::Point::new(corrected.x + 0.05, corrected.y + 0.02)) < 1e-6, "{corrected:?} {moved:?}");
+    assert!(moved.dist(shown(&s)) < 1e-6);
+}

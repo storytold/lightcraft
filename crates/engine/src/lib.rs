@@ -3183,6 +3183,16 @@ impl Session {
                     }
                 }
             }
+            // (an automatic Upright this step brings without its correction is worked out now, not only once the drag ends:
+            // a spot moved in between is placed by it. Pixels that don't load are not asked for again on every step)
+            let first = self.interaction.as_ref().is_some_and(|i| i.history_control.is_none());
+            if spots_need_upright(&shown) && (first || !spots_need_upright(&shown_now)) {
+                let mut op = Op::SetDevelop { id, settings: Arc::new(shown.clone()), label: label.into(), edited: None };
+                self.solve_upright_in(&mut op);
+                if let Op::SetDevelop { settings, .. } = op {
+                    shown = Arc::unwrap_or_clone(settings);
+                }
+            }
             // (a spot added or moved in this drag stays on its content through the rest of it too)
             if shown.spots.iter().any(|s| !s.on_photo)
                 && !lightcraft_pipeline::upright::needs_resolution(&shown)
@@ -3321,7 +3331,7 @@ impl Session {
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
-                if lightcraft_pipeline::upright::needs_resolution(settings) && settings.spots.iter().any(|s| s.on_photo) {
+                if spots_need_upright(settings) {
                     asked.push((at, *id, settings.clone()));
                 }
                 at += 1;
@@ -4509,6 +4519,12 @@ mod tests;
 use tests::face_recognize as tests_face_recognize;
 #[cfg(test)]
 use tests::xmp as tests_xmp;
+
+/// Whether `d` has heal spots on the photo before the warp and an automatic Upright without its correction, so that only a
+/// render would know where the corrected picture shows them.
+fn spots_need_upright(d: &DevelopSettings) -> bool {
+    d.spots.iter().any(|s| s.on_photo) && lightcraft_pipeline::upright::needs_resolution(d)
+}
 
 /// `settings` with `spots` for its own, if there are any.
 fn with_spots(mut settings: Arc<DevelopSettings>, spots: Option<Vec<lightcraft_develop::Spot>>) -> Arc<DevelopSettings> {
