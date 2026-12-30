@@ -2075,8 +2075,10 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.tool = "wbPicker".into();
                 }
                 "mixerPicker" | "vignetteCenter" => {
-                    // (a targeted-adjustment drag in progress is finished first: the pick would be one more preview in it)
-                    if matches!(app.gesture, Some(crate::panels::detail::Gesture::Targeted { .. })) {
+                    // (a drag in progress is finished first, a targeted adjustment or of a mask's handle: the pick would be
+                    // one more preview in it)
+                    use crate::panels::detail::Gesture;
+                    if matches!(app.gesture, Some(Gesture::Targeted { .. } | Gesture::MaskHandle { .. })) {
                         app.gesture = None;
                         app.end_drag();
                     }

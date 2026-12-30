@@ -51,6 +51,17 @@ fn a_chosen_vignette_center_turns_with_the_photo_and_is_copied() {
     s.execute("develop.paste", &json!({})).unwrap();
     assert_eq!(center(&s, a), None, "the copy says: the crop's centre");
 
+    // Auto Sync carries the whole point, also when only half of it changes
+    s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.vignetteCenter", &json!({"x": 0.3, "y": 0.9})).unwrap();
+    assert_eq!((center(&s, a), center(&s, b)), (Some(Point::new(0.3, 0.9)), Some(Point::new(0.3, 0.9))));
+    s.execute("develop.vignetteCenter", &json!({})).unwrap();
+    assert_eq!((center(&s, a), center(&s, b)), (None, None));
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+
     // the point goes with the section's reset
     s.execute("develop.vignetteCenter", &json!({"x": 0.2, "y": 0.9})).unwrap();
     s.execute("develop.resetSection", &json!({"section": "vignette"})).unwrap();

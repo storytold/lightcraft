@@ -3402,6 +3402,13 @@ impl Session {
             {
                 c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
             }
+            // So does the vignette's center, one point (null when it is the crop's again): half of it is no setting for a
+            // photo without one.
+            if let Some(vignette) = o.get_mut("vignette").and_then(Value::as_object_mut)
+                && vignette.contains_key("center")
+            {
+                vignette.insert("center".into(), new_json["vignette"]["center"].clone());
+            }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
             // Switching the conversion on sends it too, also through the section eye, where the

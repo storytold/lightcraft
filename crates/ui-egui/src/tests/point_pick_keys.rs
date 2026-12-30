@@ -595,11 +595,16 @@ fn the_vignettes_center_is_chosen_on_the_photo_and_put_back() {
     h.step();
     assert_eq!(develop(&h).vignette.center, None);
 
-    // (a targeted-adjustment drag in progress ends first, or the pick would be a part of it)
-    h.app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"})).unwrap();
-    h.app.gesture = Some(crate::panels::detail::Gesture::Targeted { at: lightcraft_geom::Point::new(0.5, 0.5), acc: 0.0 });
-    arm(&mut h, "vignetteCenter");
-    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
+    // (a drag in progress, a targeted adjustment or of a mask's handle, ends first, or the pick would be a part of it)
+    use crate::panels::detail::Gesture;
+    let start = lightcraft_geom::Point::new(0.5, 0.5);
+    let shape = lightcraft_develop::MaskShape::Linear { start, end: lightcraft_geom::Point::new(0.5, 0.7) };
+    for held in [Gesture::Targeted { at: start, acc: 0.0 }, Gesture::MaskHandle { mask: 1, comp: 0, handle: 0, original_shape: shape }] {
+        h.app.run("develop.beginInteraction", json!({"label": "Drag"})).unwrap();
+        h.app.gesture = Some(held);
+        arm(&mut h, "vignetteCenter");
+        assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is finished");
+    }
     let r = h.request("ui.clickWidget", json!({"id": "canvas:image", "fx": 0.5 + BIG, "fy": 0.5}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
