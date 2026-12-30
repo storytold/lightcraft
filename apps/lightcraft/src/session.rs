@@ -10,6 +10,20 @@ use super::{keep_awake, reduce_motion, screen_profile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use lightcraft_ui_egui::ScreenProfile;
 
+/// Storage Craft, with linked copies kept beside the settings. `STORAGE_CRAFT_ORIGIN` names another server for
+/// development; the client accepts plain HTTP only from this computer. Off in runs that keep no settings.
+fn storage_craft() -> Option<lightcraft_storage::Options> {
+    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
+        return None;
+    }
+    Some(lightcraft_storage::Options {
+        origin: std::env::var("STORAGE_CRAFT_ORIGIN").unwrap_or_else(|_| "https://storage.craft.ing".into()),
+        app: "lightcraft".into(),
+        callback: "/storage/callback".into(),
+        folder: lightcraft_engine::config::config_dir()?.join("Storage Craft"),
+    })
+}
+
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
 pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
@@ -76,6 +90,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         open_with: Some(Box::new(editors::open_with)),
         open_all_with: Some(Box::new(editors::open_all_with)),
         check_editor: Some(Box::new(editors::check)),
+        storage_craft: storage_craft(),
         open_url: Some(Box::new(|url: &str| super::platform::open_url(url))),
         reveal: Some(Box::new(|path: &str| {
             if cfg!(any(target_os = "linux", target_os = "freebsd")) {

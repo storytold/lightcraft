@@ -66,6 +66,8 @@ pub mod softpaint;
 pub mod space_hand;
 pub mod startup;
 pub mod state;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod storage_craft;
 pub mod sync;
 pub mod tasks;
 pub mod theme;
@@ -500,6 +502,9 @@ pub struct LightcraftApp {
     /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
     #[cfg(not(target_arch = "wasm32"))]
     pub immich_task: Option<immich::ImmichTask>,
+    /// The Storage Craft connection (File ▸ Storage Craft…).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub storage_craft: storage_craft::StorageCraft,
     /// Control-channel `immich.import` requests waiting for their run to end, by the run's job id
     /// ([`immich::answer_waiting`]).
     #[cfg(not(target_arch = "wasm32"))]

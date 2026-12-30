@@ -202,6 +202,11 @@ pub enum Dialog {
     Immich {
         opts: Box<crate::immich::ImmichDialog>,
     },
+    /// Photos in Storage Craft (File ▸ Storage Craft…). Native only, like the Immich import.
+    #[cfg(not(target_arch = "wasm32"))]
+    StorageCraft {
+        opts: crate::storage_craft::StorageDialog,
+    },
     /// Edit the colour label names (red, yellow, green, blue, purple; empty = the colour's name).
     LabelNames {
         names: Vec<String>,

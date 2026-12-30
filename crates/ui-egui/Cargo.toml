@@ -31,6 +31,7 @@ log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lightcraft-immich = { workspace = true }
+lightcraft-storage = { workspace = true }
 lightcraft-codecs = { workspace = true }
 craft-update = { workspace = true }
 # Agents in the open window: the agent link host and the Settings › AI Agents page.
@@ -39,6 +40,8 @@ craft = { workspace = true, features = ["automation-agents"] }
 [dev-dependencies]
 # `ScreenshotSlot::detached` stands in for the renderer in the screenshot lifecycle tests
 craft = { workspace = true, features = ["screen-testing"] }
+# reads the consent address in the Storage Craft window's tests; already linked through lightcraft-storage
+url = "2"
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 lightcraft-raw = { workspace = true }

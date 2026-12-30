@@ -204,6 +204,17 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
     }
 }
 
+/// The Storage Craft window acts through its own buttons; the browser build has none.
+fn is_storage_craft(dlg: &Dialog) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return matches!(dlg, Dialog::StorageCraft { .. });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dlg;
+        false
+    }
+}
+
 /// A dialog that only shows something: one Close, nothing to confirm or cancel. (Synchronize
 /// Folder is one when its folder turned out up to date.)
 pub(super) fn only_shows(dlg: &Dialog) -> bool {
@@ -220,4 +231,5 @@ pub(super) fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ViewOptions
             | Dialog::MergeResult { .. }
     ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
+        || is_storage_craft(dlg)
 }

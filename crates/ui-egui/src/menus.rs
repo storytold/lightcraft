@@ -94,6 +94,10 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "file.addFolder" => app.services.pick_folder.is_some() && !crate::lightroom_import::is_running(app),
         // (native: browser runs on worker thread over `lightcraft-immich`; and server
         // must passed test in Settings ▸ Integrations first)
+        #[cfg(not(target_arch = "wasm32"))]
+        "file.storageCraft" => app.services.storage_craft.is_some(),
+        #[cfg(target_arch = "wasm32")]
+        "file.storageCraft" => false,
         "file.importImmich" => !cfg!(target_arch = "wasm32") && app.session.immich_servers.iter().any(|s| s.verified),
         // a host with no catalog dialog has it off, as its empty library leaves the button out; the
         // browser build can't read a catalog at all, whatever picker its host offers (#3655)

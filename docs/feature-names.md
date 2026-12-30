@@ -65,3 +65,10 @@ The three metadata fields for scanned film (#5897) are labelled **Film stock**, 
 ## Measure Selection as a Roll and Negative Measurement
 
 The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
+
+## Storage Craft (file.storageCraft)
+
+The File menu's **Storage Craft…** opens the window for files in Storage Craft, and is named after that product of ours. The
+buttons **Get Latest Version**, **Use Mine** and **Use Theirs** are plain descriptions of what they do.
+
+No trademark list or register was searched for these words. This is a naming record, not a legal determination.

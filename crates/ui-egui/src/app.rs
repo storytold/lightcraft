@@ -317,6 +317,8 @@ impl LightcraftApp {
             immich_task: None,
             #[cfg(not(target_arch = "wasm32"))]
             immich_replies: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            storage_craft: Default::default(),
             trash_run: None,
             trash_erase_later: Default::default(),
             lightroom: None,

@@ -264,6 +264,8 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { .. } => 780.0,
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StorageCraft { .. } => 560.0,
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
         Dialog::Print => 1100.0,
@@ -983,6 +985,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
         Dialog::ViewOptions => "View Options",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StorageCraft { .. } => "Storage Craft",
     }
     .to_string()
 }
@@ -1120,6 +1124,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::SynchronizeFolder { .. } => "Synchronize",
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
         Dialog::RenamePerson { .. } => "Rename",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StorageCraft { .. } => "Close",
         // the dialogs that only show something, or a model file that can't be used
         Dialog::About
         | Dialog::Shortcuts
@@ -2691,6 +2697,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::Import { opts } => crate::import::body(app, ui, opts),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::body(app, ui, opts),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StorageCraft { opts } => crate::storage_craft::body(app, ui, opts),
         // (Settings is never taller than `body_max`, so the scroll area round it never
         // scrolls: its tab bar stays put and its pages scroll by themselves)
         Dialog::Settings { tab } => crate::panels::settings::window(app, ui, tab, body_max),
