@@ -645,10 +645,12 @@ old
 
     #[test]
     fn counts_lines_only_inside_the_reference_root() {
-        let root = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = std::fs::canonicalize(crate::root().join("xtask")).unwrap();
         let src = root.join("src");
         assert_eq!(referenced_lines(&src, Some(&root)), Some(0));
-        assert_eq!(referenced_lines(&root.join("Cargo.toml"), Some(&root)), Some(include_str!("../Cargo.toml").lines().count()));
+        let manifest = root.join("Cargo.toml");
+        let lines = std::fs::read_to_string(&manifest).unwrap().lines().count();
+        assert_eq!(referenced_lines(&manifest, Some(&root)), Some(lines));
         assert_eq!(referenced_lines(&root, Some(&src)), None);
     }
 
