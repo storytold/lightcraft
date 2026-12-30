@@ -846,7 +846,8 @@ fn a_hidden_photo_is_not_rated_right_after_the_view_is_set() {
         h.settle(SETTLE);
         assert!([set, rate].iter().all(|reply| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "{view}");
         let rating = |id| h.app.session.catalog.photo(id).unwrap().rating;
-        assert_eq!((rating(ids[0]), rating(ids[1])), (3, 1), "{view}");
+        let active = h.app.session.active().expect("a photo on show");
+        assert_eq!((rating(active), rating(ids[1])), (3, 1), "{view}");
     }
 }
 
