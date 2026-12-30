@@ -18,8 +18,8 @@ pub(crate) struct MovingSidecarRead<'a> {
 }
 
 /// Which of a photo's sidecars one is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KnownBy {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownBy {
     /// The one that the photo's record names as read.
     Read,
     /// One that Find Missing Photos saw, where the record names none.
@@ -186,20 +186,22 @@ impl Session {
         result.map_err(EngineError::Other)
     }
 
-    /// The packets of the completed repairs `landed` are beside their photos again: the photos that had read them have
-    /// still read them ([`PacketRead`]). Not a photo that points at another file by now, or has read another
-    /// sidecar or been saved since.
+    /// The packets of the completed repairs `landed` are beside their photos again: the photos that had read or saved them
+    /// have still done so ([`PacketRead`]). Not a photo that points at another file by now, or has read, or saved, another
+    /// sidecar since.
     pub(crate) fn restore_packet_reads(&mut self, landed: &[SidecarMove]) {
         for (repair, read) in landed.iter().flat_map(|repair| repair.reads.iter().map(move |read| (repair, read))) {
             let photo = self.catalog.photo(read.photo).filter(|_| read.library == self.library_generation());
-            if let Some(was) = &read.found {
+            if read.known == KnownBy::Found {
                 let at_path = photo.is_some_and(|p| p.library_file() == Some(read.path.as_str()));
                 if let Some(now) = crate::sidecar::SidecarEnding::of(&repair.to, &read.path).filter(|_| at_path) {
-                    self.found_sidecar_moved(read.photo, was, &now, &repair.from, &repair.to);
+                    self.found_sidecar_moved(read.photo, &read.ending, &now, &repair.from, &repair.to);
                 }
                 continue;
             }
-            let Some(op) = photo.and_then(|p| crate::sidecar::sidecar_returned(p, &read.path, &repair.to)) else { continue };
+            let Some(op) = photo.and_then(|p| crate::sidecar::sidecar_returned(p, &read.path, &repair.to, read.known == KnownBy::Saved)) else {
+                continue;
+            };
             if let Err(e) = self.apply_system(op) {
                 log::warn!("{}: the sidecar counts as unread: {e}", repair.to.display());
             }
@@ -210,13 +212,14 @@ impl Session {
     /// the queued repair of that very packet, for when it follows.
     pub(crate) fn keep_packet_reads(&self, reads: &[MovingSidecarRead<'_>], e: &mut BatchMoveError) {
         // (a record that names no sidecar loses nothing, and must not be given one: what the search saw follows the packet)
-        for read in reads.iter().filter(|read| read.known != KnownBy::Saved && e.stuck.iter().any(|(_, to)| to == read.destination)) {
+        for read in reads.iter().filter(|read| e.stuck.iter().any(|(_, to)| to == read.destination)) {
             for repair in e.pending_sidecars.iter_mut().filter(|repair| repair.from == read.source) {
                 repair.reads.push(PacketRead {
                     library: self.library_generation(),
                     photo: read.photo.id,
                     path: read.destination.to_owned(),
-                    found: (read.known == KnownBy::Found).then(|| read.ending.clone()),
+                    known: read.known,
+                    ending: read.ending.clone(),
                 });
             }
         }

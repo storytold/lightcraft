@@ -282,6 +282,42 @@ fn a_packet_that_a_repair_brings_back_is_still_the_one_that_was_read() {
     }
 }
 
+/// `a.xmp` was read and `a.jpg.xmp` saved, and a rename leaves one of them behind: the repair brings it back as what it was,
+/// and the other one stays what it is. So a title cleared since is cleared in the saved one (review of #6787).
+#[test]
+fn a_repair_keeps_the_read_and_the_saved_sidecar_apart() {
+    for left in ["xmp", "jpg.xmp"] {
+        let root = crate::tests_xmp::temp_dir("repair-keeps-saved");
+        let (a, b) = (root.join("a.jpg"), root.join("Trip.jpg"));
+        let packet = |rating| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating, ..Default::default() }, None);
+        crate::tests_xmp::write_jpeg_xmp(&a, &packet(None));
+        std::fs::write(a.with_extension("xmp"), packet(Some(2))).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [a]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let ids = json!([id.0]);
+        std::fs::write(a.with_extension("jpg.xmp"), packet(None)).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full"})).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+        let record = s.catalog.photo(id).unwrap().sidecar_read_profile.clone();
+        assert!(sidecar_saved(s.catalog.photo(id).unwrap()).is_some());
+        s.xmp.auto_write = false;
+        let fs = PartialRename { sidecar: a.with_extension(left), photo: b.clone() };
+        let plans = s.plan_rename_with(&fs, &[id], "Trip", 1);
+        assert!(s.apply_rename_with(&fs, &plans).is_err());
+        assert!(!queued(&s).is_empty(), "{left}");
+        assert_ne!(s.catalog.photo(id).unwrap().sidecar_read_profile, record, "{left}: one is not there");
+        s.xmp.auto_write = true;
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        assert!(queued(&s).is_empty(), "{left}");
+        assert_eq!(s.catalog.photo(id).unwrap().sidecar_read_profile, record, "{left}");
+        let saved = std::fs::read_to_string(b.with_extension("jpg.xmp")).unwrap();
+        assert_eq!(lightcraft_meta::parse_xmp(&saved).unwrap().metadata.title, None, "{left}");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// The same for a sidecar that only Find Missing Photos knows to be the one that was read, when the repair brings it to the
 /// photo under another ending, as `Trip.xmp` would be `Trip.dng`'s. Also when it is copied there, because `a.png` keeps
 /// `a.xmp`, by the repair or by the rename itself; not when another file is in its place by then (review of #6787).

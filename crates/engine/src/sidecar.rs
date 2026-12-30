@@ -1619,12 +1619,19 @@ pub(crate) fn sidecar_moved(p: &Photo, planned: Option<&Option<String>>, read: O
     (&profile != planned.unwrap_or(&p.sidecar_read_profile)).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
-/// The op for `p` when the packet it had read, which a move of its file to `path` had left behind, is now at `sidecar`
-/// beside it. `None` when `p` points at another file by now, or has read another sidecar or been saved since.
-pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path) -> Option<Op> {
-    let (profile, None) = sidecar_read(p).filter(|_| file_path(p) == Some(path))? else { return None };
+/// The op for `p` when the packet it had read, or only `saved`, which a move of its file to `path` had left behind, is now at
+/// `sidecar` beside it. `None` when `p` points at another file by now, or has read (or saved) another sidecar since.
+pub(crate) fn sidecar_returned(p: &Photo, path: &str, sidecar: &Path, saved: bool) -> Option<Op> {
+    let (profile, was_read) = sidecar_read(p).filter(|_| file_path(p) == Some(path))?;
+    let was_saved = sidecar_saved(p);
     let ending = SidecarEnding::of(sidecar, path)?;
-    Some(Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, Some(&ending), None)) })
+    let (read, saved) = match saved {
+        true if was_saved.is_none() => (was_read, Some(ending)),
+        false if was_read.is_none() => (Some(ending), was_saved),
+        _ => return None,
+    };
+    let profile = Some(record(profile, read.as_ref(), saved.as_ref().filter(|saved| read.as_ref() != Some(*saved))));
+    (profile != p.sidecar_read_profile).then_some(Op::SetSidecarReadProfile { id: p.id, profile })
 }
 
 /// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
