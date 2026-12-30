@@ -294,12 +294,18 @@ impl MapState {
     }
 }
 
-/// Write the key file atomically, readable by its owner only where the system has such modes.
+/// Write the key file atomically. On Unix a key is stored readable by its owner only: the open file is
+/// checked, and a file system that does not grant that refuses the save (`PermissionDenied`), so the key
+/// is never stored readable by others. Elsewhere the folder's permissions apply and nothing is checked.
+/// Clearing the key writes no secret, so it needs no private file and always goes through.
 fn write_key_file(path: &std::path::Path, file: &KeyFile) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let data = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
+    if file.esri_api_key.is_none() {
+        return lightcraft_catalog::safe_file::write_atomic(path, &data);
+    }
     // owner-only from its creation, not after the key is on disk
     lightcraft_catalog::safe_file::write_atomic_private(path, &data)
 }

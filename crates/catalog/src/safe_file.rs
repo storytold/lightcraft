@@ -528,8 +528,8 @@ impl<W: Write> Write for ChecksumWriter<W> {
     }
 }
 
-/// A new, empty temp file next to `path` (hidden, unique in this process and folder). When
-/// `private`, it is created readable by its owner only (`0600` on Unix) before any byte is written.
+/// Create an empty temp file next to `path`. For private files, request owner-only access
+/// on Unix. Some mounts override this mode, so `fill_temp` checks the open file.
 fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     if path.file_name().is_none() {
@@ -559,8 +559,26 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
 /// Write a temp file next to `path` with what `fill` writes, synced to disk when `sync`. On
 /// failure the temp file is removed. Returns its path, length and open handle.
 fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64, File)> {
-    let (tmp, file) = create_temp(path, private)?;
+    fill_temp(create_temp(path, private)?, sync, private, fill)
+}
+
+fn fill_temp(
+    (tmp, file): (PathBuf, File),
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<(PathBuf, u64, File)> {
+    #[cfg(not(unix))]
+    let _ = private;
     let r = (|| {
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file system did not grant owner-only access"));
+            }
+        }
         let limit = FAIL_AFTER.with(Cell::get);
         let mut w = Limited { inner: io::BufWriter::with_capacity(1 << 20, file), n: 0, limit };
         fill(&mut w)?;
@@ -604,7 +622,11 @@ pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io
 
 /// [`write_atomic`] for a secret (an API key): the temp file is created readable by its owner only
 /// (`0600` on Unix) before any byte is written, so the content is never readable by other users,
-/// not even while it is written. Elsewhere the folder's permissions apply.
+/// not even while it is written. On Unix the open temp file is also checked before the first byte:
+/// when the file system did not make it owned by the current user and closed to group and others (a
+/// mount that supplies its own mode or owner, such as FAT/exFAT or CIFS with `file_mode`), the write
+/// fails with `PermissionDenied` and nothing is stored, rather than keeping a secret readable by
+/// others. Elsewhere the folder's permissions apply.
 pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
     replace_with(path, true, true, &mut |w| w.write_all(data)).map(|_| ())
 }
@@ -771,6 +793,11 @@ fn rename_retrying(
 /// the file only appears once it is complete, synced and read back identical.
 pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     write_new_unique(&mut std::iter::once(path.to_path_buf()), data).map(|_| ())
+}
+
+/// Like [`write_new`], with the owner-only permissions of [`write_atomic_private`].
+pub fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_new_unique_inner(&mut std::iter::once(path.to_path_buf()), data, true).map(|_| ())
 }
 
 /// Publish complete files in order. The caller holds the export lock across publication
@@ -1030,11 +1057,15 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
 /// Like [`write_new_unique`], also returns the verified file handle so a caller can track the
 /// file it created even if the name is reused later.
 pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<(PathBuf, File)> {
+    write_new_unique_inner(candidates, data, false)
+}
+
+fn write_new_unique_inner(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8], private: bool) -> io::Result<(PathBuf, File)> {
     let mut candidates = candidates.peekable();
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (tmp, _, mut file) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    let (tmp, _, mut file) = write_temp(&first, true, private, &mut |w| w.write_all(data))?;
     #[cfg(windows)]
     require_new_output_id(&tmp, &file)?;
     let r = (|| {
@@ -1828,6 +1859,26 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"replacement");
         assert_eq!(fs::read(displaced).unwrap(), b"damaged log");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_write_refuses_shared_permissions_before_the_first_byte() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp("private-shared");
+        let path = dir.join("report.json");
+        for mode in [0o640, 0o604] {
+            let (tmp, file) = create_temp(&path, true)?;
+            // Simulate a mount that supplies its own permissions despite the requested 0600.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            let held = file.try_clone()?;
+            let result = fill_temp((tmp, file), true, true, &mut |w| w.write_all(b"draft"));
+            assert_eq!(held.metadata()?.len(), 0);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(names(&dir).is_empty());
+        }
+        fs::remove_dir(dir)
     }
 
     #[test]

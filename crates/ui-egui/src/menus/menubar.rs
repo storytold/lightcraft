@@ -386,6 +386,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "app.shortcuts",
             "app.systemInfo",
             "app.openLogFolder",
+            "app.showMetadataRecoveryFolder",
             "@Debug",
             "---",
             "app.checkForUpdates",
@@ -500,6 +501,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
+        "app.showMetadataRecoveryFolder" => app.services.metadata_recovery_dir.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => trash_files::local_delete(app) || !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)

@@ -66,6 +66,10 @@ jobs:
           fi
         fi
         RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${affected[@]}"
+        # The local Cargo patch is outside the workspace, so the shards cannot discover its tests.
+        if [[ "$GATE_SHARD" == 1 ]]; then
+          RUST_TEST_THREADS=2 cargo test --manifest-path vendor/egui-wgpu/Cargo.toml --target-dir target --features wayland-hdr,x11 --lib -- --nocapture
+        fi
       # A cold build (no rolling entry to restore: the nightly run, a Cargo.lock or toolchain change) compiled for
       # 26-33 min a shard on the fork, then ~17 min of tests; a hung test is still stopped well before the
       # unsharded gate's 140.

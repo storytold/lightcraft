@@ -2574,6 +2574,7 @@ mod tests {
                     first_pixel: None,
                     pixels: Some(crate::render::RetainedPixels::Shared(Arc::new(blue))),
                     native: Some(egui::TextureId::User(n)),
+                    hdr: None,
                     slide_photo: None,
                 },
             );

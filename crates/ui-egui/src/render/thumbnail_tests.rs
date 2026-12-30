@@ -355,6 +355,7 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
         full_res: false,
         first_pixel: None,
         pixels: None,
+        hdr: None,
         native: None,
         slide_photo: None,
     };
@@ -987,6 +988,44 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
     let shot = cpu.get(&id).expect("the headless screenshot has the view's pixels");
     assert_eq!(shot.image.size, [w, h]);
     assert_eq!(shot.image.pixels[4], egui::Color32::from_rgb(40, 100, 200));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_native_draft_presents_only_its_own_hdr_rendition() {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default(), Default::default()) {
+        Ok(fixture) => fixture,
+        Err(why) => {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+            return;
+        }
+    };
+    let photo = PhotoId(1);
+    for (exposure, highlight) in [(0.0, Some(1.5)), (1.0, Some(2.0)), (2.0, None)] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: photo, settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.loupe_job(photo, 64, 64, true).unwrap().draft().with_hdr_display(true);
+        app.renderer.request(Slot::Main, job, 100);
+        let (slot, job) = take_job(&work);
+        let mut result = job.run();
+        let request = result.request_id;
+        let rendered = result.rendered.as_mut().unwrap();
+        rendered.image = lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() };
+        rendered.deep = highlight.map(|value| lightcraft_pipeline::DeepImage {
+            width: frame.width,
+            height: frame.height,
+            space: lightcraft_pipeline::OutputSpace::Srgb,
+            samples: lightcraft_pipeline::DeepSamples::F32(vec![value; frame.width * frame.height * 3]),
+        });
+        result.frame = Some(frame.clone());
+        finish(&mut app, &work, &ctx, slot, result);
+
+        let shown = &app.renderer.textures[&Slot::Main];
+        assert_eq!(shown.id(), egui::TextureId::User(7), "the native SDR fallback stays registered");
+        assert_eq!(shown.hdr.as_ref().map(|pixels| pixels.key), highlight.map(|_| request));
+    }
 }
 
 /// Releasing a slot (a zoomed loupe leaving its window, a Compare region) lets go of its
@@ -3862,4 +3901,40 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     assert_eq!(app.renderer.thumb_jobs_built, 2, "the changed profile's thumbnail is asked for again");
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
+}
+
+#[test]
+fn a_profiled_second_grid_uses_the_larger_thumbnail_held_for_an_online_only_original() {
+    use lightcraft_codecs::{NamedSpace, icc};
+    use lightcraft_engine::display::Display;
+    let mut session = Session::new();
+    session.media.online_only = |_| true;
+    let id = PhotoId(1);
+    let photo = Photo::new(id, Source::File { path: "cloud/a.jpg".into() }, "a.jpg", "JPEG", 1200, 800, "");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let job = session.thumb_job(id, 384).unwrap();
+    let (cache, key) = job.cache.as_ref().unwrap();
+    let mut image = lightcraft_raster::Rgba8::from_fn(384, 256, |_, _| [245, 20, 50, 255]);
+    assert!(cache.put_at(job.cache_generation, *key, Arc::new(image.clone())));
+    let p3 = Display::from_bytes("p3.icc", &icc::write_named(NamedSpace::DisplayP3)).unwrap();
+    let mut renderer = Renderer { keep_pixels: true, ..Renderer::default() };
+    renderer.set_scrgb_window(true);
+    p3.profile.from_srgb(&mut image).unwrap();
+    renderer.set_display(Some(Arc::new(p3)));
+    renderer.remember_thumb(session.catalog.photo(id).unwrap(), 384, job.key, false, 10);
+    renderer.request(Slot::Thumb(id), job, 10);
+    let ctx = egui::Context::default();
+    let wait = |r: &mut Renderer, s: &mut Session| {
+        while r.wait_for_worker(std::time::Duration::from_secs(10)) {
+            r.poll(&ctx, s);
+        }
+    };
+    wait(&mut renderer, &mut session);
+    assert!(renderer.thumb(id).is_some());
+    renderer.request_second_thumb(&mut session, id, 256);
+    wait(&mut renderer, &mut session);
+    let slot = Slot::SecondThumb(id);
+    assert_eq!(renderer.failure(slot), None);
+    let displayed = renderer.textures[&slot].cpu_image().unwrap();
+    assert_eq!(displayed.pixels[0], color_image(&image).pixels[0]);
 }

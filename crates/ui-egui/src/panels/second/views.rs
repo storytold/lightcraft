@@ -107,7 +107,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
         (photo, status)
     });
     // (asked once the tile is painted, which is what requests its thumbnail; a render's wait has a pill of its own)
-    if matches!(painted, Some((_, Painted::Thumbnail { .. }))) && thumbnails::thumb_loading(app, id) {
+    if matches!(painted, Some((_, Painted::Thumbnail { loading: true, .. }))) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
     }
     // A release can already be in this frame's input when the library changes.
@@ -151,7 +151,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slo
 
 /// What [`paint_tile`] drew, for [`paint_status`] to say what is missing from it.
 enum Painted {
-    Thumbnail { rect: Rect, failure: Option<String> },
+    Thumbnail { rect: Rect, failure: Option<String>, loading: bool },
     Render { slot: Slot, area: Rect, drawn: Rect, requested: Option<u64> },
 }
 
@@ -177,9 +177,15 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
         thumbnails::selection_ring(ui.painter(), &t, drawn, state);
         Painted::Render { slot, area: image, drawn, requested }
     } else {
-        let flags = thumbnails::ThumbFlags { state, onscreen: true, ppp: ui.ctx().pixels_per_point(), aspect: thumbnails::photo_aspect(Some(photo)) };
-        let (rect, failure) = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
-        Painted::Thumbnail { rect, failure }
+        let flags = thumbnails::ThumbFlags {
+            state,
+            onscreen: true,
+            ppp: ui.ctx().pixels_per_point(),
+            aspect: thumbnails::photo_aspect(Some(photo)),
+            second: true,
+        };
+        let (rect, failure, loading) = thumbnails::paint_cell_thumbnail(app, ui.painter(), &t, id, image, flags);
+        Painted::Thumbnail { rect, failure, loading }
     }
 }
 
@@ -188,7 +194,7 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
 fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catalog::Photo, painted: Painted) {
     let id = photo.id;
     match painted {
-        Painted::Thumbnail { rect, failure } => {
+        Painted::Thumbnail { rect, failure, .. } => {
             if let Some(error) = failure {
                 crate::thumb::second_failure(app, ui, photo, rect, error);
             }
@@ -217,4 +223,55 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
             }
         }
     }
+}
+
+#[test]
+fn secondary_grid_keeps_the_selected_profile_when_main_switches_to_hdr() {
+    use lightcraft_codecs::{NamedSpace, icc};
+    use lightcraft_engine::display::Display;
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+    app.renderer.keep_pixels = true;
+    let ctx = egui::Context::default();
+    app.install_framework(&ctx);
+    let id = app.session.active().unwrap();
+    let photo = app.session.catalog.photo(id).unwrap().clone();
+    let p3 = Display::from_bytes("p3.icc", &icc::write_named(NamedSpace::DisplayP3)).unwrap();
+    app.renderer.set_display(Some(std::sync::Arc::new(p3)));
+    let draw = |app: &mut LightcraftApp| {
+        let raw = crate::headless::HeadlessView::raw_input(vec2(320.0, 320.0), 1.0, 0.0, Vec::new());
+        ctx.run_ui(raw, |ui| {
+            let cell = Rect::from_min_size(pos2(8.0, 8.0), vec2(208.0, 208.0));
+            paint_tile(app, ui, &photo, cell, None);
+        })
+    };
+    let grids = |app: &mut LightcraftApp| {
+        thumbnails::request_thumb(app, id, 256, 10);
+        draw(app).drop_without_applying_deltas();
+        while app.renderer.wait_for_worker(std::time::Duration::from_secs(10)) {
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+        let mut out = draw(app);
+        out.textures_delta.clear();
+        let second = ctx.tessellate(out.shapes, 1.0).into_iter().find_map(|p| {
+            let egui::epaint::Primitive::Mesh(mesh) = p.primitive else { return None };
+            app.renderer.textures.values().find(|t| t.id() == mesh.texture_id)?.cpu_image()
+        });
+        (app.renderer.thumb(id).unwrap().cpu_image().unwrap(), second.expect("the secondary grid drew a photo"))
+    };
+    let (main, reference) = grids(&mut app);
+    assert_eq!(main, reference);
+    app.renderer.set_scrgb_window(true);
+    let (srgb, second) = grids(&mut app);
+    assert!(srgb != reference, "the main HDR window must bypass the selected profile");
+    assert!(second == reference, "the secondary SDR grid must still use Display P3");
+    app.renderer.second_grid.clear();
+    app.renderer.trim_second_thumbs(true);
+    assert!(!app.renderer.textures.contains_key(&Slot::SecondThumb(id)));
+    let (_, again) = grids(&mut app);
+    assert!(again == reference);
+    app.renderer.set_display(None);
+    assert!(!app.renderer.textures.contains_key(&Slot::SecondThumb(id)));
+    let (main, second) = grids(&mut app);
+    assert_eq!(main, srgb);
+    assert_eq!(second, srgb);
 }

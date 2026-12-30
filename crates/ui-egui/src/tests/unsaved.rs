@@ -19,6 +19,7 @@ const T: Duration = Duration::from_secs(20);
 pub(super) struct Flaky {
     files: MemStore,
     pub(super) fail: Arc<AtomicBool>,
+    pub(super) fail_snapshots: Arc<AtomicBool>,
 }
 
 impl Store for Flaky {
@@ -26,6 +27,9 @@ impl Store for Flaky {
         self.files.read(name)
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name == "catalog.snap" && self.fail_snapshots.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
         self.files.write_atomic(name, data)
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {

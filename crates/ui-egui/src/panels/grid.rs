@@ -1110,10 +1110,10 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         let base = if selected { t.cell_selected } else { t.cell };
         p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
     }
-    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
-    let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
+    let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)), second: false };
+    let (photo_rect, failure, loading) = paint_cell_thumbnail(app, p, &t, id, cell_image_rect(r, square), flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
-    if thumb_loading(app, id) {
+    if loading {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
     }
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
@@ -1199,28 +1199,36 @@ pub(super) fn paint_cell_thumbnail(
     id: PhotoId,
     img_rect: Rect,
     flags: ThumbFlags,
-) -> (Rect, Option<String>) {
-    let ThumbFlags { state, onscreen, ppp, aspect } = flags;
-    request_cell_thumb(app, id, img_rect, ppp, onscreen);
-    let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
+) -> (Rect, Option<String>, bool) {
+    let ThumbFlags { state, onscreen, ppp, aspect, second } = flags;
+    let own = second && app.renderer.second_needs_own_preview();
+    let thumb = if own {
+        let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
+        app.renderer.request_second_thumb(&mut app.session, id, size);
+        app.renderer.textures.get(&Slot::SecondThumb(id))
+    } else {
+        request_cell_thumb(app, id, img_rect, ppp, onscreen);
+        app.renderer.thumb(id)
+    };
+    if let Some(tex) = thumb {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
         let fit = super::detail::fit_texture_rect(img_rect, [tw, th]);
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         selection_ring(p, t, fit, state);
-        (fit, None)
+        (fit, None, false)
     } else {
         let ph = crate::thumb::placeholder_rect(img_rect, aspect);
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        let failure = app.renderer.thumb_failure(id).map(str::to_owned);
-        if failure.is_none() && thumb_may_arrive(app, id) {
+        let failure = if own { app.renderer.failure(Slot::SecondThumb(id)) } else { app.renderer.thumb_failure(id) }.map(str::to_owned);
+        let loading = failure.is_none() && thumb_may_arrive(app, id);
+        if loading {
             paint_loading_cue(p, t, img_rect, ph, "badge:loading:", id.0);
         }
-        (ph, failure)
-    };
-    (photo_rect, failure)
+        (ph, failure, loading)
+    }
 }
 
 /// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
@@ -1343,6 +1351,7 @@ fn cell_interaction(
 }
 
 pub(super) struct ThumbFlags {
+    pub second: bool,
     pub state: lightcraft_engine::SelectionState,
     pub onscreen: bool,
     pub ppp: f32,

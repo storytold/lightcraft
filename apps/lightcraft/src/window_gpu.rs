@@ -177,6 +177,16 @@ impl Files {
             let _ = f.unlock();
         }
     }
+    /// Empty the marker this copy armed but keep its lock, for a handoff that may still fail: the
+    /// copy that replaces this process reads no failed start, and no other copy can take the marker
+    /// meanwhile. A successful exec closes the file and releases the lock; if the handoff fails, this
+    /// copy is still armed and can go on to the next renderer.
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    pub fn empty_for_handoff(&self) {
+        if let Some(f) = self.held().as_ref() {
+            Self::clear(f, self.marker());
+        }
+    }
     /// Whether this copy armed the marker and the start has not come up.
     pub fn armed(&self) -> bool {
         self.held().is_some()
@@ -511,6 +521,24 @@ fn build_respawn_command(
     command
 }
 
+/// Count a hand-off that starts this program again outside [`relaunch_after_failure`] (the X11
+/// retry) against the same bound: `false` when the relaunches are used up, else `command` carries
+/// the next count.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn charge_relaunch(command: &mut Command) -> bool {
+    charge_retry(retries(), command)
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn charge_retry(tries: u32, command: &mut Command) -> bool {
+    if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
+        return false;
+    }
+    command.env(RETRY_VAR, (tries + 1).to_string());
+    true
+}
+
 fn retries() -> u32 {
     std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
 }
@@ -642,6 +670,34 @@ mod tests {
         assert!(!f.armed());
         assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
         assert_eq!(Files::read(f.remembered()), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A handoff that fails leaves the copy armed: no other copy can take its marker in between,
+    /// so the next renderer can still be tried. The copy that takes over reads no failed start.
+    #[test]
+    fn a_handoff_counts_against_the_relaunch_bound() {
+        let mut command = Command::new("lightcraft");
+        assert!(charge_retry(MAX_RETRIES - 1, &mut command));
+        assert_eq!(cmd_env(&command, RETRY_VAR), Some(Some(std::ffi::OsStr::new(&MAX_RETRIES.to_string()))));
+        let mut refused = Command::new("lightcraft");
+        assert!(!charge_retry(MAX_RETRIES, &mut refused));
+        assert_eq!(cmd_env(&refused, RETRY_VAR), None, "nothing is charged when the bound is reached");
+    }
+
+    #[test]
+    fn an_emptied_marker_stays_held_until_the_handoff_succeeds() {
+        let d = dir("handoff-marker");
+        let f = Files::new(Some(d.clone()));
+        f.arm(WindowRenderer::Wgpu(Backends::VULKAN));
+        f.empty_for_handoff();
+        assert!(f.armed() && marker_len(&f) == Some(0));
+        let other = Files::new(Some(d.clone()));
+        other.arm(WindowRenderer::Glow);
+        assert!(!other.armed(), "the lock is still held");
+        f.arm(WindowRenderer::Glow);
+        assert!(f.armed() && marker_len(&f) > Some(0), "the failed handoff re-arms in place");
+        f.disarm();
         let _ = std::fs::remove_dir_all(&d);
     }
 
