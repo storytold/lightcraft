@@ -396,7 +396,7 @@ impl KeyboardReview {
             let mut candidate =
                 ImportCandidate { path: path.to_string_lossy().into(), name, format: "PNG".into(), width: 24, height: 16, ..Default::default() };
             if importable {
-                let image = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[i as u8 * 17, 90, 40, 255]; 24 * 16] };
+                let image = lightcraft_raster::Rgba8 { width: 24, height: 16, data: vec![[(i as u8).wrapping_mul(17), 90, 40, 255]; 24 * 16] };
                 let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
                 std::fs::write(&path, &bytes).unwrap();
                 candidate.file_size = bytes.len() as u64;
