@@ -30,6 +30,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -603,6 +604,50 @@ fn per_column(differences: &[String]) -> String {
     counts.iter().map(|(column, n)| format!("{column} {n}")).collect::<Vec<_>>().join(", ")
 }
 
+/// Saves the list of differences as a new file in `dir`: another run's, or whatever else has the name,
+/// is left as it is.
+fn save_report(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    for n in 0..1000 {
+        let path = dir.join(format!("lightcraft-decode-baseline-differences-{pid}-{n}.txt"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => return file.write_all(text.as_bytes()).map(|()| path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Where all the differences are, of which `shown` follow; a list that wasn't saved isn't pointed to.
+fn where_reported(saved: &std::io::Result<PathBuf>, shown: usize) -> String {
+    match saved {
+        Ok(path) => format!("all of them in {}", path.display()),
+        Err(e) => format!("the full list couldn't be saved ({e}), the first {shown}"),
+    }
+}
+
+#[test]
+fn a_report_of_differences_is_a_file_of_its_own_or_said_not_to_be_saved() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-decode-baseline-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap(); // one that is already there isn't the test's to remove
+    let texts: Vec<String> = (0..8).map(|n| format!("run {n}\n")).collect();
+    let saved: Vec<PathBuf> = std::thread::scope(|s| {
+        let runs: Vec<_> = texts.iter().map(|text| s.spawn(|| save_report(&dir, text).unwrap())).collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    for (path, text) in saved.iter().zip(&texts) {
+        assert_eq!(&std::fs::read_to_string(path).unwrap(), text, "{}", path.display());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // the folder is gone: nothing can be saved there, and no path is named
+    let failed = save_report(&dir, "lost");
+    assert!(failed.is_err());
+    let said = where_reported(&failed, 1);
+    assert!(said.contains("couldn't be saved") && !said.contains("differences-"), "{said}");
+}
+
 #[test]
 fn decode_baseline_matches_corpus() {
     let root = corpus_root();
@@ -641,20 +686,18 @@ fn decode_baseline_matches_corpus() {
         );
     }
     let differences = differences(&baseline_rows(BASELINE), &decoded);
-    let list = std::env::temp_dir().join("lightcraft-decode-baseline-differences.txt");
     if !differences.is_empty() {
-        let _ = std::fs::write(&list, differences.join("\n") + "\n");
+        let saved = save_report(&std::env::temp_dir(), &(differences.join("\n") + "\n"));
+        let shown: Vec<&str> = differences.iter().take(40).map(String::as_str).collect();
+        panic!(
+            "{} decode difference(s) from docs/raw/decode-baseline.tsv (files per column: {}); {}:\n  {}\nIf they \
+             are intended, regenerate the baseline and explain them in the pull request:\n  {REGENERATE}",
+            differences.len(),
+            per_column(&differences),
+            where_reported(&saved, shown.len()),
+            shown.join("\n  ")
+        );
     }
-    let shown: Vec<&str> = differences.iter().take(40).map(String::as_str).collect();
-    assert!(
-        differences.is_empty(),
-        "{} decode difference(s) from docs/raw/decode-baseline.tsv (files per column: {}); all of them in {}:\n  {}\nIf they \
-         are intended, regenerate the baseline and explain them in the pull request:\n  {REGENERATE}",
-        differences.len(),
-        per_column(&differences),
-        list.display(),
-        shown.join("\n  ")
-    );
     eprintln!("decode baseline: {} files match", decoded.len());
 }
 
