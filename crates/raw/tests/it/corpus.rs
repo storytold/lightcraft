@@ -67,11 +67,12 @@ fn corpus_raw_decodes() {
         let t1 = Instant::now();
         let decoded = decode(&bytes);
         let dt = t1.elapsed().as_secs_f64() * 1e3;
-        // the header-only probe agrees with the full decode, faster
+        // the header-only probe agrees with the full decode (bar a CR3's white headroom), faster
         let t2 = Instant::now();
         let info = probe_info(&bytes);
         let di = t2.elapsed().as_secs_f64() * 1e3;
         match (&decoded, &info) {
+            (Ok(img), Ok(info)) if fmt == RawFormat::Cr3 => crate::cr3_corpus::assert_probe_matches_decode(&name, info.clone(), img.info()),
             (Ok(img), Ok(info)) => assert_eq!(&img.info(), info, "{name}: probe_info differs from decode"),
             (Err(RawError::Unsupported(_)), Err(RawError::Unsupported(_))) => {}
             (d, i) => panic!("{name}: decode {:?} but probe_info {:?}", d.as_ref().err(), i.as_ref().err()),

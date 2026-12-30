@@ -693,7 +693,11 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle). "RAM" honours container
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
-  v1 `memory.limit_in_bytes`), as is merge's 75 %.
+  v1 `memory.limit_in_bytes`); on Windows the smaller of the physical RAM and the memory limit of
+  the job object the process runs in (per process or per job, when set; in a nested job, only the
+  innermost job's limit can be read). So is merge's 75 %, and export's "too big for memory" check;
+  those two go by what the build can address, so a 32-bit build counts at most 4 GiB (with 4 GiB
+  or more, export refuses nothing on memory).
 - On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
   caches and frees any buffers they return to the pool. The displayed textures stay on screen.
   The next edit rebuilds the stages. Pending work or a zoom window (including Before and

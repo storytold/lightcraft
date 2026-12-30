@@ -194,6 +194,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.open_sam_setup();
     }
     if pressed != ToastPress::None {
+        app.ui.toast_dismissed = true;
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;

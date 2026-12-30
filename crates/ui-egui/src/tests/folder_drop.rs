@@ -12,10 +12,26 @@ use serde_json::json;
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
 
+/// A scratch folder that goes away with the test, however it ends.
+struct Root(PathBuf);
+
+impl std::ops::Deref for Root {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Folders `trip` and `home` in a fresh temporary folder, with a photo file in each.
-fn folders(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("lc-folder-drop-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+fn folders(tag: &str) -> (Root, PathBuf, PathBuf) {
+    let root = Root(std::env::temp_dir().join(format!("lc-folder-drop-{tag}-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*root);
     let (trip, home) = (root.join("trip"), root.join("home"));
     for (dir, file) in [(&trip, "beach.png"), (&home, "garden.png")] {
         std::fs::create_dir_all(dir).unwrap();
@@ -157,7 +173,6 @@ fn photos_dropped_on_a_folder_move_there_on_disk() {
     // and one Undo moves it back
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "back where it was");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The photo context menu's Move to Folder… moves the files as a drop does: the photos that leave
@@ -165,7 +180,7 @@ fn photos_dropped_on_a_folder_move_there_on_disk() {
 /// screen), and the toast says where they went.
 #[test]
 fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
-    let (root, trip, home) = folders("context-menu");
+    let (_root, trip, home) = folders("context-menu");
     std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
     let into = home.to_string_lossy().to_string();
     let mut h = app_prepared(&[(trip.join("beach.png"), false), (trip.join("dunes.png"), false), (home.join("garden.png"), false)], |app| {
@@ -193,13 +208,12 @@ fn move_to_folder_from_the_context_menu_leaves_no_hidden_photo_selected() {
         "the moved photo left the view and the selection: {sel:?}"
     );
     assert!(toast(&h).starts_with("Moved 1 file to “home”."), "{}", toast(&h));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A selection set with a repeated id holds each photo once, so the drag carries it once.
 #[test]
 fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {
-    let (root, trip, home) = folders("dedupe");
+    let (_root, trip, home) = folders("dedupe");
     let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
     let (beach, garden) = (id_of(&h, "beach.png"), id_of(&h, "garden.png"));
     h.app.run("library.select", json!({"ids": [beach, garden, beach], "active": beach})).unwrap();
@@ -208,12 +222,11 @@ fn a_drag_after_selecting_with_a_repeated_id_carries_each_photo_once() {
     glide(&mut h, from, from + egui::vec2(60.0, 60.0));
     assert_eq!(h.app.ui.dragging_photos, Some(vec![beach, garden]));
     release(&mut h, from);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn local_photos_are_refused_with_the_reason() {
-    let (root, trip, home) = folders("local");
+    let (_root, trip, home) = folders("local");
     // the garden photo imported; the beach one only looked at under Local, where the grid shows it
     let mut h = app(&[(home.join("garden.png"), false)]);
     let r = h.request(
@@ -238,7 +251,6 @@ fn local_photos_are_refused_with_the_reason() {
     release(&mut h, target.center());
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "stays");
     assert!(toast(&h).contains("Add to My Photos"), "{}", toast(&h));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -266,7 +278,6 @@ fn photos_already_in_the_folder_stay_put() {
     release(&mut h, target.center());
     assert!(home.join("garden.png").is_file());
     assert_eq!(h.app.session.undo.len(), undo, "nothing done");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Open the folder holding `home`, add `extra_copies` photos at `trip/beach.png` (virtual copies of
@@ -293,9 +304,7 @@ fn hint_over_home(tag: &str, extra_copies: usize, demo: bool, pick: impl Fn(&Hea
     // a drag exists only with a button down: the photos are picked up once it is
     h.app.ui.dragging_photos = Some(pick(&h));
     h.step();
-    let text = hint(&h);
-    let _ = std::fs::remove_dir_all(&root);
-    text
+    hint(&h)
 }
 
 #[test]
@@ -340,9 +349,7 @@ fn question_over_home(tag: &str, extra_copies: usize, pick: impl Fn(&Headless) -
     release(&mut h, target.center());
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MovePhotos { .. })), "{:?}", h.app.ui.dialog);
-    let text = h.painted_text().into_iter().find(|t| t.starts_with("Move ") && t.ends_with('?')).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&root);
-    text
+    h.painted_text().into_iter().find(|t| t.starts_with("Move ") && t.ends_with('?')).unwrap_or_default()
 }
 
 #[test]
@@ -359,7 +366,7 @@ fn the_question_leaves_out_a_photo_already_in_the_folder_like_the_label() {
 
 #[test]
 fn photos_that_leave_the_view_leave_the_selection() {
-    let (root, trip, home) = folders("selection");
+    let (_root, trip, home) = folders("selection");
     std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
     let mut h = app(&[(trip.join("beach.png"), false), (trip.join("dunes.png"), false), (home.join("garden.png"), false)]);
     // shown by folder: trip's two photos, both selected
@@ -386,7 +393,6 @@ fn photos_that_leave_the_view_leave_the_selection() {
     // it left trip's view, and the selection with it: a Delete next can't reach it unseen
     assert!(!h.app.session.selection.contains(lightcraft_catalog::PhotoId(beach)), "{:?}", h.app.session.selection);
     assert!(h.app.session.visible_cloned().contains(&lightcraft_catalog::PhotoId(dunes)));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -411,7 +417,6 @@ fn a_folder_left_and_come_back_to_waits_again_before_opening() {
     }
     assert!(folder_row(&h, &home).is_some(), "held: it opens");
     release(&mut h, parent.center());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Drag the beach photo from the grid onto `target` and let go.
@@ -442,7 +447,6 @@ fn cancelling_the_question_moves_nothing() {
     assert!(h.app.ui.dialog.is_none());
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "nothing moved");
     assert_eq!(h.app.session.undo.len(), undo);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Issue #3822: a slow probe of a moved photo must leave the folder rows in place for the
@@ -492,7 +496,6 @@ fn dont_ask_again_moves_the_next_drop_at_once() {
     // the move runs within the frame of the drop: a file not there now never moves, and the
     // toast says why
     assert!(home.join("dunes.png").is_file(), "moved without a question (toast: {:?})", toast(&h));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -511,7 +514,6 @@ fn dont_ask_again_is_kept_only_when_the_move_began() {
     assert!(h.app.ui.dialog.is_none(), "the refusal closes the question");
     assert!(trip.join("beach.png").is_file(), "nothing moved");
     assert!(h.app.ui.settings.ask_before_move, "a refused move leaves the question on");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A confirmation that finds the photos in the folder already (they were moved there while the question was
@@ -532,7 +534,6 @@ fn dont_ask_again_is_kept_only_when_a_photo_moved() {
     click(&mut h, "button:dialogOk");
     assert!(h.app.ui.dialog.is_none());
     assert!(h.app.ui.settings.ask_before_move, "nothing moved: the question stays on");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -551,7 +552,6 @@ fn a_question_left_open_while_another_library_opens_moves_nothing() {
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].as_str().unwrap_or_default().contains("Another library was opened"), "{r}");
     assert!(trip.join("beach.png").is_file() && !home.join("beach.png").exists(), "nothing moved");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Folders `a/home` and `b/home` (two of one name) and `trip`, with a photo in each.
@@ -601,6 +601,80 @@ fn two_folders_with_one_name_are_told_apart_in_the_label_the_question_and_the_to
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Answer New Folder on Disk… with `name` inside `parent` (the dialog's own confirm).
+fn make_folder(h: &mut Headless, parent: &Path, name: &str) {
+    h.app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
+        title: "New Folder in “trip”".into(),
+        hint: "Folder name (created on disk)".into(),
+        value: name.into(),
+        command: "folder.create".into(),
+        params: json!({"parent": parent.to_string_lossy()}),
+        key: "name".into(),
+    });
+    h.step();
+    let r = h.request("ui.dialog.confirm", json!({}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+/// The photo count of every Folders row for `dir`.
+fn row_counts(h: &mut Headless, dir: &Path) -> Vec<usize> {
+    fn count(nodes: &[lightcraft_catalog::FolderNode], dir: &str, out: &mut Vec<usize>) {
+        for n in nodes {
+            if folder_key(Path::new(&n.path)) == dir {
+                out.push(n.count);
+            }
+            count(&n.children, dir, out);
+        }
+    }
+    let rows = h.app.caches.folder_tree(&h.app.session.catalog);
+    let mut counts = Vec::new();
+    count(&rows, &folder_key(dir), &mut counts);
+    counts
+}
+
+#[test]
+fn a_folder_made_in_the_sidebar_has_its_row_at_once_and_takes_dropped_photos() {
+    let (root, trip, _home) = folders("made");
+    let mut h = app(&[(trip.join("beach.png"), false)]);
+    let made = root.join("fresh");
+    // Given New Folder on Disk… answered with a name
+    make_folder(&mut h, &root, "fresh");
+    // Then the folder exists and its row is in Folders, with no photo in it, brought into view
+    assert!(made.is_dir());
+    assert!(folder_row(&h, &made).is_some(), "{:?}", h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:")).collect::<Vec<_>>());
+    assert_eq!(row_counts(&mut h, &made), vec![0]);
+    assert!(h.app.ui.reveal_folder.is_none(), "the request to show it was taken up");
+    // and photos dragged from the grid onto it move there
+    let beach = id_of(&h, "beach.png");
+    let target = folder_row(&h, &made).expect("the new row stays");
+    drop_beach(&mut h, beach, target);
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(made.join("beach.png").is_file() && !trip.join("beach.png").exists(), "moved on disk");
+    assert_eq!(row_counts(&mut h, &made), vec![1], "one row, one photo");
+}
+
+#[test]
+fn making_a_folder_keeps_the_photos_selected_to_move_into_it() {
+    let (root, trip, home) = folders("made-selection");
+    let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
+    let made = root.join("fresh");
+    let (beach, garden) = (id_of(&h, "beach.png"), id_of(&h, "garden.png"));
+    let (a, b) = (lightcraft_catalog::PhotoId(beach), lightcraft_catalog::PhotoId(garden));
+    h.app.session.selection = lightcraft_engine::Selection { ids: vec![a, b], active: Some(b) };
+    make_folder(&mut h, &root, "fresh");
+    // Then the view and the selection are as they were: Move Selected Photos Here has something to move
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::All);
+    assert_eq!(h.app.session.selection.ids.len(), 2);
+    let r = h.app.run("photo.moveToFolder", json!({"folder": made.to_string_lossy()})).unwrap();
+    assert_eq!(r["moved"], 2, "{r}");
+    assert!(made.join("beach.png").is_file() && made.join("garden.png").is_file());
+    assert_eq!(row_counts(&mut h, &made), vec![2], "one row, both photos");
+}
+
 /// Move Selected Photos Here stays in a folder's menu with nothing selected, grayed out (a click
 /// moves nothing), so the menu keeps its shape; once a photo is selected it moves its file there.
 #[test]
@@ -640,5 +714,4 @@ fn move_selected_photos_here_is_grayed_out_until_photos_are_selected() {
         matches!(&path, Some(lightcraft_catalog::Source::File { path }) if Path::new(path) == trip.join("garden.png")),
         "the library follows the file: {path:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
