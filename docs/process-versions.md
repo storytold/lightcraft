@@ -42,7 +42,9 @@ stronger Light sliders, issue #196) without changing a single photo someone has 
 | **V38** to **V40** *(none)* | Claimed by open pull requests. A photo saved with one renders as V37. |
 | **V41** | V37 plus Vibrance on a raw by a rule measured against Lightroom (#521, [vibrance-stage.md](vibrance-stage.md), `crates/pipeline/src/vibrance_stage.rs`): a stage on linear ProPhoto RGB right before the tone curve, on every raw tone curve. Above 0 muted colours gain most and skin hues least; below 0 colours lose saturation and get darker in the middle tones. V1 to V37 scale OkLCh chroma after the tone map. Apple ProRAW's tone chain, black & white, a raw with a measured camera look selected that fits its camera, and JPEGs and other rendered images keep that Vibrance. Saturation is unchanged. CPU (`VibranceStage::apply`) and GPU (`finish.wgsl::vibrance_stage`) match. Photos with Vibrance at 0 render as on V37. Open pull requests claim 42 (#6877) and 43 (#6879). |
 | **V42** to **V47** *(none)* | Claimed by open pull requests. A photo saved with one renders as V41. |
-| **V48** (the latest) | V41 plus blended mask colours (#4522). CPU and GPU add the OkLab hue shifts, weighted by each mask’s coverage and colour strength, and cap the resulting magnitude at the strongest individual shift at that pixel. This keeps the first colour continuous where a feathered mask starts to overlap it. A single overlay retains its strength at any Amount. V1 to V41 keep using the last colour overlay that reaches the pixel. |
+| **V48** | V41 plus blended mask colours (#4522). CPU and GPU add the OkLab hue shifts, weighted by each mask’s coverage and colour strength, and cap the resulting magnitude at the strongest individual shift at that pixel. This keeps the first colour continuous where a feathered mask starts to overlap it. A single overlay retains its strength at any Amount. V1 to V41 keep using the last colour overlay that reaches the pixel. |
+| **V49** to **V53** *(none)* | Claimed by open work. A photo saved with one renders as V48. |
+| **V54** (the latest) | V48 plus Saturation in linear light, as Lightroom applies it (#521, [saturation-stage.md](saturation-stage.md), `crates/pipeline/src/saturation_stage.rs`): on the finished colour in linear ProPhoto RGB, every channel moves away from the colour's luminance, or towards it, by the slider's percentage, and stops at 0. A mask's Saturation adds to the slider and takes the same rule. V1 to V48 scale OkLCh chroma, and black & white keeps that. |
 
 ### V30 — Dehaze
 
@@ -215,6 +217,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | minor | V54: Saturation moves colours from their grey in linear light (#521, [saturation-stage.md](saturation-stage.md)). V1 to V48 keep their Saturation; 49 to 53 name no process and render as V48. |
 | 2026-12-29 | minor | V48 blends overlapping mask colours with a cap at the strongest individual shift (#4522). V1 to V41 keep their mask colours. |
 | 2026-12-27 | minor | V41: Vibrance on a raw acts on the light before the tone curve, by a rule measured against Lightroom (#521, [vibrance-stage.md](vibrance-stage.md)). V1 to V37 keep their Vibrance; 38 to 40 name no process and render as V37. |
 | 2026-12-26 | minor | V37: local Moiré and positive local Noise weigh each pixel's chromaticity by its luminance, so noisy shadows in a mask keep their colour (#2866). V1 to V31 keep the plain average; 32 to 36 name no process and render as V31. |

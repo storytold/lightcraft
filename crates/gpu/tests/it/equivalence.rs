@@ -1866,6 +1866,39 @@ fn vibrance_stage_matches() {
     }
 }
 
+/// Process V54's Saturation (`saturation_stage`): the GPU moves every colour from its grey as the CPU does, on a raw and a
+/// JPEG, both signs, in HDR, with the other colour tools and with a mask's own Saturation and Hue, and keeps the earlier
+/// Saturation for black & white.
+#[test]
+fn saturation_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 480, 320);
+    let req = RenderRequest::fit(360, 360);
+    let raw = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
+    for saturation in [-100.0, -35.0, 40.0, 100.0] {
+        let mut s = DevelopSettings { process: Process::V54.version(), ..Default::default() };
+        s.color.saturation = saturation;
+        check(&format!("V54 Saturation {saturation}, raw"), &src, &raw, &s, &req);
+        check(&format!("V54 Saturation {saturation}, JPEG"), &src, &SourceInfo::default(), &s, &req);
+        let mut hdr = s.clone();
+        (hdr.hdr.enabled, hdr.light.exposure) = (true, 1.5);
+        check_hdr(&format!("V54 Saturation {saturation}, HDR"), &src, &raw, &hdr, &req, true);
+        (s.light.exposure, s.light.contrast, s.color.vibrance) = (0.6, 25.0, 20.0);
+        s.mixer.orange.sat = 30.0;
+        s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
+        let mut masked = s.clone();
+        let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+        let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }], ..Default::default() };
+        (mask.adjust.saturation, mask.adjust.hue) = (35.0, 20.0);
+        masked.masks.push(mask);
+        check(&format!("V54 Saturation {saturation} with other sliders and a mask"), &src, &raw, &masked, &req);
+        s.treatment = lightcraft_develop::Treatment::Bw;
+        check(&format!("V54 Saturation {saturation}, B&W"), &src, &raw, &s, &req);
+    }
+}
+
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
 /// does, darkening and brightening, with Shadows, with Exposure, and in a window of a larger frame.
 #[test]

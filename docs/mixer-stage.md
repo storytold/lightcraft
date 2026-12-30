@@ -43,7 +43,8 @@ V17's mixer in `ColorOps` is off under V18 (`ColorOps::mixer`), so the mixer app
 stage does not run, nor on a B&W photo (B&W treatment or a monochrome profile): it converts through its B&W mix, and
 its colour mixer sliders are not shown. Saturation, Vibrance, Point Color and B&W keep their V17 operators, now after
 the curve stage (V1 to V17 run them before the output curves). From V41 Vibrance on most raws is a stage before the
-tone curve instead ([vibrance-stage.md](vibrance-stage.md)). Calibration stays scene linear, before the tone map.
+tone curve instead ([vibrance-stage.md](vibrance-stage.md)), and from V54 Saturation acts in linear light
+([saturation-stage.md](saturation-stage.md)). Calibration stays scene linear, before the tone map.
 Colour Grading also runs after the curves, through its own measured V18 stage ([grading-stage.md](grading-stage.md)).
 
 ## The model

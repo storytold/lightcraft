@@ -13,7 +13,8 @@
 //! 4. colour — colour mixer, Point Color, vibrance, saturation, local hue, B&W, colour grading (OkLCh)
 //! 5. display — gamut map to the output space (sRGB unless [`RenderRequest::space`] says otherwise), encode, tone curves (parametric + point), vignette, grain
 //!    (from process V18 the colour mixer, then the tone curves and Whites, run between 3 and 4 instead:
-//!    [`mixer_stage`], [`curve_stage`]; from process V41 a raw's Vibrance runs between 2 and 3: [`vibrance_stage`])
+//!    [`mixer_stage`], [`curve_stage`]; from process V41 a raw's Vibrance runs between 2 and 3: [`vibrance_stage`], and
+//!    from V54 Saturation is [`saturation_stage`])
 //!
 //! Spatial parameters are specified relative to the image's long edge, so a 400 px preview and a
 //! 60 MP export look alike.
@@ -72,6 +73,7 @@ pub mod output;
 pub mod profiles;
 pub mod proraw;
 pub mod redeye;
+pub mod saturation_stage;
 pub mod spots;
 pub mod straighten;
 pub mod tone;

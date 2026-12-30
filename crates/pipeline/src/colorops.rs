@@ -112,6 +112,7 @@ fn sample_target(
     if color(ColorInput::Point) {
         ops.vibrance = 0.;
         ops.saturation = 0.;
+        fp.ops.measured_saturation = None;
     }
     // V18's Colour Grading acts after every target except a mask's Point Color
     if !mask_point {
@@ -159,6 +160,8 @@ fn sample_target(
 #[derive(Clone, Debug)]
 pub struct ColorOps {
     pub ops: craft_develop::colorops::ColorOps,
+    /// Process V54's Saturation, with the masks' (`ops.saturation` is then 0).
+    pub measured_saturation: Option<crate::saturation_stage::SaturationStage>,
     /// Process V18's Colour Grading from its fitted model (`ops.grading` is `None` from V18 on).
     pub measured_grading: Option<crate::grading_stage::GradingStage>,
 }
@@ -196,7 +199,8 @@ impl ColorOps {
             let skin = if self.vibrance > 0. { 1. - 0.6 * (-(angle / 0.35).powi(2)).exp() } else { 1. };
             c *= (1. + self.vibrance * low * low * skin * 1.2).max(0.);
         }
-        [l, c * (1. + self.saturation + local_sat).max(0.), h + local_hue]
+        let saturation = self.measured_saturation.map_or(self.saturation, |k| k.amount);
+        [l, c * (1. + saturation + local_sat).max(0.), h + local_hue]
     }
 
     pub fn new(s: &DevelopSettings) -> ColorOps {
@@ -210,18 +214,26 @@ impl ColorOps {
         if s.process.process() >= Process::V18 {
             ops.grading = None;
         }
-        ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
+        // from process V54 Saturation is its own stage (`crate::saturation_stage`), after the other tools and before grading
+        let measured_saturation = crate::saturation_stage::SaturationStage::new(s);
+        if measured_saturation.is_some() {
+            ops.saturation = 0.0;
+        }
+        ColorOps { ops, measured_saturation, measured_grading: crate::grading_stage::GradingStage::new(s) }
     }
 
     pub fn is_identity(&self) -> bool {
-        self.ops.is_identity() && self.measured_grading.is_none()
+        self.ops.is_identity() && self.measured_saturation.is_none_or(|k| k.amount == 0.0) && self.measured_grading.is_none()
     }
 
-    /// The colour tools on linear Rec.2020, then V18's Colour Grading on OkLab. `local_sat` (−1..1) and `local_hue`
-    /// (radians) come from masks.
+    /// The colour tools on linear Rec.2020, then V54's Saturation and V18's Colour Grading. `local_sat` (−1..1) and
+    /// `local_hue` (radians) come from masks.
     #[inline]
     pub fn apply(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
-        let out = self.ops.apply(rgb, local_sat, local_hue);
+        let out = match &self.measured_saturation {
+            Some(k) => k.apply(self.ops.apply(rgb, 0.0, local_hue), local_sat),
+            None => self.ops.apply(rgb, local_sat, local_hue),
+        };
         match &self.measured_grading {
             Some(g) => oklab_to_2020(g.apply(oklab_from_2020(out))),
             None => out,
@@ -357,7 +369,7 @@ mod tests {
     #[test]
     fn retained_bw_input_matches_shared_render_band_by_band() {
         use lightcraft_color::perceptual::oklab_from_2020;
-        let mut ops = ColorOps::new(&DevelopSettings::default());
+        let mut ops = ColorOps::new(&DevelopSettings { treatment: lightcraft_develop::Treatment::Bw, ..Default::default() });
         ops.ops.mixer = true;
         ops.ops.hue = [0.3; 8];
         ops.ops.sat = [-0.3; 8];

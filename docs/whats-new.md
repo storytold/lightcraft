@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Saturation follows Lightroom's rule (process 54)
+- Raising Saturation gives yellows, greens and teals up to about a tenth more colour than before, and reds, blues and
+  purples up to about a tenth less. Each colour keeps its brightness, and greys stay grey. A mask's Saturation follows
+  the same rule, and black & white photos keep the earlier one.
+- This is rendering process 54: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [Saturation](saturation-stage.md).
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
