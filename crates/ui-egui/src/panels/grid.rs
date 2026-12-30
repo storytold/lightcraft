@@ -1308,7 +1308,9 @@ fn cell_interaction(
         return;
     }
     if resp.clicked() {
-        let m = ui.input(|i| i.modifiers);
+        // as held at the release: the pass's own modifiers are those at its end, after a key pressed behind the click
+        // (Shift+5) in a slow pass (a screen reader's click has no release)
+        let m = super::detail::release_event(ui).map_or_else(|| ui.input(|i| i.modifiers), |(_, held)| held);
         let mode = if m.shift {
             "range"
         } else if m.command {

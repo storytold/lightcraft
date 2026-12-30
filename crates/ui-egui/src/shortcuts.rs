@@ -838,20 +838,30 @@ fn alt_digits_down_id() -> egui::Id {
 
 /// Puts the Alt+digit presses the runtime held back for the app (see [`hold_alt_digits`]) into the input as key events.
 /// A claimed chord says nothing of repeats and egui never saw its key go down, so a press of a digit that was still down
-/// after the last pass, with no release before it in this one, is marked a repeat.
+/// after the last pass, with no release before it in this one, is marked a repeat. Each press goes before the pointer
+/// button event that followed it, or last: whether it came before or after a click decides what it acts on (see
+/// [`take_keys_after_grid_click`]).
 fn take_alt_digits(ctx: &egui::Context) {
     use craft::ui::runtime::keys::{key_down, pass_events, take_first_claimed_placed};
     let down_before = ctx.data(|data| data.get_temp::<Vec<Key>>(alt_digits_down_id())).unwrap_or_default();
     for (key, text) in ALT_DIGITS {
         let Ok(chord) = craft::keymap::Chord::parse(text) else { continue };
         let Some((_, place)) = take_first_claimed_placed(ctx, alt_digit_owner(), &[chord]) else { continue };
-        let released = pass_events(ctx).iter().any(|(at, event)| {
+        let events = pass_events(ctx);
+        let released = events.iter().any(|(at, event)| {
             place.is_some_and(|place| *at < place)
                 && matches!(event, egui::Event::Key { key: up, physical_key, pressed: false, .. } if physical_key.unwrap_or(*up) == key)
         });
         let repeat = down_before.contains(&key) && !released;
         let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
-        ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }));
+        let press = egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers };
+        // the pointer button events that came before the press
+        let before = place.map(|place| events.iter().filter(|(at, event)| *at < place && matches!(event, egui::Event::PointerButton { .. })).count());
+        ctx.input_mut(|i| {
+            let next = before.and_then(|n| i.events.iter().enumerate().filter(|(_, e)| matches!(e, egui::Event::PointerButton { .. })).nth(n));
+            let at = next.map_or(i.events.len(), |(at, _)| at);
+            i.events.insert(at, press);
+        });
     }
     let down: Vec<Key> =
         ALT_DIGITS.into_iter().map(|(key, _)| key).filter(|key| craft::keymap::Key::from_egui(*key).is_some_and(|key| key_down(ctx, key))).collect();

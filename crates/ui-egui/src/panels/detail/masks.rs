@@ -1767,7 +1767,7 @@ fn released_at(ui: &egui::Ui) -> Option<egui::Pos2> {
 
 /// Where a primary release among this frame's events let go, and the modifiers held at that moment
 /// (the frame's own modifiers are those at its end, after a key lifted in the same frame).
-fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
+pub(in crate::panels) fn release_event(ui: &egui::Ui) -> Option<(egui::Pos2, egui::Modifiers)> {
     ui.input(|i| {
         i.events.iter().find_map(|e| match e {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
