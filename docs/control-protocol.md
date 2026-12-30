@@ -698,7 +698,8 @@ one pixel.
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed (an Edit In, export, erased-files, preset import or mask effect
-  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  import result with `notSaved`, an export without `background: true` that lists a photo with an `error` in `files`, and an Edit In or Open
+  Original with a text in `failed` or photos in `notMade`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no
