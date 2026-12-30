@@ -479,14 +479,14 @@ impl ChromaBound {
 pub struct FinishParams {
     /// Process V48 blends the colour overlays of masks that reach the same pixel.
     pub blend_mask_colours: bool,
-    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. Private:
-    /// the LUT a render applies is [`Self::lut`] (this one, else the profile's colour table baked
-    /// on first use), so no reader can take this field for the whole answer.
+    /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
+    /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake can give what it gives
+    /// in sRGB, else the profile's colour table baked), so no reader can take this field for the whole answer.
     cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
     pub table: Option<TableAt>,
-    /// [`Self::table`]'s bake, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
+    /// The bake of [`Self::table`] or of `cube`, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
     /// ([`Self::for_display`]): a bake per Amount is what an Amount drag costs, so parameters built for
     /// the output space and then turned to a display's (or never asked for their LUT: colour
     /// sampling, curve input) don't bake one they don't use.
@@ -771,23 +771,28 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's
-    /// raw 3D LUT in its own encoding for an HDR extending table ([`Self::lut_extends`]), else the
-    /// colour table baked for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output, in HDR and where
+    /// the bake couldn't give it as sRGB does ([`Self::lut_continue_space`]) and else baked for `to_out`, with its Amount in it
+    /// ([`crate::color_table::ColorTable::bake_cube`]), or the colour table's: its raw 3D LUT in its own encoding for
+    /// an HDR extending table ([`Self::lut_extends`]), else baked for `to_out`
+    /// ([`crate::color_table::ColorTable::bake`]). It is made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        self.cube.as_ref().or_else(|| {
-            self.baked
-                .get_or_init(|| {
-                    let t = self.table.as_ref()?;
-                    if self.lut_extends() {
-                        // In HDR, apply an Extend table directly in its own space and encoding so
-                        // the excess above 1 (and below 0) is carried over in the table's curve.
-                        return t.table.lut().map(|l| (l, t.k as f32));
-                    }
-                    t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0))
-                })
-                .as_ref()
-        })
+        if self.cube.is_some() && !self.cube_baked() {
+            return self.cube.as_ref();
+        }
+        let make = || {
+            if let Some((l, k)) = &self.cube {
+                return crate::color_table::ColorTable::of_cube(l.clone()).bake_cube(&self.to_out, *k);
+            }
+            let t = self.table.as_ref()?;
+            if self.lut_extends() {
+                // In HDR, apply an Extend table directly in its own space and encoding so
+                // the excess above 1 (and below 0) is carried over in the table's curve.
+                return t.table.lut().map(|l| (l, t.k as f32));
+            }
+            t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0))
+        };
+        self.baked.get_or_init(make).as_ref()
     }
 }
 
@@ -823,6 +828,21 @@ impl FinishParams {
             .as_ref()
             .filter(|_| self.lut_extends())
             .map(|t| crate::color_table::ExtendSpace { space: t.table.clip_space(&self.to_out), transfer: t.table.transfer })
+    }
+
+    /// For a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it ([`Self::cube_baked`]: HDR, or
+    /// where the bake couldn't give it as sRGB does): what applies it in sRGB, as an sRGB render has it; `None` for any other LUT.
+    pub fn lut_continue_space(&self) -> Option<crate::color_table::ContinueSpace> {
+        let apart = self.cube.is_some() && self.to_out != OutputSpace::Srgb.from_working() && !self.cube_baked();
+        apart.then(|| crate::color_table::ContinueSpace::new(&self.to_out, self.peak))
+    }
+
+    /// Whether the `.cube` LUT is baked for `to_out` ([`crate::color_table::ColorTable::bake_cube`]): an SDR render
+    /// to a space other than sRGB, with a LUT and Amount the bake can give as sRGB does
+    /// ([`crate::color_table::cube_is_baked`]). Else it is looked up as it is, in sRGB.
+    fn cube_baked(&self) -> bool {
+        let srgb = self.to_out == OutputSpace::Srgb.from_working();
+        self.cube.as_ref().is_some_and(|(l, k)| self.peak <= 1.0 && !srgb && crate::color_table::cube_is_baked(l, *k))
     }
 }
 
@@ -1176,6 +1196,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
     let lut_clip = fp.lut_clip_space();
     let lut_extend = fp.lut_extend_space();
+    let lut_continue = fp.lut_continue_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
@@ -1368,14 +1389,18 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 e = add_grain(fp, &crystal_row, (x, y), e, grain_scale, hdr);
             }
             let e = match &p_lut {
-                Some((l, k)) if hdr => match &lut_extend {
-                    Some(ext) => ext.apply(l, *k, e),
-                    None => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
+                Some((l, k)) if hdr => match (&lut_continue, &lut_extend) {
+                    (Some(cube), _) => cube.apply(l, *k, e),
+                    (None, Some(ext)) => ext.apply(l, *k, e),
+                    (None, None) => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 },
-                Some((l, k)) => {
-                    let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
-                    [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
-                }
+                Some((l, k)) => match &lut_continue {
+                    Some(cube) => cube.apply(l, *k, e),
+                    None => {
+                        let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
+                        [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
+                    }
+                },
                 None => e,
             };
             *px = store(vx_u + x, vy_u + y, warn.unwrap_or(e));
@@ -1384,7 +1409,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     out
 }
 
-/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
+/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT (for sRGB output)
 /// or a table that extends its space sees SDR values and the part above SDR white is carried
 /// over. A colour table that clips to its space (`clip`: the matrices to and from its space) gives all there is: its
 /// bake covers its own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],

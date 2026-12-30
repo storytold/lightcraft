@@ -2387,16 +2387,28 @@ fn lut_profiles_match() {
     let src = scene(1, 900, 600);
     let mut raw = SourceInfo { raw: true, ..Default::default() };
     // (the render resolves imported profiles through its source info's snapshot of them)
-    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+    // (cells narrower than the bake's grid: in P3 such a LUT is looked up in sRGB for each pixel, not baked, as are
+    // the domain LUT, whose points lie between the grid's, and any LUT above Amount 100)
+    let narrow = lightcraft_pipeline::lut::Lut3d { domain_min: [0.3; 3], domain_max: [0.35; 3], ..look_lut(5, 1.0) };
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2)), ("lut:gpu-test-narrow", narrow)] {
         raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
     }
-    for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
+    for (id, amount) in [
+        ("lut:gpu-test-17", 100.0),
+        ("lut:gpu-test-17", 160.0),
+        ("lut:gpu-test-domain", 60.0),
+        ("lut:gpu-test-narrow", 100.0),
+        ("lut:gpu-test-narrow", 50.0),
+    ] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
             edit(&mut s);
             s.profile.id = id.into();
             s.profile.amount = amount;
             check(&format!("{id} {amount} {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+            // (outside sRGB output the LUT is baked for the space, or looked up in sRGB when the bake can't give it)
+            let p3 = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..RenderRequest::fit(640, 640) };
+            check(&format!("{id} {amount} {name} in P3"), &src, &raw, &s, &p3);
         }
     }
 }
@@ -2780,6 +2792,18 @@ fn hdr_float_render_matches() {
     s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
     s.profile.amount = 100.0;
     check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
+    // a `.cube` LUT in a wider space than sRGB, where it is applied in sRGB (`lut_continue`), colours outside sRGB and
+    // grain past black and the peak included
+    let wide = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..req };
+    for (name, photo) in [("HDR LUT in P3", &src), ("HDR LUT in P3, vivid colours", &vivid)] {
+        for (amount, grain) in [(80.0, 0.0), (160.0, 50.0)] {
+            let mut s = hdr(Process::LATEST);
+            s.profile.id = "lut:gpu-test-hdr".into();
+            s.profile.amount = amount;
+            s.grain.amount = grain;
+            check_hdr(&format!("{name} at {amount}"), photo, &with_lut, &s, &wide, true);
+        }
+    }
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
     // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
