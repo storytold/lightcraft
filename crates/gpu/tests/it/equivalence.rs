@@ -1823,11 +1823,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
-    // V42's darkest tones, in a dark frame
+    // V50's darkest tones, in a dark frame
     let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
-    let v42 = DevelopSettings { process: Process::V42.version(), ..Default::default() };
-    check("V42 default curve", &dark, &plain, &v42, &req);
-    check("V42 default curve, offset", &dark, &shifted, &v42, &req);
+    let v50 = DevelopSettings { process: Process::V50.version(), ..Default::default() };
+    check("V50 default curve", &dark, &plain, &v50, &req);
+    check("V50 default curve, offset", &dark, &shifted, &v50, &req);
 }
 
 /// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the
@@ -1893,7 +1893,7 @@ fn hs_range_matches() {
     check("V18 Highlights in a window", &src, &raw, &s, &win);
 }
 
-/// Process V42's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
+/// Process V50's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
 /// Dehaze and Shadows in a mask, in a window and at a zoom.
 #[test]
 fn hs_range_shadows_match() {
@@ -1903,18 +1903,18 @@ fn hs_range_shadows_match() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
     s.light.shadows = 100.0;
-    check("V42 Shadows +100", &src, &raw, &s, &req);
+    check("V50 Shadows +100", &src, &raw, &s, &req);
     s.light.shadows = -100.0;
-    check("V42 Shadows -100", &src, &raw, &s, &req);
+    check("V50 Shadows -100", &src, &raw, &s, &req);
     s.light.shadows = 70.0;
     s.light.highlights = -50.0;
     s.light.exposure = 0.7;
     s.effects.dehaze = 20.0;
-    check("V42 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    check("V50 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
     // (Exposure compresses a rendered source towards white)
-    check("V42 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
+    check("V50 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,
@@ -1925,13 +1925,13 @@ fn hs_range_shadows_match() {
         adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, shadows: 40.0, ..Default::default() },
         ..Default::default()
     }];
-    check("V42 Shadows, in a mask too", &src, &raw, &s, &req);
+    check("V50 Shadows, in a mask too", &src, &raw, &s, &req);
     let zoomed = RenderRequest::fit(3600, 3600);
     for (req, window) in [
         (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
         (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
     ] {
-        check("V42 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+        check("V50 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
     }
 }
 
@@ -2193,6 +2193,36 @@ fn tint_directions_match_cpu_for_raw_and_rendered_sources() {
     }
 }
 
+#[test]
+fn overlapping_mask_colours_match() {
+    use lightcraft_develop::LocalAdjustments;
+    if !gpu() {
+        return;
+    }
+    let overlay = |id, rx, feather, color_hue, amount| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx, ry: rx, angle: 0.0, feather, invert: false },
+        }],
+        adjust: LocalAdjustments { color_hue, color_sat: 50.0, amount, ..Default::default() },
+        ..Default::default()
+    };
+    let src = Arc::new(Rgb32f::filled(400, 400, [0.1; 3]));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(400, 400);
+    let mut s = DevelopSettings {
+        process: Process::V41.version(),
+        masks: vec![overlay(1, 5.0, 0.0, 210.0, 100.0), overlay(2, 0.3, 100.0, 9.0, 200.0), overlay(3, 0.2, 60.0, 210.0, 100.0)],
+        ..Default::default()
+    };
+    check("legacy mask colour", &src, &info, &s, &req);
+    s.process = Process::V48.version();
+    check("blended mask colours", &src, &info, &s, &req);
+}
+
 /// Each mask's own Point Color: two masks with different samples, the second overlapping the first (the masks'
 /// samples apply in mask order, each weighted by its alpha), match the CPU; a black & white photo has none, on both.
 #[test]
@@ -2404,16 +2434,28 @@ fn lut_profiles_match() {
     let src = scene(1, 900, 600);
     let mut raw = SourceInfo { raw: true, ..Default::default() };
     // (the render resolves imported profiles through its source info's snapshot of them)
-    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+    // (cells narrower than the bake's grid: in P3 such a LUT is looked up in sRGB for each pixel, not baked, as are
+    // the domain LUT, whose points lie between the grid's, and any LUT above Amount 100)
+    let narrow = lightcraft_pipeline::lut::Lut3d { domain_min: [0.3; 3], domain_max: [0.35; 3], ..look_lut(5, 1.0) };
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2)), ("lut:gpu-test-narrow", narrow)] {
         raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
     }
-    for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
+    for (id, amount) in [
+        ("lut:gpu-test-17", 100.0),
+        ("lut:gpu-test-17", 160.0),
+        ("lut:gpu-test-domain", 60.0),
+        ("lut:gpu-test-narrow", 100.0),
+        ("lut:gpu-test-narrow", 50.0),
+    ] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
             edit(&mut s);
             s.profile.id = id.into();
             s.profile.amount = amount;
             check(&format!("{id} {amount} {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+            // (outside sRGB output the LUT is baked for the space, or looked up in sRGB when the bake can't give it)
+            let p3 = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..RenderRequest::fit(640, 640) };
+            check(&format!("{id} {amount} {name} in P3"), &src, &raw, &s, &p3);
         }
     }
 }
@@ -2797,6 +2839,18 @@ fn hdr_float_render_matches() {
     s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
     s.profile.amount = 100.0;
     check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
+    // a `.cube` LUT in a wider space than sRGB, where it is applied in sRGB (`lut_continue`), colours outside sRGB and
+    // grain past black and the peak included
+    let wide = RenderRequest { space: lightcraft_pipeline::OutputSpace::DisplayP3, ..req };
+    for (name, photo) in [("HDR LUT in P3", &src), ("HDR LUT in P3, vivid colours", &vivid)] {
+        for (amount, grain) in [(80.0, 0.0), (160.0, 50.0)] {
+            let mut s = hdr(Process::LATEST);
+            s.profile.id = "lut:gpu-test-hdr".into();
+            s.profile.amount = amount;
+            s.grain.amount = grain;
+            check_hdr(&format!("{name} at {amount}"), photo, &with_lut, &s, &wide, true);
+        }
+    }
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
     // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being

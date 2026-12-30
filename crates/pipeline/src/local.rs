@@ -670,7 +670,7 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights and process V42's Shadows ([`crate::hs_range`]):
+/// The tonal range of the whole output frame for process V18's Highlights and process V50's Shadows ([`crate::hs_range`]):
 /// measured in the base layer of a small render of it (`proxy_w` × `proxy_h`), so that a window, a preview and an export of
 /// one photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
@@ -972,10 +972,10 @@ mod tests {
             |s| s.wb.temp = 3200.0,
             |s| s.wb.tint = 40.0,
             |s| s.crop.flip_h = true,
-            |s| s.process = Process::V42.version(),
-            |s| (s.process, s.light.shadows) = (Process::V42.version(), 40.0),
-            |s| (s.process, s.light.shadows, s.light.exposure) = (Process::V42.version(), 40.0, 1.5),
-            |s| (s.process, s.light.shadows, s.effects.dehaze) = (Process::V42.version(), 40.0, 60.0),
+            |s| s.process = Process::V50.version(),
+            |s| (s.process, s.light.shadows) = (Process::V50.version(), 40.0),
+            |s| (s.process, s.light.shadows, s.light.exposure) = (Process::V50.version(), 40.0, 1.5),
+            |s| (s.process, s.light.shadows, s.effects.dehaze) = (Process::V50.version(), 40.0, 60.0),
         ] {
             let mut s = base.clone();
             change(&mut s);
@@ -997,7 +997,7 @@ mod tests {
     #[test]
     fn the_light_of_a_transparent_photo_is_that_of_its_own_colours() {
         use lightcraft_develop::{DevelopSettings, Process};
-        let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
         s.light.shadows = 100.0;
         // four grey bands from dark to bright, and the last one bright, half clear or gone
         let alpha_at = |x: usize, last: f32| if x < 72 { 1.0 } else { last };
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn a_faint_background_fades_into_the_light_of_a_transparent_photo() {
         use lightcraft_develop::{DevelopSettings, Process};
-        let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V50.version(), ..Default::default() };
         s.light.shadows = 100.0;
         // the light of a photo given by its grey and 16-bit alpha, and its middle after Shadows
         let render = |photo: &dyn Fn(usize, usize) -> (f32, u16)| {

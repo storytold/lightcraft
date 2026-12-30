@@ -273,7 +273,7 @@ fn load_bytes_now(
             tables: tables.as_ref(),
             hue_sat: hue_sat.as_ref(),
         };
-        // (through the filter that every output is measured with from V42)
+        // (through the filter that every output is measured with from V50)
         let shrunk = |img: &Rgb32f| fit(img, PROXY_EDGE, PROXY_EDGE, Filter::Lanczos3).into_oriented(raw.orientation);
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)

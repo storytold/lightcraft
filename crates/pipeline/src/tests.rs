@@ -171,6 +171,86 @@ fn mask_brightens_only_inside() {
     assert!(r.get(50, 50)[0] > r.get(5, 5)[0] + 40);
 }
 
+/// A radial mask around the centre that only lays a colour over the photo.
+fn colour_overlay(rx: f64, feather: f64, color_hue: f64, color_sat: f64) -> lightcraft_develop::Mask {
+    use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+    let center = lightcraft_geom::Point::new(0.5, 0.5);
+    Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center, rx, ry: rx, angle: 0.0, feather, invert: false },
+        }],
+        adjust: LocalAdjustments { color_hue, color_sat, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+// Given a colour overlay on the whole photo and a second mask with another colour in its middle,
+// the first mask's colour stays where the second one only begins: overlapping colour overlays add
+// up instead of the last mask replacing the others, which cut the first colour off along the
+// second mask's outline (issue #4522)
+#[test]
+fn overlapping_colour_overlays_add_up() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    // blue everywhere, then red fading out from the centre to a radius of 0.2
+    let masks = vec![colour_overlay(5.0, 0.0, 210.0, 90.0), colour_overlay(0.2, 100.0, 9.0, 90.0)];
+    let mut s = DevelopSettings { process: Process::V48.version(), masks, ..Default::default() };
+    let r = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    let blue = |x, y| r.get(x, y)[2] as i32 - r.get(x, y)[0] as i32;
+    let (outside, rim, centre) = (blue(5, 50), blue(68, 50), blue(50, 50));
+    assert!(outside > 10, "the first overlay tints the photo blue: {outside}");
+    assert!(rim * 2 > outside, "just inside the second mask's rim the blue remains: {rim} of {outside}");
+    assert!(centre < rim, "the second overlay pulls its centre towards red: {centre} against {rim}");
+
+    s.process = Process::V41.version();
+    let legacy = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    s.masks.remove(0);
+    let last_only = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image;
+    assert_eq!(legacy.get(68, 50), last_only.get(68, 50), "saved edits use only the last overlay where both masks reach");
+}
+
+// Given the same full-strength colour overlay on the whole photo four times, the photo is no more
+// coloured than with it once: the sum of overlays that agree is capped at what one mask can do
+// (review of #5645)
+#[test]
+fn stacked_colour_overlays_stay_within_one_masks_strength() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let blue_with = |count: usize, saturation| {
+        let s = DevelopSettings {
+            process: Process::V48.version(),
+            masks: vec![colour_overlay(5.0, 0.0, 210.0, saturation); count],
+            ..Default::default()
+        };
+        let px = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50);
+        px[2] as i32 - px[0] as i32
+    };
+    for saturation in [50.0, 100.0] {
+        let (once, four_times) = (blue_with(1, saturation), blue_with(4, saturation));
+        assert!(once > 10, "one overlay tints the photo blue: {once}");
+        assert!((four_times - once).abs() <= 1, "four agreeing overlays at {saturation} tint like one: {four_times} against {once}");
+    }
+}
+
+// Given one colour overlay at Amount 200, it tints the photo more than at Amount 100, and as much as
+// on V41, which has no cap: the cap on stacked overlays leaves a single mask's own shift alone
+// (review of #5645)
+#[test]
+fn a_single_colour_overlay_keeps_its_amount_above_100() {
+    let src = Rgb32f::filled(100, 100, [0.1, 0.1, 0.1]);
+    let render_at = |process: Process, amount: f64| {
+        let mut mask = colour_overlay(5.0, 0.0, 210.0, 100.0);
+        mask.adjust.amount = amount;
+        let s = DevelopSettings { process: process.version(), masks: vec![mask], ..Default::default() };
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(100, 100)).image.get(50, 50)
+    };
+    let blue = |px: [u8; 4]| px[2] as i32 - px[0] as i32;
+    let (full, double) = (render_at(Process::V48, 100.0), render_at(Process::V48, 200.0));
+    assert!(blue(double) > blue(full) + 5, "Amount 200 tints more than Amount 100: {double:?} against {full:?}");
+    assert_eq!(double, render_at(Process::V41, 200.0), "a single overlay keeps its whole shift");
+}
+
 #[test]
 #[ignore]
 fn perf_report() {

@@ -1,9 +1,9 @@
-//! Highlights (process V18) and global Shadows (process V42) relative to the photo's own tones
+//! Highlights (process V18) and global Shadows (process V50) relative to the photo's own tones
 //! (`docs/hs-range.md`).
 //!
 //! Up to V17 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V18 it acts
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
-//! frame's range from the base layer's percentiles ([`FrameRange`]). From V42 global Shadows follows the frame too: it
+//! frame's range from the base layer's percentiles ([`FrameRange`]). From V50 global Shadows follows the frame too: it
 //! sets in just below the frame's mean light ([`FrameLight`]) and works hardest most of the way down to its dark end
 //! ([`ShadowRange`]). Shadows in masks keeps the fixed weight.
 
@@ -72,7 +72,7 @@ const S_FOLLOW: f32 = 0.3;
 /// Tones further than this from middle grey act as if they were there, so that an infinite base layer keeps a finite change.
 pub const S_BOUND: f32 = 32.0;
 
-/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V42 with
+/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V50 with
 /// global Shadows ([`shadows_relative`]).
 pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
     let v18 = s.process.process() >= Process::V18;
@@ -80,18 +80,18 @@ pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
         || shadows_relative(s, lr_tone)
 }
 
-/// Whether `s` moves global Shadows relative to the frame: from process V42, except in Apple ProRAW's own chain
+/// Whether `s` moves global Shadows relative to the frame: from process V50, except in Apple ProRAW's own chain
 /// (`lr_tone`, [`crate::proraw::active`]), which has its own Shadows.
 pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
-    s.process.process() >= Process::V42 && s.light.shadows != 0.0 && !lr_tone
+    s.process.process() >= Process::V50 && s.light.shadows != 0.0 && !lr_tone
 }
 
-/// The filter that shrinks the photo to the render its range is measured on. Up to V41 it is the `output`'s own, a softer one
-/// for previews than for exports. From process V42 on it is that of exports, on which Shadows was measured, whatever the output
+/// The filter that shrinks the photo to the render its range is measured on. Up to V48 it is the `output`'s own, a softer one
+/// for previews than for exports. From process V50 on it is that of exports, on which Shadows was measured, whatever the output
 /// and the sliders: a preview renders like its export, and neither slider moves the other by leaving zero (reviews on #6877,
 /// #6879).
 pub(crate) fn proxy_filter(process: Process, output: Filter) -> Filter {
-    if process >= Process::V42 { Filter::Lanczos3 } else { output }
+    if process >= Process::V50 { Filter::Lanczos3 } else { output }
 }
 
 impl FrameRange {
@@ -146,7 +146,7 @@ impl FrameRange {
     }
 }
 
-/// A frame's own light and its two ends, from process V42. It knows nothing of the slider that follows it: so far global
+/// A frame's own light and its two ends, from process V50. It knows nothing of the slider that follows it: so far global
 /// Shadows does ([`ShadowRange`]). Its tones are those of a base layer made from the mean of the three channels instead of
 /// luminance (log₂ from middle grey, after Exposure and Dehaze): of two colours as light as each other, blue lies higher than
 /// green.
@@ -256,7 +256,7 @@ impl FrameLight {
     }
 }
 
-/// Where global Shadows acts in a frame, from process V42, in the tones of its [`FrameLight`].
+/// Where global Shadows acts in a frame, from process V50, in the tones of its [`FrameLight`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadowRange {
     /// Where the change sets in, just below the frame's light.
@@ -373,14 +373,14 @@ mod tests {
     }
 
     #[test]
-    fn only_v42_with_global_shadows_uses_the_range() {
+    fn only_v50_with_global_shadows_uses_the_range() {
         let shadows = |p: Process| {
             let mut s = on(p, 0.0);
             s.light.shadows = 40.0;
             s
         };
-        assert!(wanted(&shadows(Process::V42), false));
-        assert!(!wanted(&shadows(Process::V41), false));
+        assert!(wanted(&shadows(Process::V50), false));
+        assert!(!wanted(&shadows(Process::V48), false));
     }
 
     #[test]

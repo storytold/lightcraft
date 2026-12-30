@@ -59,6 +59,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("STAGE_WHITES", 1),
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
+    ("BLEND_MASK_COLOURS", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -148,6 +149,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_AMT", 1),
     ("LUT_CLIP", 1),
     ("LUT_EXTEND", 1),
+    ("LUT_CONTINUE", 1),
     ("LUT_TRC", 1),
     // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
     ("LUT_KNEE0", 1),
@@ -411,7 +413,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
-/// Global Shadows relative to the frame (process V42, `hs_range::ShadowRange`), with its small plane appended to `aux`.
+/// Global Shadows relative to the frame (process V50, `hs_range::ShadowRange`), with its small plane appended to `aux`.
 fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     let Some(r) = fp.shadow_range() else { return };
     p.b("SH_RANGE", true);
@@ -445,6 +447,10 @@ fn lut_fields(p: &mut Block, fp: &FinishParams, lut_off: usize) {
         p.u("LUT_TRC", x.transfer.code());
         p.fs("LUT_INTO", x.space.into.as_flattened());
         p.fs("LUT_BACK", x.space.back.as_flattened());
+    } else if let Some(c) = fp.lut_continue_space() {
+        p.b("LUT_CONTINUE", true);
+        p.fs("LUT_INTO", c.space.into.as_flattened());
+        p.fs("LUT_BACK", c.space.back.as_flattened());
     }
 }
 
@@ -606,6 +612,7 @@ pub fn finish_block(
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);
+    p.b("BLEND_MASK_COLOURS", fp.blend_mask_colours);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);

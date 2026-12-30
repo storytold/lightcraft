@@ -370,7 +370,7 @@ fn prepare_guarded(
         let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
         // Whether the source has transparency is only known once it is decoded. So refuse here only what
         // the opaque render can't hold; the render refuses a source with transparency that needs too much.
-        let ram = crate::memory::total_ram();
+        let ram = crate::memory::addressable_ram();
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, ram) {
             return Err(format!("{label}: {why}"));
         }

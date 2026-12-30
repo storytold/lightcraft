@@ -1,5 +1,5 @@
-//! The pickers that choose one point on the photo (the White Balance selector, the Channel Mixer's
-//! Neutral pick, Point Color's samplers (the photo's and a mask's), Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
+//! The pickers that choose one point on the photo (White Balance, Channel Mixer, Point Color,
+//! Color Grading, and Convert Negative). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
 //!
@@ -13,7 +13,7 @@
 use super::{CanvasMap, LightcraftApp, Point, Pos2, Rect, json, pos2, vec2};
 
 /// A point picker: the tool's name (`LightcraftApp::ui.tool`), the automation name of the button
-/// that arms it (`icon:<button>`), and what a screen reader calls its cursor (English key).
+/// that focus returns to (`icon:<button>`), and what a screen reader calls its cursor (English key).
 struct Picker {
     tool: &'static str,
     button: &'static str,
@@ -24,6 +24,7 @@ struct Picker {
 const POINT_PICKERS: &[Picker] = &[
     Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
     Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
+    Picker { tool: "gradingPicker", button: "gradingColor", cursor: "Color Grading sample point" },
     Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "maskPointColor", button: "maskPointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "negBase", button: "negBase", cursor: "Film Base selector point" },
@@ -107,7 +108,7 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
         ui.data_mut(|d| d.remove_temp::<String>(focused_key()));
     }
     if keys.activated {
-        pick_at(app, ui, map, at);
+        pick_at(app, ui, map, pos2(at.x.clamp(shown.left(), shown.right()), at.y.clamp(shown.top(), shown.bottom())));
     }
 }
 
@@ -189,6 +190,24 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             }
         }
         "mixerPicker" => mixer_pick(app, ui, map.photo_point(q)),
+        "gradingPicker" => {
+            if !map.rect.contains(q) {
+                return;
+            }
+            if let Some(wheel) = app.ui.grading_pick_wheel(&app.session) {
+                let n = map.norm(q);
+                match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y})) {
+                    Ok(color) => {
+                        let hue = color["hue"].as_f64().unwrap_or_default();
+                        let sat = color["sat"].as_f64().unwrap_or_default();
+                        app.toast(ui.ctx(), crate::i18n::tr_format!("Picked hue {hue:.0}°, saturation {sat:.0}%", hue = hue, sat = sat));
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+            }
+            app.ui.grading_pick_target = None;
+            app.ui.tool.clear();
+        }
         "pointColor" => {
             let n = map.norm(q);
             match app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
