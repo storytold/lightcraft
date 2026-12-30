@@ -223,7 +223,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     // by name here, without reading the disk (a link on a stalled network mount would freeze the window): the worker
     // resolves the folder, checks it is one, and the view takes its spelling when it says (see `poll_scan`)
     let dir = lightcraft_engine::import::browse_spelling(std::path::Path::new(path)).map_err(|e| e.to_string())?;
-    if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
+    let held = app.quit_given_up.holds_import();
+    if held || app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
         return Err("an import is running".into());
     }
     // the camera's review needs the scan slot when its photos are staged (`camera_import::poll`)

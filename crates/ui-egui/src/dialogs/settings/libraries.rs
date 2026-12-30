@@ -478,6 +478,8 @@ mod tests {
         GivenUp::take(&mut app);
         assert!(app.import.is_none() && can_switch_library(&app).is_err());
         assert!(crate::import::start_paths(&mut app, vec!["b.jpg".into()]).is_err(), "no other import takes its place");
+        let folder = std::env::temp_dir();
+        assert!(crate::import::browse(&mut app, &folder.to_string_lossy(), None).is_err() && app.scan.is_none(), "nor one of a Local folder");
         GivenUp::restore(&mut app);
         let import = format!("{:?}", app.import.take());
         assert!(import.contains("a.jpg") && import.contains("copy"), "{import}");
