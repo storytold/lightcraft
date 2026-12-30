@@ -141,6 +141,18 @@ impl Tickets {
     pub(crate) fn valid(&self, id: PhotoId, ticket: u64) -> bool {
         self.invalidated.get(&id).is_none_or(|cutoff| *cutoff < ticket)
     }
+
+    /// The read `p` last took its file information from, also one that found nothing to change (0: none so far).
+    pub(crate) fn last_read(&self, p: &lightcraft_catalog::Photo) -> u64 {
+        let Source::File { path } = &p.source else { return 0 };
+        self.applied.get(&(p.copy_of.unwrap_or(p.id), path.clone())).copied().unwrap_or_default()
+    }
+}
+
+/// A number that moves on with every Reload and recheck applied, also one that found nothing to change and so left the
+/// catalog's revision as it was.
+pub fn reads(s: &Session) -> u64 {
+    s.reload_tickets.last
 }
 
 /// Supersede earlier reads for successful probes, including no-op probes. After a partial
@@ -175,6 +187,8 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
             }
         }
     }
+    // (for [`reads`]: these were planned some time ago)
+    tickets.next();
     result
 }
 

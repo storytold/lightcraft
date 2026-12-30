@@ -1010,7 +1010,7 @@ impl Caches {
     }
 
     /// The photos the open Export dialog would export from their embedded JPEG: `find` runs again only when the
-    /// catalog or `what` (the library and the photos exported) changes.
+    /// catalog or `what` (the library, the files read again and the photos exported) changes.
     pub(crate) fn export_preview_only(
         &mut self,
         cat: &lightcraft_catalog::Catalog,

@@ -410,9 +410,11 @@ more). To export them from the preview, ask the user, then pass the ids of the p
 `allowPreviewOnly: [12, 15]`. `allowPreviewOnly: true` allows it for every photo of the export; then name the photos with
 `id` or `ids` (without them the export is of the selection as it is then). A raw the library doesn't list as `previewOnly`
 can turn out to have only its preview while it is exported: it fails on its own, with an error in its result, unless it was
-allowed too. The permission is for the file as it was when it was given: one put in its place meanwhile isn't exported from
-its preview. For that, a raw imported from its headers alone (a Lightroom import) is read in full when the export is set
-up, also with `true`, so name only the photos that need it in a large export. It holds for that one call: no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
+allowed too. With `--connect`, a desktop app older than this option exports the preview without asking.
+The permission is for the file the library read: one put in its place since isn't exported from its preview. A raw imported
+from its headers alone (a Lightroom import) is read in full for that when the export is set up, also with `true`, so name
+only the photos that need it in a large export; another file of the same size and modification time put there before that
+passes for it. It holds for that one call: no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
 `format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
 others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,
 reload it first (`photo.reload`).

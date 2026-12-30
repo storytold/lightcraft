@@ -16,7 +16,8 @@ pub struct PreviewOnlyPhotos {
     pub ids: Vec<PhotoId>,
     /// The file names of the first [`PreviewOnlyPhotos::NAMED`] of them.
     pub names: Vec<String>,
-    /// What tells each one's file from another put at its place and read since: its bytes' hash, where the catalog has it.
+    /// What tells each one's file from another put at its place and read since: its bytes' hash, where the catalog has it,
+    /// else what the catalog knows of it and, in [`PreviewOnlyPhotos::to_allow`], its last read.
     files: Vec<String>,
     /// The paths of those whose file the catalog has no hash of: a permission needs to say which file it is for
     /// ([`allowed_files`]).
@@ -41,6 +42,20 @@ impl PreviewOnlyPhotos {
             }
             if found.names.len() < Self::NAMED {
                 found.names.push(p.file_name.clone());
+            }
+        }
+        found
+    }
+
+    /// [`PreviewOnlyPhotos::among`], for a permission to be asked for: a file without a hash counts as another one once it
+    /// was read again (Reload from Disk), as the catalog can't tell it from one of the same size and date.
+    pub fn to_allow(s: &crate::Session, ids: &[PhotoId]) -> Self {
+        let mut found = Self::among(&s.catalog, ids);
+        for (id, file) in found.ids.iter().zip(&mut found.files) {
+            if found.unhashed.contains_key(id)
+                && let Some(p) = s.catalog.photo(*id)
+            {
+                file.push_str(&format!(" {}", s.reload_tickets.last_read(p)));
             }
         }
         found

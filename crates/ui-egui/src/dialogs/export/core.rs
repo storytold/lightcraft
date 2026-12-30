@@ -1435,6 +1435,57 @@ mod sdk_export_tests {
         }
     }
 
+    /// Reload from Disk of a file replaced by another of the same size and date can change nothing in a library that has no
+    /// hash of it. The permission was for the file before: it is asked for again, and then holds for the new one.
+    #[test]
+    fn a_reloaded_file_is_asked_about_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.cr3");
+        write_one_of(&path, 0);
+        let (mut h, writes) = fixture_without_a_hash(&path);
+        // (as a Lightroom import leaves it: a reload that finds the same size and date gives it no hash)
+        let mut p = (**h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap()).clone();
+        let id = h.app.session.catalog.alloc_photo_id();
+        p.id = id;
+        let lightcraft_catalog::Source::File { path: file } = p.source.clone() else { panic!("a file") };
+        let modified = Duration::from_secs(1_700_000_000);
+        p.header_probe_source = Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: file, modified }));
+        h.app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}));
+        h.settle(T);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(h.settle(T) && opts(&h).allow_preview_only);
+
+        std::fs::rename(&path, dir.path().join("aside.cr3")).unwrap();
+        write_one_of(&path, 1);
+        h.app.run("photo.reload", json!({"ids": [id.0]})).unwrap();
+        assert!(h.settle(T));
+        assert!(h.app.session.catalog.photo(id).unwrap().content_hash.is_none(), "the library can't tell the files apart");
+        assert!(!opts(&h).allow_preview_only);
+
+        click(&mut h, "check:exportAllowPreviewOnly");
+        click(&mut h, "button:dialogOk");
+        assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.toast);
+        assert!(h.step_until(T, |h| h.app.export.is_none()));
+        assert_eq!(writes.lock().unwrap().len(), 1, "{:?}", h.app.last_export_result);
+    }
+
+    /// The look at the files can read whole raws, also after the dialog is closed: the activity stack lists it meanwhile.
+    #[test]
+    fn looking_at_the_files_shows_in_the_activity_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headers.cr3");
+        write_one_of(&path, 0);
+        let (mut h, _) = fixture_without_a_hash(&path);
+        let listed = |h: &Headless| h.app.session.activity.list().iter().any(|t| t.kind == "fileCheck");
+        assert!(!listed(&h));
+        let (ctx, found) = (h.view.ctx.clone(), h.app.caches.export_preview_only_asked.1.clone());
+        super::note_preview_only_files(&mut h.app, &ctx, &found);
+        assert!(listed(&h));
+        click(&mut h, "button:dialogCancel");
+        assert!(h.settle(T) && !listed(&h));
+    }
+
     /// The checkbox can't be turned on before the worker has looked at the file, and says so: a click doesn't count for
     /// another file put at its place before the worker opens it. A dialog opened later looks again.
     #[test]

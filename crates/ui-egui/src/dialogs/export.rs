@@ -286,10 +286,11 @@ pub(super) fn preview_only_photos(
 ) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
     let s = &app.session;
     let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
-    // (another library's catalog can be at the same revision)
-    app.caches.export_preview_only(&s.catalog, (s.library_generation(), photos, live), || {
+    // (another library's catalog can be at the same revision, and so can this one after Reload from Disk)
+    let reads = lightcraft_engine::cmd::reload::reads(s);
+    app.caches.export_preview_only(&s.catalog, (s.library_generation(), reads, photos, live), || {
         let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
-        lightcraft_engine::export::PreviewOnlyPhotos::among(&s.catalog, &ids)
+        lightcraft_engine::export::PreviewOnlyPhotos::to_allow(s, &ids)
     })
 }
 
@@ -350,7 +351,7 @@ fn note_preview_only_files(app: &mut LightcraftApp, ctx: &egui::Context, found: 
     let look = move || {
         let _ = looked.set(lightcraft_engine::export::allowed_files(&paths));
     };
-    if let Err(e) = crate::tasks::spawn(app, "Checking original files", None, look, |_, _, ()| {}) {
+    if let Err(e) = crate::tasks::spawn(app, "Checking original files", Some("fileCheck"), look, |_, _, ()| {}) {
         // (no file is known, so the export refuses each of them)
         let _ = noted.set(Default::default());
         app.toast_error(ctx, e);

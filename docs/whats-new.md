@@ -572,8 +572,9 @@
 - LightCraft shows a raw file it can't decode, such as a Nikon High Efficiency NEF, from the camera's embedded JPEG
   preview. An export was made from that JPEG too, with the camera's picture style in it, and didn't say so. The Export
   dialog now names those photos, and exports them only with **Export from the embedded JPEG preview** turned on. You
-  choose it for each export. Without it nothing is rendered, also when only some of the photos are affected. Export with
-  Previous and Export with Preset don't ask: they refuse such photos and name them (issue #7062).
+  choose it for each export. Without it nothing is rendered, also when only some of the photos are affected. (A raw found
+  to be unreadable only while it is exported fails on its own.) Export with Previous and Export with Preset don't ask:
+  they refuse such photos and name them (issue #7062).
 - Agents and scripts: `app.export` and the MCP `export` tool take `allowPreviewOnly: true` for this, and the command
   line `lightcraft-cli render … --opt allowPreviewOnly=true`. Without it the error names the photos. An `id` that can't
   be a photo's, such as -1, is an error in the MCP `export`, `set_develop` and `crop` tools: they took the active or
