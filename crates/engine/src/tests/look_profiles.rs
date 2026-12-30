@@ -2497,7 +2497,81 @@ fn a_refused_commit_keeps_the_kept_profile_for_a_retry_of_the_same_edit() {
                 .unwrap();
             assert_eq!(r["keptOwnProfile"], 1, "the outer command's retry (plain: {plain}, inner fails: {inner_fails}): {r}");
         }
+        // the other way round: a command run by the one that prepared the edit makes the retry, and both report it
+        let r = s
+            .execute_fn("test.outer", |s| {
+                let op = refused(s, plain);
+                let other = s.execute_fn("test.other", |s| s.commit("Rate", Op::SetRating { id: photo, rating: 2 }).map(|()| json!({})))?;
+                assert!(other.get("keptOwnProfile").is_none(), "another edit of the photo isn't the retry (plain: {plain}): {other}");
+                let inner = s.execute_fn("test.inner", |s| s.commit("Edit", op).map(|()| json!({})))?;
+                assert_eq!(inner["keptOwnProfile"], 1, "the inner command's retry (plain: {plain}): {inner}");
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "the edit it prepared went through (plain: {plain}): {r}");
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Two edits of a photo can come out with the same settings: one asked for another camera's profile, which the photo didn't
+/// take, the other for its own. Only the commit of the first counts the photo (issue #5770).
+#[test]
+fn an_edit_that_came_out_the_same_does_not_count_for_the_one_that_kept_the_profile() {
+    let src = temp_dir("keptalike");
+    let mut s = Session::with_demo();
+    let (_, photo) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Alike", "Alike Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    for (commits_first, counted) in [(true, Some(1)), (false, None)] {
+        let mut own = (*s.develop_of(photo).unwrap()).clone();
+        own.light.exposure += 0.5;
+        let mut named = own.clone();
+        named.profile.id = id.clone();
+        let r = s
+            .execute_fn("test.outer", |s| {
+                let inner = s.execute_fn("test.inner", |s| {
+                    let kept = s.develop_op(photo, named, "Edit").unwrap();
+                    let asked_own = s.develop_op(photo, own, "Edit").unwrap();
+                    assert_eq!(kept, asked_own, "the two came out the same");
+                    s.commit("Edit", if commits_first { kept } else { asked_own })?;
+                    Err(crate::EngineError::Other("fails after its commit".into()))
+                });
+                assert!(inner.is_err());
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert_eq!(r.get("keptOwnProfile").and_then(|n| n.as_u64()), counted, "commits the first: {commits_first}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Auto Sync of another camera's profile changes nothing on a photo, which counts for that: a later edit of the photo in the
+/// same command that is refused has nothing to do with it (issue #5770).
+#[test]
+fn an_auto_sync_that_changed_nothing_is_not_taken_for_a_later_refused_edit() {
+    use lightcraft_catalog::{Op, PhotoId};
+    let src = temp_dir("keptsyncnoop");
+    let mut s = Session::with_demo();
+    let (s1, x2) = photos_of(&s, "Synthetic S1");
+    s.execute("profile.import", &json!({"paths": [write(&src, "s1.xmp", &made_for("S1 Synced", "Synced Pack", "Synthetic S1"))]})).unwrap();
+    let id = the_profile(&s).id;
+    s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
+    s.auto_sync = true;
+    let before = s.catalog.photo(x2).unwrap().history.len();
+    let r = s
+        .execute_fn("test.outer", |s| {
+            let mut synced = (*s.develop_of(s1).unwrap()).clone();
+            synced.profile.id = id;
+            s.set_develop(s1, synced, "Profile")?;
+            assert_eq!(s.catalog.photo(x2).unwrap().history.len(), before, "nothing changed on it");
+            let mut brighter = (*s.develop_of(x2).unwrap()).clone();
+            brighter.light.exposure += 1.0;
+            let edit = s.develop_op(x2, brighter, "Exposure").unwrap();
+            assert!(s.commit("Exposure", Op::Batch { ops: vec![edit, Op::SetRating { id: PhotoId(9_999), rating: 1 }] }).is_err());
+            Ok(json!({}))
+        })
+        .unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2614,7 +2688,7 @@ fn a_steps_commit_does_not_take_the_kept_profiles_committed_before_it() {
                 assert_eq!(settled, 1, "the step's own commit");
                 s.settled_kept_own_profile(&photos, |_| -> Result<serde_json::Value, crate::EngineError> { panic!("the step panics") }).0
             });
-            assert!(inner.is_err());
+            assert!(inner.is_err_and(|e| e.to_string().contains("the step panics")), "it got as far as the panic");
             Ok(json!({}))
         })
         .unwrap();
