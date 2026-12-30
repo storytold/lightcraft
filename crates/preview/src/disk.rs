@@ -530,7 +530,6 @@ impl DiskCache {
     }
 }
 
-/// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
 /// Remove `p` through a handle on its shard folder opened without following a link at the shard's name: a shard replaced
 /// by a link after the cache was listed (or checked) can't send the removal to another folder.
 fn remove_in_shard(p: &Path) -> std::io::Result<()> {
@@ -573,10 +572,15 @@ fn open_shard(p: &Path) -> std::io::Result<(rustix::fd::OwnedFd, &std::ffi::OsSt
     use rustix::fs::{Mode, OFlags};
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file in a folder");
     let (folder, name) = (p.parent().ok_or_else(invalid)?, p.file_name().ok_or_else(invalid)?);
-    let dir = rustix::fs::open(folder, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let access = OFlags::PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let access = OFlags::RDONLY;
+    let dir = rustix::fs::open(folder, access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
     Ok((dir, name))
 }
 
+/// Return true if the entry itself is a directory.
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
@@ -697,6 +701,22 @@ pub fn decode_jpeg(bytes: &[u8]) -> Option<Rgba8> {
 #[cfg(all(test, unix))]
 mod shard_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn rename_and_remove_without_directory_read_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lc-shard-access-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (src, dst) = (dir.join("old"), dir.join("new"));
+        std::fs::write(&src, b"preview").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = rename_in_shard(&src, &dst).and_then(|_| remove_in_shard(&dst));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+    }
 
     #[test]
     fn a_shard_replaced_by_a_link_is_not_removed_or_renamed_through() {
