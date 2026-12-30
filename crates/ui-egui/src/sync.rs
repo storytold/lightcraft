@@ -343,7 +343,7 @@ fn can_run(app: &LightcraftApp) -> Result<(), String> {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
     // (an import readies its files against the library as it was: both could add the same file)
-    if app.import.is_some() || crate::lightroom_import::is_importing(app) {
+    if crate::import::importing(app) || crate::lightroom_import::is_importing(app) {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
     // (a Photo Server import readies and commits its files the same way)

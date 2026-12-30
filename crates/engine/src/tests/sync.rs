@@ -341,6 +341,43 @@ fn an_unchanged_folder_has_no_changes() {
     assert!(paths(&r, "new").is_empty() && paths(&r, "missing").is_empty() && paths(&r, "metadata").is_empty(), "{r}");
 }
 
+#[test]
+fn a_folder_made_in_the_library_can_be_synchronized_before_it_holds_a_photo() {
+    let dir = Scratch::new("made-empty");
+    let mut s = Session::new().with_fs();
+    s.execute("folder.create", &json!({"parent": dir.path(""), "name": "fresh"})).unwrap();
+    write_png(&dir.path("fresh/a.png"), 7);
+    let r = scan(&mut s, &dir.path("fresh"));
+    assert_eq!(paths(&r, "new"), vec![dir.path("fresh/a.png")], "{r}");
+    s.execute("folder.synchronize", &json!({"path": dir.path("fresh")})).unwrap();
+    assert_eq!(s.catalog.len(), 1);
+    assert!(s.execute("folder.scanChanges", &json!({"path": dir.path("nowhere")})).is_err(), "a folder the library never listed is still refused");
+}
+
+#[test]
+fn a_kept_scan_of_an_empty_made_folder_is_stale_once_the_folder_is_removed_from_the_library() {
+    let dir = Scratch::new("made-removed");
+    let mut s = Session::new().with_fs();
+    s.execute("folder.create", &json!({"parent": dir.path(""), "name": "fresh"})).unwrap();
+    write_png(&dir.path("fresh/a.png"), 7);
+    scan(&mut s, &dir.path("fresh"));
+    s.execute("library.removeFolder", &json!({"path": dir.path("fresh")})).unwrap();
+    assert!(s.execute("folder.synchronize", &json!({"path": dir.path("fresh"), "scanned": true})).is_err());
+    assert_eq!(s.catalog.photos().count(), 0, "nothing came into the removed folder");
+}
+
+#[test]
+fn an_empty_made_folder_that_disks_mount_below_is_synchronized_only_with_disk() {
+    let mut s = Session::new().with_fs();
+    // (recorded as made, as folder.create does for a folder it made there: no photo is in it)
+    let made = s.catalog.folder_made_op("/mnt");
+    s.commit("Create Folder “mnt”", made).unwrap();
+    for command in ["folder.scanChanges", "folder.synchronize"] {
+        let e = s.execute(command, &json!({"path": "/mnt"})).unwrap_err().to_string();
+        assert!(e.contains("pass `disk: true`"), "{command}: {e}");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn importing_and_synchronizing_with_different_windows_separators_keeps_photo_identity() {

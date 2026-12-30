@@ -153,10 +153,12 @@ fn push_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 2] {
     [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::Internal)]
 }
 
-/// The error the scopes caught, if any (popped innermost first).
-fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
+/// The error the scopes caught, if any (popped innermost first). In a browser the answers come later.
+async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
     let [validation, internal] = scopes;
-    let (internal, validation) = (pollster::block_on(internal.pop()), pollster::block_on(validation.pop()));
+    // (both popped before the first is waited for)
+    let (internal, validation) = (internal.pop(), validation.pop());
+    let (internal, validation) = (internal.await, validation.await);
     internal.or(validation).map(|e| e.to_string())
 }
 
@@ -170,24 +172,8 @@ fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
 /// threads. This thread works too: every kernel is built even when no thread can be started.
 fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>, String> {
     let scopes = push_scopes(device);
-    let consts = constants();
-    let prepared: Vec<Prepared> = MODULES
-        .iter()
-        .map(|m| {
-            let src = module_source(m, &consts);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
-            let mut entries = vec![storage_entry(0, true)];
-            entries.extend(m.bindings.iter().enumerate().map(|(i, (_, w, _))| storage_entry(i as u32 + 1, !w)));
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            Prepared { module, layout, pipeline_layout, nbuf: m.bindings.len() }
-        })
-        .collect();
-    if let Some(e) = pop_scopes(scopes) {
+    let prepared = prepare_modules(device);
+    if let Some(e) = pollster::block_on(pop_scopes(scopes)) {
         return Err(e);
     }
     let jobs: Vec<(&Prepared, &'static str)> = MODULES.iter().zip(&prepared).flat_map(|(m, p)| m.entries.iter().map(move |e| (p, *e))).collect();
@@ -213,6 +199,43 @@ fn build_kernels(device: &wgpu::Device) -> Result<HashMap<&'static str, Kernel>,
     Ok(built.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
+/// Every module's shader and layouts.
+fn prepare_modules(device: &wgpu::Device) -> Vec<Prepared> {
+    let consts = constants();
+    MODULES
+        .iter()
+        .map(|m| {
+            let src = module_source(m, &consts);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let mut entries = vec![storage_entry(0, true)];
+            entries.extend(m.bindings.iter().enumerate().map(|(i, (_, w, _))| storage_entry(i as u32 + 1, !w)));
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            Prepared { module, layout, pipeline_layout, nbuf: m.bindings.len() }
+        })
+        .collect()
+}
+
+fn build_kernel(device: &wgpu::Device, p: &Prepared, entry: &'static str) -> Kernel {
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&p.pipeline_layout),
+        module: &p.module,
+        entry_point: Some(entry),
+        // The kernels using workgroup memory write every workgroup element they
+        // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
+        // written out as one assignment per element, which made FXC take about 87 s over
+        // these kernels at every start of a release build.
+        compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
+        cache: None,
+    });
+    Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf }
+}
+
 /// One worker of [`build_kernels`]: build kernels until none is left; the first error its scopes caught.
 fn build_jobs(
     device: &wgpu::Device,
@@ -222,22 +245,10 @@ fn build_jobs(
 ) -> Option<String> {
     let scopes = push_scopes(device);
     while let Some(&(p, entry)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&p.pipeline_layout),
-            module: &p.module,
-            entry_point: Some(entry),
-            // The kernels using workgroup memory write every workgroup element they
-            // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
-            // written out as one assignment per element, which made FXC take about 87 s over
-            // these kernels at every start of a release build.
-            compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
-            cache: None,
-        });
-        let kernel = Kernel { pipeline, layout: p.layout.clone(), nbuf: p.nbuf };
+        let kernel = build_kernel(device, p, entry);
         built.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(entry, kernel);
     }
-    pop_scopes(scopes)
+    pollster::block_on(pop_scopes(scopes))
 }
 
 /// A device buffer of `len` 32-bit values.
@@ -555,12 +566,9 @@ impl Gpu {
         if info.device_type == wgpu::DeviceType::Cpu {
             log::info!("gpu: LIGHTCRAFT_GPU_ALLOW_SOFTWARE: using the software adapter {}", info.name);
         }
-        let mut limits = adapter.limits();
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            log::info!("gpu: {} has too few storage buffers per stage", info.name);
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
-        }
-        limits = capped(limits, limits_override());
+        let limits = adapter.limits();
+        enough_bindings(&info, &limits)?;
+        let limits = capped(limits, limits_override());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lightcraft"),
             required_limits: limits.clone(),
@@ -585,9 +593,7 @@ impl Gpu {
     /// The renderer on an existing device: the window's (`window`, see [`crate::adopt_window_device`])
     /// or one [`Gpu::new`] created with `limits`. Builds the kernels (~0.4–2 s: not on the UI thread).
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, limits: wgpu::Limits, window: bool) -> Result<Gpu, String> {
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
-        }
+        enough_bindings(&info, &limits)?;
         let started = std::time::Instant::now();
         let kernels = match build_kernels(&device) {
             Ok(kernels) => kernels,
@@ -596,7 +602,19 @@ impl Gpu {
                 return Err(format!("{}: kernels failed to build ({e})", info.name));
             }
         };
-        let build_ms = started.elapsed().as_millis();
+        Ok(Gpu::assemble(device, queue, info, limits, window, kernels, started.elapsed().as_millis()))
+    }
+
+    /// The renderer from its device and the kernels built on it.
+    fn assemble(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        info: wgpu::AdapterInfo,
+        limits: wgpu::Limits,
+        window: bool,
+        kernels: HashMap<&'static str, Kernel>,
+        build_ms: u128,
+    ) -> Gpu {
         // Only a device the renderer keeps gets these: a window's device declined above keeps the
         // window's own handler, so a later error of the window's can't stop the renderer's device
         // (review of PR #1065).
@@ -633,7 +651,7 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
-        Ok(Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() })
+        Gpu { device, queue, info, kernels, dummy, free: Default::default(), max_buffer, window, grain: Default::default() }
     }
 
     /// A buffer of `len` 32-bit values with undefined contents (a recycled one when possible).
@@ -913,7 +931,10 @@ impl Gpu {
     /// the render ([`FailKind::Fatal`]) and returns zeros, which the caller discards; after an
     /// earlier failure in the same render nothing more is submitted. On success the returned
     /// vector contains as many `T` values as fit in the requested words.
-    pub fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
+    ///
+    /// Natively this blocks until the values are there, so the future is always ready; in a browser
+    /// it yields to the event loop, which is the only way the map callback can run.
+    pub async fn finish_and_read<T: bytemuck::Pod>(&self, mut enc: wgpu::CommandEncoder, src: &Buf, len: usize) -> Vec<T> {
         let zeros = || vec![<T as bytemuck::Zeroable>::zeroed(); len];
         if failed() {
             return zeros();
@@ -947,30 +968,16 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let failed = |why: String| {
+        if let Err(why) = self.map_now(&slice, index) {
             fail(FailKind::Fatal, format!("readback failed: {why}"));
-            zeros()
-        };
-        // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
-        // the map callback never run: checking both keeps this from blocking forever (or handing
-        // back an unwritten buffer as the image). The wait is for this submission only: the queue
-        // is ordered, so it also covers earlier ones, but not later ones from other threads.
-        if let Err(e) = self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) }) {
-            return failed(e);
-        }
-        // another thread's poll may be the one that runs the callback: allow it a moment
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return failed(format!("{e}")),
-            Err(e) => return failed(format!("map callback: {e}")),
+            return zeros();
         }
         let data = match slice.get_mapped_range() {
             Ok(d) => d,
-            Err(e) => return failed(format!("{e:?}")),
+            Err(e) => {
+                fail(FailKind::Fatal, format!("readback failed: {e:?}"));
+                return zeros();
+            }
         };
         // one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP export's pixels), and the new
         // vector's pages are first touched there too: a large copy is split over a few threads, a small one runs
@@ -991,6 +998,34 @@ impl Gpu {
         self.pool([staging]);
         out
     }
+
+    /// Map `slice` and wait for it: the copy into it was submission `index`.
+    fn map_now(&self, slice: &wgpu::BufferSlice<'_>, index: wgpu::SubmissionIndex) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        // A lost device makes the wait fail ([`Gpu::poll`] turns wgpu's panic into the error) and
+        // the map callback never run: checking both keeps this from blocking forever (or handing
+        // back an unwritten buffer as the image). The wait is for this submission only: the queue
+        // is ordered, so it also covers earlier ones, but not later ones from other threads.
+        self.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(READBACK_TIMEOUT) })?;
+        // another thread's poll may be the one that runs the callback: allow it a moment
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(e) => Err(format!("map callback: {e}")),
+        }
+    }
+}
+
+/// The finish kernel binds ten storage buffers (WebGPU promises eight).
+fn enough_bindings(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> Result<(), String> {
+    let n = limits.max_storage_buffers_per_shader_stage;
+    if n >= 10 {
+        return Ok(());
+    }
+    log::info!("gpu: {} has too few storage buffers per stage", info.name);
+    Err(format!("{} has too few storage buffers per shader stage ({n} < 10)", info.name))
 }
 
 /// Chunk size of the copies into and out of mapped staging memory.
@@ -1240,12 +1275,11 @@ impl ErrorScopes {
 
     /// Pop the scopes: the most telling error captured (out of memory first — an allocation
     /// failure makes later commands invalid too — then internal, then validation).
-    pub fn pop(self) -> Option<Failure> {
+    pub async fn pop(self) -> Option<Failure> {
         let [oom, validation, internal] = self.0;
         // scopes pop in reverse order of their creation
-        let internal = pollster::block_on(internal.pop());
-        let validation = pollster::block_on(validation.pop());
-        let oom = pollster::block_on(oom.pop());
+        let (internal, validation, oom) = (internal.pop(), validation.pop(), oom.pop());
+        let (internal, validation, oom) = (internal.await, validation.await, oom.await);
         if let Some(e) = oom {
             return Some(Failure { kind: FailKind::OutOfMemory, reason: format!("out of device memory: {e}") });
         }
@@ -1718,13 +1752,13 @@ mod tests {
         for len in [1usize, 1000, (3 << 20) / 4 + 777, (super::COPY_TASK_MIN * 2 + 12345) / 4] {
             let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
             let b = g.upload(&data);
-            let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+            let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
             assert!(back == data, "{len} values");
         }
         // read back as wider values (`len` counts 32-bit words), as `read_rgb` does
         let data: Vec<u32> = (0..3 << 20).collect();
         let b = g.upload(&data);
-        let back: Vec<[u32; 3]> = g.finish_and_read(g.encoder(), &b, data.len());
+        let back: Vec<[u32; 3]> = pollster::block_on(g.finish_and_read(g.encoder(), &b, data.len()));
         assert!(back.len() == 1 << 20 && back.as_flattened() == data.as_slice());
     }
     /// Readback staging buffers are pooled and reused, and never handed out as storage buffers.
@@ -1747,11 +1781,11 @@ mod tests {
         };
         let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
         let b = g.upload(&data);
-        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
         assert!(back == data);
         assert!(count() >= 1, "the staging buffer went back to the pool");
         let before = count();
-        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);
+        let back: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &b, len));
         assert!(back == data, "a reused staging buffer reads back exactly");
         assert!(count() <= before, "the second readback reused a pooled buffer instead of adding one");
         assert!(g.buffer(len).raw().usage().contains(wgpu::BufferUsages::STORAGE), "a storage request got a staging buffer");
@@ -1855,8 +1889,8 @@ mod tests {
         g.submit([first.finish()]);
         // each render read its own tile's tables
         let tables = |t: &lightcraft_pipeline::crystal::CrystalTile| t.sats.concat();
-        assert!(g.finish_and_read::<f32>(second, &dst_a, len) == tables(&a), "the first render copied other tables");
-        assert!(g.finish_and_read::<f32>(g.encoder(), &dst_b, len) == tables(&b), "the second render copied other tables");
+        assert!(pollster::block_on(g.finish_and_read::<f32>(second, &dst_a, len)) == tables(&a), "the first render copied other tables");
+        assert!(pollster::block_on(g.finish_and_read::<f32>(g.encoder(), &dst_b, len)) == tables(&b), "the second render copied other tables");
     }
 
     /// A GPU retired by another failure (a validation error) keeps a live device: its buffers are
@@ -1974,7 +2008,7 @@ mod tests {
         // a render (caught as `try_render` catches it) whose readback finds the device lost
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _trim = TrimOnDrop(g);
-            let v: Vec<u32> = g.finish_and_read(g.encoder(), &src, 1024);
+            let v: Vec<u32> = pollster::block_on(g.finish_and_read(g.encoder(), &src, 1024));
             assert!(v.iter().all(|x| *x == 0), "a failed readback hands back zeros");
         }));
         assert!(r.is_ok(), "the lost device fails the render without a panic");
