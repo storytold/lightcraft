@@ -574,6 +574,10 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Reading a folder's metadata keeps edits made meanwhile to virtual copies
+- While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
+  no longer disappears when the read ends (issue #7445).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
