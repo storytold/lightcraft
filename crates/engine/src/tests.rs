@@ -91,6 +91,8 @@ mod slideshow_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod slow_drive;
 #[cfg(not(target_arch = "wasm32"))]
+mod smart_folder;
+#[cfg(not(target_arch = "wasm32"))]
 mod smart_interpretation;
 mod spots;
 mod sync;

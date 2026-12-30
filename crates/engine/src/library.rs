@@ -1041,6 +1041,8 @@ impl Session {
 
     fn open_library_at(&mut self, dir: &Path, seed_demo: bool, save_view: bool) -> Result<&LoadReport> {
         #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_relocating()?;
+        #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let gate = whites.try_publication()?;
@@ -1106,6 +1108,8 @@ impl Session {
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
         #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_relocating()?;
+        #[cfg(not(target_arch = "wasm32"))]
         let whites = self.smart_whites.clone();
         self.open_stores(
             stores,
@@ -1116,6 +1120,16 @@ impl Session {
             whites.try_publication()?,
         )?;
         self.loaded_report()
+    }
+
+    /// The open library's Smart Previews are moving to another folder on a worker: another library waits until they
+    /// are there ([`crate::cmd::previews::relocate`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuse_while_relocating(&self) -> Result<()> {
+        if self.smart_relocating() {
+            return Err(EngineError::Other(crate::cmd::previews::relocate::BUSY.into()));
+        }
+        Ok(())
     }
 
     fn loaded_report(&self) -> Result<&LoadReport> {

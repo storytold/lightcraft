@@ -1054,6 +1054,21 @@ impl LightcraftApp {
     pub(crate) fn tick_preview_builds(&mut self, ctx: &egui::Context) {
         self.session.start_waiting();
         self.preview_build_status(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.smart_previews_relocated(ctx);
+    }
+
+    /// Say how a change of the Smart Previews folder that ran on a worker ended (issue #7132).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn smart_previews_relocated(&mut self, ctx: &egui::Context) {
+        match self.session.take_smart_relocated() {
+            Some(Ok(v)) => {
+                let msg = crate::dialogs::settings::smart_previews_changed(&v);
+                self.toast(ctx, msg);
+            }
+            Some(Err(e)) => self.toast_error(ctx, e),
+            None => {}
+        }
     }
 
     /// Refresh thumbnails and report the results of newly finished preview builds, oldest first.

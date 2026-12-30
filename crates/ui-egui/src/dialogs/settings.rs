@@ -32,6 +32,8 @@ mod import;
 mod libraries;
 mod map;
 mod performance;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use performance::smart_previews_changed;
 mod slideshow;
 mod widgets;
 

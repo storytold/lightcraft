@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changing the Smart Previews folder no longer holds the window
+- In Settings > Performance, choosing another Smart Previews folder with Existing previews set to Move them or Delete
+  them now runs in the activity stack, with progress and a way to stop, and the window keeps drawing and taking input
+  (#7132). Before, every preview was moved or deleted on the window's thread: thousands of copies to another drive
+  with no progress and no Cancel. A move copies the previews to the new folder first (on the same drive a second name
+  for each file, which takes no room) and the setting changes only once they are all there, so photos keep using
+  their previews meanwhile; then the old copies are removed. Stopping it while it copies leaves the folder as it was.
+  A delete changes the folder first; stopping it leaves the rest in the folder no longer used. While it runs, another
+  folder change, Build Smart Previews and opening another library wait for it. The CLI and MCP still answer with the
+  result when the move ends.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

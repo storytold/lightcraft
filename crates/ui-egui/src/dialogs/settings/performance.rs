@@ -305,26 +305,33 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         });
     }
     let existing = ["move", "leave", "discard"][mode.min(2) as usize];
+    // (a move or delete runs on a worker with a row in the activity stack: issue #7132)
+    let moving = app.session.smart_relocating();
     let mut result = None;
     ui.horizontal(|ui| {
         ui.add_space(LABEL_W);
         if app.services.pick_folder.is_some()
-            && super::controls::button(ui, "settingsSmartChoose", "Choose Folder…", true)
+            && super::controls::button(ui, "settingsSmartChoose", "Choose Folder…", !moving)
             && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
         {
-            result = Some(app.run("library.smartPreviewsLocation", json!({"path": dir, "existing": existing})));
+            result = Some(app.run("library.smartPreviewsLocation", json!({"path": dir, "existing": existing, "background": true})));
         }
-        if super::controls::button(ui, "settingsSmartReset", "Use Library Folder", custom) {
-            result = Some(app.run("library.smartPreviewsLocation", json!({"reset": true, "existing": existing})));
+        if super::controls::button(ui, "settingsSmartReset", "Use Library Folder", custom && !moving) {
+            result = Some(app.run("library.smartPreviewsLocation", json!({"reset": true, "existing": existing, "background": true})));
         }
     });
+    if moving {
+        hint(ui, t, crate::i18n::tr("Smart previews are moving to the new folder. They stay in use where they are until it is done."));
+    }
     if let Some(r) = result {
         ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
         match r {
-            Ok(v) => {
-                let failed = v["failed"].as_array().map_or(0, Vec::len);
-                let msg = smart_previews_moved(existing, v["handled"].as_u64().unwrap_or(0));
-                app.toast(ui.ctx(), if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
+            // the job's row shows its progress, and its end is shown by `smart_previews_relocated`
+            Ok(v) if v["running"] == true => {}
+            Ok(mut v) => {
+                v["existing"] = json!(existing);
+                let msg = smart_previews_changed(&v);
+                app.toast(ui.ctx(), msg);
             }
             Err(e) => app.toast(ui.ctx(), e),
         }
@@ -332,8 +339,22 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the library."));
 }
 
-/// The toast after the smart previews folder changed, in the UI language: how many previews were
-/// moved or deleted (`existing` is the choice Existing previews made).
+/// The toast after the smart previews folder changed or a change running on a worker ended (the command's result,
+/// with `existing`: the choice Existing previews made).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn smart_previews_changed(v: &Value) -> String {
+    let existing = v["existing"].as_str().unwrap_or("leave");
+    // (a move stops only while it copies, before the folder changes; a delete stops part way)
+    if v["stopped"] == true && existing == "move" {
+        return crate::i18n::tr("Move stopped; the smart previews folder did not change").to_string();
+    }
+    let handled = v["handled"].as_u64().unwrap_or(0);
+    let failed = v["failed"].as_array().map_or(0, Vec::len);
+    let msg = smart_previews_moved(existing, handled);
+    if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg }
+}
+
+/// How many previews were moved or deleted (`existing` is the choice Existing previews made).
 fn smart_previews_moved(existing: &str, handled: u64) -> String {
     match (existing, handled) {
         ("move", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; moved {n}", n = n),

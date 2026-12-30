@@ -975,6 +975,9 @@ impl Session {
 /// (another job's row shows it) runs, and does not give way to it. It keeps its place until that build has ended.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn held_back(s: &Session, request: &Request) -> bool {
+    if request.command == "library.smartPreviews" && s.smart_relocating() {
+        return true;
+    }
     // (`background` of a smart preview build only says that it runs on a worker)
     let background = request.command == "library.buildPreviews" && request.params.get("background").and_then(Value::as_bool) == Some(true);
     give_way(s, background).1
@@ -1304,6 +1307,8 @@ fn launch_build(
 
 #[cfg(not(target_arch = "wasm32"))]
 mod recovery;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod relocate;
 
 /// Original readings from successful Smart Preview writes, applied on the session thread.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2179,6 +2184,11 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     let queue = background && queue_param(p);
     // (the background preparation gives way, as to Build Previews: once this one's worker has started)
     let (gives_way, busy) = if background { give_way(s, false) } else { (None, false) };
+    // (one that waits in line starts once the folder has changed: [`held_back`])
+    if s.smart_relocating() && !queue {
+        return Err(bad(C, relocate::BUSY));
+    }
+    let busy = busy || s.smart_relocating();
     if background && !queue && (busy || line_ahead(s)) {
         return Err(bad(C, REFUSED));
     }
@@ -2384,6 +2394,7 @@ fn location_json(s: &Session) -> Value {
         "available": dir.as_ref().is_some_and(|d| d.is_dir()) || s.smart_previews_dir.is_none(),
         "count": count,
         "bytes": bytes,
+        "moving": s.smart_relocating(),
     })
 }
 
@@ -2412,6 +2423,10 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if new_dir == current {
         return Ok(location_json(s));
     }
+    if s.smart_relocating() {
+        return Err(bad(C, relocate::BUSY));
+    }
+    let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     let existing = str_param(p, "existing")
         .map(|x| crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard")))
         .transpose()?;
@@ -2441,6 +2456,14 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
+    if background && existing != crate::smart::Existing::Leave {
+        // (a build or refresh writing into the old folder now could leave a preview behind in it)
+        if s.activity.list().iter().any(|t| t.kind == "smartPreviews") {
+            return Err(bad(C, "Smart previews are being built. Try again when that finishes."));
+        }
+        drop(gate);
+        return relocate::start(s, current, new_dir, custom, existing);
+    }
     s.apply_smart_whites();
     // Writers hold the gate for each proxy and check that the folder is unchanged under it, so none can write into
     // the folder retired here after the files have been moved or removed.
@@ -2497,7 +2520,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Previews Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, background?: bool} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes, moving}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed. With background (Settings > Performance) a move or discard runs on a worker with a row in the activity stack → {…, running: true}: a move copies the previews to the new folder first (a hard link on the same volume) and the setting changes only once every one is there, then the old copies are removed; a discard changes the setting first. It can be stopped while it copies (nothing changes) or deletes (the rest stays in the folder no longer used). Meanwhile `moving` is true and another change, Build Smart Previews and opening a library are refused; the app shows the result when it ends",
             always,
             smart_location
         ),
