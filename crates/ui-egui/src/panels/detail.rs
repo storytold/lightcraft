@@ -94,10 +94,11 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
         spot: usize,
         source: bool,
+        last: Point,
         /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
         /// of the drag moves nothing.
         held: Option<retouch::HeldSpot>,
