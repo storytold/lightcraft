@@ -150,6 +150,7 @@ pub(crate) fn busy_importing(app: &LightcraftApp) -> Result<(), String> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::devices::Device>) {
     let key = |d: &lightcraft_engine::devices::Device| d.camera.clone().unwrap_or_else(|| d.root.clone());
+    let importing = importing(app);
     let Some(known) = app.ui.known_cards.as_mut() else {
         app.ui.known_cards = Some(now.iter().map(key).collect());
         return;
@@ -157,13 +158,7 @@ pub(crate) fn cards_seen(app: &mut LightcraftApp, now: Vec<lightcraft_engine::de
     known.retain(|k| now.iter().any(|d| key(d) == *k));
     let Some(card) = now.into_iter().find(|d| !known.contains(&key(d))) else { return };
     // busy: ask when the window is free (the card isn't noted until then)
-    if app.import.is_some()
-        || app.scan.is_some()
-        || app.camera.is_some()
-        || app.sync_run.is_some()
-        || app.lightroom.is_some()
-        || app.ui.dialog.is_some()
-    {
+    if importing || app.scan.is_some() || app.camera.is_some() || app.sync_run.is_some() || app.lightroom.is_some() || app.ui.dialog.is_some() {
         return;
     }
     known.push(key(&card));
@@ -223,7 +218,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     // by name here, without reading the disk (a link on a stalled network mount would freeze the window): the worker
     // resolves the folder, checks it is one, and the view takes its spelling when it says (see `poll_scan`)
     let dir = lightcraft_engine::import::browse_spelling(std::path::Path::new(path)).map_err(|e| e.to_string())?;
-    if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
+    let held = app.quit_given_up.holds_import();
+    if held || app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
         return Err("an import is running".into());
     }
     // the camera's review needs the scan slot when its photos are staged (`camera_import::poll`)
@@ -521,11 +517,17 @@ pub(crate) fn scan_by_hand(app: &mut LightcraftApp, browse: bool) -> std::sync::
     tx
 }
 
-/// Whether an import or any scan (the review's, or a Local folder browse) is running, or a finished scan's
+/// Whether an import runs or is about to, also one that a quit put aside and that comes back if the quit is cancelled.
+pub(crate) fn importing(app: &LightcraftApp) -> bool {
+    app.import.is_some() || app.quit_given_up.holds_import()
+}
+
+/// Whether an import or any scan (the review's, or a Local folder browse) is running, or an import that a quit put
+/// aside comes back if the quit is cancelled, or a finished scan's
 /// review waits for a dialog to close, which a drop of photos must not replace: `open` refuses while a scan
 /// runs, and a browse that finishes replaces `app.import`.
 pub fn running(app: &LightcraftApp) -> bool {
-    app.import.is_some() || app.scan.is_some() || app.review_pending.is_some()
+    importing(app) || app.scan.is_some() || app.review_pending.is_some()
 }
 
 impl ScanTask {

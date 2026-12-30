@@ -5,8 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::safe_file::same_file;
+use lightcraft_catalog::safe_file::{same_file, same_file_identity};
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
@@ -168,10 +169,19 @@ pub(crate) fn redo_find(cat: &Catalog, op: &mut Op) {
     ops.extend(extra);
 }
 
+/// Whether `path` and `destination` name one file: the same string, or the same file under another spelling (case, a
+/// symlinked folder, `..`). The files' identities decide where they can be read: [`same_file`] alone also takes two
+/// files a case-sensitive Windows folder holds as `IMG.JPG` and `img.jpg`, of one size, for one.
+fn one_file(path: &str, destination: &str) -> bool {
+    path == destination
+        || lightcraft_sysmem::quiet_drive_errors(|| {
+            let (a, b) = (Path::new(path), Path::new(destination));
+            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
+        })
+}
+
 fn at_destination(member: &Photo, root: PhotoId, destination: &str) -> bool {
-    member.copy_of.unwrap_or(member.id) == root
-        && matches!(&member.source, Source::File { path } if path == destination
-            || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(destination))))
+    member.copy_of.unwrap_or(member.id) == root && matches!(&member.source, Source::File { path } if one_file(path, destination))
 }
 
 /// Redo restores paths and file facts without probing the original. The destination
@@ -379,6 +389,21 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     } else {
+        // A virtual copy has its original's content facts. At another file that can't be read they are not its own:
+        // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
+        // The same file under another spelling (case, a symlinked folder, `..`) is not a move, as in `at_destination`.
+        let moved = !matches!(&ph.source, Source::File { path } if one_file(path, &abs));
+        if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
+            ops.push(Op::SetContent {
+                id,
+                width: ph.width,
+                height: ph.height,
+                file_size: 0,
+                content_hash: None,
+                preview_only: ph.preview_only.clone(),
+                preview_checked: ph.content_stamp().to_owned(),
+            });
+        }
         ops.extend(convert::forget_fuji_recipe_op(ph));
     }
     // Only a verified match keeps the remembered lens miss for the original and its copies.
@@ -741,6 +766,14 @@ fn name_key(path: &str) -> String {
 /// (camera file counters wrap, so an old and a new photo can share a name). Files that are already
 /// some photo's original, or that another photo was just matched with, are not used.
 pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::Result<FindPlan, String> {
+    plan_find_missing_until(snapshot, folder, &AtomicBool::new(false))
+}
+
+/// [`plan_find_missing`] that leaves the disk alone from its next step on, and fails, once `cancel` is set.
+pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &AtomicBool) -> std::result::Result<FindPlan, String> {
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let go_on = || if stopped() { Err(STOPPED.to_string()) } else { Ok(()) };
+    go_on()?;
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
@@ -749,7 +782,8 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let candidates = &snapshot.photos;
     let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
-    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !Path::new(&c.path).exists()).collect();
+    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !stopped() && !Path::new(&c.path).exists()).collect();
+    go_on()?;
     if lost.is_empty() {
         return Ok(plan);
     }
@@ -760,10 +794,16 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let walked = crate::import::expand_report(&[folder.to_string()], None, crate::walk::Limits::default());
+    let walked = crate::walk::files_in_until(Path::new(folder), crate::walk::Limits::default(), crate::import::is_supported, cancel);
+    go_on()?;
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
-    let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
+    let mut files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
+    // (names that aren't text can read the same: such a path counts once, not as two places for the photo)
+    {
+        let mut seen = HashSet::new();
+        files.retain(|f| seen.insert(f.clone()));
+    }
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -772,16 +812,24 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
     let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let size_of = |f: &str| match std::fs::metadata(f) {
-        Ok(m) => Some(m.len()),
-        // (a link to a file that is gone hides nothing)
-        Err(e) => {
-            unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
-            None
+    let size_of = |f: &str| {
+        if stopped() {
+            return None;
+        }
+        match std::fs::metadata(f) {
+            Ok(m) => Some(m.len()),
+            // (a link to a file that is gone hides nothing)
+            Err(e) => {
+                unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
+                None
+            }
         }
     };
     let mut hash_of = |f: &str| {
         let read = || {
+            if stopped() {
+                return None;
+            }
             let hash = file_hash(f);
             if hash.is_none() && size_of(f).is_some() {
                 unseen.set(true);
@@ -796,6 +844,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     // camera's file counter wraps, and an older photo of the same name may have no size or hash)
     let mut confirmed: Vec<Option<(String, MatchBy)>> = vec![None; lost.len()];
     for (c, slot) in lost.iter().zip(confirmed.iter_mut()) {
+        go_on()?;
         let Some(h) = c.hash.as_deref() else { continue };
         let size = c.size;
         // 1. same name and size, confirmed by the content hash
@@ -832,11 +881,13 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     // for every photo, those before it too
     let mut sizes: HashMap<&str, Option<u64>> = HashMap::new();
     for (c, _) in lost.iter().zip(&confirmed).filter(|(c, confirmed)| confirmed.is_none() && c.size > 0) {
+        go_on()?;
         for f in by_name.get(&name_key(&c.path)).into_iter().flatten().filter(|f| !used.contains(*f)) {
             sizes.entry(f.as_str()).or_insert_with(|| size_of(f));
         }
     }
     for (c, confirmed) in lost.iter().zip(confirmed) {
+        go_on()?;
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
         let mut hit = confirmed;
@@ -872,8 +923,11 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     plan.missing = lost.len() - plan.found.len();
     plan.incomplete = unseen.get();
-    Ok(plan)
+    go_on().map(|()| plan)
 }
+
+/// The error of a search that was stopped.
+const STOPPED: &str = "the search was stopped";
 
 /// The account's name, for the mounts under `/media/<user>` and `/run/media/<user>`: `USER`, else `LOGNAME`, else
 /// the home folder's name (a session without `USER` would otherwise take `/media/<user>` for a disk).
@@ -913,12 +967,14 @@ pub fn split_volume<'a>(path: &'a str, user: Option<&str>) -> Option<(&'a str, &
 /// The drives there are now, to look for missing files on ([`plan_other_drives`]): on Windows the drive letters
 /// C: to Z: that exist, probed without the system's "No Disk" dialog for a drive with no medium in it
 /// ([`lightcraft_sysmem::quiet_drive_errors`]); on macOS the volumes under `/Volumes`; elsewhere the mounts under
-/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`.
-pub fn drive_roots() -> Vec<String> {
+/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`. Once `cancel` is set no more of them are probed.
+pub fn drive_roots(cancel: &AtomicBool) -> Vec<String> {
+    use crate::walk::unless_stopped;
+    let stopped = || cancel.load(Ordering::Relaxed);
     let mut roots = Vec::new();
     if cfg!(windows) {
         return lightcraft_sysmem::quiet_drive_errors(|| {
-            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
+            unless_stopped('C'..='Z', stopped).map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
         });
     }
     let user = account_name();
@@ -933,13 +989,13 @@ pub fn drive_roots() -> Vec<String> {
         v.extend(["/media".to_string(), "/mnt".to_string()]);
         v
     };
-    for parent in parents {
+    for parent in unless_stopped(parents, stopped) {
         let Ok(dir) = std::fs::read_dir(&parent) else { continue };
-        for entry in dir.flatten() {
+        for entry in unless_stopped(dir, stopped).flatten() {
             let path = entry.path();
             // `/media/<user>` is a parent of mounts, not a mount
             let user_dir = parent == "/media" && user.as_deref().is_some_and(|u| entry.file_name() == u);
-            if path.is_dir() && !user_dir {
+            if !user_dir && path.is_dir() {
                 roots.push(path.to_string_lossy().to_string());
             }
         }
@@ -1034,19 +1090,26 @@ pub struct DriveIo<'a> {
 /// Touches only the disk, so the app runs it on a worker thread and relinks with `library.findMissing {found, …}`.
 ///
 /// The plan carries `snapshot`'s library and catalog revision, so relinking it checks that neither changed in a
-/// way that matters ([`commit_find`]).
-pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash: bool, only: Option<&HashSet<String>>) -> FindPlan {
+/// way that matters ([`commit_find`]). Once `cancel` is set the disk is left alone, and the plan means nothing.
+pub fn plan_other_drives(
+    snapshot: &FindSnapshot,
+    roots: &[String],
+    verify_hash: bool,
+    only: Option<&HashSet<String>>,
+    cancel: &AtomicBool,
+) -> FindPlan {
     let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     if cfg!(target_arch = "wasm32") {
         return plan;
     }
     let user = account_name();
+    let stopped = || cancel.load(Ordering::Relaxed);
     let io = DriveIo {
-        exists: &|f| Path::new(f).exists(),
-        is_file: &|f| Path::new(f).is_file(),
-        size: &|f| std::fs::metadata(f).map(|m| m.len()).ok(),
-        captured: &file_capture_time,
-        hash: &file_hash,
+        exists: &|f| stopped() || Path::new(f).exists(),
+        is_file: &|f| !stopped() && Path::new(f).is_file(),
+        size: &|f| if stopped() { None } else { std::fs::metadata(f).map(|m| m.len()).ok() },
+        captured: &|f| if stopped() { None } else { file_capture_time(f) },
+        hash: &|f| if stopped() { None } else { file_hash(f) },
     };
     // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
     let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
@@ -1162,7 +1225,8 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_while_trashing(C)?;
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
-    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
+    let cancel = AtomicBool::new(false);
+    let plan = plan_other_drives(&find_candidates(s), &drive_roots(&cancel), verify_hash, only.as_ref(), &cancel);
     commit_find(s, plan, true, C)
 }
 

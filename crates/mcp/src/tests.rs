@@ -1385,6 +1385,28 @@ fn an_import_that_could_not_be_saved_counts_as_failed() {
     assert!(crate::result_failed(&json!({"path": "sheet.pdf", "pages": 1, "notSaved": "disk full"})));
 }
 
+/// Edit In and Open Original answer with what they did when the editor doesn't open a file, or a photo gets no copy: a
+/// runner of several commands counts that as failed (#7405). A list of failed files, as an import has it, doesn't.
+#[test]
+fn an_editor_that_did_not_open_counts_as_failed() {
+    let copies = json!([{"id": 1, "path": "a.tif"}]);
+    for failed in [
+        json!({"copies": copies, "failed": "no such app"}),
+        json!({"opened": [{"id": 1}], "skipped": [], "failed": "no such app"}),
+        json!({"copies": copies, "notMade": [{"id": 2, "error": "can't be read"}], "failed": null}),
+    ] {
+        assert!(crate::result_failed(&failed), "{failed}");
+    }
+    for fine in [
+        json!({"copies": copies, "failed": null}),
+        json!({"copies": copies, "notMade": [], "failed": null}),
+        json!({"opened": [{"id": 1}], "skipped": [{"id": 2}], "failed": null}),
+        json!({"imported": [1], "failed": [["b.png", "invalid"]]}),
+    ] {
+        assert!(!crate::result_failed(&fine), "{fine}");
+    }
+}
+
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
 /// keeps it, counts the step as failed and stops there.
 #[test]

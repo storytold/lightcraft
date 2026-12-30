@@ -40,6 +40,8 @@ mod stored;
 pub mod tally;
 
 use std::collections::BTreeMap;
+#[cfg(not(test))]
+use std::collections::HashSet as DedupSet;
 use std::sync::Arc;
 
 pub use dates::{DateRun, GroupBy};
@@ -57,6 +59,8 @@ pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
 pub use store::{FsStore, MemStore, Store};
+#[cfg(test)]
+use tests::dedup::DedupSet;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {

@@ -1,3 +1,5 @@
+pub(crate) mod dedup;
+
 use std::sync::Arc;
 
 use lightcraft_develop::DevelopSettings;
@@ -708,6 +710,45 @@ fn folder_identity_ignores_spelling() {
     assert!(!folder_within("D:/Example/Photos2", "D:/Example/Photos"));
     assert!(folder_within("/a/b", "/"));
     assert!(folder_within("C:\\x", "c:\\"));
+}
+
+/// A sidecar can name tens of thousands of faces on one photo: each name is still kept once, as
+/// first seen and in order, with linear key work.
+#[test]
+fn many_named_faces_are_gathered_once_each_in_order() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 40_000;
+    let face =
+        |name: String| Region { rect: Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 }, kind: RegionKind::Face, name: Some(name), description: None };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).map(|i| face(format!("Person {i}"))).collect();
+    p.meta.regions.push(face(" PERSON 7 ".into()));
+    p.meta.regions.push(face("Zoë".into()));
+    p.meta.regions.push(face("ZOË".into()));
+    let before = dedup::key_work::<String>();
+    let people = p.people();
+    dedup::assert_work::<String>(before, p.meta.regions.len());
+    assert_eq!(people.len(), N + 1);
+    assert_eq!((people[0], people[7], people[N]), ("Person 0", "Person 7", "Zoë"));
+}
+
+/// The People view counts a photo once per person, with linear deduplication work in its faces.
+#[test]
+fn many_named_faces_count_once_per_photo_in_the_people_view() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    const N: usize = 100_000;
+    let rect = Rect { x0: 0.4, y0: 0.4, x1: 0.6, y1: 0.6 };
+    let face = |i: usize| Region { rect, kind: RegionKind::Face, name: Some(format!("Person {i}")), description: None };
+    let mut c = Catalog::new();
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+    p.meta.regions = (0..N).chain([7]).map(face).collect();
+    let faces = p.meta.regions.len();
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let before = dedup::key_work::<String>();
+    let people = c.people();
+    dedup::assert_work::<String>(before, faces);
+    assert_eq!(people.len(), N);
+    assert!(people.iter().all(|p| p.count == 1), "a name given twice on one photo counts once");
 }
 
 /// People come from named *face* regions: counted once per photo, case-insensitive, most photos
