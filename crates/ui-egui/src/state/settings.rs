@@ -1,6 +1,6 @@
-use super::view::LoupeInfo;
 #[cfg(test)]
 use super::view::{InfoOverlay, LoupeInfoField};
+use super::view::{LoupeBackground, LoupeInfo};
 use super::{Deserialize, Serialize};
 
 /// Which view the app opens in.
@@ -229,6 +229,10 @@ pub struct AppSettings {
     /// View ▸ Loupe Overlay ▸ View Options…: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
+    /// View ▸ Appearance ▸ Loupe Background: the colour behind the photo in the Detail view and the full-screen
+    /// preview (`view.loupeBackground`). A value this version doesn't know reads as Theme.
+    #[serde(deserialize_with = "lenient")]
+    pub loupe_background: LoupeBackground,
     /// The crop tool's canvas interaction ("lightroom" | "photoshop"): Lightroom keeps the frame
     /// fixed and pans / rotates the image under it and draws a new box in the dimmed area;
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
@@ -251,6 +255,11 @@ pub struct AppSettings {
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
     pub lens_database: lightcraft_engine::lensfun_download::Offer,
+    /// Settings ▸ General ▸ Lens profiles ▸ Lens list order: how Optics ▸ Lens Profile lists the lenses. The panel
+    /// passes it to `lens.profiles` as `order`; the command lists by name without it. A value this version doesn't
+    /// read lists them by name.
+    #[serde(deserialize_with = "lenient")]
+    pub lens_order: lightcraft_engine::lens_profiles::LensOrder,
     /// How the Kelvin Temp slider spreads 2000–50000 K along its track (Settings ▸ Interface ▸ Develop):
     /// Lightroom's scale, logarithmic, or even in mireds. Only where the thumb sits; the stored Kelvin is the same.
     #[serde(deserialize_with = "lenient")]
@@ -323,12 +332,14 @@ impl Default for AppSettings {
             focus_point: false,
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
+            loupe_background: LoupeBackground::Theme,
             crop_interaction_style: "photoshop".to_string(),
             film_format: "auto".to_string(),
             frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
+            lens_order: Default::default(),
             temp_scale: Default::default(),
         }
     }
@@ -463,8 +474,8 @@ impl AppSettings {
     }
 
     /// Long edge for warming a neighbouring photo: its loupe size but never above the preview
-    /// source level. A full-size decode would replace the open photo's single full-resolution
-    /// source in the cache, and nothing is gained by it.
+    /// source level. A full-size decode would compete for cache space with the current photo's
+    /// previews without improving the prefetched view.
     pub fn prefetch_edge(&self, wanted_px: f32, native_long_edge: usize, texture_side: usize) -> usize {
         self.loupe_edge(wanted_px, native_long_edge, texture_side).min(lightcraft_engine::SourceLevel::Preview.max_edge())
     }

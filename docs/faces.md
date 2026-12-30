@@ -299,6 +299,13 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   again. These boxes are LightCraft's own bookkeeping: not an undo step, never written to a sidecar.
 - Photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
+- The scan follows **Rotate Left** and **Rotate Right**, as Detect Faces does: it reads the photo the way you turned it,
+  and a photo you turn later has its faces read again. It is not searched again: boxes the scan made on the sideways
+  picture stay, and faces it missed there stay missed, until you run Detect Faces on the photo. A turn only reaches the
+  results that are loaded: a photo turned from a session that has not run recognition (a single `lightcraft-cli`
+  command) or while another recognition model is chosen keeps the old result for that model until it is turned again.
+  Results stay loaded when recognition is switched off, so a photo turned then loses its old result and is read again
+  when recognition is switched back on.
 - **How hard it works follows what you are doing.** While there is work, an idle window updates progress about four
   times a second. If it is already drawing frames, the app calls `faces.pump` up to 20 times a second. A change of pace
   or the last worker finishing can bring the next update forward. Dragging, typing or scrolling starts no new work.
@@ -314,10 +321,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   when light (2 threads).
 - **Memory** limits the number of photos at once as much as the processor does: a photo in progress holds about 180 MB
   (peak memory grew by that much per extra worker), so at most half of the memory budget (a quarter of the RAM, at most
-  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
-  smaller) is given to them: about four photos at once on a default setup,
-  whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
+  1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's, cgroup's or Windows job's memory limit counts as the
+  RAM when smaller) is given to them, though one photo is always worked on however small the budget: about four photos at
+  once on a default setup, whatever the core count. Eight at once was not much faster and needed about twice the memory
+  (a 2.0 GB peak against 1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
   keep workers busy between updates. With its 250 ms refill interval, the limit for running and waiting photos together
   is five times the worker count plus ten. At light pace that means one running photo and up to 14 waiting. Other callers
   can set `refillMs` on `faces.pump`. The default is 50 ms and the engine limits the interval to 50–250 ms.
@@ -337,7 +344,7 @@ does a person's page.
 **People** shows a card for each named person (their face, with the number of photos they are in on the picture) and, below
 a line, the **Unnamed faces**: every face nobody has named, as cropped pictures (the first 3,000; the count at the right
 says "3000 of N" when there are more). With recognition running, faces that look
-alike are next to each other (put in order by looking at every pair, for up to the first 1,500 embedded faces), and a face
+alike are next to each other (put in order by looking at every pair, for up to the first 3,000 embedded faces), and a face
 the named ones recognise carries the name they suggest along its bottom edge; click that name to accept it for that face.
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
 name in the bar that appears (people already named whose name has what you type are offered), press Enter: all of them are named at once, as

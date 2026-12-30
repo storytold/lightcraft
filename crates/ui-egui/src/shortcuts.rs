@@ -39,7 +39,8 @@ pub fn bindable() -> &'static [Bindable] {
         }
         let ui_keys: Vec<(Modifiers, Key)> = v.iter().filter_map(|b| b.default.and_then(parse)).collect();
         for c in lightcraft_engine::command_specs() {
-            if v.iter().any(|b| b.id == c.id) {
+            // (files go to the Trash only after the question: its dialog is what a key can open)
+            if v.iter().any(|b| b.id == c.id) || c.id == "photo.trashFiles" {
                 continue;
             }
             let default = c.shortcut.filter(|sc| parse(sc).is_some_and(|k| !ui_keys.contains(&k)));
@@ -51,6 +52,15 @@ pub fn bindable() -> &'static [Bindable] {
 
 pub fn find_bindable(id: &str) -> Option<&'static Bindable> {
     bindable().iter().find(|b| b.id == id)
+}
+
+/// Former display labels that still find a renamed command in Keyboard Shortcuts. These are
+/// search-only compatibility aliases: rows and menus always show `Bindable::label`.
+pub fn search_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "file.importImmich" => &["Import from Immich…"],
+        _ => &[],
+    }
 }
 
 /// The shortcut `id` has now: the user's choice (`""` = none), else the declared one. An entry
@@ -392,8 +402,12 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
 /// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
 /// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
+/// Its screen-mode cycle keys (`F` / `Shift+F`) are always unbound: `AppShell` stays in `Standard` mode
+/// (`app/shell.rs`) and LightCraft owns `F` / `Shift+F`, so leaving them bound sends a spurious OS full-screen
+/// transition that reverts on the next frame (#5725).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
     use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
+    use craft::ui::shell::ScreenModeCommands;
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -404,7 +418,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
-        .chain([QuitCommand::Quit.id()])
+        .chain([QuitCommand::Quit.id(), ScreenModeCommands::Cycle.id(), ScreenModeCommands::CycleBack.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
@@ -458,25 +472,40 @@ fn panel_tab_id() -> egui::Id {
     egui::Id::unique("lightcraft-shortcuts-panel-tab")
 }
 
+fn tab_down_id() -> egui::Id {
+    egui::Id::unique("lightcraft-shortcuts-tab-down")
+}
+
 /// An unfocused Shift+Tab is the app's panel shortcut (or a saved binding); the framework
 /// would otherwise move focus before app shortcuts run. A focused widget or open layer keeps
-/// ordinary traversal. Save the press for the same dispatcher as all other app shortcuts.
+/// ordinary traversal. Save the press for the same dispatcher as all other app shortcuts, once
+/// however long it is held: egui never sees this press, so Tab's state is followed here.
 pub(crate) fn reserve_panel_tab(ctx: &egui::Context, raw: &mut egui::RawInput) {
     let available = ctx.memory(|m| m.focused().is_none())
         && craft::ui::runtime::focus::focused_rec(ctx).is_none()
         && !egui::Popup::is_any_open(ctx)
         && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
+    let mut down = ctx.data(|data| data.get_temp::<bool>(tab_down_id())).unwrap_or_default();
     let mut pressed = false;
-    if available {
-        raw.events.retain(|event| match event {
-            egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } if *modifiers == Modifiers::SHIFT => {
-                pressed |= !repeat;
-                false
+    raw.events.retain(|event| match event {
+        egui::Event::Key { key: Key::Tab, modifiers, pressed: true, repeat, .. } => {
+            let repeat = std::mem::replace(&mut down, true) || *repeat;
+            if !available || *modifiers != Modifiers::SHIFT {
+                return true;
             }
-            _ => true,
-        });
-    }
-    ctx.data_mut(|data| data.insert_temp(panel_tab_id(), pressed));
+            pressed |= !repeat;
+            false
+        }
+        egui::Event::Key { key: Key::Tab, pressed: false, .. } | egui::Event::WindowFocused(false) => {
+            down = false;
+            true
+        }
+        _ => true,
+    });
+    ctx.data_mut(|data| {
+        data.insert_temp(tab_down_id(), down);
+        data.insert_temp(panel_tab_id(), pressed);
+    });
 }
 
 /// Where [`note_clipboard`] keeps the host's clipboard events until the shortcut pass reads them.
@@ -521,6 +550,29 @@ fn matches(i: &egui::InputState, m: Modifiers, k: Key) -> bool {
     matches_with(i, &[], m, k)
 }
 
+/// Whether this pass has a fresh (non-repeat) key press of `m` + `k`, including the host's
+/// routed clipboard chords (`Cmd+C` / `Cmd+X` / `Cmd+V`). Held key repeats carry `repeat: true`,
+/// which [`matches_with`] accepts but a toggle must not; clipboard events have no repeat flag, so
+/// a held clipboard chord is not distinguishable here and can still fire on every host repeat.
+fn fresh_press(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Key) -> bool {
+    let clipboard = if i.modifiers.command { i.modifiers } else { Modifiers::COMMAND };
+    i.events.iter().chain(extra).any(|event| {
+        press_chord(event, clipboard).is_some_and(|(key, physical_key, modifiers, repeat)| !repeat && key_matches(key, physical_key, modifiers, m, k))
+    })
+}
+
+/// The key chord a press event stands for, and whether it is a held-repeat key event. Clipboard
+/// events report `false` because the host does not expose whether they are repeats.
+fn press_chord(event: &egui::Event, clipboard: Modifiers) -> Option<(Key, Option<Key>, Modifiers, bool)> {
+    match event {
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat, .. } => Some((*key, *physical_key, *modifiers, *repeat)),
+        egui::Event::Copy => Some((Key::C, None, clipboard, false)),
+        egui::Event::Cut => Some((Key::X, None, clipboard, false)),
+        egui::Event::Paste(_) => Some((Key::V, None, clipboard, false)),
+        _ => None,
+    }
+}
+
 /// [`matches`] over the input's events and `extra`: the clipboard events the runtime routed to the window as edit
 /// commands (it keeps them from the raw input when no framework component takes them).
 fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Key) -> bool {
@@ -528,16 +580,10 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
     // Copy / Cut / Paste keys into these on Windows and Linux (macOS's menu bar takes them first);
     // without ⌘/Ctrl held they came from a key that is the plain command (Windows' ⇧Insert pastes)
     let clipboard = if i.modifiers.command { i.modifiers } else { Modifiers::COMMAND };
-    i.events.iter().chain(extra).any(|e| {
-        let (key, physical_key, modifiers) = match e {
-            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => (key, physical_key, modifiers),
-            egui::Event::Copy => (&Key::C, &None, &clipboard),
-            egui::Event::Cut => (&Key::X, &None, &clipboard),
-            egui::Event::Paste(_) => (&Key::V, &None, &clipboard),
-            _ => return false,
-        };
-        key_matches(*key, *physical_key, *modifiers, m, k)
-    })
+    i.events
+        .iter()
+        .chain(extra)
+        .any(|event| press_chord(event, clipboard).is_some_and(|(key, physical_key, modifiers, _)| key_matches(key, physical_key, modifiers, m, k)))
 }
 
 /// The keys egui names for the punctuation a layout types: the ones a digit-row key can type instead of its digit.
@@ -707,14 +753,14 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         });
     }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
-    if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
+    if let Some(focused) = craft::ui::runtime::focus::focused_rec(ctx) {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
         // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's.
+        let platform = craft::keymap::Platform::of_egui(ctx.os());
         return crate::text_field::typing(ctx)
             || ctx.input(|input| {
-                [Key::Enter, Key::Space, Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown]
-                    .iter()
-                    .any(|key| input.key_pressed(*key))
+                [Key::Enter, Key::Space, Key::Tab].iter().any(|key| input.key_pressed(*key))
+                    || owns_pressed_arrow(input, platform, &focused.stop.keys)
             });
     }
     if !ctx.egui_wants_keyboard_input() {
@@ -734,6 +780,18 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     }
     // (dock tabs and dividers are framework stops now, handled above)
     true
+}
+
+/// Whether an arrow pressed in `input` belongs to the focused control with `keys`. One that names the modifiers it uses
+/// with the arrows (a colour wheel: none, or Shift) leaves an arrow with any other to the shortcuts (Cmd+Up flags).
+fn owns_pressed_arrow(input: &egui::InputState, platform: craft::keymap::Platform, keys: &craft::ui::runtime::focus::KeyUse) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                if keys.keeps_arrow_mods(craft::keymap::Mods::from_egui(modifiers, platform))
+        )
+    })
 }
 
 /// The digits an Alt chord of the app's can use (the keyword set keys ⌥0–⌥9, and what the keymap binds there).
@@ -771,6 +829,33 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
             craft::ui::runtime::keys::capture(ctx, alt_digit_owner(), chord);
         }
     }
+}
+
+/// Where [`take_alt_digits`] keeps the digit keys that were still down after the last shortcut pass.
+fn alt_digits_down_id() -> egui::Id {
+    egui::Id::unique("lc-alt-digits-down")
+}
+
+/// Puts the Alt+digit presses the runtime held back for the app (see [`hold_alt_digits`]) into the input as key events.
+/// A claimed chord says nothing of repeats and egui never saw its key go down, so a press of a digit that was still down
+/// after the last pass, with no release before it in this one, is marked a repeat.
+fn take_alt_digits(ctx: &egui::Context) {
+    use craft::ui::runtime::keys::{key_down, pass_events, take_first_claimed_placed};
+    let down_before = ctx.data(|data| data.get_temp::<Vec<Key>>(alt_digits_down_id())).unwrap_or_default();
+    for (key, text) in ALT_DIGITS {
+        let Ok(chord) = craft::keymap::Chord::parse(text) else { continue };
+        let Some((_, place)) = take_first_claimed_placed(ctx, alt_digit_owner(), &[chord]) else { continue };
+        let released = pass_events(ctx).iter().any(|(at, event)| {
+            place.is_some_and(|place| *at < place)
+                && matches!(event, egui::Event::Key { key: up, physical_key, pressed: false, .. } if physical_key.unwrap_or(*up) == key)
+        });
+        let repeat = down_before.contains(&key) && !released;
+        let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
+        ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers }));
+    }
+    let down: Vec<Key> =
+        ALT_DIGITS.into_iter().map(|(key, _)| key).filter(|key| craft::keymap::Key::from_egui(*key).is_some_and(|key| key_down(ctx, key))).collect();
+    ctx.data_mut(|data| data.insert_temp(alt_digits_down_id(), down));
 }
 
 /// Commands that expand or collapse an entire folder branch in the Library sidebar (#3629).
@@ -846,6 +931,26 @@ pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Conte
     None
 }
 
+/// Where to end a batch around its first Tab press, so that no Left or Right press shares a pass with a Tab (#7023).
+/// Whether a Left/Right press goes on to the photos depends on what holds the focus when the key is pressed: a slider
+/// passes it on, a button does not. The pass that takes a Tab moves the focus, and the key pass judged the presses of
+/// that pass by the focus from before. So a press before the Tab ends the batch before the Tab (it was made on the old
+/// focus and runs first), and a press after the Tab waits in the batch after it, with the Tab's releases, for the pass
+/// that sees the new focus. Later Tab presses are cut the same way once the earlier events have run.
+pub(crate) fn tab_batch_end<'a>(events: impl Iterator<Item = &'a egui::Event>) -> Option<usize> {
+    let events: Vec<_> = events.collect();
+    let is_arrow = |event: &&egui::Event| matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight, pressed: true, .. });
+    let tab = events.iter().position(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, .. }))?;
+    if events[..tab].iter().any(is_arrow) {
+        return Some(tab);
+    }
+    if !events[tab + 1..].iter().any(is_arrow) {
+        return None;
+    }
+    let released = events[tab + 1..].iter().take_while(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: false, .. })).count();
+    Some(tab + 1 + released)
+}
+
 /// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
 /// framework's sidebar tree does not turn `Ctrl`/`Cmd` + Left/Right into horizontal move intents
 /// before app shortcuts run (#3629). Yields to text fields, dialogs, popups, and plain arrow keys.
@@ -879,16 +984,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
-    // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
-    // so the bindings below read them like any other key.
-    for (key, text) in ALT_DIGITS {
-        if let Ok(chord) = craft::keymap::Chord::parse(text)
-            && craft::ui::runtime::keys::take_claimed(ctx, alt_digit_owner(), chord)
-        {
-            let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
-            ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
-        }
-    }
+    // Alt+digit presses the runtime held back for the app come back as ordinary key events, so the bindings below
+    // read them like any other key.
+    take_alt_digits(ctx);
     let branch_bindings: Vec<_> = FOLDER_BRANCH_COMMANDS
         .into_iter()
         .filter_map(|id| {
@@ -1211,7 +1309,10 @@ fn pressed_in(
                     if !space_repeat {
                         aliased.push(("view.zoomToggle", json!({})));
                     }
-                } else {
+                } else if id != "panel.profiles" || fresh_press(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)
+                {
+                    // panel.profiles toggles Profiles ⇄ Edit: a held chord's key-repeat ticks must
+                    // not flicker the browser closed before the keys are released
                     fire.push(culling_fire(id).unwrap_or_else(|| edit_key_command(app, id, (m, k)).to_string()));
                 }
             }
@@ -1402,7 +1503,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     };
     // The engine appends recovery details to the result, leaving the history label unchanged.
     if let (Some(message), Some(entry)) = (label.as_str(), reversed)
-        && message != entry.label
+        && message != crate::undo_label_text(&entry.label)
     {
         app.toast_error(ctx, message);
     } else {
@@ -1540,6 +1641,14 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
             }
             R::Crop => delete_selected_guide(app),
             _ => {}
+        }
+        return true;
+    }
+    if crate::panels::trash_files::local_delete(app) {
+        if !app.session.selected().is_empty()
+            && let Err(e) = crate::menubar::run_item(app, "photo.delete", json!({}))
+        {
+            app.toast_error(ctx, e);
         }
         return true;
     }

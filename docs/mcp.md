@@ -225,8 +225,8 @@ The older `list_commands` and `run_command` names remain callable but are not ad
 | Tool | Arguments | Result |
 |---|---|---|
 | `command_list` | `filter?`, `enabled_only?` | Command catalog |
-| `command_run` | `id`, `params?` | Command result |
-| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In or erased-files result with `notSaved` keeps `ok: true` and its contents, and counts as failed |
+| `command_run` | `id`, `params?` | Command result; one with `notSaved` beside what the command did (see below) has `isError: true` |
+| `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` | Counts and per-step results; stops on error by default. An Edit In, export (photo files or a contact sheet), erased-files, preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files`, and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, keep `ok: true` and their contents, and count as failed (a headless export is always synchronous, `background: true` or not, so it lists them; the desktop app's reply to `background: true` has no `files`, so it is not counted). Set `stop_on_error: false` to go on after one |
 | `doc_inspect` | none | Library state and catalog counts |
 | `render_preview` | `id?`, `max_side?`, `format?` | Image; neither changes selection nor saves a file |
 
@@ -278,6 +278,17 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 ## Tools
 
 ### Helpers
+
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. In 0.24.0, `photo.trashFiles` and
+`library.emptyRecentlyDeleted` with `files: "trash"` ran over MCP without this option; clients that use
+them must now add it. The option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
 
 | Tool | Does |
 |---|---|
@@ -348,7 +359,7 @@ entry of the command registry (engine commands, plus the app's UI commands such 
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `command_list`). Per-command tools are
-not advertised by default, but `command_run` still reaches every command. When both flags are
+not advertised by default, but `command_run` still reaches every permitted command. When both flags are
 passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
@@ -385,12 +396,24 @@ omits the confirmation, the MCP server returns a tool error and withholds the ph
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
-(`previewOnly` in `catalog.query`). The desktop app rechecks such photos in the background when a
+(`previewOnly` in `catalog.query`). `previewOnlyDamaged` is true when that reason says the file's raw data is damaged.
+The desktop app rechecks such photos in the background when a
 library opens in a newer (or older) LightCraft version, so a raw the new decoder handles develops
 from its raw data without a manual Reload. Headless sessions don't do this on their own: call
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
+
+When a sample file could help a later version decode such a raw (a variant the decoder doesn't
+handle yet; never a file with `previewOnlyDamaged`, nor any other decoder failure that most likely means damage or
+a size limit, nor a codec refused for licensing), `catalog.query` also gives
+`previewOnlySample: {url, guidance, originalFound}`: where to submit one and what to know first (the site
+publishes every file, with its metadata, under CC0). It is `null` otherwise. `originalFound` says whether the
+original file is known to be there: `true`, `false` (offline or missing), or `null` when that isn't known. A query
+never waits on a file system to find out: with `--connect` it answers from the app's background file checks
+(`null` until the first check of the original has finished), and a headless session, which checks no original
+during a query, always gives `null` for a file-backed raw. Check that the file exists before submitting it. The
+app's notice shows its link only once the original has been found.
 
 ## Resources
 
@@ -440,9 +463,11 @@ With `--library`, a command whose change can't be written to disk (disk full, �
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
 The exceptions are Edit In (`photo.editExternal`), which returns the copies it made with that error as `notSaved` in
-the result, and `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
-report of them the same way. `command_batch` counts such a step as failed (so it stops there by default), as does
-`lightcraft-cli run`.
+the result, `app.export`, the `export` tool and `export.contactSheet`, which return the files they wrote the same way
+(see [Export progress and cancellation](#export-progress-and-cancellation)), `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good, which return the
+report of them the same way, and `mask.importEffects` and `preset.import`, which return the rows of the mask effects
+they added. The tool that ran such a command has `isError: true` with that result as its content. `command_batch` counts
+such a step as failed (so it stops there by default), as does `lightcraft-cli run`.
 
 Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
 a render of the photo with its stored edits. It takes an optional photo `id`,
@@ -457,9 +482,9 @@ Subtract 128 from an a* or b* index for its signed value.
 ## One-shot commands: `lightcraft-cli run`
 
 For agents that prefer a shell over an MCP session: run any chain of commands in one process and read one JSON
-line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In or erased-files
-result with `notSaved` prints as `ok: true`, with its contents, and counts as a failure: the run stops there unless
-`--keep-going`, and exits non-zero. A word without
+line per command (`{"command", "ok", "result" | "error", "ms"}`; non-zero exit status on failure). An Edit In, export, erased-files,
+preset import or mask effect import result with `notSaved`, an export that lists a photo with an `error` in `files` (a headless export is always synchronous, `background: true` or not; with `--connect`, the desktop app's reply to `background: true` has no `files`, so it is not counted), and an Edit In or Open Original with a text in `failed` (the editor didn't open a file) or photos in `notMade`, print as `ok: true`, with their
+contents, and count as a failure: the run stops there unless `--keep-going`, and exits non-zero. A word without
 `=` starts the next command; `key=value` values are JSON when they parse, else strings; a `'{…}'` argument merges a
 JSON object into the params. Quote values with brackets or spaces for your shell (`'ids=[3,4]'`; zsh treats `[…]` as a glob).
 
@@ -514,6 +539,28 @@ read to the user's Photos library (and so to iCloud Photos when that is on), not
 can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
+
+A successful photo file write through `app.export`, `export.contactSheet` or Edit In (`photo.editExternal`) records a
+boundary for `history.compress` in the catalog, at the edit that was prepared (an edit still in progress on the
+photo, `develop.beginInteraction`, is committed first and saved with the export; an export refused while it is prepared
+leaves it in progress, unless the refusal only appears after Auto Sync has carried it to another photo of the batch, and
+the `export` tool's `id` selects that photo first, which commits an edit in progress unless it is already the only photo
+selected). Boundaries are saved with the library and survive a reopen;
+an export whose library was closed or switched before it finished records none. Partial batches establish
+boundaries for the photos whose files were written; an Original + Settings export whose XMP sidecar could not be
+written establishes none for that photo, as the sidecar holds the look. When the boundaries cannot be saved (the
+library cannot be written), the files are still written and reported, with the error as `notSaved` beside them in the
+result of `app.export` and `export.contactSheet`; the change stays queued and is retried like any other. An export
+that leaves no boundary, and no committed edit in progress, unsaved does not report an older unrelated change that is
+still unwritten: `library.info` does. With `--connect`, the desktop app answers `app.export {background: true}` before
+the files are written: that reply has no `notSaved`, and the finished export's is in `ui.inspect` → `export` → `last`,
+beside its `files`. Compression treats older History steps without control IDs as boundaries too. The standalone
+`lightcraft-cli render INPUT -o OUTPUT` command has no persistent catalog. Print PDFs, slideshows, clipboard copies,
+and calls that return encoded image bytes without publishing a photo export do not mark the catalog's History.
+
+A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
+`files` when the original format can carry transparency. Reconnect the original and export again to retain
+its transparency.
 
 Headless direct `export`, `command_run` with `app.export`, and `cmd_app_export`
 (listed with `--command-tools`) calls report photo-count progress when `params._meta.progressToken` is a string or number.
