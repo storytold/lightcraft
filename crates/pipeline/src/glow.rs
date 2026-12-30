@@ -4,6 +4,7 @@
 //! It runs on the CPU only (the GPU renderer reads the image back for it), before tone mapping,
 //! including HDR and deep exports. Highlights are extracted before Exposure, so an Exposure edit
 //! scales the scattered light with the image and reuses the light field.
+use lightcraft_color::{Mat3, REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, GlowStyle};
 use lightcraft_geom::Affine;
 use lightcraft_raster::{Image, Rgb32f, par_rows};
@@ -124,10 +125,10 @@ impl Extraction {
                 // Accumulate covered area along with RGB so only the supported part of the blur replaces the image.
                 [p[0] * weight, p[1] * weight, p[2] * weight, 1.0]
             }),
-            LightGrid::Halation(seed) => add_seed(seed, tile, origin, self.input, coverage, |p| {
-                let l = luminance(p);
-                [l * highlight_weight(p, l, threshold, 0.18)]
-            }),
+            LightGrid::Halation(seed) => {
+                let to_srgb = REC2020.to_space(&SRGB);
+                add_seed(seed, tile, origin, self.input, coverage, |p| [halation_seed(p, threshold, &to_srgb)]);
+            }
         }
     }
 
@@ -234,6 +235,17 @@ fn highlight_weight(p: [f32; 3], l: f32, threshold: f32, half_knee: f32) -> f32 
     let brightness = (0.65 * l + 0.35 * peak).sqrt();
     let t = ((brightness - (threshold - half_knee)) / (2.0 * half_knee)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+fn halation_seed(p: [f32; 3], threshold: f32, to_srgb: &Mat3) -> f32 {
+    let l = luminance(p);
+    // For saturated neon, the linear sRGB peak can reach white level while Rec.2020 channels stay below the knee.
+    let [r, g, b] = to_srgb.apply_f32(p);
+    let peak = r.max(g).max(b);
+    let t = ((peak - 0.75) * 4.0).clamp(0.0, 1.0);
+    let gate = t * t * (3.0 - 2.0 * t);
+    let chroma = (peak.min(1.0) - l).max(0.0);
+    l * highlight_weight(p, l, threshold, 0.18) + 0.32 * chroma * gate
 }
 
 fn highlight_seed(p: [f32; 3], threshold: f32) -> [f32; 3] {
@@ -624,6 +636,27 @@ mod tests {
         assert!(added(80, 0).abs() < fringe / 10.0, "the bright side keeps its colour");
         assert!(added(219, 0) < fringe / 10.0, "a weak edge scatters little light");
         assert!((220..=285).all(|x| added(x, 0) < fringe / 10.0), "the mottled midtones keep their colour");
+    }
+
+    #[test]
+    fn halation_adds_a_fringe_to_bright_saturated_red() {
+        let red = SRGB.to_space(&REC2020).apply_f32([1.0, 0.0, 0.0]);
+        let s = settings(GlowStyle::Halation);
+        let fringe = |p| {
+            let mut img = Rgb32f::from_fn(129, 129, |x, y| if (60..69).contains(&x) && (60..69).contains(&y) { p } else { [0.0; 3] });
+            apply(&mut img, &s, 129.0);
+            img.get(69, 64)
+        };
+        let bright = fringe(red);
+        assert!(bright[0] > bright[1] && bright[1] > bright[2]);
+        assert_eq!(fringe(red.map(|v| v * 0.5)), [0.0; 3]);
+        assert_eq!(fringe([luminance(red); 3]), [0.0; 3]);
+
+        let white = [1.0; 3];
+        let l = luminance(white);
+        let threshold = 0.91;
+        let original = l * highlight_weight(white, l, threshold, 0.18);
+        assert_eq!(halation_seed(white, threshold, &REC2020.to_space(&SRGB)), original);
     }
 
     #[test]
