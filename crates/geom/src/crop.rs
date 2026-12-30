@@ -192,7 +192,8 @@ impl CropGeometry {
     /// its angle, its size relative to the largest crop of its aspect, and its centre (in normalized
     /// coordinates) as far as the turned image allows (a crop that would stick out is moved in, so a
     /// straightened crop off the centre can move), and takes the shape `shape` gives it: its own pixel
-    /// aspect ratio, or the new image's in either orientation. Invalid sizes or a crop of no
+    /// aspect ratio, or the new image's in either orientation. It is no smaller than the
+    /// smallest crop allowed there ([`MIN_CROP_FRACTION`]), where a crop of that shape can be. Invalid sizes or a crop of no
     /// size, keep the crop as it is.
     pub fn refit(&self, (fw, fh): (f64, f64), (tw, th): (f64, f64), shape: RefitShape) -> CropGeometry {
         if ![fw, fh, tw, th].iter().all(|v| v.is_finite() && *v > 0.0) || ((fw / fh) - (tw / th)).abs() <= 1e-6 * (tw / th) {
@@ -247,6 +248,9 @@ impl CropGeometry {
         let largest = crop_fit_angle(fw, fh, self.angle, Some(aspect)).rect_px(fw, fh);
         let k = Some(r.width() / largest.width()).filter(|k| k.is_finite() && *k > 0.0).map_or(1.0, |k| k.min(1.0));
         let t = crop_fit_angle(tw, th, self.angle, Some(new_aspect)).rect_px(tw, th);
+        // the same share of another shape's largest crop can be under the smallest crop allowed there
+        let least = MIN_CROP_FRACTION * tw.min(th) / t.width().min(t.height());
+        let k = k.max(least.min(1.0));
         let c = self.rect.center();
         let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k).scale(1.0 / tw, 1.0 / th);
         CropGeometry { rect, angle: self.angle }.constrained(tw, th)
@@ -585,6 +589,29 @@ mod tests {
         assert!((t.rect_px(2000.0, 3000.0).aspect() - 0.8).abs() < 1e-9 && t.is_within_image(2000.0, 3000.0), "{:?}", t.rect);
         assert_eq!(sq.refit_aspect((4000.0, 6000.0), (2000.0, 3000.0), 1.0), sq, "it has the ratio already");
         assert_eq!(sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), f64::NAN), sq);
+    }
+
+    /// Pasting the smallest crop onto a photo of another shape used to give one under the minimum there.
+    #[test]
+    fn refit_keeps_a_small_crop_at_or_over_the_smallest_allowed() {
+        let min = MIN_CROP_FRACTION * 4000.0 * (1.0 - 1e-9);
+        for angle in [0.0, 7.0] {
+            let small = CropGeometry { rect: Rect::new(0.49, 0.49, 0.51, 0.51), angle };
+            let r = small.rect_px(6000.0, 4000.0);
+            assert!(r.width().min(r.height()) >= min, "allowed on the photo it was drawn on: {r:?}");
+            let refitted = |t: CropGeometry, aspect: f64| {
+                let r = t.rect_px(4000.0, 6000.0);
+                assert!(r.width().min(r.height()) >= min && (r.aspect() - aspect).abs() < 1e-9, "{angle}°, {aspect}: {r:?}");
+                assert!(t.is_within_image(4000.0, 6000.0));
+            };
+            refitted(small.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Free), 1.5);
+            refitted(small.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Photo), 2.0 / 3.0);
+            refitted(small.refit_aspect((6000.0, 4000.0), (4000.0, 6000.0), 3.0), 3.0);
+        }
+        // a ratio so wide that its largest crop is under the minimum takes that largest one
+        let sliver = CropGeometry { rect: Rect::new(0.25, 0.5, 0.75, 0.505), angle: 0.0 };
+        let t = sliver.refit((6000.0, 4000.0), (4000.0, 6000.0), RefitShape::Free);
+        assert!((t.rect.width() - 1.0).abs() < 1e-9 && t.is_within_image(4000.0, 6000.0), "{:?}", t.rect);
     }
 
     #[test]

@@ -1672,6 +1672,36 @@ fn pasted_crop_keeps_its_aspect_on_a_photo_of_another_shape() {
     assert!((r.aspect() - 1.0).abs() < 1e-6, "sync: {r:?}");
 }
 
+/// The smallest crop, carried to a photo of another shape, isn't under the smallest one `crop.set`
+/// allows there, and keeps its ratio.
+#[test]
+fn the_smallest_crop_carried_to_another_shape_is_one_crop_set_allows_there() {
+    for via in ["develop.paste", "develop.sync", "develop.autoSync"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        let auto = via == "develop.autoSync";
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": auto})).unwrap();
+        let half = lightcraft_geom::MIN_CROP_FRACTION / 2.0;
+        s.execute("crop.set", &json!({"rect": [0.5 - half, 0.5 - half, 0.5 + half, 0.5 + half]})).unwrap();
+        match via {
+            "develop.paste" => {
+                s.execute("develop.copy", &json!({})).unwrap();
+                s.execute(via, &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+            }
+            "develop.sync" => drop(s.execute(via, &json!({"groups": ["crop"]})).unwrap()),
+            _ => {}
+        }
+        let (src, r) = (crop_px(&s, a), crop_px(&s, tall));
+        assert!((r.aspect() - src.aspect()).abs() < 1e-6, "{via}: {r:?} from {src:?}");
+        let rect = s.develop_of(tall).unwrap().crop.geometry.rect;
+        s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+        s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+        let set = s.execute("crop.set", &json!({"rect": [rect.x0, rect.y0, rect.x1, rect.y1]}));
+        assert!(set.is_ok(), "{via}: {r:?}: {set:?}");
+    }
+}
+
 fn near(r: lightcraft_geom::Rect, want: [f64; 4]) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6)
 }
