@@ -1899,13 +1899,14 @@ fn full_naming_undo_advises_renaming_incoming_stem_packet() {
             .message;
     assert!(error_full.contains("safe place") && error_full.contains("/b.xmp") && !error_full.contains("b.cr3"), "{error_full}");
 
-    // When the destination full name is occupied, don't advise renaming the incoming packet onto a collision.
+    // When the destination full name is occupied, PacketGuard::check reports `/b.jpg.xmp` as the
+    // higher-priority conflicting packet (not `b.cr3`'s `/b.xmp`) and keeps generic advice.
     let fs_to_taken = FakeFs::new(false, &[("/a.jpg", "J"), ("/b.cr3", "R"), ("/a.xmp", "J edits"), ("/b.xmp", "R edits"), ("/b.jpg.xmp", "taken")]);
     let error_to_taken =
         move_all_guarded(&fs_to_taken, &moves, &shares, &owners, &HashSet::new(), OccupiedPackets::RefuseUnlessCopied(SidecarNaming::Full))
             .unwrap_err()
             .message;
-    assert!(error_to_taken.contains("safe place") && error_to_taken.contains("/b.xmp"), "{error_to_taken}");
+    assert!(error_to_taken.contains("safe place") && error_to_taken.contains("/b.jpg.xmp") && !error_to_taken.contains("b.cr3"), "{error_to_taken}");
     assert!(!error_to_taken.contains("a.jpg.xmp") && !error_to_taken.contains("b.cr3.xmp"), "{error_to_taken}");
 
     // On a case-sensitive volume, `b.xmp` is not `B.cr3`'s `B.xmp` packet.
