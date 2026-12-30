@@ -1707,7 +1707,7 @@ fn smart_write_locks_for_key(key: SmartFolderKey) -> Vec<Arc<Mutex<()>>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn smart_write_lock_for_key(key: SmartFolderKey) -> Arc<Mutex<()>> {
-    smart_write_locks_for_key(key).into_iter().next().expect("at least one lock")
+    smart_write_locks_for_key(key).into_iter().next().unwrap_or_else(|| Arc::new(Mutex::new(())))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
