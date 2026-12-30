@@ -776,7 +776,10 @@ pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &A
     let walked = crate::walk::files_in_until(Path::new(folder), crate::walk::Limits::default(), crate::import::is_supported, cancel);
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
-    let files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
+    let mut files: Vec<String> = walked.files.iter().map(|f| f.to_string_lossy().into_owned()).filter(|f| !in_use.contains(f.as_str())).collect();
+    // (names that aren't text can read the same: such a path counts once, not as two places for the photo)
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
