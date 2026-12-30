@@ -380,6 +380,13 @@ pub(crate) fn files_in_until(root: &Path, limits: Limits, keep: impl FnMut(&Path
     walk(root, None, limits, keep, |_| true, None, Asked { cancel: Some(cancel), ..Asked::default() })
 }
 
+/// `items` until `stopped`, which is asked before each one is taken and once it is there: the next entry of a folder can be
+/// a read of its own, and take long.
+pub(crate) fn unless_stopped<T>(items: impl IntoIterator<Item = T>, stopped: impl Fn() -> bool) -> impl Iterator<Item = T> {
+    let mut items = items.into_iter();
+    std::iter::from_fn(move || if stopped() { None } else { items.next().filter(|_| !stopped()) })
+}
+
 /// What some walks ask for besides the files.
 #[derive(Clone, Copy, Default)]
 struct Asked<'a> {
@@ -426,7 +433,7 @@ fn walk(
             continue;
         }
         let modified = if note.as_ref().is_some_and(|n| n.1) { settled_time(&path) } else { None };
-        let Ok(mut rd) = std::fs::read_dir(&path) else {
+        let Ok(rd) = std::fs::read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
             continue;
         };
@@ -434,8 +441,7 @@ fn walk(
         // (the folder's listing, for who asked for it; all of it unless something below says otherwise)
         let mut listed = note.is_some().then(Vec::new);
         let mut complete = true;
-        // (asked before each entry, which can be a read of its own)
-        for e in std::iter::from_fn(|| if stopped() { None } else { rd.next() }) {
+        for e in unless_stopped(rd, stopped) {
             let Ok(e) = e else {
                 out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
@@ -720,6 +726,20 @@ mod tests {
         assert_eq!(walk().files, [root.join("a.jpg")]);
         assert_eq!(walk(), Walked::default());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing is taken from a listing after the stop, and an entry that was on its way then is dropped.
+    #[test]
+    fn a_stopped_listing_reads_no_further_entry() {
+        let (read, stop) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let entries = (0..9).inspect(|_| read.set(read.get() + 1));
+        for e in unless_stopped(entries, || stop.get()) {
+            stop.set(e == 2);
+        }
+        assert_eq!(read.get(), 3);
+        stop.set(false);
+        let slow = (0..9).inspect(|e| stop.set(*e == 2));
+        assert_eq!(unless_stopped(slow, || stop.get()).collect::<Vec<_>>(), [0, 1]);
     }
 
     #[cfg(unix)]

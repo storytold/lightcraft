@@ -939,11 +939,12 @@ pub fn split_volume<'a>(path: &'a str, user: Option<&str>) -> Option<(&'a str, &
 /// ([`lightcraft_sysmem::quiet_drive_errors`]); on macOS the volumes under `/Volumes`; elsewhere the mounts under
 /// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`. Once `cancel` is set no more of them are probed.
 pub fn drive_roots(cancel: &AtomicBool) -> Vec<String> {
-    let there = |root: &Path| !cancel.load(Ordering::Relaxed) && root.is_dir();
+    use crate::walk::unless_stopped;
+    let stopped = || cancel.load(Ordering::Relaxed);
     let mut roots = Vec::new();
     if cfg!(windows) {
         return lightcraft_sysmem::quiet_drive_errors(|| {
-            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| there(Path::new(root))).collect()
+            unless_stopped('C'..='Z', stopped).map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
         });
     }
     let user = account_name();
@@ -958,13 +959,13 @@ pub fn drive_roots(cancel: &AtomicBool) -> Vec<String> {
         v.extend(["/media".to_string(), "/mnt".to_string()]);
         v
     };
-    for parent in parents {
+    for parent in unless_stopped(parents, stopped) {
         let Ok(dir) = std::fs::read_dir(&parent) else { continue };
-        for entry in dir.flatten() {
+        for entry in unless_stopped(dir, stopped).flatten() {
             let path = entry.path();
             // `/media/<user>` is a parent of mounts, not a mount
             let user_dir = parent == "/media" && user.as_deref().is_some_and(|u| entry.file_name() == u);
-            if !user_dir && there(&path) {
+            if !user_dir && path.is_dir() {
                 roots.push(path.to_string_lossy().to_string());
             }
         }
