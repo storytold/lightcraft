@@ -713,8 +713,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             // (the import review and Print size their own lists to the dialog)
             // Settings' page is sized to the room its dialog actually has (read back above), not only to what
             // the window leaves: the dialog's own scroll must never take the tab bar with it.
-            let content_max =
-                if settings { body_max.min(ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room"))).map_or(body_max, |r| r.y)) } else { body_max };
+            let content_max = if settings {
+                body_max.min(ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("settings-body-room"))).map_or(body_max, |r| r.y))
+            } else {
+                body_max
+            };
             fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, content_max, &mut confirm, &mut close, &mut dlg));
             if real {
                 content_w = ui.min_rect().width();

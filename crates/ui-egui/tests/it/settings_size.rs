@@ -48,7 +48,10 @@ fn assert_controls_inside(h: &Harness<'_, LightcraftApp>, what: &str) {
         if id == "field:settingsFilter" || id.starts_with("button:settingsTab-") {
             checked += 1;
             assert!(
-                rect.min.x >= window.min.x - 0.5 && rect.max.x <= window.max.x + 0.5 && rect.min.y >= window.min.y - 0.5 && rect.max.y <= window.max.y + 0.5,
+                rect.min.x >= window.min.x - 0.5
+                    && rect.max.x <= window.max.x + 0.5
+                    && rect.min.y >= window.min.y - 0.5
+                    && rect.max.y <= window.max.y + 0.5,
                 "{what}: {id} at {rect:?} escapes the dialog window {window:?}"
             );
         }
