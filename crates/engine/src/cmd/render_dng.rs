@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{MediaKind, PhotoId, Source};
+use lightcraft_catalog::{MediaKind, Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_selection};
@@ -75,6 +75,12 @@ impl HeldPaths {
     pub fn contains(&self, path: &str) -> bool {
         self.0.contains(&Self::key(path))
     }
+
+    /// Whether a new DNG may not be called `path` although no file is there: a photo is recorded at it, or an XMP
+    /// sidecar for that name is (a photo's that was deleted or moved), whose edits the import would give to the new DNG.
+    fn reserves(&self, path: &str) -> bool {
+        self.contains(path) || crate::sidecar::find_sidecar(path, crate::sidecar::SidecarNaming::default()).is_some()
+    }
 }
 
 /// Writes one DNG: `(path picked, bytes, names it must not take)` → the path it was written to ([`write_new`]).
@@ -101,7 +107,7 @@ impl Plan {
     /// photo is started. A photo that fails is reported and the others still render.
     pub fn render(self, write: &mut WriteDng<'_>, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, &str)) -> Rendered {
         let Plan { items, opts, photos, names, refused, held } = self;
-        let exists = |path: &str| held.contains(path) || std::path::Path::new(path).exists();
+        let exists = |path: &str| std::path::Path::new(path).exists() || held.reserves(path);
         // the DNGs written under another name than the free one the batch picked: that was taken since
         let mut renamed = std::collections::HashMap::new();
         let mut place = |path: &str, bytes: &[u8]| {
@@ -128,7 +134,7 @@ impl Plan {
 
 /// Write a rendered DNG as the new file `path`, synced to disk, and return the path it got. A file is
 /// never replaced: when the name was taken after it was picked (by another render, or by anything
-/// else), the DNG gets the next free one (`a-Rendered.dng`, `a-Rendered-2.dng`, …) that isn't in `held`.
+/// else), the DNG gets the next free one (`a-Rendered.dng`, `a-Rendered-2.dng`, …) that `held` doesn't reserve.
 pub fn write_new(path: &str, bytes: &[u8], held: &HeldPaths) -> std::result::Result<String, String> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
@@ -136,7 +142,7 @@ pub fn write_new(path: &str, bytes: &[u8], held: &HeldPaths) -> std::result::Res
     let numbered = stem.rsplit_once('-').filter(|(base, _)| base.ends_with(SUFFIX)).and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)));
     let (base, n) = numbered.unwrap_or((&stem, 1));
     let later = (n.saturating_add(1)..).map(|n| p.with_file_name(format!("{base}-{n}.dng")));
-    let mut free = std::iter::once(p.to_path_buf()).chain(later).filter(|p| !held.contains(&p.to_string_lossy()));
+    let mut free = std::iter::once(p.to_path_buf()).chain(later).filter(|p| !held.reserves(&p.to_string_lossy()));
     let at = lightcraft_catalog::safe_file::write_new_unique(&mut free, bytes);
     at.map(|at| at.to_string_lossy().into_owned()).map_err(|e| format!("{path}: {e}"))
 }
@@ -204,7 +210,8 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
 /// Add what [`Plan::render`] wrote to the library: each DNG is imported, stacked on top of its
 /// original (expanded) and selected. → `{rendered: [{id, path, original}], failed: [{photo, file,
 /// error}], cancelled}`. A DNG identical to a photo already in the library (the same edit rendered
-/// again) isn't kept twice: the new file is removed and the photo already there is reported. The new
+/// again) isn't kept twice: the new file is removed and the photo already there is reported (brought
+/// back when it was in Recently Deleted; if its own file is gone, the new one is kept as its file). The new
 /// file is removed only when that photo's file still holds the same bytes, else it is kept and
 /// reported in `failed` with where it is.
 pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
@@ -221,7 +228,9 @@ pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
             Err(e) => failed.push(json!({"photo": orig.0, "file": path, "error": e})),
         }
     }
-    let new: Vec<PhotoId> = rendered.iter().filter_map(|v| v["id"].as_u64()).map(PhotoId).collect();
+    // (a photo and its virtual copy with the same edit give one DNG: a row each, selected once)
+    let mut seen = std::collections::HashSet::new();
+    let new: Vec<PhotoId> = rendered.iter().filter_map(|v| v["id"].as_u64()).map(PhotoId).filter(|id| seen.insert(*id)).collect();
     if !new.is_empty() {
         s.selection = crate::Selection { active: new.first().copied(), ids: new };
         // (both are indices into the photo shown before)
@@ -235,39 +244,53 @@ pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
 fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value, String> {
     let report = crate::import::import(s, &[path.to_string()], crate::import::ImportMode::Add).map_err(|e| e.to_string())?;
     let mut warnings = Vec::new();
+    // the photo the library had already: skipped as a duplicate, or brought back from Recently Deleted
+    let restored = report.restored.first().copied();
+    let duplicate = report.duplicates.first().and_then(|d| Some((d.existing?, d.reason)));
     let (id, path, reused) = if let Some(id) = report.imported.first() {
         (*id, path.to_string(), false)
-    } else if let Some((existing, "path")) = report.duplicates.first().and_then(|d| Some((d.existing?, d.reason))) {
+    } else if let Some((existing, "path")) = duplicate {
         // this very file is in the library already (an auto-import took it while it rendered): that photo is this
         // render, so it is kept and stacked like a new one
         (existing, path.to_string(), false)
-    } else if let Some(existing) = report.duplicates.first().and_then(|d| d.existing) {
+    } else if let Some(existing) = restored.or(duplicate.map(|(id, _)| id)) {
         // the library has these bytes in another file, going by the hash it keeps: that file may have been replaced,
         // moved or taken offline since, and this one is then the only copy of the render
         let at = match s.catalog.photo(PhotoId(existing)).map(|p| &p.source) {
             Some(Source::File { path }) => path.clone(),
             _ => String::new(),
         };
-        if !another_copy(std::path::Path::new(&at), std::path::Path::new(path)) {
-            return Err(format!(
-                "the DNG was written to {path} but not added to the library: the same render was added before as {at}, and that file is missing or has changed"
-            ));
-        }
-        // this one was written moments ago by this render, so it is ours to remove; one that stays is said
-        if let Err(e) = std::fs::remove_file(path) {
-            warnings.push(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
+        let (kept, new) = (std::path::Path::new(&at), std::path::Path::new(path));
+        // a photo brought back whose own file was gone has this one now: nothing is left over
+        let its_own = restored.is_some() && (kept == new || lightcraft_catalog::safe_file::same_file_strict(kept, new).unwrap_or(false));
+        if !its_own {
+            if !another_copy(kept, new) {
+                let back = if restored.is_some() { " (that photo was brought back from Recently Deleted)" } else { "" };
+                return Err(format!(
+                    "the DNG was written to {path} but not added to the library: the same render was added before as {at}, and that file is missing or has changed{back}"
+                ));
+            }
+            // this one was written moments ago by this render, so it is ours to remove; one that stays is said
+            if let Err(e) = std::fs::remove_file(new) {
+                warnings.push(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
+            }
         }
         (existing, at, true)
     } else {
         let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_else(|| "it could not be added to the library".into());
         return Err(format!("the DNG was written but not added to the library: {why}"));
     };
-    // a photo already in the library that is stacked stays where it is (on its original, or in a
-    // stack someone put it in, which is said); an unstacked one is stacked like a new render
-    let stack = if reused { s.catalog.stack_of(PhotoId(id)).map(|st| st.photos.contains(&orig)) } else { None };
-    match stack {
-        Some(true) => {}
-        Some(false) => warnings.push(format!("{path} is the same render as a photo already in another stack, so it was left there")),
+    // a photo the library had already may be stacked: on its original it is brought to the top, where the result can be
+    // seen; a stack someone put it in without its original is left as it is, and said
+    match s.catalog.stack_of(PhotoId(id)).cloned() {
+        Some(st) if st.photos.contains(&orig) => {
+            if st.top() != PhotoId(id) || st.collapsed {
+                let mut photos = vec![PhotoId(id)];
+                photos.extend(st.photos.iter().copied().filter(|p| *p != PhotoId(id)));
+                s.commit("Set as Top of Stack", Op::SetStack { id: st.id, photos, collapsed: false }).map_err(|e| e.to_string())?;
+            }
+        }
+        Some(_) => warnings.push(format!("{path} is already in another stack, so it was left there")),
         // as Group into Stack does, without its command's selection check: the app finishes a
         // render whatever is selected by then, and `ids` may name photos that aren't selected
         None => match s.catalog.group_ops(PhotoId(id), &[PhotoId(id), orig], false) {

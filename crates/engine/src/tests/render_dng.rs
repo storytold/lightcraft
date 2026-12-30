@@ -345,3 +345,118 @@ fn a_photo_that_cant_be_prepared_doesnt_stop_the_others() {
     assert_eq!((r["failed"][0]["photo"].as_u64(), r["failed"][0]["file"].as_str()), (Some(ids[1]), Some("b.png")), "{r}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
 }
+
+/// Renders `ids` and gives back the reply's `rendered` rows.
+fn rendered(s: &mut Session, ids: &[PhotoId]) -> Vec<serde_json::Value> {
+    let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+    let r = s.execute("photo.renderDng", &json!({ "ids": ids })).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    r["rendered"].as_array().unwrap().clone()
+}
+
+fn id_of(row: &serde_json::Value) -> PhotoId {
+    PhotoId(row["id"].as_u64().unwrap_or_else(|| panic!("{row}")))
+}
+
+/// A photo and its virtual copy with the same edit give the same DNG: a row for each, but the DNG is selected once, so
+/// the next command on the selection does its work once (wanikhawar on #4896).
+#[test]
+fn a_photo_and_its_unchanged_copy_select_their_dng_once() {
+    let dir = temp_dir("copy");
+    let (mut s, originals) = library_with(&dir.0, &["fern.png"]);
+    let copy = s.execute("photo.virtualCopy", &json!({"ids": [originals[0].0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(originals[0])).unwrap_or_else(|| panic!("{copy}")).id;
+    let rows = rendered(&mut s, &[originals[0], copy]);
+    assert_eq!(rows.iter().map(|v| v["original"].as_u64()).collect::<Vec<_>>(), [Some(originals[0].0), Some(copy.0)], "a row each");
+    assert_eq!(id_of(&rows[0]), id_of(&rows[1]), "of one DNG");
+    assert_eq!(s.selection.ids, [id_of(&rows[0])]);
+    let photos = s.catalog.photos().count();
+    s.execute("photo.virtualCopy", &json!({})).unwrap();
+    assert_eq!(s.catalog.photos().count(), photos + 1, "one copy of the one DNG");
+}
+
+/// The same edit rendered again shows its DNG when the stack was collapsed under another photo since; the rest of the
+/// stack keeps its order (wanikhawar on #4896).
+#[test]
+fn a_reused_render_comes_back_to_the_top_of_its_stack() {
+    let dir = temp_dir("promote");
+    let (mut s, originals) = library_with(&dir.0, &["moss.png", "reed.png"]);
+    let dng = id_of(&rendered(&mut s, &originals[..1])[0]);
+    s.execute("stack.group", &json!({"ids": [originals[1].0, originals[0].0, dng.0], "top": originals[1].0, "collapsed": true})).unwrap();
+    let before = s.catalog.stack_of(dng).unwrap().clone();
+    assert!(before.top() == originals[1] && before.collapsed, "precondition: hidden {before:?}");
+    assert_eq!(id_of(&rendered(&mut s, &originals[..1])[0]), dng);
+    let st = s.catalog.stack_of(dng).unwrap();
+    assert_eq!((st.top(), st.collapsed), (dng, false));
+    let others = |st: &lightcraft_catalog::Stack| st.photos.iter().copied().filter(|p| *p != dng).collect::<Vec<_>>();
+    assert_eq!(others(st), others(&before));
+}
+
+/// A DNG that was imported and put in a stack of its own while the others still rendered stays in that stack: the stack
+/// isn't merged into the original's (wanikhawar on #4896).
+#[test]
+fn a_dng_stacked_elsewhere_while_it_rendered_is_left_there() {
+    let dir = temp_dir("path-stack");
+    let (mut s, originals) = library_with(&dir.0, &["dune.png", "surf.png"]);
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
+    let written = plan.render(&mut render_dng::write_new, &AtomicBool::new(false), &mut |_, _| {});
+    let path = dir.0.join("dune-Rendered.dng").to_string_lossy().into_owned();
+    let dng = PhotoId(s.execute("library.import", &json!({"paths": [path]})).unwrap()["imported"][0].as_u64().unwrap());
+    s.execute("stack.group", &json!({"ids": [originals[1].0, dng.0], "top": originals[1].0})).unwrap();
+    let r = render_dng::apply(&mut s, written).unwrap();
+    assert!(r["rendered"][0]["warning"].as_str().is_some_and(|w| w.contains("another stack")), "{r}");
+    assert_eq!(s.catalog.stack_of(dng).unwrap().photos, [originals[1], dng]);
+    assert!(s.catalog.stack_of(originals[0]).is_none());
+}
+
+/// An XMP sidecar left behind by a DNG that is gone holds that DNG's edits: a new render doesn't take a name one is
+/// waiting at, neither when the name is picked nor when the picked one is taken before the write (wanikhawar on #4896).
+#[test]
+fn a_render_never_takes_the_name_of_a_left_over_sidecar() {
+    let dir = temp_dir("sidecar");
+    let (mut s, originals) = library_with(&dir.0, &["glen.png"]);
+    let stale = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasSettings="True" crs:Exposure2012="+3.00"/></rdf:RDF></x:xmpmeta>"#;
+    // (both ways a sidecar is named; the name between them is free, and is taken before the write)
+    for name in ["glen-Rendered.dng.xmp", "glen-Rendered-3.xmp"] {
+        std::fs::write(dir.0.join(name), stale).unwrap();
+    }
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
+    let mut picked = String::new();
+    let mut write = |path: &str, bytes: &[u8], held: &render_dng::HeldPaths| {
+        picked = path.to_string();
+        std::fs::write(path, b"another job's render").unwrap();
+        render_dng::write_new(path, bytes, held)
+    };
+    let written = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let r = render_dng::apply(&mut s, written).unwrap();
+    assert!(picked.ends_with("glen-Rendered-2.dng"), "{picked}");
+    assert!(r["rendered"][0]["path"].as_str().is_some_and(|p| p.ends_with("glen-Rendered-4.dng")), "{r}");
+    assert_eq!(s.develop_of(id_of(&r["rendered"][0])).unwrap().light.exposure, 0.0, "the edit is in the pixels, and no other is added");
+}
+
+/// The same edit rendered again when its DNG is in Recently Deleted brings that photo back, as an import does: with its
+/// own file when that is still there (the new one isn't kept twice), else with the new one (wanikhawar on #4896).
+#[test]
+fn a_render_that_was_deleted_is_brought_back() {
+    for file_is_there in [true, false] {
+        let dir = temp_dir(&format!("deleted-{file_is_there}"));
+        let (mut s, originals) = library_with(&dir.0, &["cape.png"]);
+        let first = rendered(&mut s, &originals).remove(0);
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let bytes = std::fs::read(&first_path).unwrap();
+        s.execute("photo.delete", &json!({"ids": [id_of(&first).0]})).unwrap();
+        assert!(s.catalog.photo(id_of(&first)).unwrap().deleted, "precondition: in Recently Deleted");
+        if !file_is_there {
+            std::fs::remove_file(&first_path).unwrap();
+        }
+        let again = rendered(&mut s, &originals).remove(0);
+        assert_eq!((id_of(&again), again["reused"].as_bool()), (id_of(&first), Some(true)), "{again}");
+        let path = again["path"].as_str().unwrap();
+        assert_eq!(path == first_path, file_is_there, "{again}");
+        let photo = s.catalog.photo(id_of(&again)).unwrap();
+        assert!(!photo.deleted && matches!(&photo.source, lightcraft_catalog::Source::File { path: at } if at == path), "{:?}", photo.source);
+        assert!(std::fs::read(path).unwrap() == bytes, "the photo has its file");
+        assert_eq!(files(&dir.0).len(), 2, "the original and one DNG: {:?}", files(&dir.0));
+        assert_eq!(s.catalog.stack_of(id_of(&again)).map(|st| st.top()), Some(id_of(&again)), "on top of its original");
+    }
+}

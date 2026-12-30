@@ -75,3 +75,15 @@ fn the_other_library_toast_says_when_nothing_was_written() {
     let m = crate::render_dng::other_library(&rendered);
     assert!(m.contains("no files were written"), "{m}");
 }
+
+/// When none of the photos can be rendered, the app says so, and why, at once: the menu item would otherwise look like it
+/// did nothing (wanikhawar on #4896).
+#[test]
+fn a_render_with_nothing_to_render_says_why() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+    let id = app.session.active().unwrap();
+    let r = app.run("photo.renderDng", json!({"ids": [id.0]})).unwrap();
+    let why = r["failed"][0]["error"].as_str().unwrap_or_else(|| panic!("{r}"));
+    let toast = app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+    assert!(toast.contains("0 of 1") && toast.contains(why), "{toast:?}");
+}

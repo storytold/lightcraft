@@ -16,8 +16,8 @@ pub const LABEL: &str = "Render to DNG";
 
 /// `photo.renderDng` from the app: start rendering the targeted photos in the background →
 /// `{background: true, count}`. `None` hands the command to the engine: with `wait: true`, in the
-/// browser build (no folders to write next to), or when no targeted photo can be rendered (it then
-/// answers at once with what it refused).
+/// browser build (no folders to write next to). When no targeted photo can be rendered the engine's
+/// answer, what it refused, is given at once, and said.
 pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
     if cfg!(target_arch = "wasm32") || p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
@@ -26,10 +26,16 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
         Ok(plan) => plan,
         Err(e) => return Some(Err(e.to_string())),
     };
-    if plan.is_empty() {
-        return None;
-    }
     let (count, asked) = (plan.len(), plan.asked());
+    if plan.is_empty() {
+        // (nothing to render, so nothing to wait for; the menu drops the reply, so a toast says why)
+        let r = app.session.execute("photo.renderDng", p).map_err(|e| e.to_string());
+        if let Ok(v) = &r {
+            let ctx = app.tasks.repaint.clone().unwrap_or_default();
+            app.toast_error(&ctx, summary(v, asked));
+        }
+        return Some(r);
+    }
     let library = app.session.library_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
