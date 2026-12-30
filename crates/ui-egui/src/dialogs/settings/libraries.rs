@@ -473,6 +473,15 @@ mod tests {
         GivenUp::restore(&mut app);
         assert_eq!(std::mem::take(&mut app.waiting_import.files), ["a.jpg"]);
         assert!(can_switch_library(&app).is_ok());
+        // an import that has its files but has not started, with the choices made for it (issue #7455)
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], json!({"mode": "copy"}), 0, false));
+        GivenUp::take(&mut app);
+        assert!(app.import.is_none() && can_switch_library(&app).is_err());
+        assert!(crate::import::start_paths(&mut app, vec!["b.jpg".into()]).is_err(), "no other import takes its place");
+        GivenUp::restore(&mut app);
+        let import = format!("{:?}", app.import.take());
+        assert!(import.contains("a.jpg") && import.contains("copy"), "{import}");
+        assert!(can_switch_library(&app).is_ok());
         // the host's own opens
         app.host_import = HostImport::Pending;
         GivenUp::take(&mut app);

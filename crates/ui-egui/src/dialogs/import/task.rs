@@ -380,7 +380,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         return Err("another library was opened since the photos were scanned: nothing was imported".into());
     }
     // a browse scan that finishes starts its own import, replacing this one
-    if app.import.is_some() || app.scan.as_ref().is_some_and(|t| t.browse) {
+    if app.import.is_some() || app.quit_given_up.holds_import() || app.scan.as_ref().is_some_and(|t| t.browse) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
     let queue = d.selected_paths();
