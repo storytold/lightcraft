@@ -2057,9 +2057,10 @@ mod tests {
         super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
         assert!(matches!(render(), Err(crate::Fallback::Failed(_))));
         super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
-        std::thread::sleep(std::time::Duration::from_millis(200)); // (the GPU has caught up)
         crate::begin_shutdown();
-        assert!(!crate::available(), "the device is not polled once the process is ending");
+        super::SIMULATED_LOST_POLL.with(|c| c.set(true)); // (a poll would stop the GPU)
+        assert!(!crate::available());
+        assert!(crate::enabled(), "the device is not polled once the process is ending");
         println!("CHILD: survived");
     }
 
