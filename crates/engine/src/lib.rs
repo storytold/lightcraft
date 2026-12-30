@@ -3592,74 +3592,8 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
-        if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = Some(mask_frame_of(target, &settings));
-            for m in &mut settings.masks {
-                let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
-                if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
-                    lightcraft_pipeline::mask_space::attach(m, f);
-                }
-                if let (true, Some(t)) = (kept, turn) {
-                    lightcraft_pipeline::mask_space::turn(m, t);
-                }
-            }
-        }
-        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
-        // settings, not `before`: an open interaction's original is stale once an edit is
-        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
-        // `rotate()` reads `develop_of` too.
-        if let Some(now) = self.develop_of(id)
-            && let Some(t) = orientation_change(now.orientation, settings.orientation)
-        {
-            let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
-            let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
-            // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
-            // turns with the photo by becoming the other one
-            if !supplied.shape
-                && settings.lens_blur.shape == now.lens_blur.shape
-                && settings.lens_blur.area.is_none()
-                && now.lens_blur.area.is_none()
-                && !t.to_parts().1.is_multiple_of(2)
-            {
-                settings.lens_blur.shape = match settings.lens_blur.shape {
-                    lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
-                    lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
-                    other => other,
-                };
-            }
-            let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
-            let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
-            let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
-            if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
-                && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
-            {
-                if turn_area && let Some(area) = &mut settings.lens_blur.area {
-                    lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
-                }
-                if turn_focus {
-                    for stroke in &mut settings.lens_blur.focus_strokes {
-                        if now.lens_blur.focus_strokes.contains(stroke) {
-                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
-                        }
-                    }
-                }
-                if turn_blur {
-                    for stroke in &mut settings.lens_blur.blur_strokes {
-                        if now.lens_blur.blur_strokes.contains(stroke) {
-                            lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
-                        }
-                    }
-                }
-                for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
-                    lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
-                }
-                for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
-                    lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
-                }
-            }
-        }
+        let now = self.develop_of(id);
+        self.turn_kept_geometry(id, target, before.as_deref(), now.as_deref(), supplied, &mut settings);
         // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
         // the photo's own settings without it is recorded)
         if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
@@ -3677,6 +3611,87 @@ impl Session {
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
+    }
+
+    /// Attach unplaced masks onto the photo and turn kept masks, heal spots, red-eye corrections,
+    /// and Lens Blur geometry when an edit changes the photo's orientation.
+    ///
+    /// Shared between committing an edit (`develop_op_with`) and composing preset previews
+    /// (`preset_composed`), so previews match what `preset.apply` commits (#7489).
+    pub(crate) fn turn_kept_geometry(
+        &self,
+        id: PhotoId,
+        target: &Photo,
+        before: Option<&DevelopSettings>,
+        now: Option<&DevelopSettings>,
+        supplied: Supplied,
+        settings: &mut DevelopSettings,
+    ) {
+        let turn = before.and_then(|b| orientation_change(b.orientation, settings.orientation));
+        if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
+            let kept_frame = before.and_then(|b| self.mask_frame(id, b));
+            let new_frame = Some(mask_frame_of(target, settings));
+            for m in &mut settings.masks {
+                let kept = !supplied.masks && before.is_some_and(|b| b.masks.contains(m));
+                if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
+                    lightcraft_pipeline::mask_space::attach(m, f);
+                }
+                if let (true, Some(t)) = (kept, turn) {
+                    lightcraft_pipeline::mask_space::turn(m, t);
+                }
+            }
+        }
+        // Spots, red eyes and the Lens Blur area and strokes turn from the photo's current
+        // settings, not `before`: an open interaction's original is stale once an edit is
+        // committed mid-drag (Rotate Right then Left would then be Normal to Normal), and
+        // `rotate()` reads `develop_of` too.
+        if let Some(now) = now {
+            self.turn_kept_overlays(id, target, now, supplied, settings);
+        }
+    }
+
+    /// Turn kept heal spots, red-eye corrections, and Lens Blur geometry when `settings` changes
+    /// orientation relative to `now`.
+    fn turn_kept_overlays(&self, id: PhotoId, target: &Photo, now: &DevelopSettings, supplied: Supplied, settings: &mut DevelopSettings) {
+        let Some(t) = orientation_change(now.orientation, settings.orientation) else { return };
+        let kept_spot = |s: &lightcraft_develop::Spot| !supplied.spots && now.spots.contains(s);
+        let kept_eye = |e: &lightcraft_develop::RedEye| !supplied.red_eye && now.red_eye.contains(e);
+        // a kept Wide or Tall shape that was never moved has no area to swap: its preset oval
+        // turns with the photo by becoming the other one
+        if !supplied.shape
+            && settings.lens_blur.shape == now.lens_blur.shape
+            && settings.lens_blur.area.is_none()
+            && now.lens_blur.area.is_none()
+            && !t.to_parts().1.is_multiple_of(2)
+        {
+            settings.lens_blur.shape = match settings.lens_blur.shape {
+                lightcraft_develop::FocusShape::Wide => lightcraft_develop::FocusShape::Tall,
+                lightcraft_develop::FocusShape::Tall => lightcraft_develop::FocusShape::Wide,
+                other => other,
+            };
+        }
+        let turn_area = !supplied.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
+        let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
+        let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
+        if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
+            && let (Some(old), new) = (self.mask_frame(id, now), mask_frame_of(target, settings))
+        {
+            if turn_area && let Some(area) = &mut settings.lens_blur.area {
+                lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
+            }
+            for stroke in settings.lens_blur.focus_strokes.iter_mut().filter(|s| turn_focus && now.lens_blur.focus_strokes.contains(s)) {
+                lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+            }
+            for stroke in settings.lens_blur.blur_strokes.iter_mut().filter(|s| turn_blur && now.lens_blur.blur_strokes.contains(s)) {
+                lightcraft_pipeline::mask_space::turn_lens_blur_stroke(stroke, t, &old, &new);
+            }
+            for spot in settings.spots.iter_mut().filter(|s| kept_spot(s)) {
+                lightcraft_pipeline::mask_space::turn_spot(spot, t, &old, &new);
+            }
+            for eye in settings.red_eye.iter_mut().filter(|e| kept_eye(e)) {
+                lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
+            }
+        }
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
