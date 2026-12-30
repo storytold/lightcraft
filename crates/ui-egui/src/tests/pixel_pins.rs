@@ -121,6 +121,27 @@ fn a_point_stays_on_its_place_in_the_photo() {
     }
 }
 
+/// While the photo is rendered again after a crop, a point keeps the colour of its own place: the render at hand still
+/// has that place where it was.
+#[test]
+fn a_point_keeps_its_colour_until_the_next_render() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::headless::RenderGate;
+    use crate::render::Slot;
+    let mut h = edit_panel();
+    done(&mut h, "view.pixelPins", json!({"add": [0.25, 0.5]}));
+    done(&mut h, "view.pixelPins", json!({"add": [0.5, 0.5]}));
+    let before = points(&mut h);
+    assert_ne!(before[0]["rgb"], before[1]["rgb"]);
+    h.app.renderer.set_offload(Box::new(RenderGate::holding(Rc::new(Cell::new(false)), |s| s == Slot::Scopes)));
+    h.app.run("crop.set", json!({"rect": [0.0, 0.0, 0.5, 1.0]})).unwrap();
+    let list = h.app.run("view.pixelPins", json!({})).unwrap();
+    let point = &list["points"][0];
+    assert!(list["updating"] == true && near(at(point), [0.5, 0.5]), "{list}");
+    assert_eq!(point["rgb"], before[0]["rgb"], "{list}");
+}
+
 /// When the photo can't be rendered after a change, the points give no colour: the last one is of the edit before.
 #[test]
 fn a_failed_render_leaves_no_old_values() {
@@ -345,7 +366,10 @@ fn the_mouse_moves_and_removes_a_point() {
     let r = h.request("ui.clickWidget", json!({"id": "pixelPin:1:remove"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(points(&mut h).is_empty());
-    assert!(spoken(&mut h).contains("Point 1 removed"), "said, as it happens away from the focus");
+    h.settle(SETTLE);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let said = tree.nodes.iter().map(|(_, node)| node).find(|node| [node.label(), node.value()].contains(&Some("Point 1 removed")));
+    assert_eq!(said.and_then(|node| node.live()), Some(egui::accesskit::Live::Polite), "said, as it happens away from the focus");
 }
 
 /// The keyboard: chosen from the strip's menu a point gets the focus, the arrows move it, Delete removes it, and a
@@ -376,8 +400,11 @@ fn the_keyboard_adds_moves_and_removes_a_point() {
     let moved = at(&points(&mut h)[0]);
     assert!(moved[0] > start[0] && moved[1] > start[1], "{start:?} then {moved:?}");
     assert_eq!(h.app.session.active(), active, "the arrows were the point's");
-    for _ in 0..3 {
-        key(&mut h, "delete");
+    // held: it repeats without being let go
+    for action in ["down", "down", "down", "up"] {
+        let r = h.request("ui.key", json!({"key": "delete", "action": action}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
     }
     assert!(points(&mut h).is_empty());
     assert_eq!(h.app.session.visible_cloned().len(), photos, "no photo was deleted");

@@ -93,6 +93,8 @@ pub struct ScopeFrame {
     pub space: lightcraft_engine::pipeline::OutputSpace,
     /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
+    /// The settings it was rendered with: the edit may have moved on since.
+    pub develop: Arc<lightcraft_develop::DevelopSettings>,
     /// The perspective correction it was rendered with, when that is an automatic one the edit names but doesn't hold
     /// ([`RenderResult::solved_upright`]).
     pub upright: Option<lightcraft_pipeline::upright::Solved>,
@@ -692,9 +694,9 @@ pub struct Renderer {
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
     pub scope_frame: Option<ScopeFrame>,
-    /// The colour space each recent [`Slot::Scopes`] request asked for, by job key (a finished frame
+    /// The colour space and settings of each recent [`Slot::Scopes`] request, by job key (a finished frame
     /// is in the space it was asked for, which may no longer be the one wanted).
-    scope_spaces: Vec<(u64, lightcraft_engine::pipeline::OutputSpace)>,
+    scope_requests: Vec<(u64, lightcraft_engine::pipeline::OutputSpace, Arc<lightcraft_develop::DevelopSettings>)>,
     /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
@@ -938,7 +940,7 @@ impl Renderer {
             preview_asks: HashMap::new(),
             curve_histogram: None,
             scope_frame: None,
-            scope_spaces: Vec::new(),
+            scope_requests: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: Vec::new(),
@@ -1388,10 +1390,10 @@ impl Renderer {
         let displaced = self.pending.get(&slot).map(|p| p.0);
         self.pending.insert(slot, (job.key, priority));
         if slot == Slot::Scopes {
-            self.scope_spaces.retain(|(k, _)| *k != job.key);
-            self.scope_spaces.push((job.key, job.request.space));
-            let extra = self.scope_spaces.len().saturating_sub(16);
-            self.scope_spaces.drain(..extra);
+            self.scope_requests.retain(|(k, ..)| *k != job.key);
+            self.scope_requests.push((job.key, job.request.space, job.settings.clone()));
+            let extra = self.scope_requests.len().saturating_sub(16);
+            self.scope_requests.drain(..extra);
         }
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1970,7 +1972,7 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
-        self.scope_spaces.clear();
+        self.scope_requests.clear();
         self.scope_measurements.clear();
         if let Some((key, _)) = &mut self.scope_measuring {
             *key = None;
@@ -2536,8 +2538,8 @@ impl Renderer {
         }
         // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
         // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
-        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
-        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image), upright });
+        let Some((_, space, develop)) = self.scope_requests.iter().rev().find(|(k, ..)| *k == key).cloned() else { return false };
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image), develop, upright });
         true
     }
 
@@ -3649,7 +3651,7 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
     let mut r = Renderer::default();
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), upright: None });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), develop: Default::default(), upright: None });
     let measure = |key, plot, lab| ScopeOutcome::measure(photo, key, ScopeRequest { plot, lab }, Srgb, None, &image);
     let shown = |r: &Renderer| r.lab_measurement().map(|m| m.key);
 
@@ -3689,7 +3691,7 @@ fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
 
     r.forget_all();
     // A different library can reuse the same photo id and frame key.
-    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone(), upright: None });
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone(), develop: Default::default(), upright: None });
     r.measure_scopes = vec![Waveform];
     assert!(!r.advance_scope_measurement(&ctx));
     let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
@@ -3705,7 +3707,7 @@ fn drawn_scopes_take_turns_and_a_failure_blocks_only_its_own() {
     use crate::state::Scope::{Vectorscope, Waveform};
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), upright: None });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), develop: Default::default(), upright: None });
     let ctx = egui::Context::default();
     // Waits for the worker under way; what it starts next is left running.
     let arrive = |r: &mut Renderer| {

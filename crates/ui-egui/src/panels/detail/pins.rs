@@ -3,7 +3,7 @@
 
 use super::{LightcraftApp, PhotoId, Pos2, Rect, Tokens, host, json, pos2, vec2};
 use crate::canvas_keys;
-use crate::pixel_pins::{self, Pin, PinMap, Reading};
+use crate::pixel_pins::{self, PinMap, Reading};
 use craft::theme::TypeRole;
 use egui::{Align2, CursorIcon, Id, PointerButton, Sense, Stroke};
 
@@ -39,7 +39,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, i
         if edited_point(app, ui, at).is_none() {
             continue;
         }
-        let at = if busy { at } else { handle(app, ui, photo, pin, at, (img, img.intersect(pane))) };
+        let at = if busy { at } else { handle(app, ui, photo, pin.number, at, (img, img.intersect(pane))) };
         mark(ui, pane, pin.number, at);
         crate::widgets::register_geometry(ui.ctx(), format!("canvas:pixelPin:{}", pin.number), Rect::from_center_size(at, vec2(18.0, 18.0)));
     }
@@ -50,10 +50,9 @@ fn edited_point(app: &LightcraftApp, ui: &egui::Ui, at: Pos2) -> Option<[f32; 2]
     crate::panels::scopes::shown_point(app, ui.ctx(), at)
 }
 
-/// The mouse and keyboard handle of the point at `at`, on the photo `img` of which `visible` shows. Returns where the
+/// The mouse and keyboard handle of the point `number` at `at`, on the photo `img` of which `visible` shows. Returns where the
 /// point is after them.
-fn handle(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pin: Pin, at: Pos2, (img, visible): (Rect, Rect)) -> Pos2 {
-    let number = pin.number;
+fn handle(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, number: u8, at: Pos2, (img, visible): (Rect, Rect)) -> Pos2 {
     let hit = Rect::from_center_size(at, vec2(18.0, 18.0));
     // (the keyboard's stand-in is a control of its own, so this one takes no focus and no Tab stop)
     let resp = ui.interact(hit, Id::unique(("lc-pixel-pin", number)), Sense::CLICK | Sense::DRAG);
@@ -71,7 +70,10 @@ fn handle(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pin: Pin, 
     let place = edited_point(app, ui, at).unwrap_or_default();
     let name = crate::i18n::tr_format!("Pinned point {number}. Arrows move, Delete removes.", number = number);
     let mut value = canvas_keys::position_text(place[0].into(), place[1].into());
-    if let Reading::Color(rgb, space) = pixel_pins::reading(app, photo, place) {
+    // (it may just have moved)
+    let pin = pixel_pins::of(app, photo).iter().find(|pin| pin.number == number);
+    let reading = pin.and_then(|pin| pixel_pins::read(app, photo, PinMap::new(app, photo).as_ref(), pin));
+    if let Some(Reading::Color(rgb, space)) = reading {
         value = format!("{value}, {}", crate::panels::pixel_values::values_in(app.ui.pixel_format, rgb, &space.scope_space()));
     }
     canvas_keys::show(ui, &key, &name, value, at);
