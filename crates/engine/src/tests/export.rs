@@ -2113,6 +2113,15 @@ mod apple_photos {
     #[test]
     fn photos_is_refused_inside_automation_roots() {
         let dir = temp_dir("photos-confined");
+        // removes the folder however the test ends, also when an assertion fails
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            /// Removes the test folder when the guard leaves scope.
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Remove(dir.clone());
         let roots = crate::file_access::AutomationRoots::new(Some(&dir), Some(&dir)).unwrap().unwrap();
         let mut s = Session::with_demo();
         let (runner, calls) = fake(usize::MAX);
@@ -2122,7 +2131,6 @@ mod apple_photos {
         let e = crate::file_access::confine(Some(&roots), || s.after_export(&on).err().unwrap());
         assert!(e.contains("another application"), "{e}");
         assert!(calls.lock().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
