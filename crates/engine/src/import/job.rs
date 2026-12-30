@@ -69,6 +69,10 @@ pub struct ImportJob {
     /// Probes from a preceding scan (such a file is not read again, unless only its headers were read). Taken back by
     /// the caller when the import ends.
     pub(crate) cache: HashMap<String, ProbeInfo>,
+    /// Whether a raw a review showed from its headers is refused when it reads differently now ([`is_as_reviewed`]).
+    /// Not in a job that can't be the import of a review (a browse, a Lightroom import, an Auto Import, and one
+    /// [`ImportJob::without_review`]): that one takes the file as it is now.
+    after_review: bool,
     pub(super) naming: crate::sidecar::SidecarNaming,
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
     pub(super) region_frame: lightcraft_meta::RegionFrame,
@@ -1191,6 +1195,7 @@ impl ImportJob {
         let header_probe = if opts.headers_only && mode == ImportMode::Add { s.media.header_probe.clone() } else { None };
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
+            after_review: !(opts.local || opts.headers_only || opts.watch.is_some()),
             opts,
             mode,
             lib_dir,
@@ -1247,6 +1252,14 @@ impl ImportJob {
     #[must_use]
     pub fn with_listed(mut self, listed: ListedFolders) -> Self {
         self.listed = listed;
+        self
+    }
+
+    /// This import was not started from a review (files dropped on the window): a file an earlier review listed and
+    /// left is taken as it is now.
+    #[must_use]
+    pub fn without_review(mut self) -> Self {
+        self.after_review = false;
         self
     }
 
@@ -1584,7 +1597,8 @@ impl ImportJob {
         crate::memory::release();
         // no content hash was kept to refuse another raw that took the place of one the person looked at
         for (path, read) in todo.iter().zip(&mut probed) {
-            if let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
+            if self.after_review
+                && let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
                 && !is_as_reviewed(path, shown, now)
             {
                 *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());

@@ -49,6 +49,8 @@ pub struct ImportTask {
     pub(super) params: Value,
     /// What the review that started this import listed, for its job.
     listed: Option<lightcraft_engine::import::ListedFolders>,
+    /// Started on files no review listed ([`start_paths`]).
+    unreviewed: bool,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
@@ -466,7 +468,9 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
     }
     let undo0 = app.session.undo.len();
     let total = paths.len();
-    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), undo0, false));
+    let mut task = ImportTask::new(paths, json!({"mode": "add"}), undo0, false);
+    task.unreviewed = true;
+    app.import = Some(task);
     Ok(json!({"importing": total}))
 }
 
@@ -490,6 +494,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         let started = lightcraft_engine::cmd::library::import_params(&app.session, &p)
             .and_then(|req| Ok((lightcraft_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map(|(job, album, name)| {
+                let job = if task.unreviewed { job.without_review() } else { job };
                 (
                     match task.listed.take() {
                         Some(l) => job.with_listed(l),

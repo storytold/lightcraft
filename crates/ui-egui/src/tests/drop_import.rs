@@ -247,6 +247,25 @@ fn dropping_imports_directly_when_settings_say_so() {
 }
 
 #[test]
+fn a_dropped_file_changed_since_a_review_that_was_left_is_imported() {
+    let dir = Scratch::new("left-review");
+    let mut h = app(&dir);
+    h.app.ui.settings.import_dropped_directly = true;
+    let path = dir.path("trip/a.png");
+    // what a review that read the headers only would have kept, of the file as it was then
+    let stale = lightcraft_engine::media::ProbeInfo {
+        format: "PNG".into(),
+        file_size: std::fs::metadata(&path).unwrap().len(),
+        sparse_header: true,
+        file_modified_stamp: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    h.app.session.import_probes.insert(path.clone(), stale);
+    drop_files(&mut h, std::slice::from_ref(&path), false);
+    assert!(h.step_until(SETTLE, |h| photos(h) == 1 && h.app.import.is_none()), "the file arrives");
+}
+
+#[test]
 fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     let dir = Scratch::new("dialog");
     let mut h = app(&dir);
