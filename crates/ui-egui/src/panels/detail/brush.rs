@@ -170,15 +170,19 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         }
         true
     });
-    // egui sums a batch into a single delta. A competing sidebar turn
-    // must not cancel or amplify the turn we reserved for the photo.
+    // egui sums a batch into a single delta. A competing sidebar turn or a
+    // swipe before the press must not cancel or amplify a reserved hand turn.
     if hand_turn {
         let mut point = initial_pointer;
+        let mut before_press = app.space_hand.is_none();
         raw.events.retain(|e| {
             if let Some(pos) = pointer_motion(e) {
                 point = pos;
             }
-            !crate::space_hand::fresh_scroll(e) || point.filter(on_photo).is_some()
+            if crate::shortcuts::hand_press(app, e) {
+                before_press = false;
+            }
+            !crate::space_hand::fresh_scroll(e) || (!before_press && point.filter(on_photo).is_some())
         });
     }
     if change.size != 0.0 || change.feather != 0.0 {
@@ -232,18 +236,24 @@ pub(super) fn brush_wheel(
     // A later pointer move must not redirect or discard an already captured notch.
     let photo = app.session.active();
     let bodies_id = egui::Id::unique(SPOT_BODIES);
+    // image_rect still describes the last pass. Crop shows the whole photo
+    // even when the edit is unchanged, so its rectangle cannot map Remove pins.
+    let was_crop = ui.data_mut(|d| {
+        let crop = d.get_temp_mut_or_default::<bool>(egui::Id::unique("brush-image-uncropped"));
+        std::mem::replace(crop, right == RightPanel::Crop)
+    });
     let mut bodies = if right == RightPanel::Remove { ui.data(|d| d.get_temp::<SpotBodies>(bodies_id)) } else { None };
     let settings = bodies.as_ref().and(photo).and_then(|id| app.session.catalog.photo(id)).map(|p| &p.develop);
     // Shortcuts can change the photo, crop or spot indices before this pass.
     // Discard the whole Remove notch if the last outlines describe another edit.
     let valid = matches!((&bodies, settings, app.image_rect), (Some(b), Some(d), Some(image))
-        if b.photo == photo
+        if !was_crop && b.photo == photo
             && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
             && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite()));
     let released = ui
         .data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches()))
         .filter(|r| r.photo == photo && r.panel == right && (right != RightPanel::Remove || valid));
-    let captured = released.is_some() || bodies.as_ref().is_some_and(|b| b.captured);
+    let captured = released.is_some() || (!was_crop && bodies.as_ref().is_some_and(|b| b.captured));
     let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
     let hovered = bodies
@@ -292,6 +302,12 @@ pub(super) fn brush_wheel(
         }
     }
     if !in_use {
+        // A simultaneous zoom can skip drawing the new Remove overlay.
+        // Recheck even a direct notch against the next, cropped image.
+        if was_crop && let Some(mut b) = bodies {
+            b.captured = true;
+            ui.data_mut(|d| d.insert_temp(bodies_id, b));
+        }
         ui.data_mut(|d| d.remove_temp::<bool>(id));
         if app.space_hand.is_some() && from_tool {
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);

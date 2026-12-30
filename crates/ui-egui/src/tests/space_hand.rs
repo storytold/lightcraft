@@ -2291,3 +2291,110 @@ fn a_complete_swipe_in_the_notch_frame_still_pans_the_photo() {
     let pan = h.app.image_rect.unwrap().min - min;
     assert!((pan - egui::vec2(24., 0.)).length() < 1., "{pan:?}");
 }
+
+#[test]
+fn a_swipe_before_space_down_pans_without_spending_the_tap() {
+    for movement in [trackpad_move(0., 16.), trackpad_move(16., 0.)] {
+        let mut h = over_brush();
+        let (zoom, pan, size) = (h.app.ui.zoom, h.app.ui.pan, h.app.ui.remove_size);
+        h.events.extend([stationary_start(egui::Modifiers::NONE), movement, space_key(true)]);
+        h.step();
+        assert_eq!(h.app.ui.zoom, zoom);
+        assert_ne!(h.app.ui.pan, pan);
+        h.events.push(space_key(false));
+        h.step();
+        assert_eq!(h.app.ui.zoom, Zoom::Fit);
+        assert_eq!(h.app.ui.remove_size, size);
+    }
+
+    // Only the movement counts. The finger can already be resting on the trackpad.
+    let mut h = over_brush();
+    let zoom = h.app.ui.zoom;
+    h.events.extend([stationary_start(egui::Modifiers::NONE), space_key(true), trackpad_move(0., 16.)]);
+    h.step();
+    assert_ne!(h.app.ui.zoom, zoom);
+    h.events.push(space_key(false));
+    h.step();
+    assert_ne!(h.app.ui.zoom, Zoom::Fit);
+}
+
+#[test]
+fn a_release_notch_cannot_map_remove_spots_through_the_uncropped_view() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for zoom in [false, true] {
+        let mut h = detail(Some("panel.remove"));
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        h.app.run("crop.set", json!({"rect":[0.35,0.1,0.65,0.9]})).unwrap();
+        for x in [0.455, 0.391] {
+            h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.008, "source":[0.0,0.2]})).unwrap();
+        }
+        h.step();
+        h.step();
+        let [a, b] = ["spotPin:0", "spotPin:1"].map(|pin| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center());
+        let cropped = h.app.image_rect.unwrap();
+        h.events.push(PointerMoved(b));
+        h.step();
+        let before = develop(&h);
+        h.app.run("panel.crop", json!({})).unwrap();
+        h.step();
+        space(&mut h, "down");
+        h.time += 0.5;
+        // Mapping the old outlines as if only the zoom changed puts A on top of B.
+        let wrong = egui::emath::RectTransform::from_to(cropped, h.app.image_rect.unwrap()) * a;
+        assert!(wrong.distance(b) < 2. && a.distance(b) > 20.);
+        h.app.run("panel.remove", json!({})).unwrap();
+        let (active, size, undo) = (h.app.session.active_spot, h.app.ui.remove_size, h.app.session.undo.len());
+        if zoom {
+            h.events.extend([PointerMoved(cropped.center()), scroll(4., Move, Wheel)]);
+        }
+        h.events.extend([PointerMoved(b), space_key(false), scroll(1., Move, Wheel)]);
+        h.step();
+        assert_eq!(develop(&h).spots, before.spots);
+        assert_eq!(h.app.session.active_spot, active);
+        assert_eq!(h.app.ui.remove_size, size);
+        assert_eq!(h.app.session.undo.len(), undo);
+
+        // A zoom skips drawing the overlay. Even then the next direct notch
+        // must find B at its new position.
+        let now = egui::emath::RectTransform::from_to(cropped, h.app.image_rect.unwrap()) * b;
+        if zoom {
+            assert!(now.distance(b) > 20.);
+        }
+        h.events.extend([PointerMoved(now), scroll(1., Move, Wheel)]);
+        h.step();
+        let after = develop(&h);
+        assert_eq!(after.spots[0], before.spots[0]);
+        assert!(after.spots[1].size > before.spots[1].size);
+        h.time += 0.7;
+        h.step();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(develop(&h).spots, before.spots);
+    }
+}
+
+#[test]
+fn a_wheel_turn_after_space_down_is_independent_of_an_earlier_swipe() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let run = |prior: Option<egui::Event>| {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        if let Some(movement) = prior {
+            h.events.extend([stationary_start(egui::Modifiers::NONE), movement]);
+        }
+        h.events.extend([space_key(true), scroll(1., Move, Wheel)]);
+        h.step();
+        let initial = h.app.ui.zoom;
+        h.events.push(space_key(false));
+        for _ in 0..35 {
+            h.step();
+        }
+        assert_eq!(h.app.ui.remove_size, size);
+        (initial, h.app.ui.zoom)
+    };
+    let wheel = run(None);
+    assert_ne!(wheel.0, Zoom::Percent(200.));
+    for movement in [trackpad_move(0., 16.), trackpad_move(0., -16.), trackpad_move(16., 0.)] {
+        assert_eq!(run(Some(movement)), wheel);
+    }
+}

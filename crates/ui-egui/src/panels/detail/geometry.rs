@@ -400,7 +400,17 @@ fn hand_motion<'a>(mut contact: Option<Contact>, events: impl IntoIterator<Item 
     (first, contact)
 }
 
-pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool {
+// Shortcuts have already run by the time the photo handles this batch.
+// A release before a fresh press means the hand was already down.
+fn hand_start(app: &LightcraftApp, events: &[egui::Event]) -> usize {
+    events.iter().take_while(|e| !crate::space_hand::space_up(e)).position(|e| crate::shortcuts::hand_press(app, e)).map_or(0, |p| p + 1)
+}
+
+fn scroll_moved(e: &egui::Event) -> bool {
+    crate::space_hand::fresh_scroll(e) && matches!(e, egui::Event::MouseWheel { delta, .. } if delta.is_finite() && *delta != egui::Vec2::ZERO)
+}
+
+pub(crate) fn hand_navigation(app: &LightcraftApp, ctx: &egui::Context, before_release: bool) -> bool {
     let contact = hand_contact(ctx);
     ctx.input(|i| {
         let events = if before_release {
@@ -410,10 +420,8 @@ pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool
             &i.events[..]
         };
         let first = hand_motion(contact, events, i.time).0.unwrap_or(events.len());
-        events.iter().enumerate().any(|(index, e)| match e {
-            egui::Event::MouseWheel { delta, .. } => {
-                index >= first && crate::space_hand::fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO
-            }
+        events.iter().enumerate().skip(hand_start(app, events)).any(|(index, e)| match e {
+            egui::Event::MouseWheel { .. } => index >= first && scroll_moved(e),
             egui::Event::Zoom(factor) => factor.is_finite() && *factor > 0.0 && *factor != 1.0,
             _ => false,
         })
@@ -480,7 +488,9 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             .rposition(|e| matches!(e, MouseWheel { phase: TouchPhase::Start, .. }) && crate::space_hand::fresh_scroll(e))
             .unwrap_or(first);
         let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e));
-        let hand = app.space_hand.is_some();
+        // A resting finger can precede Space. The first movement of this
+        // swipe decides whether the hand owns it, not the initial contact.
+        let hand = app.space_hand.is_some() && !i.raw.events[..hand_start(app, &i.raw.events)].iter().skip(start).any(scroll_moved);
         let mode = if !hand && fresh.clone().any(|e| matches!(e, MouseWheel { source: egui::MouseWheelSource::Trackpad, unit: Unit::Point, .. })) {
             // With a Start, egui owns the whole contact, including modifier
             // changes. A Move without a Start may still share a wheel glide.

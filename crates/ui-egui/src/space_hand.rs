@@ -92,12 +92,12 @@ pub(crate) fn wheel(ctx: &egui::Context) -> Option<(egui::Pos2, egui::Vec2)> {
 }
 
 pub(crate) fn note_scroll(app: &mut LightcraftApp, ctx: &egui::Context, target: &egui::Response) {
-    if let Some(hand) = app.space_hand.as_mut()
+    if let Some(hand) = app.space_hand
         && !hand.used
         && crate::panels::wheel_hovered(ctx, target)
-        && crate::panels::detail::hand_navigation(ctx, false)
+        && crate::panels::detail::hand_navigation(app, ctx, false)
     {
-        hand.used = true;
+        app.space_hand = Some(SpaceHand { used: true, ..hand });
     }
 }
 
@@ -127,7 +127,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Scroll and key-up can share a frame. Let the hand handle the scroll before
     // deciding whether this was a tap. A turn after key-up goes to the tool.
     let scrolling = !held
-        && crate::panels::detail::hand_navigation(ctx, true)
+        && crate::panels::detail::hand_navigation(app, ctx, true)
         && (captured(ctx) || ctx.read_response(hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r)));
     hand.used |= scrolling;
     if tool && (held || pointer || scrolling) {
