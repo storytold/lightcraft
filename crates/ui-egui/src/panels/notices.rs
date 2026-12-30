@@ -306,6 +306,12 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     if check_tasks || waiting_open {
         // before the library is touched: a Cancel here keeps working with it
         let running = if check_tasks { app.session.activity.running_cancellable() } else { Vec::new() };
+        // an Apple Photos sync that started by itself is not the user's to wait for: the next start sends the rest
+        #[cfg(not(target_arch = "wasm32"))]
+        let running = {
+            let by_itself = lightcraft_engine::photos_sync::running_by_itself(&app.session);
+            running.into_iter().filter(|t| !(by_itself && t.kind == "applePhotosSync")).collect::<Vec<_>>()
+        };
         let mut names = running.iter().map(|t| crate::i18n::tr(&t.label)).collect::<Vec<_>>();
         // an import handed its files this tick (files that waited for a library, #2779) is listed only
         // from its first tick on, and files still waiting will be imported too

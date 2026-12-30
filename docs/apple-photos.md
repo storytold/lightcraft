@@ -8,6 +8,9 @@ An export can hand the files it wrote to Apple Photos, optionally into an album 
 > Photos library: the [manual test](#manual-test) below, except the two `lightcraft-cli` steps (11 and 12). Please
 > run it again after changing the script or the packaging.
 
+To keep a copy of photos in Photos that follows their edits, instead of handing over an export once, see
+[Apple Photos sync](apple-photos-sync.md).
+
 ## Using it
 
 - **Export dialog:** tick **Add to Apple Photos** under *If file exists* and, if you like, type an **Album**

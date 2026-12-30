@@ -54,6 +54,7 @@ pub mod missing_count;
 mod missing_sweep;
 pub mod motion;
 pub mod panels;
+pub mod photos_sync;
 pub mod pick;
 pub mod pixel_pins;
 pub mod recheck;
@@ -899,6 +900,12 @@ pub struct Caches {
     pub faces_scan_revisions: u64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
+    /// When to ask the Apple Photos sync again (`photos_sync::pump`), and how many of its runs have been said to
+    /// have ended.
+    pub photos_next_pump: f64,
+    pub photos_finished: u64,
+    /// The photo the sync was last told is open for editing.
+    pub photos_open: Option<u64>,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
     pub last_input: f64,
     /// The pace the face scan was last given, and whether the window was in front then (for `ui.inspect`).

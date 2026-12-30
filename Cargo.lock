@@ -5777,6 +5777,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-applephotos"
+version = "0.24.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-photos",
+ "objc2-uniform-type-identifiers 0.3.2",
+]
+
+[[package]]
 name = "lightcraft-cameras"
 version = "0.24.0"
 dependencies = [
@@ -5942,6 +5954,7 @@ dependencies = [
  "harfrust 0.16.2",
  "jiff",
  "libc",
+ "lightcraft-applephotos",
  "lightcraft-cameras",
  "lightcraft-catalog",
  "lightcraft-codecs",
@@ -7346,6 +7359,20 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-photos"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6ea9a706f18e32cf8a0723e99855af4f135282891e07259301bae9135ae3872"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers 0.3.2",
 ]
 
 [[package]]

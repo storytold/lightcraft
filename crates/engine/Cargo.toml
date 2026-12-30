@@ -28,6 +28,7 @@ lightcraft-gpu = { workspace = true }
 lightcraft-sysmem = { workspace = true }
 lightcraft-catalog = { workspace = true }
 lightcraft-cameras = { workspace = true }
+lightcraft-applephotos = { workspace = true }
 web-time = { workspace = true }
 lightcraft-preview = { workspace = true }
 lightcraft-codecs = { workspace = true }

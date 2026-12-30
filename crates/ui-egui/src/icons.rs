@@ -178,6 +178,12 @@ icons! {
     SwapAspect,
     /// Auto Fix (#4856): a magic wand, a diagonal stick with sparkles round its tip.
     Wand,
+    /// Apple Photos sync: the photo's copy shows it as it is. A filled cloud.
+    PhotosCurrent,
+    /// Apple Photos sync: a copy is still to be sent. A cloud's outline with an arrow up in it.
+    PhotosPending,
+    /// Apple Photos sync: the last try failed. A cloud's outline with an exclamation mark in it.
+    PhotosFailed,
 }
 
 /// The circles of the mask Add, Subtract and Intersect icons: their radius and their centres' x.
@@ -425,7 +431,28 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         }
         Cloud => {
             // Lucide `cloud`
-            lucide!(pen, ["M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"]);
+            lucide!(pen, [CLOUD]);
+        }
+        PhotosCurrent => {
+            static OUTLINE: std::sync::OnceLock<Vec<Sub>> = std::sync::OnceLock::new();
+            // Lucide `cloud`, filled
+            for sub in OUTLINE.get_or_init(|| lucide_subpaths(&[CLOUD])) {
+                if let Sub::Closed(pts) = sub {
+                    pen.fill_star_shaped((11.5, 12.3), pts);
+                }
+            }
+        }
+        PhotosPending => {
+            // Lucide `cloud` with our own arrow up in it
+            lucide!(pen, [CLOUD]);
+            pen.line(&[(10.0, 13.6), (10.0, 8.9)]);
+            pen.line(&[(7.9, 10.9), (10.0, 8.8), (12.1, 10.9)]);
+        }
+        PhotosFailed => {
+            // Lucide `cloud` with our own exclamation mark in it
+            lucide!(pen, [CLOUD]);
+            pen.line(&[(10.0, 8.3), (10.0, 11.3)]);
+            pen.dot(10.0, 13.5, 0.95);
         }
         Sliders => {
             // two tracks with small solid knobs: rings and a third track crowd it at 10–14 px
@@ -1035,6 +1062,9 @@ macro_rules! lucide {
     }};
 }
 use lucide;
+
+/// Lucide `cloud`, shared by the cloud and the Apple Photos marks.
+const CLOUD: &str = "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z";
 
 /// The pennant of Lucide `flag`, shared by the outlined and filled Pick flags.
 const FLAG: &str = "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z";
