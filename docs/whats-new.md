@@ -540,6 +540,8 @@
 - Paste, Sync and Paste from Previous now shrink the photo's crop to fit its new warp when Constrain Crop is on, as
   moving the sliders does. The Crop tool used to show the old crop, blank corners included. Quick Develop and
   `develop.set` with `ids` do the same (issue #7399).
+- When an Offset moves the photo past the crop's centre, the crop now moves onto the photo. It used to shrink to a
+  sliver that the picture could miss altogether.
 
 ## 0.24.0 (2026-12-24)
 

@@ -15,6 +15,80 @@ use crate::optics::{Warp, reorient_lens};
 /// Linear value of areas outside the source after a warp (a light neutral, like an empty canvas).
 pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
 
+/// The smallest share of its size a render shrinks a crop to: a crop that shows only the photo at no size this large
+/// about its centre is drawn at this size all the same.
+const MIN_FIT: f64 = 0.02;
+
+/// The part of `warp` a crop must stay inside: the lens corrections, and the perspective too `with_persp`. `None` when
+/// that moves no pixels.
+fn limiting_warp(warp: Option<&Warp>, with_persp: bool) -> Option<std::borrow::Cow<'_, Warp>> {
+    let full = warp.filter(|w| w.moves_pixels())?;
+    if with_persp || full.persp == Homography::IDENTITY {
+        return Some(std::borrow::Cow::Borrowed(full));
+    }
+    let mut o = full.clone();
+    o.persp = Homography::IDENTITY;
+    o.persp_inv = Homography::IDENTITY;
+    o.moves_pixels().then_some(std::borrow::Cow::Owned(o))
+}
+
+/// Whether a part of `crop` on an `ow × oh` photo shows only the photo through `wp`: the part `t` times the crop's size
+/// about `c`, in the crop's own 0..1 coordinates.
+fn crop_fits<'a>(wp: &'a Warp, crop: &CropGeometry, ow: f64, oh: f64) -> impl Fn(Point, f64) -> bool + 'a {
+    let planes: &[usize] = if wp.per_channel() { &[0, 1, 2] } else { &[1] };
+    let a = crop.output_to_source(ow, oh, 1.0, 1.0);
+    move |c: Point, t: f64| {
+        (0..=48).all(|i| {
+            let u = i as f64 / 48.0;
+            [(u, 0.0), (u, 1.0), (0.0, u), (1.0, u)].iter().all(|&(x, y)| {
+                let p = Point::new(c.x + t * (x - 0.5), c.y + t * (y - 0.5));
+                planes.iter().all(|&ch| {
+                    let s = wp.to_source(a.apply(p), ch);
+                    s.x >= -1e-6 * ow && s.y >= -1e-6 * oh && s.x <= ow * (1.0 + 1e-6) && s.y <= oh * (1.0 + 1e-6)
+                })
+            })
+        })
+    }
+}
+
+/// The largest scale in `lo..hi` at which `fits` holds, by bisection; `lo` is one that does, or 0.
+fn largest_fit(fits: impl Fn(f64) -> bool, mut lo: f64, mut hi: f64, steps: u32) -> f64 {
+    for _ in 0..steps {
+        let m = (lo + hi) / 2.0;
+        if fits(m) { lo = m } else { hi = m }
+    }
+    lo
+}
+
+/// The part of a crop to keep, as its centre and scale in the crop's own coordinates ([`crop_fits`]): the crop shrunk
+/// about its centre, else the largest part found elsewhere in it. `None` when none of at least [`MIN_FIT`] is found.
+fn fitting_part(fits: impl Fn(Point, f64) -> bool) -> Option<(Point, f64)> {
+    let middle = Point::new(0.5, 0.5);
+    if fits(middle, 1.0) {
+        return Some((middle, 1.0));
+    }
+    let t = largest_fit(|t| fits(middle, t), 0.0, 1.0, 30);
+    if t >= MIN_FIT {
+        return Some((middle, t));
+    }
+    const N: u32 = 64;
+    let at = |i: u32| f64::from(i) / f64::from(N);
+    let mut centres: Vec<Point> = (1..N).flat_map(|i| (1..N).map(move |j| Point::new(at(i), at(j)))).collect();
+    // nearest the crop's centre first, so that of parts alike in size the nearest is kept
+    centres.sort_by(|a, b| a.dist(middle).total_cmp(&b.dist(middle)));
+    let mut best: Option<(Point, f64)> = None;
+    for c in centres {
+        // the largest part about `c` that stays within the crop, and the size it must reach to be kept
+        let room = 2.0 * c.x.min(1.0 - c.x).min(c.y).min(1.0 - c.y);
+        let need = best.map_or(MIN_FIT, |(_, t)| t + 1e-3);
+        if need <= room && fits(c, need) {
+            let t = if fits(c, room) { room } else { largest_fit(|t| fits(c, t), need, room, 12) };
+            best = Some((c, t));
+        }
+    }
+    best
+}
+
 /// The geometric frame of a render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -111,8 +185,25 @@ impl Frame {
     /// Whether both frames show each pixel of the photo at the same place, crop and flips aside: what a control changes
     /// that only brightens the photo, or has no effect now (its section or the lens profile is off), is the same.
     pub fn same_mapping(&self, other: &Frame) -> bool {
-        let mapping = |f: &Frame| f.warp.as_ref().filter(|w| w.moves_pixels()).map(Warp::mapping);
+        let mapping = |f: &Frame| f.warp.as_ref().map(Warp::mapping).filter(Warp::moves_pixels);
         (self.orient, self.ow, self.oh) == (other.orient, other.ow, other.oh) && mapping(self) == mapping(other)
+    }
+
+    /// The crop "Constrain Crop" stores for `requested` on this frame's warp, perspective included: `requested` shrunk
+    /// about its centre until it shows only the photo, or, where no such shrink does (its centre is off the warped
+    /// photo), the largest part of it of the same shape that does. `None` when no part of it does: the render's smallest
+    /// shrink must not be stored, as the render would shrink it a second time.
+    pub fn stored_crop(&self, requested: &CropGeometry) -> Option<Rect> {
+        let crop = requested.bounded(self.ow, self.oh);
+        let Some(wp) = limiting_warp(self.warp.as_ref(), true) else { return Some(crop.rect) };
+        let fits = crop_fits(&wp, &crop, self.ow, self.oh);
+        let (about, t) = fitting_part(fits)?;
+        if t >= 1.0 {
+            return Some(crop.rect);
+        }
+        let r = crop.rect;
+        let centre = Point::new(r.center().x + (about.x - 0.5) * r.width(), r.center().y + (about.y - 0.5) * r.height());
+        Some(Rect::from_center(centre, r.width() * t, r.height() * t))
     }
 
     /// Shrink the crop about its centre until it contains no area outside the warped source. Lens
@@ -120,44 +211,13 @@ impl Frame {
     /// a corrected lens never shows the blank past the photo's edge (issue #2361); perspective only
     /// with "Constrain Crop" (`with_persp`), so a keystone fix can keep its corners.
     pub(crate) fn constrain_to_image(&mut self, with_persp: bool) {
-        let Some(full) = self.warp.as_ref().filter(|w| w.moves_pixels()) else { return };
-        let optics;
-        let wp = if with_persp || full.persp == Homography::IDENTITY {
-            full
-        } else {
-            let mut o = full.clone();
-            o.persp = Homography::IDENTITY;
-            o.persp_inv = Homography::IDENTITY;
-            optics = o;
-            &optics
-        };
-        if !wp.moves_pixels() {
+        let Some(wp) = limiting_warp(self.warp.as_ref(), with_persp) else { return };
+        let fits = crop_fits(&wp, &self.crop, self.ow, self.oh);
+        let about_centre = |t: f64| fits(Point::new(0.5, 0.5), t);
+        if about_centre(1.0) {
             return;
         }
-        let planes: &[usize] = if wp.per_channel() { &[0, 1, 2] } else { &[1] };
-        let a = self.crop.output_to_source(self.ow, self.oh, 1.0, 1.0);
-        let (w, h) = (self.ow, self.oh);
-        let fits = |t: f64| {
-            (0..=48).all(|i| {
-                let u = i as f64 / 48.0;
-                [(u, 0.0), (u, 1.0), (0.0, u), (1.0, u)].iter().all(|&(x, y)| {
-                    let p = Point::new(0.5 + t * (x - 0.5), 0.5 + t * (y - 0.5));
-                    planes.iter().all(|&ch| {
-                        let s = wp.to_source(a.apply(p), ch);
-                        s.x >= -1e-6 * w && s.y >= -1e-6 * h && s.x <= w * (1.0 + 1e-6) && s.y <= h * (1.0 + 1e-6)
-                    })
-                })
-            })
-        };
-        if fits(1.0) {
-            return;
-        }
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..30 {
-            let m = (lo + hi) / 2.0;
-            if fits(m) { lo = m } else { hi = m }
-        }
-        let t = lo.max(0.02);
+        let t = largest_fit(about_centre, 0.0, 1.0, 30).max(MIN_FIT);
         let r = self.crop.rect;
         self.crop.rect = Rect::from_center(r.center(), r.width() * t, r.height() * t);
     }

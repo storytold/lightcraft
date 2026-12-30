@@ -249,6 +249,72 @@ fn only_lens_settings_that_warp_fit_the_crop() {
     assert!(smaller(crop(&s).rect, whole) && fits(&s), "{:?}", crop(&s).rect);
 }
 
+/// An offset that takes the crop's centre off the photo leaves no centred crop: the stored one moves onto the photo,
+/// where the render keeps it, and where no part of it is on the photo it stays as it was asked for.
+#[test]
+fn an_offset_past_the_crops_centre_moves_the_crop_onto_the_photo() {
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().filter(|p| p.width > p.height).take(2).map(|p| p.id).collect();
+    let (a, b) = (ids[0], ids[1]);
+    s.selection = crate::Selection::single(b);
+    constrain(&mut s, true);
+    s.selection = crate::Selection::single(a);
+    constrain(&mut s, true);
+    // half the size and a quarter of the long edge up or down: the photo ends short of the frame's middle
+    for (control, value) in [("geometry.scale", 50.0), ("geometry.offsetY", 100.0)] {
+        s.execute("develop.set", &json!({"control": control, "value": value})).unwrap();
+    }
+    s.execute("develop.copy", &json!({"groups": ["geometry"]})).unwrap();
+    s.selection = crate::Selection::single(b);
+    s.execute("develop.paste", &json!({"groups": ["geometry"]})).unwrap();
+    for id in [a, b] {
+        s.selection = crate::Selection::single(id);
+        let r = crop(&s).rect;
+        // (far more than the render's smallest shrink, 2% of a crop)
+        assert!(r.width() > 0.1 && r.height() > 0.1 && fits(&s), "{}: {r:?}", id.0);
+    }
+    // a crop in a corner the warped photo doesn't reach is not shrunk to a sliver there
+    let corner = Rect::new(0.0, 0.0, 0.1, 0.1);
+    let at_the_other = Rect::new(0.0, 0.9, 0.1, 1.0);
+    for rect in [corner, at_the_other] {
+        constrain(&mut s, false);
+        s.execute("crop.set", &json!({"rect": [rect.x0, rect.y0, rect.x1, rect.y1]})).unwrap();
+        constrain(&mut s, true);
+        assert_eq!(crop(&s).rect, rect, "no part of it is on the photo");
+    }
+    assert!(smaller(corner, whole));
+}
+
+/// A DNG's lens warp can keep every point where it is: its strength is no change of the warp, and a crop drawn by hand
+/// stays.
+#[test]
+fn an_identity_lens_warp_leaves_a_hand_drawn_crop() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
+    let whole = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let centre = lightcraft_geom::Point::new(0.5, 0.5);
+    let warp = EmbeddedWarp { planes: [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 3], center: centre, radius: 0.6 };
+    let plain = EmbeddedLens { warp: Some(warp), ..EmbeddedLens::default() };
+    let mut k = [0.0; 19];
+    (k[0], k[18]) = (1.0, 1e6);
+    let mut stages = [None; WARP_STAGES];
+    stages[0] = Some(EmbeddedWarpStage { planes: [k; 3], center: centre, radius: 0.6, reciprocal: true });
+    let chain = EmbeddedLens { stages, ..EmbeddedLens::default() };
+    for lens in [plain, chain] {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": true}}})).unwrap();
+        constrain(&mut s, true);
+        vertical(&mut s, -60.0);
+        s.execute("crop.set", &json!({"rect": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "optics.profileDistortion", "value": 50.0})).unwrap();
+        assert_eq!(crop(&s).rect, whole, "{lens:?}");
+        s.execute("develop.merge", &json!({"settings": {"optics": {"lens_profile": false}}})).unwrap();
+        assert_eq!(crop(&s).rect, whole, "{lens:?}: nor is turning the profile off");
+    }
+}
+
 /// The same for commands that edit several photos by id or each from its own value.
 #[test]
 fn geometry_edits_of_several_photos_fit_each_crop() {
