@@ -1701,3 +1701,60 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A flat grey X-Trans DNG with noise.
+fn xtrans_dng(w: usize, h: usize) -> Vec<u8> {
+    let mut state = 7u32;
+    let mut noise = move || {
+        (0..4)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as i32 - 128
+            })
+            .sum::<i32>()
+    };
+    let data = (0..w * h).map(|_| (4000 + noise()) as u16).collect();
+    synthetic_dng_of(w, h, "X-Trans", data, None, Default::default())
+}
+
+/// An X-Trans photo is denoised by the built-in denoiser through the same switch, cache and Amount as a Bayer one.
+#[test]
+fn an_x_trans_photo_is_denoised_by_the_built_in_denoiser() {
+    let mut x = setup_with("xtrans", false, xtrans_dng(240, 240));
+    let id = photo(&x.s);
+    let spread = |s: &mut Session| {
+        let img = s.render_now(id, 240, 240).unwrap().image;
+        let v: Vec<f64> = img.data.iter().map(|p| f64::from(p[1])).collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        (mean, (v.iter().map(|a| (a - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt())
+    };
+    let plain = spread(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    let clean = spread(&mut x.s);
+    assert!(clean.1 < 0.5 * plain.1, "less noise: {plain:?} then {clean:?}");
+    assert!((clean.0 - plain.0).abs() < 2.0, "the same brightness: {plain:?} then {clean:?}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// A model for Bayer sensors is never run on, or silently swapped for, an X-Trans photo: the reason says what to choose.
+#[test]
+fn a_bayer_model_on_an_x_trans_photo_says_to_choose_the_built_in_denoiser() {
+    let mut x = setup_with("xtrans-model", true, xtrans_dng(240, 240));
+    let id = photo(&x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    let deadline = std::time::Instant::now() + denoise_ready_timeout();
+    let why = loop {
+        x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+        if let PhotoState::Failed { why, unsupported: true } = x.s.denoise_photo_state(id) {
+            break why;
+        }
+        assert!(std::time::Instant::now() < deadline, "never refused");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(why.contains("Built-in"), "{why}");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+    let _ = std::fs::remove_dir_all(&x.dir);
+}

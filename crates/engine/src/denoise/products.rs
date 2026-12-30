@@ -125,7 +125,7 @@ pub(crate) struct JobSpec {
 /// Why a product was not made.
 #[derive(Debug, PartialEq)]
 pub(crate) enum MakeError {
-    /// Denoise does not apply to this file (not a Bayer raw): nothing is wrong.
+    /// Denoise does not apply to this file (its sensor layout, or no sensor data): nothing is wrong.
     Unsupported(String),
     Failed(String),
     Cancelled,
@@ -180,6 +180,49 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
+/// Whether a colour filter is X-Trans, which the built-in denoiser cleans on the mosaic itself.
+pub(crate) fn is_xtrans(cfa: &lightcraft_raw::Cfa) -> bool {
+    let greens = cfa.pattern.iter().filter(|&&c| c == 1).count();
+    (cfa.width, cfa.height, greens) == (6, 6, 20)
+}
+
+/// The denoised camera RGB of an X-Trans raw: its mosaic cleaned by the built-in denoiser, then demosaiced as the plain
+/// development does (white balanced, and back on the sensor's scale after it).
+fn denoise_xtrans(raw: lightcraft_raw::RawImage, threads: usize, ctl: &Control) -> Result<lightcraft_raster::Rgb32f, MakeError> {
+    use lightcraft_denoise::xtrans;
+    let failed = |e: String| MakeError::Failed(e);
+    let mut n = raw.normalized().map_err(|e| failed(e.to_string()))?;
+    let usable = |m: &[f32; 3]| m.iter().all(|v| v.is_finite() && (1.0 / 64.0..=64.0).contains(v));
+    let neutral = raw.color.as_shot_neutral.map(|n| n.map(|v| 1.0 / v as f32));
+    let wb = raw.wb_multipliers.filter(usable).or(neutral.filter(usable)).unwrap_or([1.0; 3]);
+    drop(raw);
+    let cfa = n.cfa.clone().ok_or_else(|| MakeError::Unsupported("the raw file has no colour filter layout".into()))?;
+    let pattern: xtrans::Pattern = std::array::from_fn(|y| std::array::from_fn(|x| cfa.color_at(x, y)));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .stack_size(STACK)
+        .thread_name(|i| format!("denoise-{i}"))
+        .build()
+        .map_err(|e| failed(format!("could not start the worker threads: {e}")))?;
+    pool.install(|| {
+        let noise =
+            xtrans::measure_noise(&n.data, n.width, n.height, &pattern).ok_or_else(|| failed("the photo's noise could not be measured".into()))?;
+        n.data = xtrans::denoise(&n.data, n.width, n.height, &pattern, noise, &xtrans::Params::default(), ctl)?;
+        let gains = [wb[0] / wb[1], 1.0, wb[2] / wb[1]];
+        for (y, row) in n.data.chunks_exact_mut(n.width.max(1)).enumerate() {
+            for (x, v) in row.iter_mut().enumerate() {
+                *v *= gains.get(usize::from(cfa.color_at(x, y))).copied().unwrap_or(1.0);
+            }
+        }
+        let mut rgb = lightcraft_raw::demosaic::demosaic(&n, lightcraft_raw::Method::Ahd);
+        for p in &mut rgb.data {
+            p[0] /= gains[0];
+            p[2] /= gains[2];
+        }
+        Ok(rgb)
+    })
+}
+
 /// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
 /// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
 pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
@@ -202,6 +245,13 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
             lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
         }
     };
+    let report = |done: usize, total: usize| {
+        if let Some(p) = progress {
+            p.total.store(total, Ordering::Relaxed);
+            p.done.store(done, Ordering::Relaxed);
+        }
+    };
+    let ctl = Control { cancel: progress.map(|p| &p.cancel), progress: Some(&report) };
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
     let (mosaic, layout) = {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
@@ -218,9 +268,25 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         if let Some(share) = spec.hot_pixels {
             raw.suppress_hot_pixels_with(share);
         }
+        if raw.cpp == 1 && raw.cfa.as_ref().is_some_and(is_xtrans) {
+            if spec.manifest.id != lightcraft_denoise::builtin::ID {
+                return Err(MakeError::Unsupported(
+                    "this denoise model is for Bayer sensors and this photo is from an X-Trans one: choose the Built-in denoiser for it".into(),
+                ));
+            }
+            if raw.width.saturating_mul(raw.height) > lightcraft_denoise::run::MAX_PIXELS {
+                return Err(MakeError::Failed("the picture is too large for denoise".into()));
+            }
+            drop(_held);
+            // the mosaic, its working copies and the RGB picture
+            let _held = crate::memory::work_gate().acquire(raw.width.saturating_mul(raw.height).saturating_mul(40));
+            let rgb = denoise_xtrans(raw, spec.parallel, &ctl)?;
+            product::write(&spec.product, &rgb, &spec.key).map_err(|e| MakeError::Failed(format!("could not save the denoised picture: {e}")))?;
+            return Ok(true);
+        }
         if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
             return Err(MakeError::Unsupported(
-                "only Bayer raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
+                "only Bayer and X-Trans raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
             ));
         }
         let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
@@ -254,13 +320,6 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         protect_saturated: spec.manifest.id != lightcraft_denoise::builtin::ID,
         parallel: parallel.max(1),
     };
-    let report = |done: usize, total: usize| {
-        if let Some(p) = progress {
-            p.total.store(total, Ordering::Relaxed);
-            p.done.store(done, Ordering::Relaxed);
-        }
-    };
-    let ctl = Control { cancel: progress.map(|p| &p.cancel), progress: Some(&report) };
     // the tiles run on threads of their own, so a busy window's renders keep theirs
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(params.parallel)

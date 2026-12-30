@@ -81,6 +81,22 @@ RTX 4080 SUPER. The tests `lightcraft-gpu` `bm3d::tests` (the card against `bm3d
 threads) and the engine's `gpu_tests` (set-up check, fallback after wrong tiles, the processor chosen, a marker left behind)
 need a graphics card and record a skip without one.
 
+### X-Trans
+
+The built-in denoiser also cleans X-Trans raws (`crates/denoise-core/src/xtrans.rs`). It works on the mosaic, before the
+demosaic, because a demosaic spreads each photosite's noise into its neighbours and leaves a coarse mottle that is hard to
+remove afterwards. Blocks of the mosaic are only compared at shifts that keep the 6 × 6 pattern (multiples of 3 along both
+axes), so a red photosite always meets a red one; this is the published cross-colour form of BM3D (Danielyan and others,
+2009). The steps are: the variance-stabilising transform, each colour's local mean brought to green's, a hard-threshold pass
+and a Wiener pass, then the colour that stands out beyond chance in what was removed is put back. Single photosites far
+outside every near one of their colour are brought back to them first, and clipped photosites are left alone. The cleaned
+mosaic is then demosaiced like the plain picture, and the result is cached and mixed in by the Amount as for Bayer. The first
+time it is switched on for a Fujifilm X-Trans body the Amount starts at 70 instead of 50. It runs on the processor only. An
+installed Bayer model is not used on these files: the panel says to choose the built-in denoiser.
+
+To measure a change: `cargo run --release -p lightcraft-engine --example xtrans_denoise_bench -- FILES` adds known noise to
+clean low-ISO raws and scores the result.
+
 ### Why block matching
 
 The built-in filter was chosen by measuring, on the benchmark above (the public Sony A7 III crop with noise of four known
@@ -391,7 +407,7 @@ Native apps enable inference through their `denoise` feature. A build without it
 the web build report inference unavailable. Manifest/cache primitives still compile
 for WASM. Settings and models remain opt-in; nothing is downloaded on launch.
 
-This implementation supports **Bayer RAW only**. X-Trans, Foveon, demosaiced DNG and
+Models support **Bayer RAW only**; the built-in denoiser supports Bayer and X-Trans. Foveon, demosaiced DNG and
 non-RAW images remain unsupported by this model contract. No measured quality parity
 with Lightroom is claimed. Apple/Metal and wider hardware verification, model policy,
 a linear-RGB contract and a side-by-side fidelity suite remain future work.

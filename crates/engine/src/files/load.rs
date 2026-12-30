@@ -236,7 +236,8 @@ fn load_bytes_now(
             None => None,
         };
         let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let use_twin_mask = binned.is_some();
+        // (an X-Trans product is demosaiced like the plain picture, from a mosaic with the same clipped samples)
+        let use_twin_mask = binned.is_some() || raw.cfa.as_ref().is_some_and(crate::denoise::is_xtrans);
         let (img, clip_mask) = match binned {
             Some((img, mask)) => (img, Some(mask)),
             None => {
@@ -267,7 +268,7 @@ fn load_bytes_now(
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)
-        // Unbinned denoised twins are already RGB (the product's cell-protected representation). The
+        // Unbinned denoised Bayer twins are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
         // colour into a uniform protected cell. Binned twins keep the existing block mask.
         let finish = |mut img: Rgb32f, use_mask: bool| {

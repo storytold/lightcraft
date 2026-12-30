@@ -1458,7 +1458,7 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lightcraft_meta::M
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lightcraft_meta::Metadata) -> Vec<u8> {
     use lightcraft_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
+    let cfa = if cfa == "X-Trans" { Cfa::xtrans() } else { Cfa::bayer(cfa).unwrap() };
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,

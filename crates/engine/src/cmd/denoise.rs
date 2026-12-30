@@ -704,7 +704,23 @@ fn photo_model(s: &mut Session, p: &Value) -> Result<Value> {
     photo_info(s, &json!({"id": id.0}))
 }
 
-/// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%.
+/// The Amount a photo starts at when Denoise is first switched on.
+fn first_amount(photo: &lightcraft_catalog::Photo) -> f64 {
+    if xtrans_body(&photo.meta.make, &photo.meta.camera) { 70.0 } else { 50.0 }
+}
+
+/// Whether a camera is a Fujifilm X body with an X-Trans sensor, by name: only the starting Amount depends on it, so the
+/// file need not be opened. (The X-A bodies, X-T100, X-T200, XF10, GFX and the first X100 have Bayer sensors, the X10 and
+/// X-S1 EXR ones.)
+fn xtrans_body(make: &str, camera: &str) -> bool {
+    let name = camera.to_ascii_uppercase();
+    let model = name.strip_prefix("FUJIFILM").unwrap_or(&name).trim();
+    let fuji = name.starts_with("FUJIFILM") || make.to_ascii_uppercase().contains("FUJI");
+    let other = matches!(model, "X100" | "X-S1" | "X-T100" | "X-T200") || model.starts_with("X-A");
+    fuji && !other && ["X-", "X100", "X70", "X20", "X30"].iter().any(|m| model.starts_with(m))
+}
+
+/// A per-photo switch, independent of the selection and Auto Sync. Turning on starts at 50%, or 70% on X-Trans bodies.
 fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.toggle";
     let id = target_photo(s, p, C)?;
@@ -712,6 +728,7 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
     if !crate::denoise::eligible(photo) {
         return Err(bad(C, "AI Denoise applies to raw photos developed from their sensor data"));
     }
+    let first = first_amount(photo);
     let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
     let on = match p.get("enabled") {
         Some(v) => v.as_bool().ok_or_else(|| bad(C, "`enabled` must be true or false"))?,
@@ -729,8 +746,9 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         s.denoise_validate_settings(&d).map_err(EngineError::Other)?;
     }
     // The switch is its own setting: the Amount stays where it is (0 included) when it is flipped, so flipping compares
-    // with and without. A photo that never had an Amount starts at 50 the first time.
-    let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { 50.0 } else { d.enhance.denoise };
+    // with and without. A photo that never had an Amount starts at 50 the first time,
+    // one from an X-Trans body at 70 (the strength its filter was judged best at).
+    let amount = if on && d.enhance.denoise_on.is_none() && d.enhance.denoise <= 0.0 { first } else { d.enhance.denoise };
     if assign || d.enhance.denoise != amount || d.enhance.denoise_on != Some(on) {
         s.end_interaction()?;
         d.enhance.denoise = amount;
@@ -866,5 +884,19 @@ fn a_sidecar_without_a_checksum_keeps_the_recognized_onnx_digest() {
         bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap();
         assert_eq!(local.id, id);
         assert_eq!(local.sha256, catalog.sha256);
+    }
+}
+
+#[cfg(test)]
+mod xtrans_tests {
+    #[test]
+    fn only_fujifilm_bodies_with_an_x_trans_sensor_start_at_its_amount() {
+        for yes in ["FUJIFILM X-T5", "FUJIFILM X100VI", "Fujifilm X-Pro2", "FUJIFILM X-S10"] {
+            assert!(super::xtrans_body("FUJIFILM", yes), "{yes}");
+        }
+        for no in ["FUJIFILM X-A7", "FUJIFILM X-T200", "FUJIFILM GFX100S", "FUJIFILM X100", "FUJIFILM XF10"] {
+            assert!(!super::xtrans_body("FUJIFILM", no), "{no}");
+        }
+        assert!(!super::xtrans_body("HASSELBLAD", "Hasselblad X-1D"));
     }
 }
