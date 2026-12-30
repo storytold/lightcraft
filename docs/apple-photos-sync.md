@@ -167,7 +167,12 @@ On a Mac whose Photos library may take a few test pictures:
 ## Limitations
 
 - A copy's metadata in Photos is what the photo had when the copy was first added.
-- Copies are JPEG. HEIC needs the HEIC encoder, which is not in this build yet.
+- Copies are JPEG, or HEIC (chosen in the settings) in builds that open HEIC. HEIC copies are smaller. The same
+  quality number gives a little less fidelity than in JPEG.
+- A change of format replaces each copy in place: same picture, same albums. Photos keeps the version first added, as it
+  does for any edit, so existing copies don't get smaller. To replace a copy outright, remove it and keep it again.
+- Replacing a JPEG copy with HEIC has not been checked against a real Photos library. If Photos refuses, the copy stays
+  as it was and the photo says it failed.
 - One Mac: the record is per library folder and per Photos library. Two Macs syncing the same library into one
   iCloud Photos library each add their own copies.
 - Changing the album in Settings does not move the copies already made.

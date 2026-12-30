@@ -159,7 +159,8 @@ impl Auto {
 
 /// The formats a copy can be rendered in: what Photos shows as an ordinary picture.
 pub fn formats() -> &'static [ExportFormat] {
-    &[ExportFormat::Jpeg]
+    // (JPEG first: the default)
+    if ExportFormat::Heic.available() { &[ExportFormat::Jpeg, ExportFormat::Heic] } else { &[ExportFormat::Jpeg] }
 }
 
 /// A library's Apple Photos sync settings (`prefs.json`).

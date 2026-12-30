@@ -247,6 +247,29 @@ fn a_kept_photo_gets_a_copy_that_follows_its_edits() {
     assert_eq!(f.run("applePhotos.sync", json!({"wait": true}))["queued"], 0);
 }
 
+/// Choosing HEIC replaces each copy where it is: no second picture, the same album, and back again.
+#[test]
+fn a_change_to_heic_replaces_the_same_pictures() {
+    if !crate::export::ExportFormat::Heic.available() {
+        return;
+    }
+    let mut f = fixture("heic", true);
+    let (a, b) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
+    let (ids, albums) = f.photos.look(|p| (p.pictures.keys().cloned().collect::<Vec<_>>(), p.albums.clone()));
+    for (format, start) in [("heic", &b"ftypheic"[..]), ("jpg", &[0xff, 0xd8][..])] {
+        f.run("applePhotos.settings", json!({"format": format}));
+        assert_eq!((f.status(a), f.status(b)), (Status::Outdated, Status::Outdated));
+        let r = f.run("applePhotos.sync", json!({"wait": true}));
+        assert_eq!((r["last"]["updated"].as_u64(), r["last"]["added"].as_u64()), (Some(2), Some(0)), "{r}");
+        f.photos.look(|p| {
+            assert_eq!(p.pictures.keys().cloned().collect::<Vec<_>>(), ids);
+            assert_eq!(p.albums, albums);
+            assert!(p.pictures.values().all(|bytes| bytes.windows(start.len()).take(16).any(|w| w == start)), "{format}");
+        });
+    }
+}
+
 /// The rule picks the photos; a removed photo's copy is deleted and the rule no longer adds it, until it is chosen again.
 #[test]
 fn the_rule_adds_photos_and_a_removed_one_stays_out() {
