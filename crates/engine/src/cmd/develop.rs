@@ -536,6 +536,9 @@ fn is_guide_removal(before: &[(Point, Point)], after: &[(Point, Point)]) -> bool
 /// correction is applied, so the two don't add up on top of the same tilt (#6711).
 /// Returns whether the crop angle was reset so callers can refit a constrained crop in the same undo step.
 fn reset_for_perspective(d: &mut DevelopSettings, w: f64, h: f64) -> bool {
+    if !d.section_enabled("geometry") {
+        return false;
+    }
     let angle_reset = d.crop.geometry.angle != 0.0;
     if angle_reset {
         d.crop.geometry = d.crop.geometry.with_angle(0.0, w, h);
@@ -1663,7 +1666,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Ok(json!({"changed": false, "reason": "no dominant horizontal or vertical lines"}));
                 };
                 let (w, h) = crop_dims(s, id);
-                let persp = lightcraft_pipeline::geometry::perspective(&d, w, h);
+                let mut resolved = d.clone();
+                if resolved.section_enabled("geometry")
+                    && resolved.geometry.upright_transform.is_none()
+                    && matches!(resolved.geometry.upright, Upright::Auto | Upright::Level | Upright::Vertical | Upright::Full)
+                {
+                    let a = lightcraft_pipeline::upright::analyze_source(&src, &info, &resolved);
+                    resolved.geometry.upright_transform = Some(lightcraft_pipeline::upright::solve(resolved.geometry.upright, &a));
+                }
+                let persp = lightcraft_pipeline::geometry::perspective(&resolved, w, h);
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
                 // comes out level with angle = level ≈ −6°). Subtract what the current perspective
                 // correction already turns at the centre so the two don't add up (#6711).
@@ -1827,7 +1838,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     let guides_changed = next != d.geometry.guides;
                     let mode_changed = d.geometry.upright != Upright::Guided;
-                    let angle_reset = !next.is_empty()
+                    let mut next_geo = d.geometry.clone();
+                    next_geo.guides = next.clone();
+                    next_geo.upright = Upright::Guided;
+                    next_geo.upright_transform = None;
+                    let has_correction = !next.is_empty() && lightcraft_pipeline::upright::homography(&next_geo, w, h) != Homography::IDENTITY;
+                    let angle_reset = has_correction
                         && (mode_changed || (guides_changed && (add || !is_guide_removal(&d.geometry.guides, &next))))
                         && reset_for_perspective(d, w, h);
                     d.geometry.guides = next;

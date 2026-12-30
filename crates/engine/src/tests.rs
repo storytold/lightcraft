@@ -4076,3 +4076,48 @@ fn resets_and_switches_that_change_nothing_add_no_undo_step() {
     s.execute("develop.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
     assert_eq!(s.undo.len(), undo + 2);
 }
+
+/// Issue #6711: disabled Geometry preserves crop/angle on Upright and sloping guides, and
+/// zero-length guides do not reset an existing straighten angle.
+#[test]
+fn disabled_geometry_and_zero_length_guides_preserve_crop() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    s.execute("crop.straighten", &json!({"angle": 4.0})).unwrap();
+    let crop_before = s.develop_of(id).unwrap().crop.geometry;
+
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": false})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "level"})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "upright while disabled must keep crop");
+    s.execute("geometry.guides", &json!({"guides": [[0.1, 0.4, 0.9, 0.6]]})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "sloping guide while disabled must keep crop");
+
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": true})).unwrap();
+    s.execute("geometry.guides", &json!({"guides": [[0.5, 0.5, 0.5, 0.5]]})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().crop.geometry, crop_before, "zero-length guide must not reset crop");
+}
+
+/// Issue #6711: Auto Sync of a perspective correction does not copy the active photo's fitted
+/// constrained crop rectangle onto a recipient photo whose Geometry is disabled or solve differs.
+#[test]
+fn auto_sync_guided_does_not_copy_active_constrained_crop() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    assert_eq!(ids.len(), 2);
+    let (active, other) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [other.0], "active": other.0})).unwrap();
+    s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 3.0})).unwrap();
+    s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": false})).unwrap();
+    let other_crop_before = s.develop_of(other).unwrap().crop.geometry;
+
+    s.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+    s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 6.0})).unwrap();
+
+    s.execute("library.select", &json!({"ids": [active.0, other.0], "active": active.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("geometry.guides", &json!({"guides": [[0.1, 0.4, 0.9, 0.6]]})).unwrap();
+    assert_eq!(s.develop_of(active).unwrap().crop.geometry.angle, 0.0);
+    assert_eq!(s.develop_of(other).unwrap().crop.geometry, other_crop_before, "recipient must not receive active photo's fitted crop");
+}
