@@ -176,9 +176,10 @@ pub enum Process {
     /// V41 with overlapping mask colours blended in OkLab (#4522).
     /// Processes 42 to 47 are taken by open work and render as V41 in this build.
     V48,
-    /// V48, with a saturated colour whose brightest channel passes the display peak darkened to the peak, keeping
-    /// its saturation, instead of desaturated towards its luminance (#5368). Pale colours, colours far past the peak
-    /// and Apple ProRAW's tone chain keep V48's maps.
+    /// V48, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
+    /// saturation, giving up at most a fifth of its luminance in the tone step and 15% in the output map, instead of
+    /// only being desaturated towards its luminance (#5368). Pale colours and Apple ProRAW's tone chain keep V48's
+    /// maps.
     /// Processes 49 to 51 are taken by open work and render as V48 in this build.
     V52,
 }

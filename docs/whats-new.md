@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-### Bright reds and oranges keep their colour (process V52)
-- A saturated colour a little too bright for the screen, such as a red LED or stage light, went salmon or pink. It now
-  stays red and gets darker instead. The brighter the light, the more it still fades to white (#5368).
-- Photos you have already edited keep their look. Update to Current Process gives them the new one. See
-  [process versions](process-versions.md).
-
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move
@@ -25,6 +19,12 @@
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
   counts as the original.
+
+### Bright reds and oranges keep their colour (process V52)
+- A saturated colour too bright for the screen, such as a red LED or stage light, went salmon or pink. It now keeps
+  its hue and more of its colour, and gets a little darker instead. Very bright lights still go to white (#5368).
+- Photos you have already edited keep their look. Update to Current Process gives them the new one. See
+  [process versions](process-versions.md).
 
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't

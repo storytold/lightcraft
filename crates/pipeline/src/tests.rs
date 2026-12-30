@@ -1769,6 +1769,25 @@ fn saturated_highlights_keep_their_saturation_from_v52() {
     }
 }
 
+/// #5368: past the display peak V52 holds a colour's OkLab hue in the tone step, where V48 lets it drift.
+#[test]
+fn saturated_highlights_keep_their_hue_from_v52() {
+    let hue = |c: [f32; 3]| {
+        // linear sRGB to Rec.2020
+        let m = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.088, 0.8956]];
+        let lab = lightcraft_color::perceptual::oklab_from_2020(m.map(|r: [f32; 3]| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]));
+        lab[2].atan2(lab[1])
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        let orange = [0.5, 0.15, 0.02];
+        let below = hue(field_colour(orange.map(|v| v * 0.5), &info, Process::V52));
+        let past = orange.map(|v| v * 2.0);
+        let (old, new) = (field_colour(past, &info, Process::V48), field_colour(past, &info, Process::V52));
+        assert!((hue(new) - below).abs() < (hue(old) - below).abs(), "{path}: from {below}, V48 {old:?} {}, V52 {new:?} {}", hue(old), hue(new));
+    }
+}
+
 /// Chroma that drops and recovers in the mid-range (a Pentax K-3 fit): without V52's cap a clipped red gets more
 /// saturated, and so darker, as it is exposed more.
 const CHROMA_REBOUND: [f32; 8] = [1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0];
