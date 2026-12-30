@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lightcraft_catalog::safe_file::same_file;
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
@@ -741,6 +742,12 @@ fn name_key(path: &str) -> String {
 /// (camera file counters wrap, so an old and a new photo can share a name). Files that are already
 /// some photo's original, or that another photo was just matched with, are not used.
 pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::Result<FindPlan, String> {
+    plan_find_missing_until(snapshot, folder, &AtomicBool::new(false))
+}
+
+/// [`plan_find_missing`] that leaves the disk alone from its next step on, and fails, once `cancel` is set.
+pub fn plan_find_missing_until(snapshot: &FindSnapshot, folder: &str, cancel: &AtomicBool) -> std::result::Result<FindPlan, String> {
+    let stopped = || cancel.load(Ordering::Relaxed);
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
     }
@@ -749,7 +756,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let candidates = &snapshot.photos;
     let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
-    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !Path::new(&c.path).exists()).collect();
+    let lost: Vec<&FindCandidate> = candidates.iter().filter(|c| !stopped() && !Path::new(&c.path).exists()).collect();
+    if stopped() {
+        return Err(STOPPED.into());
+    }
     if lost.is_empty() {
         return Ok(plan);
     }
@@ -760,7 +770,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let walked = crate::import::expand_report(&[folder.to_string()], None, crate::walk::Limits::default());
+    let walked = crate::import::expand_report_until(&[folder.to_string()], crate::walk::Limits::default(), cancel);
     // whether something in the folder went unseen: known in part now, and in part when a file's size or content is read
     let unseen = std::cell::Cell::new(walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0 || walked.unexamined > 0);
     let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
@@ -772,16 +782,24 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     let mut by_size: Option<HashMap<u64, Vec<String>>> = None;
     let mut hashes: HashMap<String, Option<String>> = HashMap::new();
-    let size_of = |f: &str| match std::fs::metadata(f) {
-        Ok(m) => Some(m.len()),
-        // (a link to a file that is gone hides nothing)
-        Err(e) => {
-            unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
-            None
+    let size_of = |f: &str| {
+        if stopped() {
+            return None;
+        }
+        match std::fs::metadata(f) {
+            Ok(m) => Some(m.len()),
+            // (a link to a file that is gone hides nothing)
+            Err(e) => {
+                unseen.set(unseen.get() || e.kind() != std::io::ErrorKind::NotFound);
+                None
+            }
         }
     };
     let mut hash_of = |f: &str| {
         let read = || {
+            if stopped() {
+                return None;
+            }
             let hash = file_hash(f);
             if hash.is_none() && size_of(f).is_some() {
                 unseen.set(true);
@@ -872,8 +890,11 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     }
     plan.missing = lost.len() - plan.found.len();
     plan.incomplete = unseen.get();
-    Ok(plan)
+    if stopped() { Err(STOPPED.into()) } else { Ok(plan) }
 }
+
+/// The error of a search that was stopped.
+const STOPPED: &str = "the search was stopped";
 
 /// The account's name, for the mounts under `/media/<user>` and `/run/media/<user>`: `USER`, else `LOGNAME`, else
 /// the home folder's name (a session without `USER` would otherwise take `/media/<user>` for a disk).
@@ -1034,16 +1055,22 @@ pub struct DriveIo<'a> {
 /// Touches only the disk, so the app runs it on a worker thread and relinks with `library.findMissing {found, …}`.
 ///
 /// The plan carries `snapshot`'s library and catalog revision, so relinking it checks that neither changed in a
-/// way that matters ([`commit_find`]).
-pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash: bool, only: Option<&HashSet<String>>) -> FindPlan {
+/// way that matters ([`commit_find`]). Once `cancel` is set the disk is left alone, and the plan means nothing.
+pub fn plan_other_drives(
+    snapshot: &FindSnapshot,
+    roots: &[String],
+    verify_hash: bool,
+    only: Option<&HashSet<String>>,
+    cancel: &AtomicBool,
+) -> FindPlan {
     let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
     if cfg!(target_arch = "wasm32") {
         return plan;
     }
     let user = account_name();
     let io = DriveIo {
-        exists: &|f| Path::new(f).exists(),
-        is_file: &|f| Path::new(f).is_file(),
+        exists: &|f| cancel.load(Ordering::Relaxed) || Path::new(f).exists(),
+        is_file: &|f| !cancel.load(Ordering::Relaxed) && Path::new(f).is_file(),
         size: &|f| std::fs::metadata(f).map(|m| m.len()).ok(),
         captured: &file_capture_time,
         hash: &file_hash,
@@ -1162,7 +1189,7 @@ fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
     s.refuse_while_trashing(C)?;
     let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
     let only = only_paths(p).map_err(|e| bad(C, e))?;
-    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
+    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref(), &AtomicBool::new(false));
     commit_find(s, plan, true, C)
 }
 

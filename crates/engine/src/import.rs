@@ -67,7 +67,7 @@ pub use files::{
     EXTENSIONS, Expansion, LAUNCH_PROBE_LIMIT, LaunchPath, accept_list, expand, expand_report, expand_within, is_supported, launch_deadline,
     launch_path, launch_path_until,
 };
-pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub(crate) use files::{expand_noting, expand_report_until, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};

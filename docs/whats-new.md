@@ -574,6 +574,11 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Find Missing Photos can be stopped
+- The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
+  at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
+  started again (issue #7452).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
