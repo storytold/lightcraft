@@ -220,6 +220,9 @@ impl Session {
                 let arriving = moves.iter().filter_map(|(from, to)| Some((to.as_str(), *kinds.get(from.as_str())?)));
                 crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving, &leaving)
             });
+            // (whether the photo of a move owns the stem sidecar of its stem at the new place)
+            let owns_stem_there =
+                |m: &(String, String)| owners.as_ref().map_or_else(|| arrives_owning.contains(&share_key(&m.0, &m.1)), |stems| stems.owns(&m.1));
             let before = refused.len();
             for m in &moves {
                 let files = Unchanged { files: &listed, photo: &m.0, departing: &departing, tried: Cell::new(false) };
@@ -231,8 +234,7 @@ impl Session {
                     continue;
                 }
                 let share = share_of(&shares, &m.0, &m.1).unwrap_or_default();
-                let owns_stem = owners.as_ref().map_or_else(|| arrives_owning.contains(&share_key(&m.0, &m.1)), |stems| stems.owns(&m.1));
-                if let Some(why) = sidecar_mixup(&files, &mut there, m, share, self.xmp.naming, owns_stem) {
+                if let Some(why) = sidecar_mixup(&files, &mut there, m, share, self.xmp.naming, owns_stem_there(m)) {
                     refused.push((m.0.clone(), why));
                 }
             }
@@ -240,7 +242,17 @@ impl Session {
             if refused.len() == before {
                 refused.extend(sidecar_clashes(&moves, &listed, |m| {
                     let share = share_of(&shares, &m.0, &m.1).unwrap_or_default();
-                    wanted_destinations(&listed, m, share, self.xmp.naming, arrives_owning.contains(&share_key(&m.0, &m.1)))
+                    let mut names = wanted_destinations(&listed, m, share, self.xmp.naming, arrives_owning.contains(&share_key(&m.0, &m.1)));
+                    if names.is_empty() {
+                        // (it has no sidecar, and would take one that gets a name it looks for as its own)
+                        let lookup = crate::sidecar::SidecarLookup {
+                            naming: self.xmp.naming,
+                            owns_stem: owns_stem_there(m),
+                            region_frame: Default::default(),
+                        };
+                        names.extend(lookup.candidates(&m.1).map(|name| WantedName { name, packet: PathBuf::new(), taken: false }));
+                    }
+                    names
                 }));
             }
             if refused.len() == before {

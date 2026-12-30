@@ -262,6 +262,31 @@ fn photos_whose_sidecars_need_one_name_do_not_go_together() {
     }
 }
 
+/// As above, but the JPEG has no sidecar: it would read the DNG's `a.jpg.xmp` as its own, and none of `a.jpg.dng.xmp`.
+#[test]
+fn a_photo_without_a_sidecar_does_not_go_with_one_whose_sidecar_it_would_take() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let jpeg = plan(1, "/s/Rejects/a.jpg", "/s/a.jpg");
+    let dng = plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng");
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        for plans in [[jpeg.clone(), dng.clone()], [dng.clone(), jpeg.clone()]] {
+            for (sidecar, together) in [("/s/rejects/a.jpg.xmp", false), ("/s/rejects/a.jpg.dng.xmp", true)] {
+                let mut s = Session::new();
+                s.xmp.naming = naming;
+                for plan in &plans {
+                    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(plan.id, &plan.from)) }).unwrap();
+                }
+                let fs = FakeFs::new(false, &[("/s/Rejects/a.jpg", "j"), ("/s/rejects/a.jpg.dng", "d"), (sidecar, "dx")]);
+                let refused: Vec<_> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| Some(from)).collect();
+                let expected = if together { Vec::new() } else { vec![plans[1].from_path.clone()] };
+                assert_eq!(refused, expected, "{naming:?}, {sidecar}, {} first", plans[0].from);
+            }
+        }
+    }
+}
+
 /// Compare the unfinished operation and every observed packet after partial progress.
 /// Companion order is incidental; paths and recorded content versions are exact.
 pub(crate) fn assert_repair_packets(actual: &SidecarMove, unfinished: &SidecarMove, packets: &[(PathBuf, &[u8])]) {
