@@ -235,12 +235,6 @@ saved to a sidecar is only in the original library.) Reading metadata does not t
 replace a capture time the library already has: before saving or turning automatic writing on, remove again the
 positions you removed since, and set again the capture times you corrected since.
 
-A sidecar that holds a Whole Photo mask (format 41) needs more care: a version without that format can't read any of
-the develop settings LightCraft wrote in it, and saving metadata from that version, by hand (Save Metadata to File) or
-automatically, replaces them with its own. Before going back, copy the `.xmp` files of the photos with such a mask to a
-folder outside your photo folders. Don't save those photos' metadata from the older version, and put the copy back if a
-file was overwritten.
-
 ## Damaged logs in the browser
 
 The browser build keeps damaged logs but no rollback snapshots. To repair a damaged log, the page must hold the
