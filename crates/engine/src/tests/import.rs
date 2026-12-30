@@ -10548,3 +10548,69 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+/// A one-photo Lightroom catalog naming `dir/Photos/<file>`, that Lightroom never developed: the import gives it the import defaults.
+fn one_photo_catalog(dir: &Path, file: &str) -> std::path::PathBuf {
+    use crate::lightroom_catalog::tests::{native_catalog_rows, photo_tables};
+    use crate::lightroom_sqlite::Value as V;
+    let root = format!("{}/", dir.to_string_lossy());
+    let mut tables: Vec<(&str, &str, Vec<Vec<V>>)> = photo_tables((root.as_str(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+    tables[2].2[0][2] = V::Text(file.into());
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![V::Null, V::Integer(1), V::Text("s = { Exposure2012 = 0 }".into()), V::Integer(-1)]],
+    ));
+    let path = dir.join("source.lrcat");
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    path
+}
+
+/// A catalog photo whose bytes the library already has, at another path, gets a record of its own: the default preset
+/// converts it, and it is measured as a file import measures it.
+#[test]
+fn a_catalog_import_measures_a_content_duplicate() {
+    let dir = temp_dir("negative-catalog-duplicate");
+    for folder in ["Other", "Photos"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write_scan_png(&dir.join("Other/first.png"), 40, 200, 140);
+    std::fs::copy(dir.join("Other/first.png"), dir.join("Photos/one.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+
+    let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    let p = photo_named(&s, "one.png");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "as Measure Again has it");
+}
+
+/// Every photo a catalog import leaves converted without a measurement is listed: a flat frame, with the scan's reason,
+/// and a missing original.
+#[test]
+fn a_catalog_import_reports_the_scans_it_did_not_measure() {
+    for flat in [true, false] {
+        let dir = temp_dir(&format!("negative-catalog-unmeasured-{flat}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        if flat {
+            write_flat_png(&dir.join("Photos/one.png"));
+        }
+        let mut s = Session::new().with_fs();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+        // (a missing original has only the catalog's word for what it is: a raw)
+        s.import_defaults.raw_preset = Some("user.2.convert".into());
+
+        let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+        let p = photo_named(&s, "one.png");
+        assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none(), "converted, not measured");
+        let listed = report["notMeasured"].as_array().expect("listed");
+        assert_eq!(listed.len(), 1, "{report}");
+        assert_eq!(listed[0]["id"], p.id.0, "{report}");
+    }
+}

@@ -259,6 +259,10 @@ pub struct FileFacts {
     pub proraw_local_tone: bool,
     /// The detail the raw's camera recorded in it ([`crate::media::ProbeInfo::camera_detail`]).
     pub camera_detail: Option<lightcraft_develop::CameraDetail>,
+    /// Of a duplicate that gets a record of its own ([`ImportOptions::read_duplicates`]): what the file's negative scan is
+    /// read with, and that read ([`super::negative_read`]).
+    pub(crate) probe: Option<Box<crate::media::ProbeInfo>>,
+    pub(crate) scan: Option<super::negative_read::ScanRead>,
 }
 
 /// What an import's folder walk left out (see [`super::Expansion`]).

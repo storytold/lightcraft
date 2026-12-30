@@ -837,6 +837,8 @@ impl Prepared {
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
+                        probe: None,
+                        scan,
                     })),
                 });
             } else {
@@ -1677,6 +1679,7 @@ impl ImportJob {
             let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
+                let probe = opts.read_duplicates.then(|| Box::new(info.clone()));
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
                     existing,
@@ -1691,6 +1694,8 @@ impl ImportJob {
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
+                        probe,
+                        scan: None,
                     })),
                 }));
                 continue;

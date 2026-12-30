@@ -1,7 +1,7 @@
 //! Direct, read-only Lightroom Classic catalog import. SQLite pages are read in Rust;
 //! Lightroom, Python and a C SQLite runtime are not needed. Original paths stay in place.
 //! Raw settings are archived before mutation; mapped edits are approximations, not Adobe renders.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -1904,7 +1904,7 @@ fn content_duplicate(
     file: Option<&crate::import::FileFacts>,
     now: &str,
     kept: &mut bool,
-) -> Photo {
+) -> (Photo, Option<String>) {
     // Catalogs can contain distinct originals with identical bytes and independent edits.
     // The new record takes only what the bytes determine from the photo with the same
     // bytes, never that photo's own state: not its Recently Deleted (#2589), virtual copy,
@@ -1932,7 +1932,7 @@ fn content_duplicate(
     p.preview_only = duplicate.preview_only.clone();
     p.preview_checked = duplicate.preview_checked.clone();
     p.sensor_promoted = duplicate.sensor_promoted;
-    let file = file.cloned().unwrap_or_else(|| {
+    let mut file = file.cloned().unwrap_or_else(|| {
         // (the file wasn't read: only the exposure description, which no command edits;
         // not GPS, which placing a photo on the map does, nor the capture time, which
         // Edit Capture Time does)
@@ -1957,8 +1957,11 @@ fn content_duplicate(
     // (as-shot white balance, embedded lens corrections, the default preset), its XMP
     // sidecar; the catalog's settings and metadata apply on top
     let look = crate::import::LookDefaults::of(s);
+    let scan = file.scan.take();
     crate::import::start_from_file(s, look, &mut p, file, now, kept, &mut crate::import::OwnAuto::unread());
-    p
+    // a negative is measured as a file import measures it; why not, when it isn't
+    let not_measured = crate::import::store_measurement(s, scan, &mut p);
+    (p, not_measured)
 }
 
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) {
@@ -2009,6 +2012,10 @@ struct RowResults {
     in_trash: HashSet<PhotoId>,
     kept_own_profile: HashMap<PhotoId, bool>,
     unmapped: BTreeMap<i64, Vec<String>>,
+    /// The photos this import left converting a negative without a measurement, unless a later row or edit gave one.
+    unmeasured: BTreeSet<PhotoId>,
+    /// Why the scans the import read have no measurement.
+    not_measured: HashMap<PhotoId, String>,
     failed: Vec<(String, String)>,
     cloud_only: usize,
 }
@@ -2100,6 +2107,8 @@ impl LightroomApply {
         let mut imported = files.imported.len();
         let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
         let mut promoted = HashSet::new();
+        let mut not_measured: HashMap<PhotoId, String> = files.not_measured.iter().map(|n| (PhotoId(n.id), n.reason.clone())).collect();
+        let mut unmeasured = BTreeSet::new();
         let mut unmapped = BTreeMap::new();
         let mut preserved = HashSet::new();
         let mut kept_own_profile = HashMap::new();
@@ -2214,7 +2223,9 @@ impl LightroomApply {
                 back_to_file_import_look(&mut p, src.untouched);
                 p
             } else if let Some((duplicate, file)) = duplicates.get(&path).and_then(|(id, meta)| s.catalog.photo(*id).cloned().map(|p| (p, *meta))) {
-                content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept)
+                let (p, why) = content_duplicate(s, &src.path, &duplicate, file, &now, &mut kept);
+                not_measured.extend(why.map(|why| (p.id, why)));
+                p
             } else {
                 offline = true;
                 catalog_photo(src, s.catalog.alloc_photo_id(), &now)
@@ -2300,6 +2311,12 @@ impl LightroomApply {
             let was_local = p.local;
             p.local = false;
             let photo_id = p.id;
+            // (a library photo that was already converted without a measurement is as it was)
+            let as_it_was = !just_imported.contains(&p.id)
+                && s.catalog.photo(p.id).is_some_and(|stored| !stored.local && crate::import::needs_measuring(&stored.develop));
+            if !as_it_was && !p.is_video() && crate::import::needs_measuring(&p.develop) {
+                unmeasured.insert(p.id);
+            }
             // A record an earlier release stored with Lightroom's zeroed date keeps it when this import's
             // value is left out too. `SetCaptured` would refuse it and the whole batch, and a new virtual
             // copy cloned from `planned` below would store it through `AddPhoto`, so clear it first. A new
@@ -2353,6 +2370,8 @@ impl LightroomApply {
         self.rows.in_trash.extend(in_trash);
         self.rows.kept_own_profile.extend(kept_own_profile);
         self.rows.unmapped.extend(unmapped);
+        self.rows.unmeasured.extend(unmeasured);
+        self.rows.not_measured.extend(not_measured);
         self.rows.failed.extend(files.failed);
         self.rows.cloud_only += cloud_only;
         Ok(())
@@ -2404,10 +2423,27 @@ impl LightroomApply {
         if kept_own_profile > 0 {
             report["keptOwnProfile"] = Value::from(kept_own_profile);
         }
+        let not_measured = self.not_measured(&s.catalog);
+        if !not_measured.is_empty() {
+            report["notMeasured"] = json!(not_measured);
+        }
         if !complete {
             report["cancelled"] = Value::Bool(true);
         }
         Ok(report)
+    }
+
+    /// The photos the import converts that have no measurement, and why, as a file import reports them.
+    fn not_measured(&self, catalog: &lightcraft_catalog::Catalog) -> Vec<crate::import::NotMeasured> {
+        let left = self.rows.unmeasured.iter().filter_map(|id| catalog.photo(*id));
+        left.filter(|p| crate::import::needs_measuring(&p.develop))
+            .map(|p| {
+                // (a virtual copy has its master's reason)
+                let why = self.rows.not_measured.get(&p.id).or_else(|| self.rows.not_measured.get(&p.copy_of?));
+                let reason = why.cloned().unwrap_or_else(|| "the import did not read the scan".into());
+                crate::import::NotMeasured { id: p.id.0, reason }
+            })
+            .collect()
     }
 }
 

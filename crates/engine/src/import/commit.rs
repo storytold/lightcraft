@@ -632,6 +632,8 @@ fn ready_duplicate(
             sidecar: ready.sidecar,
             proraw_local_tone: ready.info.proraw_local_tone,
             camera_detail: ready.info.camera_detail,
+            probe: None,
+            scan: None,
         })),
     }
 }
@@ -1206,6 +1208,8 @@ pub fn commit_batch(
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
                         camera_detail: info.camera_detail,
+                        probe: None,
+                        scan: None,
                     },
                     &now,
                     &mut kept_own_profile,

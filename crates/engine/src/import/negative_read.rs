@@ -55,8 +55,8 @@ fn decoded_with(s: &crate::Session, inputs: &ScanInputs) -> Option<String> {
 }
 
 /// A file's measurement, with the inputs it was made with, or why the scan has none.
-#[derive(Debug)]
-pub(super) struct ScanRead {
+#[derive(Clone, Debug)]
+pub(crate) struct ScanRead {
     inputs: ScanInputs,
     /// The imported camera profile the scan was decoded with, as the worker's snapshot gave it (its id with the
     /// fingerprint of its file); `None`: the scan was decoded without one.
@@ -104,7 +104,7 @@ impl ScanRead {
 const CHANGED: &str = "the settings the photo ended with were not those its scan was read for";
 
 /// Whether `d` converts a negative and has no measurement of it.
-fn needs_measuring(d: &DevelopSettings) -> bool {
+pub(crate) fn needs_measuring(d: &DevelopSettings) -> bool {
     lightcraft_pipeline::negative::enabled(d) && d.negative.measured.is_none()
 }
 
@@ -112,7 +112,7 @@ fn needs_measuring(d: &DevelopSettings) -> bool {
 /// inputs it was made with: its settings, its import look and its History steps (an Auto white balance is then worked
 /// out on the positive). `Some(reason)`: the settings convert the photo, and it has no measurement. A measurement made
 /// with a camera profile that the session no longer has (or has replaced) was made for other settings.
-pub(super) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Option<String> {
+pub(crate) fn store(s: &crate::Session, read: Option<ScanRead>, p: &mut Photo) -> Option<String> {
     if p.is_video() || !needs_measuring(&p.develop) {
         return None;
     }
@@ -216,7 +216,7 @@ impl ScanReader {
         crate::media::uses_infrared(&p, &p.develop) || crate::media::uses_infrared(&p, &p.import_defaults())
     }
 
-    /// Measure the scan of every ready file in `items` whose settings will convert a negative without a measurement, a few
+    /// Measure the scan of every ready file in `items` (and of every duplicate that gets a record of its own) whose settings will convert a negative without a measurement, a few
     /// at a time: a scan is decoded, measured and dropped before the next one is started. A file that can't be read, or
     /// whose frame has no tonal range, gets the reason instead of a measurement (it imports converted).
     ///
@@ -247,18 +247,25 @@ impl ScanReader {
         }
         let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
-            let PreparedItem::Ready(r) = it else { continue };
-            if !auto.may_convert(r) {
+            let (stored, info, sidecar, ready) = match it {
+                PreparedItem::Ready(r) => (&r.stored, &r.info, r.sidecar.as_ref(), Some(r)),
+                PreparedItem::Duplicate { path, file: Some(f), .. } => {
+                    let Some(info) = f.probe.as_deref() else { continue };
+                    (path, info, f.sidecar.as_ref(), None)
+                }
+                _ => continue,
+            };
+            if !auto.may_convert(info, sidecar) {
                 continue;
             }
-            let (p, on_the_way) = self.predicted(&r.stored, &r.info, r.sidecar.as_ref());
+            let (p, on_the_way) = self.predicted(stored, info, sidecar);
             if p.is_video() {
                 continue;
             }
             let scan_of = |d: &DevelopSettings| {
                 let profile = ScanInputs::of(d).profile.and_then(|id| self.profiles.get(&id).cloned());
                 let from = SourceRef::File {
-                    path: r.stored.clone(),
+                    path: stored.clone(),
                     max_edge: crate::cmd::SCAN.max_edge(),
                     loader: self.loader.clone(),
                     fallback: None,
@@ -279,7 +286,8 @@ impl ScanReader {
                 .as_deref()
                 .filter(|l| scan.is_some() && needs_measuring(l) && ScanInputs::of(l) != ScanInputs::of(&p.develop))
                 .map(scan_of);
-            let auto = auto.ask(r).map(|from| (from, auto.ask_look(r)));
+            // (a duplicate's Auto white balance is not read)
+            let auto = ready.and_then(|r| auto.ask(r).map(|from| (from, auto.ask_look(r))));
             if scan.is_some() || auto.is_some() {
                 asked.push(Ask { i, scan, look_scan, auto, d: p.develop, look: p.import_look, on_the_way });
             }
@@ -337,15 +345,17 @@ impl ScanReader {
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
                 match read {
-                    Some((scan, mut auto_read)) => {
-                        if let PreparedItem::Ready(r) = slot {
+                    Some((scan, mut auto_read)) => match slot {
+                        PreparedItem::Ready(r) => {
                             if let Some(read) = &mut auto_read {
                                 auto.note_profiles(r, read);
                             }
                             r.scan = scan;
                             r.auto_read = auto_read;
                         }
-                    }
+                        PreparedItem::Duplicate { file: Some(f), .. } => f.scan = scan,
+                        _ => {}
+                    },
                     None => {
                         cut = true;
                         let what = if a.scan.is_some() { "measured" } else { "read" };
