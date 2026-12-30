@@ -22,6 +22,47 @@ pub(crate) fn proraw_info() -> SourceInfo {
     SourceInfo { raw: true, as_shot_temp: 5200.0, as_shot_tint: 4.0, camera_tone: Some(camera), proraw: Some(Arc::new(lr)), ..Default::default() }
 }
 
+/// A broad sky, its dimmer reflection, a dark bank, and a tiny isolated light.
+#[test]
+fn selective_highlights_keep_the_sky_responsive_as_the_source_dims() {
+    for power in [1.0, 0.5, 0.25] {
+        let src = Rgb32f::from_fn(480, 128, |x, y| {
+            let v = match x {
+                0..160 => 0.48,
+                160..320 => 0.10,
+                394..406 if (58..70).contains(&y) => 0.48,
+                _ => 0.04,
+            };
+            [v * power; 3]
+        });
+        let mut info = proraw_info();
+        info.proraw = info.proraw.map(|p| Arc::new((*p).clone().with_highlight_reference(&src.data, src.width, None)));
+        let mut s = DevelopSettings::for_raw(5200.0, 4.0);
+        let req = RenderRequest::fit(480, 128);
+        for ev in [-1.0, 0.0, 1.0] {
+            s.light.exposure = ev;
+            let draw = |version: Process, highlights| {
+                let mut p = s.clone();
+                p.process = version.version();
+                p.light.highlights = highlights;
+                render(&src, &info, &p, &req).image
+            };
+            let old = draw(Process::V48, -100.0);
+            let base = draw(Process::V51, 0.0);
+            let new = draw(Process::V51, -100.0);
+            let level = |image: &lightcraft_raster::Rgba8, x| image.get(x, 64)[1];
+            let loss = |x| i32::from(level(&base, x)) - i32::from(level(&new, x));
+            assert!(loss(400) > loss(365), "the small light should respond more than its surroundings");
+            assert!(loss(80) > 0, "sky, {power}, {ev}");
+            assert!(loss(80) > loss(240), "bright tones should move more than the reflection");
+            assert!(level(&new, 240) >= level(&old, 240), "reflection should not get darker");
+            for h in [0.0, 60.0] {
+                assert!(draw(Process::V48, h).data == draw(Process::V51, h).data);
+            }
+        }
+    }
+}
+
 fn scene() -> Rgb32f {
     lightcraft_scenes::demo_library()[0].render(240, 160)
 }

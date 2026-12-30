@@ -324,6 +324,8 @@ pub fn lr_knot(tab: &[f32; LR_KNOTS], l: f32) -> f32 {
 /// [`LR_REF_LOCAL`]), `None` from [`LrHs::new`] when both are 0.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LrHs {
+    /// Optional lower and upper limits on the neighbourhood shift, in stops.
+    pub hl_bounds: Option<[f32; 2]>,
     pub hl: (LrLocal, f32),
     pub sh: (LrLocal, f32),
 }
@@ -337,7 +339,7 @@ impl LrHs {
         let (h, s) = (highlights as f32, shadows as f32);
         let hl = LrLocal::sample(0.45, |m| lr_highlights(h >= 0.0, m));
         let sh = LrLocal::sample(if s >= 0.0 { 0.3 } else { 0.5 }, |m| lr_shadows(s >= 0.0, m));
-        Some(LrHs { hl: (hl, h.abs() / LR_REF_LOCAL), sh: (sh, s.abs() / LR_REF_LOCAL) })
+        Some(LrHs { hl_bounds: None, hl: (hl, h.abs() / LR_REF_LOCAL), sh: (sh, s.abs() / LR_REF_LOCAL) })
     }
 
     /// log2 gain for a pixel at display log2 luminance `l` (after the tone map) in a
@@ -346,10 +348,25 @@ impl LrHs {
     #[inline]
     pub fn gain(&self, l: f32, ctx: f32) -> f32 {
         let mut out = l;
-        for (t, k) in [self.hl, self.sh] {
-            if k != 0.0 {
-                out += k * lr_knot(&t.tab, l + t.alpha * (ctx - l));
-            }
+        let (s, ks) = &self.sh;
+        let shadow = if *ks == 0.0 { 0.0 } else { ks * lr_knot(&s.tab, l + s.alpha * (ctx - l)) };
+        let (h, kh) = &self.hl;
+        if *kh != 0.0 {
+            let shift = h.alpha * (ctx - l);
+            // Compose the curves in lifted shadows. A steep shadow transition should not
+            // reduce the available Highlights slope across the rest of the image.
+            let at = match self.hl_bounds {
+                Some([lo, hi]) => {
+                    // For an isolated light, gradually return to the one-stop limit.
+                    let lower = (lo + 0.18 * (lo - shift).max(0.0)).min(-1.0);
+                    l + shift.clamp(lower, hi) + shadow.max(0.0)
+                }
+                None => l + shift,
+            };
+            out += kh * lr_knot(&h.tab, at);
+        }
+        if *ks != 0.0 {
+            out += shadow;
         }
         out.min(l.max(0.0)) - l
     }
@@ -367,6 +384,11 @@ pub struct ProRawTone {
     baseline_ev: f32,
     /// The image statistic Lightroom's Contrast adapts to ([`lr_key`]), when known.
     key: Option<f32>,
+    /// Scene-linear reference for negative Highlights. Older smart previews lack this statistic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bright: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bright_local: Option<f32>,
 }
 
 /// [`ProRawTone`]'s serialised form, checked on the way in (smart previews carry it).
@@ -377,12 +399,19 @@ struct ProRawToneWire {
     baseline_ev: f32,
     #[serde(default)]
     key: Option<f32>,
+    #[serde(default)]
+    bright: Option<f32>,
+    #[serde(default)]
+    bright_local: Option<f32>,
 }
 
 impl TryFrom<ProRawToneWire> for ProRawTone {
     type Error = &'static str;
     fn try_from(w: ProRawToneWire) -> Result<Self, Self::Error> {
-        ProRawTone::new(w.knots, w.baseline_ev, w.key).ok_or("invalid ProRAW tone curve")
+        let mut tone = ProRawTone::new(w.knots, w.baseline_ev, w.key).ok_or("invalid ProRAW tone curve")?;
+        tone.bright = w.bright.filter(|y| y.is_finite() && *y > 0.0);
+        tone.bright_local = w.bright_local.filter(|y| y.is_finite() && *y > 0.0);
+        Ok(tone)
     }
 }
 
@@ -402,7 +431,7 @@ impl ProRawTone {
         }
         let baseline_ev = if baseline_ev.is_finite() { baseline_ev.clamp(-10.0, 10.0) } else { 0.0 };
         let key = key.filter(|k| k.is_finite()).map(|k| k.clamp(-30.0, 10.0));
-        Some(Self { knots, baseline_ev, key })
+        Some(Self { knots, baseline_ev, key, bright: None, bright_local: None })
     }
 
     /// The file's BaselineExposure (EV) this curve was built with.
@@ -418,6 +447,83 @@ impl ProRawTone {
     /// The same curve with Contrast's image statistic `key` ([`lr_key`]).
     pub fn with_key(self, key: Option<f32>) -> Self {
         Self { key: key.filter(|k| k.is_finite()).map(|k| k.clamp(-30.0, 10.0)), ..self }
+    }
+
+    /// Reuse a reference stored with a smart preview. Otherwise sample up to 16,384
+    /// locations once at decode. Stagger samples to avoid repeatedly hitting the same
+    /// columns. Store both states so toggling local tone never needs a new frame pass.
+    pub fn with_highlight_reference(mut self, pixels: &[[f32; 3]], width: usize, local: Option<&crate::local_tone::LocalTone>) -> Self {
+        use lightcraft_raw::gaintable::GainTableMapApply;
+        if (self.bright.is_some() && (local.is_none() || self.bright_local.is_some()))
+            || pixels.is_empty()
+            || width == 0
+            || !pixels.len().is_multiple_of(width)
+        {
+            return self;
+        }
+        let height = pixels.len() / width;
+        let block = pixels.len().div_ceil(16_384);
+        let eval = local.and_then(|lt| Some((lt.placement, lt.map.evaluator()?, prophoto_matrices().0)));
+        let mut plain = Vec::new();
+        let mut mapped = Vec::new();
+        for (i, cells) in pixels.chunks(block).enumerate() {
+            let fraction = (i as u32).wrapping_mul(0x9e37_79b9);
+            let offset = ((u64::from(fraction) * cells.len() as u64) >> 32) as usize;
+            let c = cells[offset];
+            let y = lightcraft_color::luminance_2020(c);
+            if !y.is_finite() || y <= 0.0 {
+                continue;
+            }
+            plain.push(y);
+            if let Some((placement, table, to)) = &eval {
+                let at = i * block + offset;
+                let (u, v) = placement.active(((at % width) as f64 + 0.5) / width as f64, ((at / width) as f64 + 0.5) / height as f64);
+                let out = y * table.gain(mul3(to, c), u, v);
+                if out.is_finite() && out > 0.0 {
+                    mapped.push(out);
+                }
+            }
+        }
+        let high = |sample: &mut [f32]| {
+            if sample.len() < 100 {
+                return None;
+            }
+            let at = (sample.len() - 1) * 99 / 100;
+            Some(*sample.select_nth_unstable_by(at, f32::total_cmp).1)
+        };
+        self.bright = self.bright.or_else(|| high(&mut plain));
+        self.bright_local = self.bright_local.or_else(|| high(&mut mapped));
+        self
+    }
+
+    /// Build the same table for both renderers. Keep cloud texture by giving neighbouring
+    /// tones a common gain, but bound their influence across edges and around small lights.
+    pub(crate) fn protect_midtones(&self, map: &ProRawMap, gain: f32, hs: &mut LrHs, local: bool) {
+        let Some(bright) = (if local { self.bright_local.or(self.bright) } else { self.bright }) else { return };
+        let top = map.apply_context(bright * gain).max(1e-6).log2();
+        // Reference the lifted shoulder one stop below the bright end. This keeps the
+        // highlight mask from following lifted midtones into the lower half of the image.
+        let lift = hs.sh.1 * lr_knot(&hs.sh.0.tab, top - 1.0).max(0.0);
+        let reach = 1.7 + 0.5 * (-top).clamp(0.0, 2.0) - lift;
+        // Give dim highlights up to 3/4 stop of response at full slider travel.
+        let floor = -0.75 * LR_REF_LOCAL / 100.0 * (-top - 2.0).clamp(0.0, 1.0);
+        let smooth = |x: f32| {
+            let t = x.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        hs.hl.0.alpha = 0.9;
+        // Only widen the context range for dim scenes. This keeps texture in low
+        // clouds against dark ground without changing the daylight response.
+        hs.hl_bounds = Some([-1.0 - 0.5 * (-top - 1.5).clamp(0.0, 1.0), 1.5]);
+        // A composed gain needs only its own slope bound, independent of Shadows.
+        let limit = 0.68 * LR_KNOT_STEP * LR_REF_LOCAL / 100.0;
+        let mut previous = 0.0;
+        for (i, v) in hs.hl.0.tab.iter_mut().enumerate() {
+            let d = LR_KNOT0 + LR_KNOT_STEP * i as f32 - top + reach;
+            let target = (*v * smooth(d / 1.3)).min(floor * smooth(d / 2.1));
+            *v = if i == 0 { target } else { target.max(previous - limit) };
+            previous = *v;
+        }
     }
 
     /// Display-linear output of the curve at scene-linear `y`.
@@ -722,6 +828,167 @@ impl ProRawMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_highlights_follow_the_gain_table_and_keep_both_references_on_reload() {
+        use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
+        let map = GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.25, 0.5, 0.25, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![0.25, 0.25],
+        };
+        let placement = SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal };
+        let local = crate::local_tone::LocalTone { map, placement };
+        let src = vec![[0.35; 3]; 512];
+        let t = curve(64, |x| x.powf(0.6) * 0.98);
+        let sample = t.clone().with_highlight_reference(&src, 32, Some(&local));
+        assert!(sample.bright_local.unwrap() < sample.bright.unwrap());
+        let serialized = serde_json::to_value(&sample).unwrap();
+        assert_eq!(serde_json::from_value::<ProRawTone>(serialized).unwrap(), sample);
+        let legacy = t.with_highlight_reference(&src, 32, None);
+        assert_eq!(legacy.with_highlight_reference(&src, 32, Some(&local)), sample);
+        let map = ProRawMap::new(&sample, -2.0, 0.0, 0.0, 0.0, true, 1.0);
+        let top = map.apply_context(0.25 * sample.bright_local.unwrap()).log2();
+        let response = |enabled| {
+            let mut hs = LrHs::new(-100.0, 0.0).unwrap();
+            sample.protect_midtones(&map, 0.25, &mut hs, enabled);
+            hs.gain(top, top)
+        };
+        assert!(response(true) < response(false), "the local map lowered the effective white point");
+    }
+
+    #[test]
+    fn lifting_shadows_does_not_flatten_the_highlight_response() {
+        let t = curve(64, |x| x.powf(0.6) * 0.98).with_highlight_reference(&[[0.25; 3]; 256], 16, None);
+        let map = ProRawMap::new(&t, 0.0, 0.0, 0.0, 0.0, true, 1.0);
+        let top = map.apply_context(0.25).log2();
+        let reduction = |shadows| {
+            let mut hs = LrHs::new(-100.0, shadows).unwrap();
+            t.protect_midtones(&map, 1.0, &mut hs, false);
+            let base = LrHs::new(0.0, shadows).map_or(0.0, |s| s.gain(top, top));
+            base - hs.gain(top, top)
+        };
+        let initial = reduction(0.0);
+        assert!(initial > 0.1);
+        assert!(reduction(100.0) > 0.9 * initial);
+    }
+
+    #[test]
+    fn cloud_detail_keeps_its_contrast_over_a_darker_neighbourhood() {
+        let t = curve(64, |x| x.powf(0.6) * 0.98).with_highlight_reference(&[[0.006; 3]; 256], 16, None);
+        let map = ProRawMap::new(&t, 0.0, 0.0, 0.0, 0.0, true, 1.0);
+        let top = map.apply_context(0.006).log2();
+        let mut hs = LrHs::new(-100.0, 0.0).unwrap();
+        t.protect_midtones(&map, 1.0, &mut hs, false);
+        let ctx = top - 1.4;
+        let output = |v| v + hs.gain(v, ctx);
+        assert!(hs.gain(top, ctx) < -0.1);
+        assert!(output(top + 0.05) - output(top - 0.05) > 0.09);
+    }
+
+    #[test]
+    fn isolated_lights_keep_their_response_with_a_dark_neighbourhood() {
+        let t = curve(64, |x| x.powf(0.6) * 0.98).with_highlight_reference(&[[0.006; 3]; 256], 16, None);
+        let map = ProRawMap::new(&t, 0.0, 0.0, 0.0, 0.0, true, 1.0);
+        let mut hs = LrHs::new(-100.0, 100.0).unwrap();
+        t.protect_midtones(&map, 1.0, &mut hs, false);
+        let top = map.apply_context(0.006).log2();
+        let mut limited = hs;
+        limited.hl_bounds = Some([-1.0, 1.5]);
+        assert_eq!(hs.gain(top, top - 6.0), limited.gain(top, top - 6.0));
+        for ctx in [-10.0, -8.0, -6.0, -4.0, -2.0] {
+            let mut last = f32::NEG_INFINITY;
+            for step in 0..=1200 {
+                let x = -12.0 + step as f32 * 0.01;
+                let out = x + hs.gain(x, ctx);
+                assert!(out.is_finite() && out >= last - 1e-6, "reversal at {x} with fixed context {ctx}");
+                last = out;
+            }
+        }
+    }
+
+    #[test]
+    fn grey_steps_stay_ordered_across_different_neighbourhoods() {
+        let t = curve(64, |x| x.powf(0.6) * 0.98).with_highlight_reference(&[[0.25; 3]; 250], 25, None);
+        for ev in [-3.0, -2.0, 0.0, 1.0] {
+            let map = ProRawMap::new(&t, ev, 0.0, 0.0, 0.0, true, 1.0);
+            for sh in [-100.0, 0.0, 50.0, 100.0] {
+                let mut hs = LrHs::new(-100.0, sh).unwrap();
+                t.protect_midtones(&map, (ev as f32).exp2(), &mut hs, false);
+                for gap in [-8.0, -2.0, -0.5, 0.0, 1.0, 3.0, 8.0] {
+                    let mut last = f32::NEG_INFINITY;
+                    for j in 0..=512 {
+                        let x = -12.0 + j as f32 / 40.0;
+                        let out = x + hs.gain(x, x + gap);
+                        assert!(out.is_finite() && out >= last - 1e-6, "reversal at {x} in {gap} EV context");
+                        last = out;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selective_highlights_preserve_ramp_order_with_shadows_at_their_limits() {
+        let tone = curve(64, |x| x.powf(0.6) * 0.98);
+        let map = ProRawMap::new(&tone, 0.0, 0.0, 0.0, 0.0, true, 1.0);
+        for i in -80..=8 {
+            let t = ProRawTone { bright: Some((i as f32 / 8.0).exp2()), ..tone.clone() };
+            for sh in [-100.0, 0.0, 100.0] {
+                let mut hs = LrHs::new(-100.0, sh).unwrap();
+                t.protect_midtones(&map, 1.0, &mut hs, false);
+                let mut previous = f32::NEG_INFINITY;
+                for j in 0..=4 * (LR_KNOTS - 1) {
+                    let x = LR_KNOT0 + j as f32 * LR_KNOT_STEP / 4.0;
+                    let output = x + hs.gain(x, x);
+                    assert!(output.is_finite() && output >= previous - 1e-6, "reversal at {x}, {i}, {sh}");
+                    previous = output;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dim_sources_retain_control_of_their_brightest_tones() {
+        for y in [0.04, 0.006] {
+            let t = curve(64, |x| x.powf(0.6) * 0.98).with_highlight_reference(&[[y; 3]; 500], 1, None);
+            let map = ProRawMap::new(&t, 0.0, 0.0, 0.0, 0.0, true, 1.0);
+            let top = map.apply_context(y).log2();
+            let old = LrHs::new(-100.0, 0.0).unwrap();
+            let mut new = old;
+            t.protect_midtones(&map, 1.0, &mut new, false);
+            if y < 0.01 {
+                assert!(top < -4.0, "fixture should reach the dim end after the camera curve");
+                assert!(new.gain(top, top) < old.gain(top, top));
+            } else {
+                assert_eq!(new.gain(top, top), old.gain(top, top), "keep the native response where it already works");
+            }
+            assert!(new.gain(top - 3.0, top - 3.0) > old.gain(top - 3.0, top - 3.0));
+        }
+    }
+
+    #[test]
+    fn highlight_reference_ignores_black_and_a_single_hot_pixel() {
+        let t = curve(64, |x| x.powf(0.6) * 0.98);
+        let mut pixels = vec![[0.15; 3]; 2000];
+        pixels[0] = [100.0; 3];
+        pixels[1] = [f32::NAN; 3];
+        pixels[2..500].fill([0.0; 3]);
+        let measured = t.clone().with_highlight_reference(&pixels, 1, None);
+        assert!(measured.bright.is_some_and(|v| v < 1.0 && v > 0.0));
+        assert_eq!(t.clone().with_highlight_reference(&[], 1, None), t);
+        assert_eq!(t.clone().with_highlight_reference(&[[0.0; 3]; 150], 1, None), t);
+        let json = serde_json::to_value(&measured).unwrap();
+        assert_eq!(serde_json::from_value::<ProRawTone>(json).unwrap(), measured);
+        assert_eq!(measured.clone().with_highlight_reference(&[[1.0; 3]; 200], 1, None), measured);
+    }
 
     fn curve(n: usize, f: impl Fn(f32) -> f32) -> ProRawTone {
         let last = (n - 1) as f32;

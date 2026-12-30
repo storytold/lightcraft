@@ -439,13 +439,25 @@ fn lr_knot(off: u32, l: f32) -> f32 {
 // `proraw::LrHs::gain`: log2 gain of a pixel at display log luminance `l` in a neighbourhood at `ctx`.
 fn lr_hs_gain(l: f32, ctx: f32) -> f32 {
     var o = l;
+    let ks = pf(F_LR_SH);
+    var shadow = 0.0;
+    if (ks != 0.0) {
+        shadow = ks * lr_knot(F_LR_SH_TAB, l + pf(F_LR_SH_ALPHA) * (ctx - l));
+    }
     let kh = pf(F_LR_HL);
     if (kh != 0.0) {
-        o += kh * lr_knot(F_LR_HL_TAB, l + pf(F_LR_HL_ALPHA) * (ctx - l));
+        let shift = pf(F_LR_HL_ALPHA) * (ctx - l);
+        let upper = pf(F_LR_HL_BOUNDS + 1u);
+        var at = l + shift;
+        if (upper > 0.0) {
+            let lo = pf(F_LR_HL_BOUNDS);
+            let lower = min(lo + 0.18 * max(lo - shift, 0.0), -1.0);
+            at = l + clamp(shift, lower, upper) + max(shadow, 0.0);
+        }
+        o += kh * lr_knot(F_LR_HL_TAB, at);
     }
-    let ks = pf(F_LR_SH);
     if (ks != 0.0) {
-        o += ks * lr_knot(F_LR_SH_TAB, l + pf(F_LR_SH_ALPHA) * (ctx - l));
+        o += shadow;
     }
     return min(o, max(l, 0.0)) - l;
 }

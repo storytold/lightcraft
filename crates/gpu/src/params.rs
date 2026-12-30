@@ -208,6 +208,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("LR_HS", 1),
     ("LR_HL", 1),
     ("LR_HL_ALPHA", 1),
+    ("LR_HL_BOUNDS", 2),
     ("LR_HL_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
     ("LR_SH", 1),
     ("LR_SH_ALPHA", 1),
@@ -333,6 +334,9 @@ fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
         p.b("LR_HS", true);
         p.f("LR_HL", lr.hl.1);
         p.f("LR_HL_ALPHA", lr.hl.0.alpha);
+        if let Some(bounds) = lr.hl_bounds {
+            p.fs("LR_HL_BOUNDS", &bounds);
+        }
         p.fs("LR_HL_TAB", &lr.hl.0.tab);
         p.f("LR_SH", lr.sh.1);
         p.f("LR_SH_ALPHA", lr.sh.0.alpha);
