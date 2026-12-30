@@ -4,15 +4,18 @@ Effects > Glow adds non-destructive light scattering. Raise Glow above zero to e
 style selector and advanced controls. Double-click a slider to reset it, or reset Effects.
 
 - **Bloom** diffuses extracted highlights into their surroundings.
-- **Diffusion** also scatters a quarter of the underlying image, for softer, luminous shadows.
-- **Halation** adds a red-orange halo outside bright sources, leaving their cores intact.
+- **Diffusion** blends a broad scatter from midtones and highlights into the photo. This lowers
+  local contrast for a soft-focus look while keeping fine detail visible and gently lifting shadows.
+- **Halation** adds a narrow, warm fringe on the dark side of strong highlight edges. Bright cores
+  and weak transitions receive little tint.
 - **Motion** trails highlight light in one direction.
 - **Streak** trails it in opposite directions along the same axis.
 
 The Glow slider (0–100) controls strength. Range (0–100) broadens the contributing tones from bright
 highlights towards midtones. Spread controls the radius relative to the image's long edge.
-Warmth (−100–100) changes the scattered light's red/blue balance. Motion and Streak additionally
-expose Direction (−180–180°, 0° horizontal, 90° downwards) and Softness (0–100).
+Halation stays concentrated on bright sources as Range increases. Warmth (−100–100) changes the
+scattered light's red/blue balance. Motion and Streak additionally expose Direction
+(−180–180°, 0° horizontal, 90° downwards) and Softness (0–100).
 
 The implementation is original Rust code with its own kernels and response curves.
 
@@ -32,6 +35,10 @@ The Glow light key (`glow::key`) covers the Glow settings.
 
 A grid with at most 768 pixels per edge area-averages extracted radiance so small lamps survive
 reduction. Fractional box radii approximate Gaussian scattering without slider dead zones.
+Diffusion blends the scatter with the original pixels according to the covered area in the blur.
+This keeps frame edges from darkening and confines the blend to the photo, including on reduced
+proxies. Halation combines a concentrated inner scatter with a softer tail. Its response limits
+light from weak and very bright sources, and reduces the contribution on brighter pixels.
 A causal exponential filter follows the selected angle for Motion; Streak averages the forward
 and reverse filters. Each directional pass is linear in the grid size, without repeated point
 stamps or edge replication. Scattering reads zero radiance outside the frame.
@@ -66,5 +73,6 @@ measured equivalence with other products or interactive-performance guarantee. T
 of a large frame cannot be cancelled while its light field is computed. Large previews may take
 longer with directional styles. Existing source files remain untouched.
 
-Tests cover identity/disabled behavior, light spread, halo color, directional symmetry,
-Range/Warmth/Direction, cache invalidation, deep export, window cropping and settings persistence.
+Tests cover identity/disabled behavior, light spread, halo color and localization, soft-focus
+contrast, directional symmetry, Range/Warmth/Direction, cache invalidation, deep export, window
+cropping and settings persistence.
