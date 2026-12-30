@@ -60,17 +60,24 @@ pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
     (p, scale)
 }
 
-/// Median luminance of the (unsaturated, non-black) pixels: a brightness estimate for frames
-/// without EXIF.
+/// Median luminance of unsaturated pixels: a brightness estimate for frames without EXIF.
+/// Ignore black pixels only when enough of the unsaturated samples have positive luminance.
 pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
     let step = (img.data.len() / 100_000).max(1);
-    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(|c| luma(*c)).collect();
+    let limit = clip * 0.98;
+    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < limit).map(|c| luma(*c)).collect();
     if v.is_empty() {
         return clip;
     }
-    v.retain(|&y| y > 0.0);
-    if v.is_empty() {
-        return 1e-6;
+    let positive = v.iter().filter(|&&y| y > 0.0).count();
+    if positive == 0 {
+        // A fully clipped subject surrounded by black is still bright.
+        let clipped = img.data.iter().step_by(step).any(|p| p[0].max(p[1]).max(p[2]) >= limit);
+        return if clipped { clip } else { 1e-6 };
+    }
+    // Below 5% positive support, a few surviving highlights can invert low-key bracket order.
+    if positive >= v.len().div_ceil(20) {
+        v.retain(|&y| y > 0.0);
     }
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2].max(1e-6)
@@ -148,6 +155,14 @@ mod tests {
         assert!((median_luma(&bordered, 1.0) - 0.2).abs() < 1e-6);
         assert_eq!(median_luma(&Rgb32f::new(10, 4), 1.0), 1e-6);
         assert_eq!(median_luma(&Rgb32f::from_fn(10, 4, |_, _| [1.0; 3]), 1.0), 1.0);
+    }
+
+    #[test]
+    fn clipped_subject_with_black_borders_is_not_an_all_black_frame() {
+        let clipped = Rgb32f::from_fn(10, 4, |x, _| if (3..7).contains(&x) { [1.0; 3] } else { [0.0; 3] });
+        let black = Rgb32f::new(10, 4);
+        assert_eq!(median_luma(&clipped, 1.0), 1.0);
+        assert!(median_luma(&black, 1.0) < median_luma(&clipped, 1.0));
     }
 
     #[test]
