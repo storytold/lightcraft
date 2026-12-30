@@ -239,6 +239,26 @@ fn history_menu(f: &mut Frames, app: &mut LightcraftApp, id: PhotoId, index: usi
 }
 
 #[test]
+fn history_menu_compresses_the_active_photo_once_from_the_keyboard() {
+    let (mut app, id) = fixture();
+    let before = photo(&app, id);
+    let journal = app.session.journal.len();
+    let undo = app.session.undo.len();
+    let mut f = Frames::new();
+    history_menu(&mut f, &mut app, id, 0);
+    f.tab_to("historyMenu:0:compress", |ui| activity(&mut app, ui, id));
+    assert_eq!(photo(&app, id), before);
+    f.key(Key::Enter, |ui| activity(&mut app, ui, id));
+    f.assert_dismissed();
+    assert_one_command(&app, journal, "history.compress", json!({}));
+    assert_eq!(app.session.undo.len(), undo + 1);
+    let after = photo(&app, id);
+    assert!(after.history.len() < before.history.len());
+    assert_eq!(after.develop, before.develop);
+    assert_eq!(after.versions, before.versions);
+}
+
+#[test]
 fn sdk_history_restore_uses_model_index_through_named_reverse_and_auto_filter_and_undo() {
     for index in [2, 1] {
         let (mut app, id) = fixture();

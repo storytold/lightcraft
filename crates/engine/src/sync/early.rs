@@ -21,7 +21,7 @@ use lightcraft_catalog::{MediaKind, Photo};
 
 use super::{Listing, SyncBasis, SyncChoice, SyncProgress, SyncStep, base_hash, is_new, size_key};
 use crate::import::{ImportCandidate, ImportJob, ScanInput, ScanOutput, ScanProgress, batch_size, is_supported, scan_files};
-use crate::media::ProbeInfo;
+use crate::media::{FileProbe, ProbeInfo};
 use crate::walk::EntryKind;
 
 /// Takes each step as it is ready; `false`: nobody takes them any more (the synchronize then stops).
@@ -32,6 +32,9 @@ pub struct EarlyWork {
     /// The import of the new files, when they are to be imported.
     pub(super) job: Option<ImportJob>,
     pub(super) choice: SyncChoice,
+    /// The session's probes, as [`super::SyncWork`] takes them for the sidecars.
+    pub(super) probe: Option<FileProbe>,
+    pub(super) full_probe: Option<FileProbe>,
 }
 
 pub(super) struct Order {
