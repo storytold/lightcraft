@@ -5202,8 +5202,8 @@ fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
 }
 
 /// #7421: in a D5500 photo of snow and blue shade the fit had only noise to measure red against green by, and skin and
-/// pink turned yellow. Such a scene gives a look that leaves red as red as the sensor sees it; the same scene with a few
-/// red things in it one that strengthens it, as the camera does.
+/// pink turned yellow. Such a scene gives a look with a typical camera's colour, which strengthens red; the same scene
+/// with a few red things in it one that is learned from them.
 #[test]
 fn a_scene_without_red_does_not_turn_red_yellow() {
     let camera = Mat3([[1.8, -0.6, -0.2], [-0.3, 1.45, -0.15], [-0.1, -0.9, 2.0]]);
@@ -5239,13 +5239,27 @@ fn a_scene_without_red_does_not_turn_red_yellow() {
     let first = fit_pairs(&sensor, &reference).expect("the photo's own fit passes the gates");
     assert!(against_green(&first) < 0.95, "and turns red toward yellow: {}", against_green(&first));
     let look = fit_look(&sensor, &reference, &[], None).expect("the photo still gets the camera's tone");
-    assert!(against_green(&look) > 0.99, "{}", against_green(&look));
-    assert!(shown(&look) > 0.99, "with its chroma and hue table: {}", shown(&look));
+    assert!(against_green(&look) > 1.05, "{}", against_green(&look));
+    assert!(shown(&look) > 1.05, "with its chroma and hue table: {}", shown(&look));
 
     let (sensor, reference) = scene(true);
     let look = fit_look(&sensor, &reference, &[], None).expect("a look");
     assert!(against_green(&look) > 1.0, "{}", against_green(&look));
     assert!(shown(&look) > 1.0, "with its chroma and hue table: {}", shown(&look));
+}
+
+/// #7421: the matrix fitted to the reported D5500 photo strengthens every colour, but turns skin and pink yellow.
+#[test]
+fn a_fit_that_turns_a_colour_into_another_is_refused() {
+    use super::pairs::FitPolicy;
+    let snow = Mat3([[1.742, -0.245, -0.484], [-0.07, 1.226, -0.156], [-2.486, -1.493, 4.928]]);
+    let skin = snow.apply([0.5, 0.35, 0.3]);
+    assert!(skin[2] < 0.0, "no blue left: {skin:?}");
+    assert!(!FitPolicy::StandardPhoto.keeps_colours(&snow));
+    let camera = Mat3([[1.8, -0.6, -0.2], [-0.3, 1.45, -0.15], [-0.1, -0.9, 2.0]]);
+    assert!(FitPolicy::StandardPhoto.keeps_colours(&camera));
+    // an infrared photo's colours are no scene's
+    assert!(FitPolicy::InfraredPhoto.keeps_colours(&snow));
 }
 
 #[test]

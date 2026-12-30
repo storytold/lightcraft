@@ -132,6 +132,11 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
     fit_look_with(sensor, reference, clipped, colour, &context, None)
 }
 
+/// The colour of an average camera, in the space of the sensor proxy (the generic colour of a raw without matrices): the
+/// mean matrix of the 13 bundled camera profiles, which are alike across Canon, Fujifilm, Nikon and Sony. 36 Nikon photos
+/// that measure their colour well have about the same mean.
+pub(super) const TYPICAL_COLOUR: Mat3 = Mat3([[1.938, -0.942, 0.004], [-0.236, 1.36, -0.124], [0.022, -1.104, 2.082]]);
+
 /// The photo's look, refitted without the proxy pixels whose sensor values are clipped.
 ///
 /// A clipped raw pixel no longer records the scene's colour: with one channel held at the clip
@@ -153,9 +158,11 @@ pub(super) fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], co
 /// one and that passes, else in the generic colour, so a measured colour never costs a photo its look.
 /// An infrared photo tries the full and partial per-photo fits before using the pooled profile.
 ///
-/// A look whose own matrix ends up losing a colour ([`FitPolicy::keeps_colours`]) isn't used: the attempts are searched
-/// again for one that doesn't, without the clipped pixels. This looks at the result, not at the first search: clipped
-/// pixels alone can make a colour seem lost there, which the refit puts right.
+/// A look whose own matrix ends up losing a colour or turning it into another ([`FitPolicy::keeps_colours`]) isn't used:
+/// the attempts are searched again for one that doesn't, without the clipped pixels. This looks at the result, not at the
+/// first search: clipped pixels alone can make a colour seem lost there, which the refit puts right. When no attempt is
+/// left, the partial look takes the [`TYPICAL_COLOUR`] unless the model has a measured one: the generic colour is much
+/// paler than any camera's.
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -165,6 +172,7 @@ pub(super) fn fit_look_with(
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
+    let refused = std::cell::Cell::new(false);
     let first = |colour: Option<(Mat3, Option<HsvTable>)>| {
         let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, context) else {
             return unclipped.as_ref().and_then(|u| search_ordered(u, reference, colour, TONE_FITS, context)).map(|(look, _)| look);
@@ -183,10 +191,14 @@ pub(super) fn fit_look_with(
         if keeps(&look) {
             return Some(look);
         }
+        refused.set(true);
         let sensor = unclipped.as_ref().unwrap_or(sensor);
         search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
     };
-    let partial = || fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, measured);
+    let partial = || {
+        let colour = measured.or_else(|| refused.get().then_some(TYPICAL_COLOUR));
+        fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, colour)
+    };
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
         full(None).or_else(partial).or_else(|| full(colour))
     } else {

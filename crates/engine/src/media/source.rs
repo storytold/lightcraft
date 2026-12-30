@@ -1,7 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-/// 108: a camera look whose fit weakens a colour the photo has next to nothing of is refused (#7421).
+/// 108: a camera look that loses a colour the photo has next to nothing of, or turns it into another, is refused (#7421).
 /// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).

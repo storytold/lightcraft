@@ -366,10 +366,9 @@ const MAX_ANCHORED_CANCELLATION: f64 = 2.5;
 /// The least the matrix a photo ends up with may do to the colourfulness of any hue ([`weakest_colour`]). A camera shows
 /// colours stronger than its sensor records them: accepted fits of 37 Nikon photos have 1.16 to 2.7 here (two 0.97 and
 /// 0.83), and the 13 bundled profiles 0.97 to 1.34. A photo with next to no colour along one axis measures only noise
-/// there, which pulls the fitted weight toward 0 and passes every holdout gate, since the photo has none of that colour to
-/// get wrong. A D5500 photo of snow and blue shade kept about 0.3 of the camera's red against green, so skin and pink came
-/// out yellow (#7421). Such fits of the 37 photos had 0.15 to 0.57, and a later attempt or the refit without clipped
-/// pixels replaced them.
+/// there, which can pull the fitted weight toward 0 and passes every holdout gate, since the photo has none of that colour
+/// to get wrong. Such fits of the 37 photos had 0.15 to 0.57, and a later attempt or the refit without clipped pixels
+/// replaced them.
 const MIN_WEAKEST_COLOUR: f64 = 0.65;
 
 /// How much a matrix scales the colour of the hue it weakens most: 1 keeps the sensor's, 0 makes it grey. The smaller
@@ -388,6 +387,28 @@ fn weakest_colour(m: &Mat3) -> f64 {
     let (a, b) = (image(u), image(v));
     let (sum, area) = (dot(a, a) + dot(b, b), dot(a, a) * dot(b, b) - dot(a, b).powi(2));
     ((sum - (sum * sum - 4.0 * area).max(0.0).sqrt()) / 2.0).max(0.0).sqrt()
+}
+
+/// The furthest the matrix a photo ends up with may turn any hue, in degrees ([`largest_turn`]). The noise that
+/// [`MIN_WEAKEST_COLOUR`] is about can also strengthen the colour the photo has little of, in a wrong direction. A NIKON
+/// D5500 photo of snow and blue shade got blue = -2.5·R - 1.5·G + 4.9·B, which fits its blues and takes all the blue out
+/// of skin and pink: they came out yellow, turned by 83 degrees (#7421); its other fits have 79 to 95. Of those 37 photos a
+/// D3100 one of a road under a blue sky has 63, and its fit is still nearer to the camera's JPEG than the
+/// [typical colour](super::look_fit::TYPICAL_COLOUR). The other 36 have at most 38.
+const MAX_HUE_TURN: f64 = 70.0;
+
+/// How far a matrix turns the hue it turns most, in degrees of OkLab hue, for pale colours all around the hue circle.
+fn largest_turn(m: &Mat3) -> f64 {
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020, oklab_to_2020};
+    (0..24u8)
+        .map(|step| {
+            let hue = f64::from(step) * std::f64::consts::TAU / 24.0;
+            let pale = oklab_to_2020([0.6, (0.06 * hue.cos()) as f32, (0.06 * hue.sin()) as f32]);
+            let shown = lab_to_lch(oklab_from_2020(m.apply_f32(pale)))[2];
+            let turn = (f64::from(shown) - hue).rem_euclid(std::f64::consts::TAU);
+            turn.min(std::f64::consts::TAU - turn).to_degrees()
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Solve the ridge-regularised least squares `M·gram = cross` with the pair grey to grey added at
@@ -422,9 +443,10 @@ impl FitPolicy {
         self == Self::InfraredPhoto || plausible_matrix(matrix)
     }
 
-    /// Whether a matrix fitted to one photo keeps the colour of every hue ([`MIN_WEAKEST_COLOUR`]).
+    /// Whether a matrix fitted to one photo keeps every hue's colour ([`MIN_WEAKEST_COLOUR`]) and place
+    /// ([`MAX_HUE_TURN`]).
     pub(super) fn keeps_colours(self, matrix: &Mat3) -> bool {
-        self != Self::StandardPhoto || weakest_colour(matrix) >= MIN_WEAKEST_COLOUR
+        self != Self::StandardPhoto || (weakest_colour(matrix) >= MIN_WEAKEST_COLOUR && largest_turn(matrix) <= MAX_HUE_TURN)
     }
 }
 

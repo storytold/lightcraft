@@ -540,7 +540,7 @@
 - LightCraft learns a raw's starting colour from the JPEG the camera stored in it. A photo of almost only white and blue,
   such as people in the snow, has too little red to learn from, and its few reds, pinks and faces could come out yellow
   or green. Such a colour is now refused, and the photo starts from its camera's measured colour where LightCraft has
-  one, or from the neutral look, whose reds are red but paler than in the camera's JPEG (issue #7421).
+  one, or else from the average colour of the cameras it knows (issue #7421).
 
 ## 0.24.0 (2026-12-24)
 
