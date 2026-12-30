@@ -374,6 +374,9 @@ pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) ->
 
 /// [`files_in`] that asks the disk for nothing more once `cancel` is set (what it found is part of it then).
 pub(crate) fn files_in_until(root: &Path, limits: Limits, keep: impl FnMut(&Path) -> bool, cancel: &std::sync::atomic::AtomicBool) -> Walked {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Walked::default();
+    }
     walk(root, None, limits, keep, |_| true, None, Asked { cancel: Some(cancel), ..Asked::default() })
 }
 
@@ -423,7 +426,7 @@ fn walk(
             continue;
         }
         let modified = if note.as_ref().is_some_and(|n| n.1) { settled_time(&path) } else { None };
-        let Ok(rd) = std::fs::read_dir(&path) else {
+        let Ok(mut rd) = std::fs::read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
             continue;
         };
@@ -431,7 +434,8 @@ fn walk(
         // (the folder's listing, for who asked for it; all of it unless something below says otherwise)
         let mut listed = note.is_some().then(Vec::new);
         let mut complete = true;
-        for e in rd.take_while(|_| !stopped()) {
+        // (asked before each entry, which can be a read of its own)
+        for e in std::iter::from_fn(|| if stopped() { None } else { rd.next() }) {
             let Ok(e) = e else {
                 out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
