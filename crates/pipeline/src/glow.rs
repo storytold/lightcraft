@@ -145,6 +145,7 @@ fn field_from_seed(extraction: Extraction, s: &DevelopSettings, px_per_long: f64
     let Extraction { full, seed, diffusion_frame, .. } = extraction;
     let g = &s.effects.glow;
     let amount = bounded(g.amount, 0.0, 100.0, 0.0) / 100.0;
+    let amount = if g.style == GlowStyle::Streak { amount * 0.9 } else { amount };
     let spread = bounded(g.spread, 0.0, 100.0, 50.0) / 100.0;
     let warmth = bounded(g.warmth, -100.0, 100.0, 0.0) / 100.0;
     let softness = bounded(g.softness, 0.0, 100.0, 50.0) / 100.0;
@@ -189,14 +190,24 @@ impl Field {
         let (amount, tint) = (self.amount, self.tint);
         match &self.light {
             LightGrid::Additive(light) => {
-                add_light(img, origin, full, light, None, |_, glow| std::array::from_fn(|c| amount * glow[c] * tint[c]));
+                let to_srgb = REC2020.to_space(&SRGB);
+                add_light(img, origin, full, light, None, |p, glow| {
+                    let amount = amount * additive_transmission(p, &to_srgb);
+                    std::array::from_fn(|c| amount * glow[c] * tint[c])
+                });
             }
             LightGrid::Diffusion(light) => {
-                let blend = amount * 0.52;
+                let blend = amount * 0.42;
                 let coverage = self.diffusion_frame.as_ref().and_then(|f| f.warp.as_ref().map(|warp| (warp, f.out_to_oriented(full.0, full.1))));
                 add_light(img, origin, full, light, coverage, |p, glow| {
                     let covered = glow[3].clamp(0.0, 1.0);
-                    std::array::from_fn(|c| blend * (glow[c] * tint[c] - covered * p[c]))
+                    let delta = std::array::from_fn(|c| glow[c] * tint[c] - covered * p[c]);
+                    let receiver = luminance(p).max(0.0);
+                    let excess = luminance(delta).max(0.0);
+                    // Roll off positive spill with a smaller allowance in deep shadows.
+                    let allowance = 0.025 + receiver * (1.0 + 8.0 * receiver);
+                    let blend = blend / (1.0 + excess / allowance);
+                    delta.map(|v| blend * v)
                 });
             }
             LightGrid::Halation(light) => {
@@ -209,6 +220,23 @@ impl Field {
             }
         }
     }
+}
+
+fn additive_transmission(p: [f32; 3], to_srgb: &Mat3) -> f32 {
+    let [r, g, b] = to_srgb.apply_f32(p);
+    let peak = r.max(g).max(b);
+    if !peak.is_finite() || peak <= 0.60 {
+        return 1.0;
+    }
+    // Channel range also detects yellow and orange when two channels are near white.
+    let saturation = 1.0 - r.min(g).min(b).max(0.0) / peak;
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let bright = smooth((peak - 0.60) / 0.40);
+    let chromatic = smooth((saturation - 0.15) / 0.55);
+    1.0 - 0.92 * bright * chromatic
 }
 
 pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, px_per_long: f64) {
@@ -613,6 +641,42 @@ mod tests {
     }
 
     #[test]
+    fn additive_styles_protect_bright_yellows_and_oranges() {
+        let src = lamp();
+        let full = (src.width, src.height);
+        let to_working = SRGB.to_space(&REC2020);
+        for style in [GlowStyle::Bloom, GlowStyle::Motion, GlowStyle::Streak] {
+            let field = field(&src, &settings(style), full, 129.0).expect("an additive light field");
+            let added = |p: [f32; 3]| {
+                let mut receiver = Rgb32f::filled(1, 1, p);
+                field.add_to(&mut receiver, (72, 64), full);
+                receiver.get(0, 0)[0] - p[0]
+            };
+            let neutral = added([1.0; 3]);
+            assert!(neutral > 0.0);
+            for srgb in [[1.0, 1.0, 0.02], [1.0, 0.45, 0.02]] {
+                assert!(added(to_working.apply_f32(srgb)) < neutral / 5.0, "{style:?} protects {srgb:?}");
+            }
+            for p in [[0.03, 0.01, 0.0], [3.0; 3]] {
+                assert!((added(p) - neutral).abs() < neutral / 100.0, "{style:?} keeps its scatter on {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn streak_scatter_has_less_energy_than_motion() {
+        let src = lamp();
+        let total = |style| {
+            let mut out = src.clone();
+            apply(&mut out, &settings(style), 129.0);
+            out.data.iter().zip(&src.data).map(|(p, base)| p[0] - base[0]).sum::<f32>()
+        };
+        let motion = total(GlowStyle::Motion);
+        let streak = total(GlowStyle::Streak);
+        assert!(streak < motion && streak > 0.8 * motion, "Motion {motion}, Streak {streak}");
+    }
+
+    #[test]
     fn halation_favors_the_dark_side_of_a_strong_highlight_edge() {
         let src = Rgb32f::from_fn(384, 96, |x, y| {
             let value = match x {
@@ -684,6 +748,21 @@ mod tests {
         assert!(diffusion.get(80, 32)[0] < src.get(80, 32)[0], "Diffusion softens brighter detail");
         assert!(diffusion.get(81, 32)[0] > src.get(81, 32)[0], "Diffusion lifts darker detail");
         assert!(diffusion.get(176, 32)[0] > 1.0, "Diffusion keeps HDR headroom");
+    }
+
+    #[test]
+    fn diffusion_limits_strong_spill_in_deep_shadows() {
+        let src = lamp();
+        let full = (src.width, src.height);
+        let field = field(&src, &settings(GlowStyle::Diffusion), full, 129.0).expect("a diffusion field");
+        let lift = |base| {
+            let mut receiver = Rgb32f::filled(1, 1, [base; 3]);
+            field.add_to(&mut receiver, (69, 64), full);
+            receiver.get(0, 0)[0] - base
+        };
+        let shadow = lift(0.01);
+        let midtone = lift(0.20);
+        assert!(shadow > 0.0 && shadow < midtone / 2.0, "shadow lift {shadow}, midtone lift {midtone}");
     }
 
     #[test]

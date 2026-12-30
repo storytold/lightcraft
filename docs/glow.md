@@ -4,8 +4,8 @@ Effects > Glow adds non-destructive light scattering. Raise Glow above zero to e
 style selector and advanced controls. Double-click a slider to reset it, or reset Effects.
 
 - **Bloom** diffuses extracted highlights into their surroundings.
-- **Diffusion** blends a broad scatter from midtones and highlights into the photo. This lowers
-  local contrast for a soft-focus look while keeping fine detail visible and gently lifting shadows.
+- **Diffusion** blends a broad scatter from midtones and highlights into the photo. It lowers local
+  contrast for a soft-focus look while retaining fine detail and limiting spill into deep shadows.
 - **Halation** adds a narrow, warm fringe on the dark side of strong highlight edges. Bright cores
   and weak transitions receive little tint.
 - **Motion** trails highlight light in one direction.
@@ -35,13 +35,15 @@ The Glow light key (`glow::key`) covers the Glow settings.
 
 A grid with at most 768 pixels per edge area-averages extracted radiance so small lamps survive
 reduction. Fractional box radii approximate Gaussian scattering without slider dead zones.
-Diffusion blends the scatter with the original pixels according to the covered area in the blur.
-This keeps frame edges from darkening and confines the blend to the photo, including on reduced
-proxies. Halation combines a concentrated inner scatter with a softer tail. Its response limits
+Bloom, Motion and Streak reduce the incoming scatter on bright, saturated colours using the linear
+sRGB peak and channel range. Diffusion limits strong spill into darker pixels and uses the covered
+area in the blur to keep frame edges from darkening, including on reduced proxies.
+Halation combines a concentrated inner scatter with a softer tail. Its response limits
 light from weak and very bright sources, and reduces the contribution on brighter pixels.
-A causal exponential filter follows the selected angle for Motion; Streak averages the forward
-and reverse filters. Each directional pass is linear in the grid size, without repeated point
-stamps or edge replication. Scattering reads zero radiance outside the frame.
+A causal exponential filter follows the selected angle for Motion. Streak averages the forward
+and reverse filters and uses 90% of their averaged energy. Each directional pass is linear in the
+grid size, without repeated point stamps or edge replication. Scattering reads zero radiance
+outside the frame.
 A peak-aware perceptual highlight knee retains saturated emitters. Glow runs on the CPU only: the GPU renderer performs a readback and
 upload when Glow is enabled. Zoom-window renders of frames up to 2.5 MP
 render the whole frame and crop it (exact). A window of a larger frame adds the light field of the
