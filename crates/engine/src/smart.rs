@@ -959,6 +959,12 @@ impl Existing {
 /// `from` under a name no identity test recognises (a share under another host name, a second
 /// mount), and then the file found at the destination is the preview itself (issue #6896).
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
+    migrate_tracked(from, to, what, &|_, _| true)
+}
+
+/// [`migrate`] on a worker: `go(done, total)` is called before each preview and stops it when it returns false; the
+/// previews not reached stay in `from`.
+pub(crate) fn migrate_tracked(from: &Path, to: &Path, what: Existing, go: &dyn Fn(usize, usize) -> bool) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
     let (mut previews, aside) = scan(from);
     // previews set aside that can't go back: handled first, as one is in the way of its name's proof
@@ -986,7 +992,11 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     if what == Existing::Leave {
         return (done, failed);
     }
-    for src in stuck.into_iter().chain(previews) {
+    let total = stuck.len() + previews.len();
+    for (at, src) in stuck.into_iter().chain(previews).enumerate() {
+        if !go(at, total) {
+            break;
+        }
         // a preview set aside goes to the destination under its own name
         let Some((name, shard)) = src.file_name().and_then(|n| n.to_str()).and_then(|n| Some((without_aside(n).0, n.get(..2)?))) else { continue };
         let dst = to.join(shard).join(name);
@@ -1026,6 +1036,66 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         }
     }
     (done, failed)
+}
+
+/// Before a move to `to` on a worker: put a second copy of each complete smart preview in `from` at its name in `to`
+/// (a hard link on the same volume, else a copy written atomically) and leave `from` as it is, so photos keep reading
+/// their previews there until the folder setting changes; [`migrate`] then removes the first copies. Nothing at a
+/// name in `to` is replaced: a preview already there (`from` itself under another name included) is left, and so is
+/// anything else, for [`migrate`] to deal with and report. Previews a crash set aside are left for it too.
+/// `go(done, total)` is called before each preview and stops it when it returns false → the copies made, which
+/// [`remove_copies`] takes away when the move is called off.
+pub(crate) fn place_copies(from: &Path, to: &Path, go: &dyn Fn(usize, usize) -> bool) -> Vec<PathBuf> {
+    let (previews, _) = scan(from);
+    let total = previews.len();
+    let mut made = Vec::new();
+    for (at, src) in previews.iter().enumerate() {
+        if !go(at, total) {
+            break;
+        }
+        let Some((name, shard)) = src.file_name().and_then(|n| n.to_str()).and_then(|n| Some((n, n.get(..2)?))) else { continue };
+        let dst = to.join(shard).join(name);
+        if !matches!(held(src), Ok(Held::Complete)) || !matches!(held(&dst), Ok(Held::Free)) {
+            continue;
+        }
+        let parent = dst.parent().unwrap_or(to);
+        // only the shard, as in [`migrate`]
+        if !parent.is_dir() && std::fs::create_dir(parent).is_err() {
+            continue;
+        }
+        let placed = match std::fs::hard_link(src, &dst) {
+            Ok(()) => Ok(()),
+            // something took the name meanwhile: it stays
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) => std::fs::read(src).and_then(|b| {
+                if matches!(held(&dst), Ok(Held::Free)) {
+                    lightcraft_catalog::safe_file::write_atomic(&dst, &b)
+                } else {
+                    Err(std::io::ErrorKind::AlreadyExists.into())
+                }
+            }),
+        };
+        if placed.is_ok() {
+            made.push(dst);
+        }
+    }
+    made
+}
+
+/// Take away the copies [`place_copies`] made for a move that was called off, and the shards left empty.
+pub(crate) fn remove_copies(made: &[PathBuf]) {
+    for path in made {
+        if let Err(e) = std::fs::remove_file(path)
+            && !missing(&e)
+        {
+            log::warn!("smart previews: {}: {e}", path.display());
+        }
+    }
+    let shards: std::collections::BTreeSet<&Path> = made.iter().filter_map(|p| p.parent()).collect();
+    for shard in shards {
+        // (only an empty one goes)
+        let _ = std::fs::remove_dir(shard);
+    }
 }
 
 /// Put the preview set aside at `aside` back under `name`, never over a file that has that name

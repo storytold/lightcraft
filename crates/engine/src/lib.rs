@@ -1298,6 +1298,12 @@ pub struct Session {
     pub slide_backdrop: std::sync::Arc<slide::BackdropCache>,
     /// Where smart previews are kept when not in the library folder (persisted in prefs.json).
     pub smart_previews_dir: Option<std::path::PathBuf>,
+    /// A change of the Smart Previews folder running on a worker, and the result of the last one until it is taken
+    /// ([`cmd::previews::relocate`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    smart_relocation: Option<cmd::previews::relocate::Relocation>,
+    #[cfg(not(target_arch = "wasm32"))]
+    smart_relocated: Option<std::result::Result<serde_json::Value, String>>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
     /// library opens (0 = never; persisted in prefs.json). See `cmd/browse.rs`.
     pub forget_local_days: u32,
@@ -1497,6 +1503,10 @@ impl Session {
             import_leftovers: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_relocation: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_relocated: None,
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
@@ -1629,6 +1639,8 @@ impl Session {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        cmd::previews::relocate::pump(self);
+        #[cfg(not(target_arch = "wasm32"))]
         cmd::previews::line_up_follow_ups(self);
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
@@ -1657,11 +1669,11 @@ impl Session {
         self.starting_waiting = false;
     }
 
-    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, or the
-    /// follow-up of a preview build.
+    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, the
+    /// follow-up of a preview build, or the next step of a Smart Previews folder change.
     pub fn has_waiting(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.follow_ups.is_empty() {
+        if !self.follow_ups.is_empty() || self.smart_relocation.is_some() {
             return true;
         }
         !self.activity.waiting().is_empty()
