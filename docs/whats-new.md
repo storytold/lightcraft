@@ -573,6 +573,11 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Cancelling a quit keeps an import that had not started
+- After Quit Anyway at the question about running tasks, LightCraft may still ask about changes it couldn't save. Cancel
+  there now also brings back an import that had its files but had not started yet, with the choices made for it. Its
+  photos were left out without a word (issue #7455).
+
 ### LUT profiles look the same in every colour space
 - With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
   sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
