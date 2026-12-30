@@ -3356,13 +3356,9 @@ impl Session {
                         if new.spots.iter().any(|s| !s.on_photo)
                             && let Some(frame) = self.mask_frame(*id, &new)
                         {
-                            // (one the photo had is where the picture showed it before this edit)
                             let now = self.develop_of(*id).filter(|now| now.orientation == new.orientation);
                             let old = now.and_then(|now| Some((self.mask_frame(*id, &solved(&now))?, now)));
-                            for spot in &mut new.spots {
-                                let had = old.as_ref().filter(|(_, now)| now.spots.contains(spot));
-                                lightcraft_pipeline::mask_space::attach_spot(spot, had.map_or(&frame, |(old, _)| old));
-                            }
+                            attach_solved_spots(&mut new.spots, &frame, old.as_ref().map(|(frame, now)| (frame, &**now)));
                         }
                         changed.insert(*at, Arc::new(new));
                     }
@@ -4546,6 +4542,31 @@ fn spots_need_upright(now: &DevelopSettings, d: &DevelopSettings) -> bool {
     use lightcraft_pipeline::upright::needs_resolution;
     let left = || needs_resolution(now) && d.spots.iter().any(|s| !s.on_photo && now.spots.contains(s));
     !d.spots.is_empty() && (needs_resolution(d) || left())
+}
+
+/// Put `spots`, of settings whose automatic Upright has just been worked out, on the photo: those the edit brought by the
+/// frame `new` of these settings, those the photo had by its frame before the edit (`old`, with its settings), where the
+/// picture showed them.
+fn attach_solved_spots(
+    spots: &mut [lightcraft_develop::Spot],
+    new: &lightcraft_pipeline::geometry::Frame,
+    old: Option<(&lightcraft_pipeline::geometry::Frame, &DevelopSettings)>,
+) {
+    use lightcraft_pipeline::mask_space::attach_spot;
+    for spot in spots.iter_mut().filter(|s| !s.on_photo) {
+        let Some((frame, now)) = old.filter(|(_, now)| now.spots.contains(spot)) else {
+            attach_spot(spot, new);
+            continue;
+        };
+        let mut had = spot.clone();
+        attach_spot(&mut had, frame);
+        if lightcraft_pipeline::upright::needs_resolution(now) {
+            *spot = had;
+        } else if had.on_photo {
+            // the photo's own would be on it already ([`Session::place_spots`] knew that frame): the edit brought its equal
+            attach_spot(spot, new);
+        }
+    }
 }
 
 /// `settings` with `spots` for its own, if there are any.

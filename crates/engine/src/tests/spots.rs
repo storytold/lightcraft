@@ -541,6 +541,30 @@ fn askew(dir: &super::TestDir) -> Session {
     s
 }
 
+/// A paste can bring a spot equal to one the photo has. It then goes where the pasted settings show it, like any other
+/// pasted spot, and the photo's own stays on its content.
+#[test]
+fn a_pasted_spot_equal_to_the_photos_own_is_placed_by_the_pasted_settings() {
+    let dir = super::TestDir::new("spot-upright-equal");
+    let mut s = askew(&dir);
+    let id = s.active().unwrap();
+    let mut old = (*s.develop_of(id).unwrap()).clone();
+    old.spots = vec![old_spot()];
+    let mut edited = old.clone();
+    (edited.geometry.upright, edited.geometry.upright_transform, edited.geometry.scale) = (lightcraft_develop::Upright::Level, None, 120.0);
+    for pasted in [true, false] {
+        let op = lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(old.clone()), label: "Old".into(), edited: None };
+        s.catalog.apply(op).unwrap();
+        let supplied = crate::Supplied { spots: pasted, ..Default::default() };
+        let op = s.develop_op_supplied(id, edited.clone(), "Paste", supplied).unwrap();
+        s.commit("Paste", op).unwrap();
+        assert!(spots(&s)[0].on_photo);
+        let shown = s.spots_on_frame(id, &s.develop_of(id).unwrap())[0].points[0];
+        let place = if pasted { shown } else { spots(&s)[0].points[0] };
+        assert!(place.dist(old_spot().points[0]) < 1e-3, "pasted: {pasted}, {place:?}");
+    }
+}
+
 /// A spot of a photo whose automatic Upright has no correction yet, just added or from before, goes on the photo where the
 /// corrected picture shows it, whatever the edit that puts it there changes besides.
 #[test]
