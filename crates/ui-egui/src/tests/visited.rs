@@ -216,6 +216,23 @@ fn the_maps_location_filter_does_not_choose_what_other_views_select() {
     }
 }
 
+/// A script can make a photo the active one that isn't among those selected: the Map must not edit one it doesn't show.
+#[test]
+fn forward_to_the_map_does_not_keep_a_hidden_photo_active() {
+    let mut h = demo();
+    let all: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
+    let (untagged, first, second) = (all[0], all[1], all[2]);
+    run(&mut h, "photo.removeGps", json!({"ids": [untagged]}));
+    run(&mut h, "photo.setGps", json!({"ids": [first, second], "lat": 48.9, "lon": 2.3}));
+    run(&mut h, "view.map", json!({}));
+    run(&mut h, "map.locationFilter", json!({"mode": "tagged"}));
+    run(&mut h, "library.select", json!({"ids": [first]}));
+    press(&mut h, "back");
+    run(&mut h, "library.select", json!({"ids": [second], "active": untagged}));
+    press(&mut h, "forward");
+    assert_eq!((h.app.ui.view, active(&h)), (ViewMode::Map, first));
+}
+
 /// A filter set since Compare was left can hide its photos: the rating keys act on a photo on show, not on one beside it.
 #[test]
 fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {

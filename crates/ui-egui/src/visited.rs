@@ -324,7 +324,9 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<Option<String>,
     let compares = matches!(place.view, ViewMode::Compare | ViewMode::Survey);
     if !same || compares || app.session.narrow.is_some() {
         let shown: std::collections::HashSet<_> = app.session.visible().iter().copied().collect();
-        if same && !compares && app.session.selection.ids.iter().all(|id| shown.contains(id)) {
+        // (the active photo can be another than the selected ones)
+        let now = &app.session.selection;
+        if same && !compares && now.ids.iter().chain(&now.active).all(|id| shown.contains(id)) {
             return Ok(unsaved);
         }
         let on_show = |from: &Selection| {
