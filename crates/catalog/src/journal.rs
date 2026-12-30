@@ -256,7 +256,7 @@ pub const FORMATS: &[Format] = &[
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
-    format(42, "the photo's as-shot white (#4432)", FIELDS, "`Photo.as_shot_physical`"),
+    format(42, "the photo's as-shot white (#4432)", NEW_OP, "`Photo.as_shot_physical`, `Op::SetAsShotPhysical`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -1772,6 +1772,7 @@ impl Journal {
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::AddPhoto { photo } if as_shot && photo.as_shot_physical.is_some() => return true,
+                Op::SetAsShotPhysical { .. } if as_shot => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
                 Op::AddPhoto { photo } if recipe && has_fuji_recipe_metadata(&photo.meta) => return true,

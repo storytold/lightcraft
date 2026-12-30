@@ -1011,23 +1011,28 @@ impl SidecarReload {
     /// `sc` as photo `base` reads it: a reload can change how the packet's white balance is read.
     fn read_for(&self, base: &Photo, sc: crate::sidecar::SidecarData) -> Result<crate::sidecar::SidecarData> {
         let target = crate::crs::Target::for_photo(base);
-        if target == self.target {
+        // The file changed, so its probe read the white the new file gives: a packet read against the
+        // photo's earlier baseline is read again from that one (#4432).
+        let as_shot = self.info.as_shot_physical;
+        if target == self.target && as_shot == base.as_shot_physical {
             return Ok(sc);
         }
-        reparsed(&self.text, target, self.region_frame, &sc, sc.frame).map_err(EngineError::Other)
+        reparsed(&self.text, target, self.region_frame, &sc, sc.frame, as_shot).map_err(EngineError::Other)
     }
 }
 
-/// Packet `text` parsed again, with the file orientation `like` (an earlier read of it) took and in stored frame
-/// `frame`. (A frame is prepared once on a parsed packet: preparing can take the crop out of it.)
+/// Packet `text` parsed again, with the file orientation `like` (an earlier read of it) took, in stored frame
+/// `frame`, and against the as-shot white `as_shot` as a relative-scale packet's anchor (#4432). (A frame is
+/// prepared once on a parsed packet: preparing can take the crop out of it.)
 fn reparsed(
     text: &str,
     target: crate::crs::Target,
     region_frame: lightcraft_meta::RegionFrame,
     like: &crate::sidecar::SidecarData,
     frame: Option<crate::sidecar::StoredFrame>,
+    as_shot: Option<(f64, f64)>,
 ) -> std::result::Result<crate::sidecar::SidecarData, String> {
-    let mut sc = crate::sidecar::parse_sidecar_with(text, target, region_frame)?;
+    let mut sc = crate::sidecar::parse_sidecar_with_as_shot(text, target, region_frame, as_shot)?;
     sc.orientation = like.orientation;
     if sc.needs_frame() {
         sc.prepare_frame(frame);
@@ -1052,7 +1057,7 @@ fn changed_file(
     let info = probe?(path).ok().filter(|info| crate::sidecar::content_changed(photo, info))?;
     if let Some(frame) = info.stored_frame()
         && sc.frame != Some(frame)
-        && let Ok(again) = reparsed(&text, target, region_frame, sc, Some(frame))
+        && let Ok(again) = reparsed(&text, target, region_frame, sc, Some(frame), info.as_shot_physical)
     {
         *sc = again;
     }
@@ -1238,7 +1243,7 @@ fn read_sidecars(
         }
         // (before the probe: a file that changes after this is not the one a held crop is acknowledged for)
         let stamp = FileStamp::read(&path);
-        let sc = read_sidecar(&path, naming, target, probe).map(|(mut sc, text)| {
+        let sc = read_sidecar(&path, naming, target, photo.as_shot_physical, probe).map(|(mut sc, text)| {
             if let Some(reload) = changed_file(&photo, &path, &mut sc, text, (target, naming.region_frame), full_probe) {
                 reloads.push((photo.id, reload));
             }
@@ -1266,6 +1271,7 @@ fn read_sidecar(
     path: &str,
     naming: SidecarLookup,
     target: crate::crs::Target,
+    as_shot: Option<(f64, f64)>,
     probe: Option<&crate::media::FileProbe>,
 ) -> std::result::Result<(crate::sidecar::SidecarData, String), String> {
     let file = naming.find(path).ok_or_else(|| "no XMP sidecar".to_string())?;
@@ -1274,7 +1280,7 @@ fn read_sidecar(
         return Err(format!("{}: too large for an XMP sidecar", file.display()));
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut sc = crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
+    let mut sc = crate::sidecar::parse_sidecar_with_as_shot(&text, target, naming.region_frame, as_shot)
         .map(|sc| sc.with_file_orientation(path))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     framed(&mut sc, path, probe);

@@ -53,6 +53,13 @@ pub fn names_as_shot_white(c: &ColorData, wb_multipliers: Option<[f32; 3]>) -> b
     c.as_shot_white_xy.is_some() || c.as_shot_neutral.is_some() || wb_multipliers.is_some_and(|m| m.iter().all(|v| *v > 0.0 && v.is_finite()))
 }
 
+/// Whether the file states its as-shot white as coordinates that are a white point: finite, and
+/// inside the chromaticity triangle (x, y > 0 and x + y < 1). Multipliers are gains, not
+/// coordinates, and only a colour model turns them into a white (#4432).
+pub fn states_white_point(c: &ColorData) -> bool {
+    c.as_shot_white_xy.is_some_and(|xy| xy.x.is_finite() && xy.y.is_finite() && xy.x > 0.0 && xy.y > 0.0 && xy.x + xy.y < 1.0)
+}
+
 pub fn camera_to_xyz_d50(color: &ColorData, white: Xy) -> Mat3 {
     crate::bridge::from_craft_mat3(craft_develop::sensor::color::camera_to_xyz_d50(
         &crate::bridge::to_craft_color_data(color),

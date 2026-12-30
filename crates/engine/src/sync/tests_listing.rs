@@ -227,10 +227,49 @@ fn review_unverified_crop_is_news_even_when_its_numbers_match() {
     let before = p.develop.clone();
     let failed: crate::media::FileProbe = Arc::new(|_| Err("file probe failed".into()));
     assert!(sidecar_has_news((&catalog, &[]), &p, owner(SidecarNaming::Stem), &Listing::default(), Some(&failed), &FrameProbes::default()));
-    let (sc, _) = read_sidecar(path.to_str().unwrap(), owner(SidecarNaming::Stem), crate::crs::Target::for_photo(&p), Some(&failed)).unwrap();
+    let (sc, _) =
+        read_sidecar(path.to_str().unwrap(), owner(SidecarNaming::Stem), crate::crs::Target::for_photo(&p), p.as_shot_physical, Some(&failed)).unwrap();
     assert!(sc.warnings.iter().any(|w| w.fields.iter().any(|f| f.starts_with("Crop ("))));
     crate::sidecar::merge_into(&mut p, &sc, &[], "");
     assert_eq!(p.develop, before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Sync reads a photo's sidecar against the photo's own as-shot white: on the relative scale a
+/// packet that states a custom white but no `AsShotTemperature` is anchored at it, so a newer
+/// sidecar cannot reset the photo to As Shot (#4432).
+#[test]
+fn a_sidecar_is_read_against_the_photos_as_shot_white() {
+    let dir = std::env::temp_dir().join(format!("lc-sidecar-anchor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("photo.jpg");
+    std::fs::write(&path, b"synthetic photo").unwrap();
+    let text = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:WhiteBalance="Custom" crs:Temperature="3650" crs:Tint="-2.0"/></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(path.with_extension("xmp"), text).unwrap();
+    let mut catalog = Catalog::new();
+    let mut p = (*photo(&mut catalog, &path)).clone();
+    // a raw whose white balance is relative to its as-shot look, and the white its file recorded
+    p.kind = lightcraft_catalog::MediaKind::Raw;
+    p.source_relative_wb = Some(true);
+    p.as_shot_physical = Some((5200.0, 3.0));
+    let target = crate::crs::Target::for_photo(&p);
+    assert_eq!(target, crate::crs::Target::RawRelative, "the packet is read on the relative scale");
+    let file = path.to_string_lossy().to_string();
+    let (reloads, read) = read_sidecars(
+        vec![(Arc::new(p.clone()), file.clone(), owner(SidecarNaming::Stem), target)],
+        &std::sync::atomic::AtomicBool::new(false),
+        |_| {},
+        None,
+        None,
+    );
+    assert!(reloads.is_empty(), "nothing probed the file");
+    let (_, _, _, read) = &read[0];
+    let read = read.as_ref().expect("the sidecar read");
+    // The same packet without that anchor reads as another white: the reader must pass the photo's
+    // own on, or the sync resets a custom white to As Shot.
+    let (bare, _) = read_sidecar(&file, owner(SidecarNaming::Stem), target, None, None).unwrap();
+    assert_ne!(read.develop, bare.develop, "the sidecar was read against the photo's as-shot white");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

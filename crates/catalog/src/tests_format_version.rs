@@ -1056,6 +1056,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
             Op::SetHistoryExports { .. } => 40,
+            Op::SetAsShotPhysical { .. } => 41,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -1075,6 +1076,7 @@ fn op_variants_are_versioned() {
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
         Op::SetHistoryExports { id, serials: Vec::new() },
+        Op::SetAsShotPhysical { id, anchor: None },
     ];
     let mut versions = Vec::new();
     for op in &added {

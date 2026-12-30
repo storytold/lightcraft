@@ -368,6 +368,7 @@ impl Op {
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
+            | Op::SetAsShotPhysical { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {
                 album.photos.iter().for_each(|p| out(*p));

@@ -468,6 +468,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
+            | Op::SetAsShotPhysical { id, .. }
             | Op::SetSourceWb { id, .. } => {
                 ids.insert(*id);
             }
@@ -541,6 +542,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::SetLensChecked { .. }
             | Op::SetSidecarReadProfile { .. }
             | Op::SetAsShotWb { .. }
+            | Op::SetAsShotPhysical { .. }
             | Op::SetSourceWb { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
