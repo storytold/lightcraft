@@ -321,7 +321,8 @@ fn invalid(msg: impl Into<String>) -> EngineError {
 }
 
 impl SyncInput {
-    /// The scan of folder `path`: a folder the library holds photos in, not the startup disk. A
+    /// The scan of folder `path`: a folder the library holds photos in (or one made through
+    /// LightCraft, which may still be empty), not the startup disk. A
     /// whole disk or share, or a folder that holds disks (`/Volumes`, `/mnt`…), only with `disk`
     /// (as for Remove Disk from Library: its missing photos can be a whole disk's).
     pub fn new(s: &mut Session, path: &str, disk: bool) -> Result<SyncInput> {
@@ -334,10 +335,15 @@ impl SyncInput {
         }
         let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
         let ids = s.catalog.query(&f, &Sort::default());
-        if ids.is_empty() {
+        if ids.is_empty() && !s.catalog.holds_made_folder(path) {
             return Err(invalid(format!("{path}: no photo in the library was imported from it")));
         }
-        if !disk && (lightcraft_catalog::folders::is_disk_root(path) || crate::cmd::library::covers_other_disks(s, path, &ids)) {
+        // (a folder made through LightCraft above the mounts, empty, has no photo to show its disks)
+        if !disk
+            && (lightcraft_catalog::folders::is_disk_root(path)
+                || lightcraft_catalog::folders::holds_disks(path)
+                || crate::cmd::library::covers_other_disks(s, path, &ids))
+        {
             return Err(invalid(format!("{path} is a whole disk or holds disks: pass `disk: true` to synchronize it")));
         }
         let (scan, _) = ScanInput::new(s, &[path.to_string()]);
@@ -873,9 +879,11 @@ impl Session {
     }
 
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
-    /// the folder holds the same photos, none of them changed, and the library's imported profiles
-    /// (which the scan read the sidecars in) are the ones it had. What the person was shown is what
-    /// gets done. Used once. (Changes elsewhere in the library don't matter.) What the app fills in by itself doesn't
+    /// the folder is still in the folder list (it holds photos, or was made through LightCraft and
+    /// not removed from the library since), it holds the same photos, none of them changed, and the
+    /// library's imported profiles (which the scan read the sidecars in) are the ones it had. What
+    /// the person was shown is what gets done. Used once. (Changes elsewhere in the library don't
+    /// matter.) What the app fills in by itself doesn't
     /// count, regions the background detector made among it, but any change to those regions through an undo step (a user's resize or
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
@@ -889,8 +897,11 @@ impl Session {
         now.sort();
         then.sort();
         // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
+        // (an empty made folder removed from the library since holds the same photos, none, but a new scan of it
+        // would be refused)
         let unchanged = *c.luts == *self.lut_profiles
             && now == then
+            && (!now.is_empty() || self.catalog.holds_made_folder(path))
             && c.seen.iter().all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == region_edits(self, p.id))
             && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
         unchanged.then_some(c)

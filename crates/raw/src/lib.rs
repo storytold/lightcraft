@@ -150,8 +150,9 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
 /// colour data, as-shot white balance, opcode lists (embedded lens corrections), metadata — read
 /// from the headers without decompressing the pixel data, for imports. Equal to
-/// [`RawImage::info`] of the decoded image. Black and white levels are not included (some formats
-/// measure them from the samples).
+/// [`RawImage::info`] of the decoded image, except for the `baseline_exposure` of a CR3: a full
+/// decode adds any white headroom it measures in the samples. Black and white levels are not
+/// included (some formats measure them from the samples).
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
@@ -302,7 +303,8 @@ pub struct RawImage {
 pub use craft_develop::sensor::Normalized;
 
 impl RawImage {
-    /// The description without the samples (what [`probe_info`] returns for the same file).
+    /// The description without the samples (what [`probe_info`] returns for the same file, except
+    /// for the `baseline_exposure` of a CR3).
     pub fn info(&self) -> RawInfo {
         RawInfo {
             format: self.format,

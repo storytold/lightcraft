@@ -538,8 +538,11 @@ mod tests {
         assert_eq!(started.load(Ordering::SeqCst), 0);
         // two at a time, never more
         limit.set(2, Pace::Normal);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(started.load(Ordering::SeqCst) >= 2);
+        let waiting = std::time::Instant::now();
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(waiting.elapsed() < Duration::from_secs(60), "two threads start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // raised, the rest go; every thread finishes
         limit.set(6, Pace::Full);
         for t in threads {
