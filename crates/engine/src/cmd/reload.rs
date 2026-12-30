@@ -96,8 +96,10 @@ impl Item {
         let chosen = |id| self.metadata_targets.contains(&id);
         let named = crate::cmd::convert::superseded_read_ops(&s.catalog, info, ops, changed, &self.source_targets, chosen, take_names);
         self.keep_names = !named;
-        self.metadata_targets
-            .retain(|id| info.content_hash.is_some() && s.catalog.photo(*id).is_some_and(|photo| photo.content_hash == info.content_hash));
+        self.metadata_targets.retain(|id| {
+            info.content_hash.is_some()
+                && s.catalog.photo(*id).is_some_and(|photo| crate::cmd::convert::hash_after(photo, info) == photo.content_hash.as_deref())
+        });
         false
     }
 }

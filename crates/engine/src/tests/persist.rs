@@ -1103,6 +1103,29 @@ fn a_quit_snapshots_a_large_catalog_when_the_log_cannot_be_flushed() {
     assert!(s.snapshot_holds_everything());
 }
 
+/// New Folder makes the folder first, so it does not report success until the folder's record is on
+/// disk (a stop right after would leave a folder with no row, and making it again is refused): a
+/// log that cannot be flushed is reported as an error, with the folder and its row kept and queued.
+#[test]
+fn a_new_folder_is_not_reported_made_until_its_record_is_flushed() {
+    let dir = std::env::temp_dir().join(format!("lc-persist-new-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Flaky::default();
+    let mut s = open(&store, false);
+    let parent = dir.to_string_lossy().to_string();
+    store.flush_times_out.store(true, Ordering::SeqCst);
+    let e = s.execute("folder.create", &json!({"parent": parent, "name": "fresh"})).unwrap_err();
+    assert!(dir.join("fresh").is_dir(), "the folder was made");
+    assert!(s.catalog.holds_made_folder(&dir.join("fresh").to_string_lossy()), "{e:?}");
+    store.flush_times_out.store(false, Ordering::SeqCst);
+    s.execute("folder.create", &json!({"parent": parent, "name": "second"})).unwrap();
+    // a stop now: both records are in the log the store holds
+    let reopened = open(&store.crash_copy(), false);
+    assert!(reopened.catalog.holds_made_folder(&dir.join("second").to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A prefs.json write that failed (here: which photos' GPS is LightCraft's) is retried by the next
 /// save, though nothing was added to it since.
 #[test]
