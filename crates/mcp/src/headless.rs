@@ -92,11 +92,16 @@ impl Headless {
                 .iter()
                 .map(|v| v.as_u64().map(PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
                 .collect::<Result<_, _>>()?,
-            // the given photo, else the selection
-            None => match self.session.export_selection() {
-                selected if !selected.is_empty() && p.get("id").is_none_or(Value::is_null) => selected,
-                _ => vec![self.photo_or_active(p)?],
-            },
+            // the given photo, else the selection. As in the desktop app that is nothing when undo took all of it away: the
+            // active photo wasn't selected
+            None if p.get("id").is_none_or(Value::is_null) => {
+                let selected = self.session.export_selection();
+                if selected.is_empty() {
+                    return Err("no photo selected".into());
+                }
+                selected
+            }
+            None => vec![self.photo_or_active(p)?],
         };
         if ids.is_empty() {
             return Err("app.export: `ids` is empty: nothing was exported".into());

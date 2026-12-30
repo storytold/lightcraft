@@ -423,6 +423,23 @@ fn an_export_of_an_empty_list_writes_nothing() {
     }
 }
 
+/// Undo takes away the copies that are selected: an export of the selection doesn't write the active photo in their place.
+#[test]
+fn an_export_of_undone_copies_writes_nothing() {
+    let mut session = lightcraft_engine::Session::with_demo();
+    let original = session.active().unwrap().0;
+    let copies = [(); 2].map(|()| session.execute("photo.virtualCopy", &json!({"ids": [original]})).unwrap()["ids"][0].clone());
+    session.execute("library.select", &json!({"ids": copies, "active": original})).unwrap();
+    for _ in &copies {
+        session.execute("edit.undo", &json!({})).unwrap();
+    }
+    let (active, there) = (session.active().map(|id| id.0), session.selected());
+    assert!(active == Some(original) && there.is_empty(), "the copies are still selected: {active:?} {there:?}");
+    let out = std::env::temp_dir().join(format!("lc-mcp-undone-copies-{}.png", std::process::id()));
+    let r = call_tool(&mut Headless::new(session), "export", &json!({"path": out.to_string_lossy(), "longEdge": 32}));
+    assert!(r.is_error && !out.exists(), "{r:?}");
+}
+
 /// An `id` that can't be a photo's exports nothing: not the selected photo in its place, whatever is allowed for it.
 #[test]
 fn an_export_of_an_invalid_id_writes_nothing() {
