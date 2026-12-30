@@ -688,12 +688,19 @@ impl Drop for WarmUpHold {
     }
 }
 
+/// Whether `gpu` can start a render now: not while it still works on one that timed out.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_renders(gpu: &ctx::Gpu) -> bool {
+    // (`enabled` last: `behind` may be what finds the device lost)
+    !gpu.behind() && enabled()
+}
+
 /// Whether a usable GPU adapter exists and GPU rendering is enabled (creates the device on first
-/// use).
+/// use). `false` while the device is still working on a render that timed out.
 pub fn available() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        enabled() && device().is_some()
+        enabled() && device().is_some_and(takes_renders)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1041,8 +1048,7 @@ fn run(
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
-        // (`behind` may be what finds the device lost)
-        if gpu.behind() || !enabled() {
+        if !takes_renders(gpu) {
             return Err(Fallback::NotTried);
         }
         // marked on disk while the driver renders (until a first render succeeded, or one runs long)

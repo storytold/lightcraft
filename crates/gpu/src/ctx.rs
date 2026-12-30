@@ -385,7 +385,7 @@ pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Waits on this thread end as if the GPU were still busy ([`Gpu::wait`]).
+    /// Waits on this thread time out as wgpu's do while the GPU is still busy.
     static SIMULATED_SLOW_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -753,10 +753,6 @@ impl Gpu {
 
     /// Wait up to `timeout` for a submission: `false` when the GPU is still working on it.
     fn wait(&self, index: wgpu::SubmissionIndex, timeout: std::time::Duration) -> Result<bool, String> {
-        #[cfg(test)]
-        if SIMULATED_SLOW_GPU.with(std::cell::Cell::get) {
-            return Ok(false);
-        }
         match poll_device(&self.device, wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(timeout) })? {
             Ok(_) => Ok(true),
             Err(wgpu::PollError::Timeout) => Ok(false),
@@ -1123,6 +1119,10 @@ fn poll_device(device: &wgpu::Device, t: wgpu::PollType) -> Result<Result<wgpu::
         #[cfg(test)]
         if SIMULATED_LOST_POLL.with(std::cell::Cell::get) {
             panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost (simulated)");
+        }
+        #[cfg(test)]
+        if SIMULATED_SLOW_GPU.with(std::cell::Cell::get) && matches!(t, wgpu::PollType::Wait { .. }) {
+            return Err(wgpu::PollError::Timeout);
         }
         device.poll(t)
     }));
@@ -2040,11 +2040,13 @@ mod tests {
         super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
         assert!(matches!(render(), Err(crate::Fallback::Failed(_))), "the CPU renders what the GPU was too slow for");
         assert_eq!(render(), Err(crate::Fallback::NotTried), "no render queues up behind the slow one");
+        assert!(!crate::available(), "callers plan for the CPU meanwhile");
         assert!(crate::unavailable_reason().is_some(), "and status displays say why");
         super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
         while crate::unavailable_reason().is_some_and(|why| !why.contains("stopped")) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        assert!(crate::available(), "{:?}", crate::unavailable_reason());
         assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
         println!("CHILD: survived");
     }
