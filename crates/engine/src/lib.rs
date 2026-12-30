@@ -55,6 +55,7 @@ pub mod files;
 mod focus_scan;
 pub mod fonts;
 pub mod guard;
+pub mod hue_rule;
 pub mod import;
 mod import_move;
 pub mod lens_profiles;
@@ -1082,6 +1083,8 @@ pub struct Session {
     /// The copied Color Grading wheel (`grading.copyWheel`), apart from [`Session::clipboard`], so copying a wheel
     /// doesn't replace copied develop settings.
     grading_clipboard: Option<lightcraft_develop::Wheel>,
+    /// The rule chosen for the hues of each photo's Color Grading wheels ([`Session::hue_rule`]).
+    hue_rules: HashMap<PhotoId, hue_rule::HueRule>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
     /// Groups last used for Copy (Lightroom remembers them).
@@ -1421,6 +1424,7 @@ impl Session {
             clipboard_source: None,
             meta_clipboard: None,
             grading_clipboard: None,
+            hue_rules: HashMap::new(),
             browse: None,
             library_folder: None,
             previous_active: None,

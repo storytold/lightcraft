@@ -65,3 +65,9 @@ The three metadata fields for scanned film (#5897) are labelled **Film stock**, 
 ## Measure Selection as a Roll and Negative Measurement
 
 The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
+
+## Linked wheel hues
+
+The Color Grading choice that keeps the wheels' hues apart by a rule is labelled **Link Hues**, which says what it does.
+Its rules are **Same Hue**, **Analogous**, **Complementary**, **Split Complementary** and **Triad**: general color-theory
+words for how hues lie on a color wheel, not one product's names.

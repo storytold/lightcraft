@@ -617,6 +617,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
                 let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
+                let wheel_color = vals.iter().any(|(k, _)| k.starts_with("grading.") && k.ends_with(".sat"));
                 let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
                     let before = d.crop.geometry;
                     if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
@@ -641,9 +642,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         .iter()
                         .filter_map(|&id| {
                             let d = s.develop_of(id)?;
+                            let grading = d.grading;
                             let mut d = (*d).clone();
                             let info = s.source_info(id);
                             apply(&mut d, &info, crop_dims(s, id));
+                            if let Some(rule) = s.hue_rule(id) {
+                                rule.follow(&grading, &mut d.grading, wheel_color);
+                            }
                             let mut op = s.develop_op(id, d, &label)?;
                             if single {
                                 s.note_history_control(&mut op, control.clone());
@@ -658,7 +663,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                let grading = d.grading;
                 apply(&mut d, &info, dims);
+                if let Some(rule) = s.hue_rule(id) {
+                    rule.follow(&grading, &mut d.grading, wheel_color);
+                }
                 s.names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
                 s.set_develop_control(id, d, &label, control)?;
                 ok()
@@ -671,7 +680,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let id = active(s, "develop.adjust")?;
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
             let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-            let before = d.crop.geometry;
+            let (before, grading) = (d.crop.geometry, d.grading);
             if c == "wb.temp" || c == "wb.tint" {
                 lightcraft_pipeline::local::normalize_wb(&mut d, &info);
                 if d.wb.mode == WbMode::AsShot {
@@ -683,6 +692,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let v = controls::get(&d, &c).unwrap_or(spec.default);
             controls::set(&mut d, &c, v + delta);
             refit_crop_angle(c == CROP_ANGLE, before, &mut d, dims);
+            if let Some(rule) = s.hue_rule(id) {
+                rule.follow(&grading, &mut d.grading, false);
+            }
             s.names_wb = c.starts_with("wb.");
             s.set_develop_control(id, d, spec.label, Some(history_control_id(&c)))?;
             ok()
@@ -814,14 +826,18 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("develop.resetControl", "Reset Control", [], None, "{control, interaction?: number}", has_active, |s, p| {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
-            let dims = crop_dims(s, active(s, "develop.resetControl")?);
+            let id = active(s, "develop.resetControl")?;
+            let (dims, rule) = (crop_dims(s, id), s.hue_rule(id));
             // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
             // they are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
             edit_if_changed(s, "develop.resetControl", spec.label, wb, wb, |d| {
-                let before = d.crop.geometry;
+                let (before, grading) = (d.crop.geometry, d.grading);
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
+                if let Some(rule) = rule {
+                    rule.follow(&grading, &mut d.grading, false);
+                }
                 Ok(())
             })
         }),

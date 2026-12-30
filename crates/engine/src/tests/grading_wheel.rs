@@ -285,3 +285,78 @@ fn paste_and_reset_leave_a_live_wheel_drag_intact() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(grading(&s), before);
 }
+
+fn hues(s: &Session) -> [f64; 3] {
+    let g = grading(s);
+    [g.shadows.hue, g.midtones.hue, g.highlights.hue]
+}
+
+fn rule(s: &mut Session) -> String {
+    s.execute("grading.hueRule", &json!({})).unwrap()["rule"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_hue_rule_turns_the_other_wheels_with_the_one_that_is_turned() {
+    let mut s = tinted();
+    let before = grading(&s);
+    let undo = s.undo.len();
+    // Shadows has the most color, so it keeps its hue
+    s.execute("grading.setHueRule", &json!({"rule": "complementary"})).unwrap();
+    assert_eq!(hues(&s), [200.0, 20.0, 20.0]);
+    assert_eq!(s.undo.len(), undo + 1);
+    let edits = [
+        ("develop.set", json!({"control": "grading.highlights.hue", "value": 350}), [170.0, 350.0, 350.0]),
+        ("develop.adjust", json!({"control": "grading.midtones.hue", "delta": -20}), [150.0, 330.0, 330.0]),
+        ("grading.setWheelColor", json!({"wheel": "shadows", "hue": 90, "sat": 30}), [90.0, 270.0, 270.0]),
+    ];
+    for (command, params, expected) in edits {
+        s.execute(command, &params).unwrap();
+        assert_eq!(hues(&s), expected, "{command}");
+    }
+    let now = grading(&s);
+    assert_eq!((now.midtones.sat, now.midtones.lum, now.highlights.lum), (before.midtones.sat, before.midtones.lum, before.highlights.lum));
+    assert_eq!(now.global, before.global);
+
+    s.execute("grading.setHueRule", &json!({"rule": "triad", "wheel": "midtones"})).unwrap();
+    assert_eq!(hues(&s), [150.0, 270.0, 30.0]);
+    let undo = s.undo.len();
+    s.execute("grading.setHueRule", &json!({"rule": "off"})).unwrap();
+    assert_eq!((hues(&s), s.undo.len()), ([150.0, 270.0, 30.0], undo), "off leaves the hues");
+    s.execute("develop.set", &json!({"control": "grading.midtones.hue", "value": 10})).unwrap();
+    assert_eq!(hues(&s), [150.0, 10.0, 30.0]);
+    assert!(s.execute("grading.setHueRule", &json!({"rule": "same", "wheel": "global"})).is_err());
+}
+
+#[test]
+fn hues_moved_off_their_rule_do_not_jump_back() {
+    let mut s = tinted();
+    s.execute("grading.setHueRule", &json!({"rule": "analogous", "wheel": "midtones"})).unwrap();
+    assert_eq!(hues(&s), [0.0, 30.0, 60.0]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((hues(&s), rule(&mut s).as_str()), ([200.0, 30.0, 50.0], "off"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(rule(&mut s), "analogous");
+    // an edit that names more than one of the hues is taken as given
+    s.execute("develop.set", &json!({"values": {"grading.shadows.hue": 5, "grading.highlights.hue": 100}})).unwrap();
+    assert_eq!((hues(&s), rule(&mut s).as_str()), ([5.0, 30.0, 100.0], "off"));
+    s.execute("develop.set", &json!({"control": "grading.midtones.hue", "value": 40})).unwrap();
+    assert_eq!(hues(&s), [5.0, 40.0, 100.0]);
+}
+
+#[test]
+fn a_linked_wheel_left_without_color_does_not_turn_the_others() {
+    let mut s = tinted();
+    s.execute("grading.setHueRule", &json!({"rule": "splitComplementary", "wheel": "shadows"})).unwrap();
+    let linked = hues(&s);
+    let edits = [
+        ("grading.setWheelColor", json!({"wheel": "shadows", "hue": 0, "sat": 0})),
+        ("grading.resetWheel", json!({"wheel": "midtones"})),
+        ("develop.set", json!({"values": {"grading.highlights.hue": 0, "grading.highlights.sat": 0}})),
+    ];
+    for (command, params) in edits {
+        s.execute(command, &params).unwrap();
+        assert_eq!(hues(&s), linked, "{command}");
+    }
+    let g = grading(&s);
+    assert_eq!([g.shadows.sat, g.midtones.sat, g.highlights.sat], [0.0; 3]);
+}

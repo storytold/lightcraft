@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::develop::edit_if_changed;
 use super::{CommandSpec, bad, cmd, f64_req, has_active, str_param};
+use crate::hue_rule::{HueRule, LinkedWheel};
 use crate::{Result, Session};
 
 /// The wheel `name` of `g`, with its name for the history.
@@ -65,20 +66,28 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.pasteWheel";
     let (name, title) = wheel_param(p, C)?;
     let copied = s.grading_clipboard.ok_or_else(|| bad(C, NOTHING_COPIED))?;
-    edit_if_changed(s, C, &format!("Paste {title} Wheel"), false, false, |d| {
-        *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = copied;
+    edit_wheel(s, C, &format!("Paste {title} Wheel"), name, |wheel| *wheel = copied)
+}
+
+/// Set the color of the active photo's wheel `name` in one step. The wheels linked to it turn with it ([`HueRule`]).
+fn edit_wheel(s: &mut Session, command: &str, label: &str, name: &str, f: impl FnOnce(&mut Wheel)) -> Result<Value> {
+    let rule = s.active().and_then(|id| s.hue_rule(id));
+    edit_if_changed(s, command, label, false, false, |d| {
+        let before = d.grading;
+        f(wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?.0);
+        if let Some(rule) = rule {
+            rule.follow(&before, &mut d.grading, true);
+        }
         Ok(())
     })
 }
 
+/// Returns the hue and saturation the wheel then has: a linked wheel left without color keeps its hue.
 fn apply_wheel_color(s: &mut Session, command: &str, (name, title): (&str, &str), hue: f64, sat: f64) -> Result<Value> {
-    edit_if_changed(s, command, &format!("{title} Grading Color"), false, false, |d| {
-        let (wheel, _) = wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?;
-        wheel.hue = hue;
-        wheel.sat = sat;
-        Ok(())
-    })?;
-    Ok(json!({"hue": hue, "sat": sat}))
+    edit_wheel(s, command, &format!("{title} Grading Color"), name, |wheel| (wheel.hue, wheel.sat) = (hue, sat))?;
+    let mut now = s.active().and_then(|id| s.develop_of(id)).unwrap_or_default().grading;
+    let wheel = wheel_mut(&mut now, name).ok_or_else(|| unknown(command, name))?.0;
+    Ok(json!({"hue": wheel.hue, "sat": wheel.sat}))
 }
 
 fn set_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
@@ -130,10 +139,45 @@ fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let (name, title) = wheel_param(p, C)?;
-    edit_if_changed(s, C, &format!("Reset {title} Wheel"), false, false, |d| {
-        *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = Wheel::default();
-        Ok(())
-    })
+    edit_wheel(s, C, &format!("Reset {title} Wheel"), name, |wheel| *wheel = Wheel::default())
+}
+
+/// The rule of the active photo and the hues it links.
+fn hue_rule(s: &mut Session, _: &Value) -> Result<Value> {
+    let id = s.active().ok_or_else(|| bad("grading.hueRule", "no active photo"))?;
+    let g = s.develop_of(id).unwrap_or_default().grading;
+    let rule = s.hue_rule(id).map_or("off", HueRule::id);
+    Ok(json!({"rule": rule, "shadows": g.shadows.hue, "midtones": g.midtones.hue, "highlights": g.highlights.hue}))
+}
+
+fn set_hue_rule(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "grading.setHueRule";
+    let id = s.active().ok_or_else(|| bad(C, "no active photo"))?;
+    let name = str_param(p, "rule").ok_or_else(|| bad(C, "missing `rule`"))?;
+    let kept = match p.get("wheel") {
+        None | Some(Value::Null) => None,
+        Some(_) => match wheel_param(p, C)?.0 {
+            "shadows" => Some(LinkedWheel::Shadows),
+            "midtones" => Some(LinkedWheel::Midtones),
+            "highlights" => Some(LinkedWheel::Highlights),
+            _ => return Err(bad(C, "the Global wheel is not linked (shadows, midtones or highlights)")),
+        },
+    };
+    if name == "off" {
+        s.hue_rules.remove(&id);
+    } else {
+        let Some(&(rule, _)) = HueRule::ALL.iter().find(|(_, rule)| *rule == name) else {
+            return Err(bad(C, format!("unknown rule `{name}` (off, same, analogous, complementary, splitComplementary or triad)")));
+        };
+        // (before the edit: when its save fails the hues have still moved)
+        s.hue_rules.insert(id, rule);
+        edit_if_changed(s, C, "Link Hues", false, false, |d| {
+            let kept = kept.unwrap_or_else(|| LinkedWheel::strongest(&d.grading));
+            rule.turn(&mut d.grading, kept);
+            Ok(())
+        })?;
+    }
+    hue_rule(s, p)
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -173,6 +217,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates, hidden?: [shadows, midtones, highlights, global] booleans or null} — sample the photo in color at (x, y) with all grading wheels neutral, including any marked in hidden. Set the named wheel’s hue and chroma-based saturation in one undo step when they change and return {hue, sat}",
             can_edit_wheel,
             pick_wheel_color
+        ),
+        cmd!(
+            read "grading.hueRule",
+            "Linked Wheel Hues",
+            [],
+            None,
+            "→ {rule: off|same|analogous|complementary|splitComplementary|triad, shadows, midtones, highlights: hues in degrees} — the rule that links the hues of the active photo's Color Grading wheels (grading.setHueRule); off when an edit has moved them off it",
+            has_active,
+            hue_rule
+        ),
+        cmd!(
+            "grading.setHueRule",
+            "Link Wheel Hues",
+            [],
+            None,
+            "{rule: off|same|analogous|complementary|splitComplementary|triad, wheel?: shadows|midtones|highlights} — turn the other wheels to the rule's hues, `wheel` keeping its own (default: the most saturated), and from then on turn them whenever one wheel's hue changes; saturation and luminance stay each wheel's own and Global is not linked. off leaves the hues as they are. An edit that changes the hue of more than one of the three is taken as given. The rule is kept until the library closes → what grading.hueRule returns",
+            can_edit_wheel,
+            set_hue_rule
         ),
         cmd!(
             "grading.resetWheel",
