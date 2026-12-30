@@ -2237,6 +2237,11 @@ impl Session {
             .candidates(orig)
             .filter(|cand| !other_full.iter().any(|cases| cases.contains(cand)))
             .collect();
+        // A separated packet is still the photo's metadata. Repair all non-foreign candidates
+        // before selecting the target so a queued repair on an alternate spelling finishes before
+        // a fresh write occupies its destination; a failure preserves the queue and both packets.
+        self.repair_sidecars_for_paths(&candidates, &crate::rename::RealFs)
+            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", preferred.display())))?;
         // Keep an existing packet's spelling/style so foreign properties survive this save and
         // subsequent Undo/Redo writes. Shared stems and recased full names owned by another photo
         // (catalogued or on disk) were excluded above.
@@ -2247,10 +2252,6 @@ impl Session {
         let existing: Vec<PathBuf> = candidates.into_iter().filter(|path| path.is_file()).collect();
         let listed = existing.iter().find(|path| crate::rename::RealFs.listed(path)).cloned();
         let path = listed.or_else(|| existing.into_iter().next()).unwrap_or(preferred);
-        // Select the target before repairing so a queued repair on an alternate spelling cannot
-        // collide with this save.
-        self.repair_sidecars_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)
-            .map_err(|e| EngineError::Other(format!("{}: unfinished XMP repair: {e}", path.display())))?;
         self.validate_sidecar_packets_for_paths(std::slice::from_ref(&path), &crate::rename::RealFs)?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
