@@ -2125,6 +2125,51 @@ fn output_spaces_match() {
     }
 }
 
+/// Process V52 darkens saturated colours past the peak: in the tone step, the output map, soft proofing, HDR and a
+/// `.cube` LUT looked up or baked for a wider space, on both renderers.
+#[test]
+fn saturated_highlights_match() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{OutputSpace, Proof};
+    // reds from below the peak to past three stops over it, from saturated to pale
+    let src = Arc::new(Rgb32f::from_fn(512, 64, |x, y| {
+        let pale = y as f32 / 96.0;
+        [1.0, 0.1 + pale, 0.04 + pale].map(|v| v * (0.1 + x as f32 / 48.0))
+    }));
+    let mut info = SourceInfo { raw: true, ..Default::default() };
+    info.profiles.set("lut:gpu-test-v52", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
+    let req = RenderRequest::fit(512, 64);
+    let p3 = RenderRequest { space: OutputSpace::DisplayP3, ..req };
+    let proof = Some(Proof { space: OutputSpace::Srgb, ..Default::default() });
+    let mut s = DevelopSettings { process: Process::V52.version(), ..Default::default() };
+    check("V52 SDR", &src, &info, &s, &req);
+    check("V52 soft proof", &src, &info, &s, &RenderRequest { space: OutputSpace::Rec2020, proof, ..req });
+    s.profile.id = "lut:gpu-test-v52".into();
+    for amount in [100.0, 160.0] {
+        s.profile.amount = amount;
+        check(&format!("V52 LUT {amount} in P3"), &src, &info, &s, &p3);
+    }
+    s.hdr.enabled = true;
+    s.hdr.max_ev = 1.0;
+    check_hdr("V52 HDR", &src, &info, &s, &req, true);
+    check_hdr("V52 HDR LUT in P3", &src, &info, &s, &p3, true);
+
+    // a camera look whose chroma rebounds, on saturated colours exposed in quarter stops: the chroma path and its cap
+    let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+    let curve = lightcraft_pipeline::tone::CameraTone::new(knots).unwrap();
+    let curve = curve.with_chroma([1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0]).unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() };
+    let colours = [[0.5, 0.05, 0.02], [0.5, 0.2, 0.02], [0.5, 0.1, 0.1], [0.5, 0.15, 0.15]];
+    let ladder = Arc::new(Rgb32f::from_fn(512, 64, |x, y| colours[y / 16].map(|v: f32| v * 2f32.powf((x / 16) as f32 / 4.0))));
+    let mut s = DevelopSettings { process: Process::V52.version(), ..Default::default() };
+    check("V52 camera chroma", &ladder, &info, &s, &req);
+    s.hdr.enabled = true;
+    s.hdr.max_ev = 1.0;
+    check_hdr("V52 camera chroma HDR", &ladder, &info, &s, &req, true);
+}
+
 #[test]
 fn tint_directions_match_cpu_for_raw_and_rendered_sources() {
     if !gpu() {

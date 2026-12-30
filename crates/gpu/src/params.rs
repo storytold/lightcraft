@@ -52,6 +52,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("GAIN", 1),
     ("EXPO_KNEE", 1),
     ("BLEND_MASK_COLOURS", 1),
+    ("KEEP_SAT", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -591,6 +592,7 @@ pub fn finish_block(
     p.f("GAIN", fp.gain);
     p.f("EXPO_KNEE", fp.expo_knee);
     p.b("BLEND_MASK_COLOURS", fp.blend_mask_colours);
+    p.b("KEEP_SAT", fp.keep_saturation);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);

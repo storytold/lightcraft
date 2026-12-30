@@ -1030,6 +1030,13 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
     };
     let before = render_luma(&mut s);
+    // the spot's own brightness, which the pick keeps: this saturated spot is past the display peak, where process V52
+    // shows it darker to keep its colour (#5368), so it is read off V48, which shows it at its luminance
+    let latest = active_dev(&s);
+    let v48 = lightcraft_develop::DevelopSettings { process: lightcraft_develop::Process::V48.version(), ..latest.clone() };
+    s.set_develop(id, v48, "Process").unwrap();
+    let own = render_luma(&mut s);
+    s.set_develop(id, latest, "Process").unwrap();
 
     let r = s.execute("develop.mixerNeutralPick", &json!({"x": x, "y": y})).unwrap();
     let scaled = r["scaled"].as_f64().unwrap_or(1.0);
@@ -1048,7 +1055,7 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     // the message's advice: raising Exposure by `darker` brings the spot's brightness back
     s.execute("develop.set", &json!({"control": "light.exposure", "value": darker})).unwrap();
     let raised = render_luma(&mut s);
-    assert!((raised - before).abs() <= 2.0, "Exposure +{darker:.2} gives the brightness back: {before} -> {raised}");
+    assert!((raised - own).abs() <= 2.0, "Exposure +{darker:.2} gives the brightness back: {own} -> {raised}");
 
     // undo (the Exposure, then the pick) gives the mixer back
     s.execute("edit.undo", &json!({})).unwrap();

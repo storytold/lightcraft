@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bright reds and oranges keep their colour (process V52)
+- A saturated colour a little too bright for the screen, such as a red LED or stage light, went salmon or pink. It now
+  stays red and gets darker instead. The brighter the light, the more it still fades to white (#5368).
+- Photos you have already edited keep their look. Update to Current Process gives them the new one. See
+  [process versions](process-versions.md).
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move

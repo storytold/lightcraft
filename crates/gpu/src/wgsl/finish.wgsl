@@ -8,6 +8,38 @@
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
 
+// `finish::KEEP_SAT`, `KEEP_LUMA` and `KEEP_LOSS` (process V52).
+const KEEP_SAT_FROM: f32 = 0.5;
+const KEEP_SAT_FULL: f32 = 0.9;
+const KEEP_LUMA_FROM: f32 = 0.7;
+const KEEP_LUMA_NONE: f32 = 1.0;
+const KEEP_LOSS_FROM: f32 = 0.25;
+const KEEP_LOSS_NONE: f32 = 1.5;
+
+// `finish::keep_sat`: how much of `c`'s saturation `fit_peak` keeps.
+fn keep_sat(c: vec3<f32>) -> f32 {
+    let mx = max(c.x, max(c.y, c.z));
+    return sstep(KEEP_SAT_FROM, KEEP_SAT_FULL, clamp((mx - min(c.x, min(c.y, c.z))) / max(mx, 1e-6), 0.0, 1.0));
+}
+
+// `finish::tone_keep_weight`: the share of that the tone step keeps.
+fn tone_keep_weight(o: f32, peak: f32) -> f32 {
+    return 1.0 - sstep(KEEP_LUMA_FROM, KEEP_LUMA_NONE, o / peak);
+}
+
+// `finish::fit_peak`: `c` with its brightest channel brought to `peak`; `y0`: its luminance.
+fn fit_peak(c: vec3<f32>, y0: f32, peak: f32, w0: f32) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    if (!(mx > peak)) {
+        return c;
+    }
+    let w = w0 * (1.0 - sstep(KEEP_LOSS_FROM, KEEP_LOSS_NONE, log2(mx / peak)));
+    let y = clamp(y0, 0.0, peak);
+    let t = clamp((mx - peak) / max(mx - y, 1e-6), 0.0, 1.0);
+    let pale = c + (vec3<f32>(y) - c) * t;
+    return pale + (c * (peak / mx) - pale) * w;
+}
+
 // `proraw::tone_eval`: the tone table at `aux` offset `o` (linear below its first entry).
 fn tone_at(o: u32, y: f32) -> f32 {
     if (y <= 0.0) {
@@ -65,6 +97,56 @@ fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
     return q;
 }
 
+// The scale at knot `j`, taken to the envelope where that is needed (`finish::rebound_cap`).
+fn scale_at(j: u32, p: f32, rise: f32, fall: f32, bounded: bool) -> f32 {
+    let k = aux[TONE_N + j];
+    if (bounded && j > 0u) {
+        let t = f32(j);
+        return chroma_envelope(t * k, t, p, rise, fall) / t;
+    }
+    return k;
+}
+
+// `finish::rebound_cap`: the chroma scale held so a kept colour never gets darker as `o` rises.
+fn rebound_cap(k0: f32, o: f32, peak: f32, reach: f32, rise: f32, fall: f32, bounded: bool) -> f32 {
+    let n = f32(CHROMA_N - 1u);
+    let p = peak * n;
+    let x = o * n;
+    let i = min(u32(min(x, n)), CHROMA_N - 2u);
+    let f = min(x, n) - f32(i);
+    let k = min(k0, (1.0 - f) * scale_at(i, p, rise, fall, bounded) + f * scale_at(i + 1u, p, rise, fall, bounded));
+    if (o * (1.0 + reach * k) <= peak) {
+        return k;
+    }
+    var held = 0.0;
+    var prev = scale_at(0u, p, rise, fall, bounded);
+    for (var j = 0u; j < CHROMA_N; j++) {
+        let t = f32(j) / n;
+        let here = scale_at(j, p, rise, fall, bounded);
+        if (t <= o) {
+            held = max(held, min(t, peak / (1.0 + reach * here)));
+        }
+        if (j > 0u && here > prev) {
+            let t0 = f32(j - 1u) / n;
+            let slope = (here - prev) * n;
+            let a = reach * slope;
+            let b = 1.0 + reach * (prev - slope * t0);
+            let cross_at = 2.0 * peak / (b + sqrt(b * b + 4.0 * a * peak));
+            if (cross_at > t0 && cross_at < min(t, o)) {
+                held = max(held, cross_at);
+            }
+        }
+        if (t >= o) {
+            break;
+        }
+        prev = here;
+    }
+    if (held > 0.0) {
+        return min(k, (peak / held - 1.0) / reach);
+    }
+    return k;
+}
+
 // `finish::monotone_chroma`: the camera chroma bounded along the colour ray.
 fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     let s = mul3(mat_at(F_CHROMA_REF_M), ray);
@@ -76,11 +158,22 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     let i = min(u32(min(x, n)), CHROMA_N - 2u);
     let f = min(x, n) - f32(i);
     var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
-    if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
+    let bounded = rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u);
+    if (bounded) {
         q = chroma_envelope(q, x, peak * n, rise, fall);
     }
-    q = min(q, max(peak - o, 0.0) * n / max(max(ray.x, max(ray.y, ray.z)), 1e-9));
-    return vec3<f32>(o) + ray * (q / n);
+    let top = max(ray.x, max(ray.y, ray.z));
+    if (pu(F_KEEP_SAT) == 0u) {
+        q = min(q, max(peak - o, 0.0) * n / max(top, 1e-9));
+        return vec3<f32>(o) + ray * (q / n);
+    }
+    if (x > 0.0) {
+        // (sRGB reaches its top before the working space)
+        let reach = max(max(top, s.x), max(max(s.y, s.z), 1e-9));
+        q = x * rebound_cap(q / x, o, peak, reach, rise, fall, bounded);
+    }
+    let d = vec3<f32>(o) + ray * (q / n);
+    return fit_peak(d, o, peak, keep_sat(vec3<f32>(1.0) + ray) * tone_keep_weight(o, peak));
 }
 
 fn encode_srgb(v: f32) -> f32 {
@@ -1144,10 +1237,26 @@ fn gamut_scale(r: vec3<f32>, luma: vec3<f32>, top: f32) -> f32 {
     return tg;
 }
 
-// ... and `r` scaled by it.
+// ... and `r` scaled by it; process V52 (`finish::gamut_fit_to`) scales only the negative channels in that way and
+// takes the rest through `fit_peak`.
 fn gamut_apply(r: vec3<f32>, luma: vec3<f32>, tg: f32, top: f32) -> vec3<f32> {
     if (tg < 1.0) {
         let yy = clamp(dot(luma, r), 0.0, top);
+        if (pu(F_KEEP_SAT) != 0u) {
+            var low = 1.0;
+            for (var k = 0u; k < 3u; k++) {
+                if (r[k] < 0.0) {
+                    low = min(low, yy / max(yy - r[k], 1e-9));
+                }
+            }
+            var c = r;
+            if (low < 1.0) {
+                c = yy + (r - yy) * low;
+            }
+            // (no roll-off by luminance here: a bright yellow inside the gamut must not be whitened; `fit_peak`'s fade
+            // by how far past the peak a colour is does apply)
+            return fit_peak(c, yy, top, keep_sat(c));
+        }
         return yy + (r - yy) * tg;
     }
     return r;
@@ -1531,8 +1640,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let mx = max(d.x, max(d.y, d.z));
             if (mx > peak) {
-                let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
-                d = d + (o - d) * t;
+                if (pu(F_KEEP_SAT) != 0u) {
+                    d = fit_peak(d, o, peak, keep_sat(d) * tone_keep_weight(o, peak));
+                } else {
+                    let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
+                    d = d + (o - d) * t;
+                }
             }
         }
     }

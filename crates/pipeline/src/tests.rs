@@ -1742,6 +1742,62 @@ fn linear_samples(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &Re
     v
 }
 
+/// The linear sRGB colour a flat field of `rgb` renders as under `process`.
+fn field_colour(rgb: [f32; 3], info: &SourceInfo, process: Process) -> [f32; 3] {
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(16, 16) };
+    let v = linear_samples(&Rgb32f::filled(16, 16, rgb), info, &chroma_settings(process), &req);
+    [v[0], v[1], v[2]]
+}
+
+/// #5368: V52 darkens a saturated colour past the display peak instead of desaturating it, on the luminance tone
+/// path and on a camera look's chroma path alike; pale highlights and mid-tones render as on V48.
+#[test]
+fn saturated_highlights_keep_their_saturation_from_v52() {
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("camera chroma", chroma_look(CHROMA_DIP))] {
+        let led = [0.5, 0.08, 0.03].map(|v| v * 2.0);
+        let (old, new) = (field_colour(led, &info, Process::V48), field_colour(led, &info, Process::V52));
+        assert!(saturation(new) > saturation(old) + 0.05, "{path}: V48 {old:?}, V52 {new:?}");
+        for rgb in [[0.9, 1.0, 1.3], [0.2, 0.12, 0.08]] {
+            let (old, new) = (field_colour(rgb, &info, Process::V48), field_colour(rgb, &info, Process::V52));
+            assert!(old.iter().zip(new).all(|(a, b)| (a - b).abs() < 1e-4), "{path} {rgb:?}: V48 {old:?}, V52 {new:?}");
+        }
+    }
+}
+
+/// Chroma that drops and recovers in the mid-range (a Pentax K-3 fit): without V52's cap a clipped red gets more
+/// saturated, and so darker, as it is exposed more.
+const CHROMA_REBOUND: [f32; 8] = [1.006, 0.996, 0.985, 0.866, 0.802, 0.996, 1.0, 1.0];
+
+/// V52 keeps saturation only up to bright tone-mapped luminances: as a red or an orange light is pushed, it never gets
+/// darker and it still ends near white.
+#[test]
+fn saturated_lights_roll_off_to_white_without_darkening_from_v52() {
+    let luminance = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let saturation = |c: [f32; 3]| {
+        let mx = c[0].max(c[1]).max(c[2]);
+        (mx - c[0].min(c[1]).min(c[2])) / mx
+    };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    for (path, info) in [("luminance", plain), ("chroma dip", chroma_look(CHROMA_DIP)), ("chroma rebound", chroma_look(CHROMA_REBOUND))] {
+        for rgb in [[0.5, 0.05, 0.02], [0.5, 0.2, 0.02], [0.5, 0.1, 0.1], [0.5, 0.15, 0.15]] {
+            // gains 1 to 64 in eighth stops
+            let ladder: Vec<[f32; 3]> = (0..=48).map(|i| field_colour(rgb.map(|v| v * 2f32.powf(i as f32 / 8.0)), &info, Process::V52)).collect();
+            let mut brightest = 0.0f32;
+            for (i, &c) in ladder.iter().enumerate() {
+                assert!(luminance(c) >= brightest - 1e-4, "{path} {rgb:?} at step {i}: {c:?} after {brightest}");
+                brightest = brightest.max(luminance(c));
+            }
+            // (index 8: gain 2)
+            assert!(saturation(ladder[48]) < saturation(ladder[8]) - 0.3, "{path} {rgb:?}: {ladder:?}");
+        }
+    }
+}
+
 /// A channel below luminance can fall where the camera chroma rebounds. Above
 /// luminance the opposite happens on a steep fall, even with a decreasing tail.
 /// V28 keeps every channel in order after the gamut map: in every output space,

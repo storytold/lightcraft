@@ -176,14 +176,20 @@ pub enum Process {
     /// V41 with overlapping mask colours blended in OkLab (#4522).
     /// Processes 42 to 47 are taken by open work and render as V41 in this build.
     V48,
+    /// V48, with a saturated colour whose brightest channel passes the display peak darkened to the peak, keeping
+    /// its saturation, instead of desaturated towards its luminance (#5368). Pale colours, colours far past the peak
+    /// and Apple ProRAW's tone chain keep V48's maps.
+    /// Processes 49 to 51 are taken by open work and render as V48 in this build.
+    V52,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41).
-    pub const ALL: [Process; 26] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 49 to 51 name
+    /// none and render as V48).
+    pub const ALL: [Process; 27] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -210,8 +216,9 @@ impl Process {
         Process::V37,
         Process::V41,
         Process::V48,
+        Process::V52,
     ];
-    pub const LATEST: Process = Process::V48;
+    pub const LATEST: Process = Process::V52;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -241,6 +248,7 @@ impl Process {
             Process::V37 => ProcessVersion(37),
             Process::V41 => ProcessVersion(41),
             Process::V48 => ProcessVersion(48),
+            Process::V52 => ProcessVersion(52),
         }
     }
 }
