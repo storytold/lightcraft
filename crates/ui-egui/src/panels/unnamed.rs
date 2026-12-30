@@ -292,7 +292,11 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     let t = Tokens::get(ui.ctx());
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let waiting = list.is_waiting();
-    let count = if list.total > list.faces.len() && !waiting { crate::i18n::tr_format!("{} of {}", list.faces.len(), list.total) } else { list.total.to_string() };
+    let count = if list.total > list.faces.len() && !waiting {
+        crate::i18n::tr_format!("{} of {}", list.faces.len(), list.total)
+    } else {
+        list.total.to_string()
+    };
     let p = ui.painter();
     p.text(at, Align2::LEFT_CENTER, crate::i18n::tr("Unnamed faces"), Tokens::role(ui, TypeRole::Heading), t.text);
     p.text(pos2(right, at.y), Align2::RIGHT_CENTER, count, Tokens::role(ui, TypeRole::Body), t.text_dim);
@@ -370,12 +374,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let strip = Rect::from_min_max(pos2(r.left(), r.bottom() - 20.0), r.right_bottom());
     let accept = f.suggestion.as_ref().map(|who| {
         let label = crate::i18n::tr_format!("Name this face {who}", who = who);
-        super::detail::host::target(
-            ui,
-            ("unnamed-accept", f.photo, f.index),
-            strip,
-            super::detail::host::Target::new(label.clone()).tooltip(label),
-        )
+        super::detail::host::target(ui, ("unnamed-accept", f.photo, f.index), strip, super::detail::host::Target::new(label.clone()).tooltip(label))
     });
     if real && let Some(a) = &accept {
         crate::widgets::register_response(format!("unnamed-accept:{}:{}", f.photo, f.index), strip, a);

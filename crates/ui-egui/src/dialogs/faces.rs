@@ -551,8 +551,10 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
-                RichText::new(sentence(info["reason"].as_str().unwrap_or_else(|| crate::i18n::tr("It is not a face recognition model LightCraft understands"))))
-                    .color(t.text_label),
+                RichText::new(sentence(
+                    info["reason"].as_str().unwrap_or_else(|| crate::i18n::tr("It is not a face recognition model LightCraft understands")),
+                ))
+                .color(t.text_label),
             )
             .wrap(),
         );
