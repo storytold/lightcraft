@@ -81,7 +81,7 @@ pub fn start(app: &mut LightcraftApp, id: &str, name: &str, album: Option<u64>) 
     if app.camera.is_some() {
         return Err("a camera is already being read".into());
     }
-    if app.scan.is_some() || app.import.is_some() {
+    if app.scan.is_some() || crate::import::importing(app) {
         return Err("an import is running".into());
     }
     // the review imports staged files: a read now could replace them or clean them away under it
