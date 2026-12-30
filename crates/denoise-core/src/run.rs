@@ -1,4 +1,4 @@
-[... earlier output omitted: 1 lines, 114 characters dropped from the start ...]
+//! Denoising a whole Bayer mosaic with a tile model: cut it into overlapping tiles, run the model on each, bring
 //! each tile's scale back to the input's, keep clipped highlights (and, for a model that needs it, strongly saturated
 //! near-white areas) as they were, and blend the tiles together.
 //!
