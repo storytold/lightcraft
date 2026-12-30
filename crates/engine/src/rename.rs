@@ -41,12 +41,12 @@ mod tokens;
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
 pub(crate) use fs::{MoveFs, RealFs};
 pub(crate) use moves::{
-    CompletedMove, DestinationOwners, OccupiedPackets, StemShare, StemShares, chain_share, move_all_guarded, overlay_shares, repair_inverse_names,
-    rest_after_move_back, share_of,
+    CompletedMove, OccupiedPackets, StemShare, StemShares, chain_share, move_all_guarded, overlay_shares, repair_inverse_names, rest_after_move_back,
+    share_of,
 };
-pub use moves::{MoveError, move_file};
 #[cfg(test)]
-pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
+pub(crate) use moves::{DestinationOwners, move_all, move_all_shared, move_file_shared, move_file_with, share_key};
+pub use moves::{MoveError, move_file};
 pub(crate) use plan::file_sources;
 pub use plan::{plan_rename_photos, rename_photos};
 #[cfg(test)]
