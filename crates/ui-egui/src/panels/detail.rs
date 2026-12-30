@@ -1957,7 +1957,7 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
         && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
-        && map.rect.contains(q)
+        && map.shows(q)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -2202,7 +2202,7 @@ fn general_interaction(
         point_pick::cursor(app, ui, keys_map, *keys_visible);
         // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos().filter(|q| map.rect.contains(*q))
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| map.shows(*q))
         {
             point_pick::pick_at(app, ui, map, q);
         }

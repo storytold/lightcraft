@@ -29,6 +29,11 @@ impl CanvasMap {
     pub(crate) fn for_mask(&self, on_photo: bool) -> CanvasMap {
         CanvasMap { on_photo, ..self.clone() }
     }
+    /// Whether the photo shows at `p`. Its texture is drawn on whole pixels ([`snap_fit_rect`]), which can reach a part of
+    /// one past `rect`: a point there still means the pixel at the edge.
+    pub(crate) fn shows(&self, p: Pos2) -> bool {
+        self.rect.expand(1.0).contains(p)
+    }
     /// Whether `norm` / `screen` go through a lens or perspective warp (a mask's coordinates on a
     /// warped photo).
     pub(crate) fn warped(&self) -> bool {
