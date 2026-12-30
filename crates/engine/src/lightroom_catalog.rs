@@ -2058,6 +2058,31 @@ impl PriorRow {
     }
 }
 
+/// Masters can match by path within a batch. Index changes wait until the batch commits.
+#[derive(Default)]
+struct BatchPhotoIndex {
+    by_path: HashMap<String, PhotoId>,
+    photos: BTreeMap<String, u64>,
+    migrated_keys: Vec<String>,
+}
+
+impl BatchPhotoIndex {
+    fn record(&mut self, identity: String, path: String, master_id: Option<PhotoId>, id: PhotoId) {
+        self.photos.insert(identity, id.0);
+        if master_id.is_none() {
+            self.by_path.entry(path).or_insert(id);
+        }
+    }
+
+    fn publish(self, index: &mut ImportIndex) {
+        // A retired alias's number may later be a different copy's exact id.
+        for old in self.migrated_keys {
+            index.photos.remove(&old);
+        }
+        index.photos.extend(self.photos);
+    }
+}
+
 pub(crate) struct LightroomApply {
     /// The source identity, collection rows and report data. The worker owns the photo queue.
     data: CatalogImport,
@@ -2108,6 +2133,52 @@ impl LightroomApply {
         Ok(())
     }
 
+    fn resolve_master(
+        &self,
+        catalog: &lightcraft_catalog::Catalog,
+        source_id: i64,
+        master: i64,
+        ids: &HashMap<i64, PhotoId>,
+        planned: &HashMap<PhotoId, Photo>,
+    ) -> crate::Result<Option<PhotoId>> {
+        if master == 0 {
+            return Ok(None);
+        }
+        let id = ids
+            .get(&master)
+            .or_else(|| self.rows.ids.get(&master))
+            .copied()
+            .filter(|id| planned.contains_key(id) || catalog.photo(*id).is_some())
+            .ok_or_else(|| error(format!("virtual copy {source_id}: missing master")))?;
+        Ok(Some(id))
+    }
+
+    fn match_photo(
+        &self,
+        catalog: &lightcraft_catalog::Catalog,
+        batch: &mut BatchPhotoIndex,
+        src: &CatalogPhoto,
+        path: &str,
+        master_id: Option<PhotoId>,
+    ) -> (String, Option<PhotoId>) {
+        let identity = if src.uuid.is_empty() { photo_path_key(&self.data, src.source_id) } else { src.uuid.clone() };
+        let lookup = |identity: &str| {
+            let id = PhotoId(*self.index.photos.get(identity)?);
+            let p = catalog.photo(id)?;
+            (p.copy_of == master_id && key(source_path(p)?) == path).then_some(id)
+        };
+        let existing = lookup(&identity).or_else(|| {
+            if master_id.is_none() {
+                return batch.by_path.get(path).copied().or_else(|| photo_at_path(catalog, &src.path));
+            }
+            let old = self.legacy_copy_keys.get(&src.source_id)?;
+            let id = lookup(old)?;
+            batch.migrated_keys.push(old.clone());
+            Some(id)
+        });
+        (identity, existing)
+    }
+
     pub(crate) fn batch(
         &mut self,
         s: &mut crate::Session,
@@ -2119,10 +2190,8 @@ impl LightroomApply {
         let mut warnings = Vec::new();
         let duplicates: HashMap<_, _> =
             files.duplicates.iter().filter_map(|d| d.existing.map(|id| (key(&d.path), (PhotoId(id), d.file.as_deref())))).collect();
-        let mut by_path = HashMap::new();
+        let mut batch_index = BatchPhotoIndex::default();
         let mut ids = HashMap::new();
-        let mut indexed_photos = BTreeMap::new();
-        let mut migrated_keys = Vec::new();
         let mut ops = Vec::new();
         let now = (s.clock)();
         let mut missing = Vec::new();
@@ -2152,31 +2221,8 @@ impl LightroomApply {
             if self.refused.contains(&src.source_id) || (master != 0 && self.refused.contains(&master)) {
                 continue;
             }
-            let master_id = if master == 0 {
-                None
-            } else {
-                let id = ids
-                    .get(&master)
-                    .or_else(|| self.rows.ids.get(&master))
-                    .copied()
-                    .filter(|id| planned.contains_key(id) || s.catalog.photo(*id).is_some())
-                    .ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-                Some(id)
-            };
-            let identity = if src.uuid.is_empty() { photo_path_key(&self.data, src.source_id) } else { src.uuid.clone() };
-            let lookup = |identity: &str| {
-                let id = PhotoId(*self.index.photos.get(identity)?);
-                let p = s.catalog.photo(id)?;
-                (p.copy_of == master_id && key(source_path(p)?) == path).then_some(id)
-            };
-            let indexed = lookup(&identity).or_else(|| {
-                let old = self.legacy_copy_keys.get(&src.source_id)?;
-                let id = lookup(old)?;
-                migrated_keys.push(old);
-                Some(id)
-            });
-            let existing_id =
-                indexed.or_else(|| if master == 0 { by_path.get(&path).copied().or_else(|| photo_at_path(&s.catalog, &src.path)) } else { None });
+            let master_id = self.resolve_master(&s.catalog, src.source_id, master, &ids, &planned)?;
+            let (identity, existing_id) = self.match_photo(&s.catalog, &mut batch_index, src, &path, master_id);
             // (set when the record is made from the catalog's own row alone: its size is the file's, as stored)
             let mut offline = false;
             // (the photo kept its own profile over one made for another camera: the import's `keptOwnProfile`. A photo this
@@ -2282,7 +2328,7 @@ impl LightroomApply {
             // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
             kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
             ids.insert(src.source_id, p.id);
-            indexed_photos.insert(identity, p.id.0);
+            batch_index.record(identity, path, master_id, p.id);
             let keep_develop = existing_id.is_some() && stored_edited && !self.update_existing;
             // (with the settings, the record of the profile they had when another app's sidecar was read: it describes
             // the settings the photo has, so it stays as it was when the library's own are kept)
@@ -2372,19 +2418,12 @@ impl LightroomApply {
                 // (a record an earlier row of this import added is replaced, not counted again)
                 imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
             }
-            if master == 0 {
-                by_path.entry(path).or_insert(photo_id);
-            }
         }
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
         }
-        // Retire the alias only after the batch commits. Its number may later be a different copy's exact id.
-        for old in migrated_keys {
-            self.index.photos.remove(old);
-        }
-        self.index.photos.extend(indexed_photos);
+        batch_index.publish(&mut self.index);
         self.data.warnings.extend(warnings);
         self.rows.ids.extend(ids);
         self.rows.copy_master_states.extend(copy_master_states);
