@@ -695,6 +695,10 @@ impl LightcraftApp {
             started?;
             return Ok(serde_json::json!({"pending": true, "checkingDng": true}));
         }
+        // (raws that must be read before their JPEGs go are read on a worker thread, and the command runs after)
+        if let Some(started) = crate::pair_raws_task::command(self, id, &params) {
+            return started;
+        }
         // the photos a rating, flag or label command acts on, read before it moves the selection on
         let cull_targets = cull_toast::targets(self, id, &params);
         let relinked = if id == "photo.relink" {

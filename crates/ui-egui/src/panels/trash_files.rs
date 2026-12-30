@@ -323,13 +323,15 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
             crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder, keep_raws.clone())?;
         }
         TrashAsk::Erase { ids, report: asked, library, local_folder, .. } => {
+            app.tasks.report_erase = true;
             let r = if *local_folder {
                 let ids: Vec<_> = ids.iter().copied().map(PhotoId).collect();
-                app.session.erase_after_local_trash(&ids, asked).map_err(|e| e.to_string())?
+                app.session.erase_after_local_trash(&ids, asked).map_err(|e| e.to_string())
             } else {
-                app.run("photo.trashFiles", json!({"ids": ids, "noTrash": "delete", "retryOf": asked}))?
+                app.run("photo.trashFiles", json!({"ids": ids, "noTrash": "delete", "retryOf": asked}))
             };
-            report(app, &r, *library, *local_folder);
+            app.tasks.report_erase = false;
+            report(app, &r?, *library, *local_folder);
         }
     }
     Ok(Value::Null)

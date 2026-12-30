@@ -58,7 +58,7 @@ pub mod guard;
 pub mod import;
 mod import_move;
 mod kept_raw;
-pub use kept_raw::KeptRaw;
+pub use kept_raw::{KeptRaw, check_raws};
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;
@@ -1009,6 +1009,8 @@ pub struct Session {
     last_failed_trash_commit: Vec<Value>,
     /// Reports and original-file evidence for files awaiting erase consent in this library.
     trash_retry_survey: Option<trash_job::TrashRetryReports>,
+    /// See [`Session::set_checked_raws`].
+    checked_raws: Option<Vec<KeptRaw>>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -1401,6 +1403,7 @@ impl Session {
             pending_trash_restores: Arc::default(),
             last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
+            checked_raws: None,
             interaction: None,
             interaction_serial: 0,
             last_cancel_replaced_masks: Vec::new(),
@@ -4462,7 +4465,7 @@ impl Session {
         if let Some(reviewed) = reviewed {
             can.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
         }
-        let can = Self::verify_kept_raws(can);
+        let can = self.verify_kept_raws(can);
         kept += n - can.len();
         Ok((can, kept))
     }
@@ -4487,7 +4490,7 @@ impl Session {
         removed(op, &mut ids);
         let still = |id: &PhotoId| reviewed.iter().find(|k| k.jpeg == *id && k.in_library(self)).cloned();
         let kept: Vec<KeptRaw> = ids.iter().filter_map(still).collect();
-        if kept.len() == ids.len() && Self::verify_kept_raws(kept.clone()).len() == ids.len() {
+        if kept.len() == ids.len() && self.verify_kept_raws(kept.clone()).len() == ids.len() {
             // (for the files of a step that goes to the Trash: the records are gone by then)
             let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());
             Ok(kept.into_iter().filter_map(|k| Some((file(k.jpeg)?.into(), k))).collect())

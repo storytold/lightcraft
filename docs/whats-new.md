@@ -20,7 +20,8 @@
   Deleted, stacked or not, and leaves every other photo alone. A JPEG stays when its raw shows only its embedded
   preview, or its raw's file, read at the moment the JPEG would go, is not the one the library recorded (missing,
   damaged or replaced). That also holds for Move Files to Trash from the question, erasing, and Redo. Reading the raws
-  takes a while for many pairs; those not read within a minute keep their JPEGs.
+  takes a while for many pairs: it runs in the background, with its progress and a Cancel button under the top bar, and
+  no JPEG goes before the reading is done. Stopping it, opening another library or quitting deletes nothing.
 - Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
 
 ### A folder made with New Folder on Disk… appears in Folders at once

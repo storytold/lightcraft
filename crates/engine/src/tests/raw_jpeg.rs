@@ -965,3 +965,27 @@ fn a_raw_without_a_hash_is_decoded_before_its_jpeg_goes() {
     assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [jpg.0]})).unwrap()["changed"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What was read ahead of a command counts only while the raw's file is untouched, and only for the raws that were read.
+#[test]
+fn a_raw_written_after_it_was_read_keeps_its_jpeg() {
+    let dir = temp_dir("written-after-read");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    let (raws, params) = s.raws_to_read("photo.deletePairJpegs", &json!({"ids": [raw.0]})).expect("one raw to read");
+    let read = crate::check_raws(raws, &Default::default(), &|_, _, _| {});
+    assert_eq!(read.len(), 1);
+    let delete = |s: &mut Session, read: Vec<crate::KeptRaw>| {
+        s.set_checked_raws(Some(read));
+        let r = s.execute("photo.deletePairJpegs", &params).unwrap();
+        s.set_checked_raws(None);
+        r
+    };
+    assert_eq!(delete(&mut s, Vec::new()), json!({"changed": 0, "kept": 1}), "a raw nobody read");
+    // the same bytes again: it may have been anything meanwhile
+    let bytes = std::fs::read(dir.join("DSC_0001.DNG")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(dir.join("DSC_0001.DNG"), bytes).unwrap();
+    assert_eq!(delete(&mut s, read), json!({"changed": 0, "kept": 1}));
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    let _ = std::fs::remove_dir_all(&dir);
+}

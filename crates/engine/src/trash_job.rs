@@ -254,6 +254,14 @@ impl TrashRetryReports {
             .is_some_and(|candidate| candidate.report.as_deref() == Some(report) && (!require_local || candidate.evidence.from_local))
     }
 
+    /// The raws `report`'s JPEGs may only be erased for.
+    pub(crate) fn kept_raws<'a>(&'a self, report: &'a str) -> impl Iterator<Item = &'a KeptRaw> + 'a {
+        self.candidates
+            .values()
+            .filter(move |candidate| candidate.report.as_deref() == Some(report))
+            .filter_map(|candidate| candidate.evidence.keeps_raw.as_ref())
+    }
+
     pub(crate) fn ids<'a>(&'a self, report: &'a str) -> impl Iterator<Item = PhotoId> + 'a {
         self.candidates.iter().filter(move |(_, candidate)| candidate.report.as_deref() == Some(report)).map(|(id, _)| *id)
     }
@@ -600,7 +608,11 @@ impl TrashPlan {
                 continue;
             }
             let reviewed = self.keep_raws.as_ref().and_then(|list| list.iter().find(|k| k.jpeg == p.id));
-            let raw = retried.map_or(reviewed, Some).filter(|k| k.jpeg == p.id && k.in_library(s));
+            let mut raw = retried.map_or(reviewed, Some).filter(|k| k.jpeg == p.id && k.in_library(s));
+            // (read already, before this command: the file is not read again here, on the caller's thread)
+            if let Some(checked) = &s.checked_raws {
+                raw = raw.and_then(|k| checked.iter().find(|c| c.same(k)));
+            }
             self.raws.insert(p.id, raw.cloned());
         }
         Ok(())
@@ -769,7 +781,7 @@ impl TrashPlan {
             browsed,
             include_local,
             revision,
-            kept_raws: raws.values().flatten().cloned().collect(),
+            kept_raws: raws.values().flatten().map(KeptRaw::unread).collect(),
             keep_raws: keep_raws || !raws_is_empty,
             moved_links: w.moved_links,
             real_folders,
@@ -1044,7 +1056,7 @@ impl<'a> Worker<'a> {
     fn no_trash(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
         self.no_trash.push(p.id.0);
         let from_local = self.include_local || self.requires_reported_original(p.id);
-        let keeps_raw = self.raws.get(&p.id).cloned().flatten();
+        let keeps_raw = self.raws.get(&p.id).and_then(Option::as_ref).map(KeptRaw::unread);
         self.retry_candidates.insert(p.id, EraseCandidate { path: p.file.clone(), disk, identity, from_local, keeps_raw });
         self.stay(p);
     }

@@ -195,3 +195,70 @@ fn the_picks_count_follows_a_rename_that_ends_a_pair() {
     app.session.catalog.apply(Op::SetFile { id: raw, file_name: "Pier.NEF".into(), source }).unwrap();
     assert_eq!(app.caches.counts(&app.session.catalog).picks, paired + 1);
 }
+
+/// The raws are read off the window's thread: the command answers at once, under a row that can stop, and nothing goes
+/// before the reading is done. Its Redo reads them the same way.
+#[test]
+fn the_raws_are_read_in_the_background_before_their_jpegs_go() {
+    let (mut h, raw, jpg, dir) = with_pair("background");
+    h.app.ui.settings.confirm_delete = false;
+    let delete = |h: &mut Headless| h.app.run("photo.deletePairJpegs", json!({})).unwrap();
+    assert_eq!(delete(&mut h)["pending"], true);
+    let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "checkRaws").expect("a row");
+    assert!(row.cancellable && !gone(&h, jpg));
+    h.app.session.activity.cancel(row.id).unwrap();
+    h.settle(T);
+    assert!(!gone(&h, jpg), "stopped: nothing was deleted");
+
+    // a control request is answered with what was done, once it is
+    let r = h.request("engine.execute", json!({"command": "photo.deletePairJpegs"}), T);
+    assert_eq!(r["result"], json!({"changed": 1, "kept": 0}), "{r}");
+    assert!(gone(&h, jpg) && !gone(&h, raw));
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.run("edit.redo", json!({})).unwrap()["pending"], true);
+    assert!(!gone(&h, jpg));
+    h.settle(T);
+    assert!(gone(&h, jpg));
+    h.app.run("edit.undo", json!({})).unwrap();
+    std::fs::write(dir.0.join("DSC_1.NEF"), "y").unwrap();
+    let r = h.request("engine.execute", json!({"command": "edit.redo"}), T);
+    assert!(r["ok"] == false && !gone(&h, jpg), "{r}");
+}
+
+/// The Erase question, for a JPEG on a disk without a Trash, reads the raw in the background too, and erases only if it
+/// still holds what the library recorded.
+#[cfg(unix)]
+#[test]
+fn erasing_after_the_trash_question_reads_the_raw_in_the_background() {
+    for unchanged in [true, false] {
+        let (mut h, raw, jpg, dir) = with_pair(if unchanged { "erase" } else { "erase-changed" });
+        // (a `nas` folder is on a disk without a Trash)
+        let nas = dir.0.join("nas");
+        std::fs::create_dir_all(&nas).unwrap();
+        for id in [raw, jpg] {
+            let mut p = Photo::clone(h.app.session.catalog.photo(id).unwrap());
+            let path = nas.join(&p.file_name);
+            std::fs::rename(dir.0.join(&p.file_name), &path).unwrap();
+            p.source = Source::File { path: path.to_string_lossy().to_string() };
+            h.app.session.catalog.apply(Op::RemovePhoto { id }).unwrap();
+            h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        h.app.session.trash = super::trash_files::folder_trash(&dir.0.join("bin"));
+        crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+        h.settle(T);
+        h.request("ui.clickWidget", json!({"id": "button:dialogTrashFiles"}), T);
+        assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(ask)) if crate::panels::trash_files::armed(&h.app, ask))));
+        h.request("ui.dialog.confirm", json!({}), T);
+        assert!(h.step_until(T, |h| h.app.trash_run.is_none() && h.app.ui.dialog.is_some()), "the Erase question");
+        super::trash_files::wait_for_erase(&mut h);
+        if !unchanged {
+            std::fs::write(nas.join("DSC_1.NEF"), "y").unwrap();
+        }
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], unchanged, "{r}");
+        h.settle(T);
+        assert_eq!(nas.join("DSC_1.JPG").exists(), !unchanged);
+        assert_eq!(h.app.session.catalog.photo(jpg).is_some(), !unchanged);
+    }
+}

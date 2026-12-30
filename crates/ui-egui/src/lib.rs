@@ -113,6 +113,7 @@ mod caches;
 mod clock;
 mod film_defects;
 mod negative_task;
+mod pair_raws_task;
 mod services;
 
 #[cfg(test)]

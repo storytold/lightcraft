@@ -224,7 +224,7 @@ fn exists(path: &str) -> bool {
 }
 
 /// Let the Erase question's button become available (by the app's own clock).
-fn wait_for_erase(h: &mut Headless) {
+pub(super) fn wait_for_erase(h: &mut Headless) {
     let Some(Dialog::TrashFiles(TrashAsk::Erase { since, .. })) = h.app.ui.dialog.clone() else { panic!("no Erase question: {:?}", h.app.ui.dialog) };
     let ready = since + crate::panels::trash_files::ERASE_SETTLE_SECONDS + 0.05;
     assert!(h.step_until(T, |h| h.app.tick_now() >= ready), "the app's clock moves on");

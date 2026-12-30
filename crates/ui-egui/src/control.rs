@@ -665,8 +665,18 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply). So is an Undo
     // or Redo of Move Files to Trash, once its files have moved. Export with Previous to a saved folder is answered
     // when the folder has been checked, with what the export then gave or the error, and Open Original in Other Editor
-    // once its files have been checked and the editor was started
-    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious" | "photo.openOriginalInExternal");
+    // once its files have been checked and the editor was started. A command that must read raws first
+    // (`pair_raws_task`) is answered with its own result once they are read
+    let later = matches!(
+        id,
+        "edit.undo"
+            | "edit.redo"
+            | "app.exportPrevious"
+            | "photo.openOriginalInExternal"
+            | "photo.deletePairJpegs"
+            | "photo.trashFiles"
+            | "library.emptyRecentlyDeleted"
+    );
     if later {
         app.tasks.reply_later = Some(req.reply.clone());
     }
@@ -679,13 +689,19 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
 }
 
 /// `ui.dialog.confirm`: the open dialog's OK button.
-fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
     }
     match app.ui.dialog.take() {
         Some(mut d) => {
+            // (a delete that must read raws first is answered when it is done)
+            let may_be_later = matches!(d, crate::state::Dialog::ConfirmDelete { .. } | crate::state::Dialog::TrashFiles(_));
+            if may_be_later {
+                app.tasks.reply_later = Some(req.reply.clone());
+            }
             let r = crate::dialogs::confirm_open_dialog(app, &mut d);
+            let later = may_be_later && app.tasks.reply_later.take().is_none() && r.is_ok();
             // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
             // in another library (it closes); a folder made says where
             match (&r, &d) {
@@ -706,7 +722,7 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
                 }
                 app.ui.dialog = Some(d);
             }
-            wrap(r)
+            if later { Outcome::Later } else { wrap(r) }
         }
         None => err("no dialog open"),
     }
@@ -924,7 +940,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(e) => err(e),
             }
         }
-        "ui.dialog.confirm" => confirm_dialog(app, ctx),
+        "ui.dialog.confirm" => confirm_dialog(app, ctx, req),
         "ui.dialog.cancel" => cancel_dialog(app, ctx),
         "ui.resize" => {
             for name in ["width", "height"] {

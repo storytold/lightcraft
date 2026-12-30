@@ -5,12 +5,17 @@
 //! version develops. [`KeptRaw`] is taken from the library when the deletion is asked for, travels
 //! with it (the questions, the Trash job, an erase retry, Redo), and is checked against the
 //! library and then against the file where the JPEG goes.
+//!
+//! Reading a raw takes a while, so the app does it on a worker thread first ([`check_raws`]) and then runs the command
+//! with what was read ([`Session::set_checked_raws`]): the command only looks whether each file was touched since.
 
 use std::io::Read;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use lightcraft_catalog::raw_jpeg::RawJpegPair;
 use lightcraft_catalog::{Photo, PhotoId};
+use serde_json::{Value, json};
 
 use crate::Session;
 
@@ -22,6 +27,32 @@ pub struct KeptRaw {
     path: String,
     size: u64,
     bytes: Bytes,
+    /// Set once the file has been read and held what was recorded: how it was then.
+    seen: Option<Stamp>,
+}
+
+/// What changes when a file is written to or another takes its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, file, and change time (which no program can set back).
+    #[cfg(unix)]
+    entry: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(path: &str) -> Option<Stamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+        Some(Stamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            entry: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
 }
 
 /// How the file is known to be the one recorded.
@@ -44,20 +75,41 @@ impl KeptRaw {
         if raw.deleted || !raw.develops_raw() || raw.preview_only_stale() || raw.file_size == 0 {
             return None;
         }
-        Some(KeptRaw { jpeg: pair.jpeg, raw: pair.raw, path: path.to_string(), size: raw.file_size, bytes: recorded_bytes(raw, path)? })
+        Some(KeptRaw { jpeg: pair.jpeg, raw: pair.raw, path: path.to_string(), size: raw.file_size, bytes: recorded_bytes(raw, path)?, seen: None })
     }
 
     /// Whether the two are still a pair and the library's raw is still the one reviewed.
     pub fn in_library(&self, s: &Session) -> bool {
         let pair = RawJpegPair { raw: self.raw, jpeg: self.jpeg };
-        s.catalog.raw_jpeg_pairs_stacked_or_not(&[self.jpeg]).contains(&pair) && Self::recorded(s, pair).as_ref() == Some(self)
+        s.catalog.raw_jpeg_pairs_stacked_or_not(&[self.jpeg]).contains(&pair) && Self::recorded(s, pair).is_some_and(|now| now.same(self))
+    }
+
+    /// Without what a reading found: for what is kept for later (history, an erase report), which reads again.
+    pub(crate) fn unread(&self) -> KeptRaw {
+        KeptRaw { seen: None, ..self.clone() }
+    }
+
+    /// The same pair and the same record of the raw, whether or not either has been read.
+    pub(crate) fn same(&self, other: &KeptRaw) -> bool {
+        (self.jpeg, self.raw, &self.path, self.size, &self.bytes) == (other.jpeg, other.raw, &other.path, other.size, &other.bytes)
     }
 
     /// Whether the raw's file holds what the library recorded (any thread). `tick` is called as the
-    /// file is read; `false` from it gives up, and the answer is then `false`.
+    /// file is read; `false` from it gives up, and the answer is then `false`. A raw [`check_raws`] read is not read
+    /// again: its file must not have been touched since.
     pub(crate) fn file_is_still(&self, tick: &mut dyn FnMut() -> bool) -> bool {
         // (the browser cannot look)
-        cfg!(target_arch = "wasm32") || self.read(tick)
+        cfg!(target_arch = "wasm32")
+            || match &self.seen {
+                Some(seen) => Stamp::of(&self.path).as_ref() == Some(seen),
+                None => self.read(tick),
+            }
+    }
+
+    /// This raw with how its file was when it was read and held what was recorded.
+    fn read_now(&self, tick: &mut dyn FnMut() -> bool) -> Option<KeptRaw> {
+        let before = Stamp::of(&self.path)?;
+        (self.read(tick) && Stamp::of(&self.path).as_ref() == Some(&before)).then(|| KeptRaw { seen: Some(before), ..self.clone() })
     }
 
     fn read(&self, tick: &mut dyn FnMut() -> bool) -> bool {
@@ -67,7 +119,7 @@ impl KeptRaw {
         if meta.len() != self.size {
             return false;
         }
-        let mut piece = vec![0u8; 1 << 20];
+        let mut piece = vec![0u8; PIECE];
         let mut hasher = lightcraft_preview::Hasher128::new();
         let mut whole = Vec::new();
         match &self.bytes {
@@ -111,6 +163,9 @@ fn recorded_bytes(raw: &Photo, path: &str) -> Option<Bytes> {
     raw.header_probe_source.as_ref().filter(|seen| seen.path == path).map(|seen| Bytes::Stamp(seen.modified))
 }
 
+/// How much of a raw is read at a time.
+const PIECE: usize = 1 << 20;
+
 /// How long a command waits for a disk that gives nothing, and how long for all its raws; those not
 /// read by then keep their JPEGs.
 const STALL_WAIT: Duration = Duration::from_secs(5);
@@ -129,31 +184,109 @@ impl Session {
         (can, kept)
     }
 
-    /// Those of `candidates` whose raw's file is, now, the one recorded. Read on another thread.
-    pub(crate) fn verify_kept_raws(candidates: Vec<KeptRaw>) -> Vec<KeptRaw> {
-        let answers = checked_in_time(candidates.clone(), STALL_WAIT, TOTAL_WAIT, |k: &KeptRaw, tick| k.file_is_still(tick));
+    /// Those of `candidates` whose raw's file is, now, the one recorded. Read on another thread, unless they were
+    /// read before the command ran ([`Session::set_checked_raws`]).
+    pub(crate) fn verify_kept_raws(&self, candidates: Vec<KeptRaw>) -> Vec<KeptRaw> {
+        if let Some(checked) = &self.checked_raws {
+            let untouched = |k: &KeptRaw| checked.iter().any(|c| c.same(k) && c.file_is_still(&mut || true));
+            return candidates.into_iter().filter(untouched).collect();
+        }
+        let check = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| k.file_is_still(tick);
+        let answers = checked_in_time(candidates.clone(), STALL_WAIT, TOTAL_WAIT, &mut |_, _| true, check);
         candidates.into_iter().zip(answers).filter_map(|(k, ok)| ok.then_some(k)).collect()
     }
+
+    /// The raws the command `id` with `params` would read before letting their JPEGs go, and the params to run it with
+    /// once they are read: the photos and pairs of now, not of then. `None` when it reads none.
+    pub fn raws_to_read(&self, id: &str, params: &Value) -> Option<(Vec<KeptRaw>, Value)> {
+        // (they are read: this is the command they were read for)
+        if self.checked_raws.is_some() {
+            return None;
+        }
+        let text = |key: &str| params.get(key).and_then(Value::as_str);
+        let (raws, params) = match id {
+            "photo.deletePairJpegs" => {
+                let reviewed: Option<Vec<(PhotoId, PhotoId)>> = match params.get("reviewed").filter(|v| !v.is_null()) {
+                    Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
+                    None => None,
+                };
+                let targets = self.targets(params).ok()?;
+                let mut raws = self.kept_raw_candidates(&targets).0;
+                if let Some(reviewed) = reviewed {
+                    raws.retain(|k| reviewed.contains(&(k.jpeg, k.raw)));
+                }
+                let pairs: Vec<_> = raws.iter().map(|k| (k.jpeg, k.raw)).collect();
+                (raws, json!({"ids": targets, "reviewed": pairs}))
+            }
+            "edit.redo" => (self.redo_kept_raws()?, params.clone()),
+            "photo.trashFiles" | "library.emptyRecentlyDeleted" if text("noTrash") == Some("delete") => {
+                let report = text("retryOf")?;
+                let mut params = params.clone();
+                let mut ids = None;
+                if id == "photo.trashFiles" {
+                    let targets = self.targets(&params).ok()?;
+                    params.as_object_mut()?.insert("ids".into(), json!(targets));
+                    ids = Some(targets);
+                }
+                let reports = crate::trash_job::TrashRetryReports::for_library(self)?;
+                let asked = |k: &&KeptRaw| ids.as_ref().is_none_or(|ids| ids.contains(&k.jpeg)) && k.in_library(self);
+                (reports.kept_raws(report).filter(asked).cloned().collect(), params)
+            }
+            _ => return None,
+        };
+        (!raws.is_empty()).then_some((raws, params))
+    }
+
+    /// The raws the next Redo needs, when it is a Delete JPEGs, Keep Raws step whose raws the library still has.
+    pub fn redo_kept_raws(&self) -> Option<Vec<KeptRaw>> {
+        let step = self.redo.last().filter(|e| e.label == crate::KEEP_RAWS_LABEL)?;
+        step.kept_raws.iter().all(|k| k.in_library(self)).then(|| step.kept_raws.clone())
+    }
+
+    /// What [`check_raws`] read, for the command about to run, and `None` again after it: meanwhile commands read no raw
+    /// of their own, and a JPEG goes only if its raw is among these and its file was not touched since.
+    pub fn set_checked_raws(&mut self, checked: Option<Vec<KeptRaw>>) {
+        self.checked_raws = checked;
+    }
+}
+
+/// Read each of `raws` (any thread): those whose file holds what the library recorded. `progress` gets the bytes read,
+/// the bytes there are, and the file in hand. A raw that gives nothing for a minute ends the reading, it and the rest
+/// counting as not there, as does `cancel`.
+pub fn check_raws(raws: Vec<KeptRaw>, cancel: &AtomicBool, progress: &dyn Fn(u64, u64, &str)) -> Vec<KeptRaw> {
+    let files: Vec<(u64, String)> = raws.iter().map(|k| (k.size, k.path.rsplit(['/', '\\']).next().unwrap_or_default().to_string())).collect();
+    let total = files.iter().fold(0u64, |all, (size, _)| all.saturating_add(*size));
+    let mut watch = |at: usize, pieces: u64| {
+        let read = files.iter().take(at).fold(0u64, |all, (size, _)| all.saturating_add(*size));
+        if let Some((size, name)) = files.get(at) {
+            progress(read.saturating_add(pieces.saturating_mul(PIECE as u64).min(*size)), total, name);
+        }
+        !cancel.load(Ordering::Relaxed)
+    };
+    let read = |k: &KeptRaw, tick: &mut dyn FnMut() -> bool| k.read_now(tick);
+    checked_in_time(raws, TOTAL_WAIT, Duration::MAX, &mut watch, read).into_iter().flatten().collect()
 }
 
 /// `check` of each item, on another thread, so that a disk that does not answer holds the caller up
 /// for `stall` and no longer, and all of them together for `total`. An item not answered by then
-/// counts as `false`, and its reading is given up.
-fn checked_in_time<T: Send + 'static>(
+/// gets the default answer (not there), and its reading is given up. `watch` is told how many are done
+/// and how far into the next one `check` is, a few times a second; `false` from it gives up too.
+fn checked_in_time<T: Send + 'static, R: Default + Clone + Send + 'static>(
     items: Vec<T>,
     stall: Duration,
     total: Duration,
-    check: impl Fn(&T, &mut dyn FnMut() -> bool) -> bool + Send + 'static,
-) -> Vec<bool> {
+    watch: &mut dyn FnMut(usize, u64) -> bool,
+    check: impl Fn(&T, &mut dyn FnMut() -> bool) -> R + Send + 'static,
+) -> Vec<R> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (stall, total);
+        let _ = (stall, total, watch);
         items.iter().map(|item| check(item, &mut || true)).collect()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut answers = vec![false; items.len()];
-        let (tx, rx) = std::sync::mpsc::channel::<Option<bool>>();
+        let mut answers = vec![R::default(); items.len()];
+        let (tx, rx) = std::sync::mpsc::channel::<Option<R>>();
         let job = move || {
             for item in &items {
                 // (no one is waiting once the send fails)
@@ -165,20 +298,22 @@ fn checked_in_time<T: Send + 'static>(
         };
         if !answers.is_empty() && std::thread::Builder::new().name("lc-raw-check".into()).spawn(job).is_ok() {
             let start = web_time::Instant::now();
-            let mut slots = answers.iter_mut();
-            let mut slot = slots.next();
-            while let Some(answer) = slot.take() {
-                let left = total.saturating_sub(start.elapsed());
+            let (mut heard, mut at, mut pieces) = (start, 0, 0u64);
+            while at < answers.len() && watch(at, pieces) {
+                let left = total.saturating_sub(start.elapsed()).min(stall.saturating_sub(heard.elapsed()));
                 if left.is_zero() {
                     break;
                 }
-                match rx.recv_timeout(stall.min(left)) {
-                    Ok(Some(ok)) => {
-                        *answer = ok;
-                        slot = slots.next();
+                match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                    Ok(answer) => {
+                        heard = web_time::Instant::now();
+                        match (answer, answers.get_mut(at)) {
+                            (Some(answer), Some(slot)) => (*slot, at, pieces) = (answer, at + 1, 0),
+                            _ => pieces += 1,
+                        }
                     }
-                    Ok(None) => slot = Some(answer),
-                    Err(_) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         }
@@ -197,7 +332,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(60));
             tick()
         };
-        let answers = checked_in_time(vec![0; 8], Duration::from_secs(5), Duration::from_millis(200), check);
+        let answers = checked_in_time(vec![0; 8], Duration::from_secs(5), Duration::from_millis(200), &mut |_, _| true, check);
         assert_eq!(answers.last(), Some(&false), "{answers:?}");
     }
 
@@ -212,7 +347,7 @@ mod tests {
             }
             true
         };
-        let answers = checked_in_time(vec!["quick", "hung", "after"], Duration::from_millis(200), Duration::from_secs(5), check);
+        let answers = checked_in_time(vec!["quick", "hung", "after"], Duration::from_millis(200), Duration::from_secs(5), &mut |_, _| true, check);
         assert_eq!(answers, [true, false, false]);
         drop(release);
     }
