@@ -480,6 +480,7 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.check_face_editor();
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
@@ -510,6 +511,7 @@ impl LightcraftApp {
         self.ui.note_right();
         self.ui.note_grid();
         self.selection_changes();
+        self.ui.cancel_stale_grading_pick(&self.session);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
@@ -1501,6 +1503,7 @@ impl LightcraftApp {
         }
         let t0 = monotonic_ms();
         crate::library_open::run_pending(self, ctx);
+        self.ui.cancel_stale_grading_pick(&self.session);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);

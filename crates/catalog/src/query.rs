@@ -1073,7 +1073,7 @@ impl Catalog {
         let prepared = filter.prepare(self);
         crate::gathering(|| {
             for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
-                let mut seen: Vec<String> = Vec::new();
+                let mut seen = crate::DedupSet::new();
                 for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                     let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
                     let key = name.to_lowercase();
@@ -1081,9 +1081,8 @@ impl Catalog {
                     let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
                     let (person, best) =
                         m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
-                    if !seen.contains(&key) {
+                    if seen.insert(key) {
                         person.count += 1;
-                        seen.push(key);
                     }
                     if area > *best || (area == *best && p.id < person.photo) {
                         (person.photo, person.face, *best) = (p.id, r.rect, area);
