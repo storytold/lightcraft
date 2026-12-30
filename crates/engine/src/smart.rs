@@ -753,6 +753,7 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         native_long: None,
         native_size: None,
         profiles: Default::default(),
+        preview_only: None,
         // (a smart preview keeps no transparency: an offline original exports onto white)
         alpha: None,
     });

@@ -37,10 +37,21 @@ pub fn run_batch(
     run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }
 
+/// A raw decode fallback discovered while exporting, keyed to the original file path read so a
+/// photo relinked meanwhile never inherits another file's fallback reason (#6872).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewOnlyFact {
+    pub photo: lightcraft_catalog::PhotoId,
+    pub path: String,
+    pub reason: String,
+}
+
 pub struct PublishedBatch {
     pub files: Result<Vec<serde_json::Value>, String>,
     /// Looks that were actually published, even when a later file failed or the batch was cancelled.
     pub history: Vec<super::HistoryExport>,
+    /// Raw decode fallbacks discovered while exporting, keyed to the original file path read.
+    pub preview_only: Vec<PreviewOnlyFact>,
 }
 
 /// Run a catalog export and return the successful publications for the owning session to record.
@@ -55,11 +66,17 @@ pub fn run_batch_with_history(
 ) -> PublishedBatch {
     // by position, not photo: a batch may name a photo twice, each time as another look
     let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
+    let source_paths: Vec<_> = items.iter().map(PreparedExport::source_path).collect();
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     let files = run_batch_with(items, &mut placer, progress, lanes);
     let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
-    PublishedBatch { files, history }
+    let preview_only = placer
+        .preview_only
+        .into_iter()
+        .filter_map(|(at, photo, reason)| source_paths.get(at).and_then(Clone::clone).map(|path| PreviewOnlyFact { photo, path, reason }))
+        .collect();
+    PublishedBatch { files, history, preview_only }
 }
 
 /// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however

@@ -140,7 +140,7 @@ fn load_bytes_now(
             Err(Ok(why)) => {
                 // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
                 return load_embedded_preview(&bytes, max_edge)
-                    .map(|(img, info)| (img, None, info, false))
+                    .map(|(img, info)| (img, None, SourceInfo { preview_only: Some(why.clone()), ..info }, false))
                     .ok_or_else(|| super::probe::no_preview_error(&why));
             }
             Err(Err(e)) => return Err(e),
@@ -352,6 +352,7 @@ fn load_bytes_now(
                 native_size: None,
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
+                preview_only: None,
                 alpha: None,
             },
             used_reduced,

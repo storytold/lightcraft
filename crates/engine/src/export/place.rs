@@ -158,6 +158,7 @@ pub(super) struct Placer<'a> {
     /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
+    pub(super) preview_only: Vec<(usize, lightcraft_catalog::PhotoId, String)>,
     /// How many photos were placed so far (their results arrive in the order of the batch's items).
     placed: usize,
     /// The positions in the batch of the items whose looks were written.
@@ -296,7 +297,7 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), preview_only: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -428,6 +429,10 @@ impl<'a> Placer<'a> {
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
+                }
+                if let Some(why) = &e.preview_only {
+                    entry["previewOnly"] = json!(why);
+                    self.preview_only.push((position, photo, why.clone()));
                 }
                 if let Some(why) = &e.location_removed {
                     entry["locationRemoved"] = json!(why);

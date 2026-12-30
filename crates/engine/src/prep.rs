@@ -1256,6 +1256,7 @@ impl Session {
 
     /// Record a completed view or preserve eligibility for interrupted work.
     fn finish_prep_build(&mut self, b: &Arc<PreviewBuild>, wanted: bool) {
+        self.drain_preview_build_learned();
         self.prep.build = None;
         // (taken whatever the end was, so it never reaches a later build)
         let pending = self.prep.pending.take();

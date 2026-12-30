@@ -114,7 +114,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
-                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, 0));
+                    return Ok((Rendered { image, histogram, deep: None, alpha: None }, None, 0, None));
                 }
                 None => cache_miss = true,
             }
@@ -127,9 +127,10 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             },
             None => None,
         };
-        let (rendered, solved) = CORE.with(|c| c.borrow_mut().render(&job, original.as_deref()))?;
+        let (rendered, solved, preview_only) = CORE.with(|c| c.borrow_mut().render_with_fallback(&job, original.as_deref()))?;
         let mut stored = 0;
-        if let (Some(b), Some(key)) = (&backend, job.thumb_key())
+        if preview_only.is_none()
+            && let (Some(b), Some(key)) = (&backend, job.thumb_key())
             && let Some(jpeg) = lightcraft_preview::encode_jpeg(&rendered.image)
         {
             match b.write(&key, &jpeg).await {
@@ -137,11 +138,11 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
                 Err(e) => log::warn!("thumbnail cache write: {e}"),
             }
         }
-        Ok((rendered, solved, stored))
+        Ok((rendered, solved, stored, preview_only))
     }
     .await;
     match result {
-        Ok((r, solved, stored)) => {
+        Ok((r, solved, stored, preview_only)) => {
             let rgba = Uint8Array::from(r.image.as_bytes().as_ref());
             let h = &r.histogram;
             let hist = Uint32Array::from(h.to_words().as_slice());
@@ -151,6 +152,9 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             set(&out, "rgba", &rgba);
             set(&out, "hist", &hist);
             set(&out, "stored", &stored.into());
+            if let Some(why) = preview_only {
+                set(&out, "previewOnly", &why.into());
+            }
             if let Some(solved) = solved.and_then(|solved| serde_json::to_string(&solved).ok()) {
                 set(&out, "upright", &solved.into());
             }

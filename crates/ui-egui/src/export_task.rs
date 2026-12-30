@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
-use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history};
+use lightcraft_engine::export::{
+    AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PreviewOnlyFact, PublishedBatch, run_batch_with_history,
+};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -41,6 +43,7 @@ struct ExportOutcome {
     photos: Option<Value>,
     cancelled: bool,
     history: Vec<HistoryExport>,
+    preview_only: Vec<PreviewOnlyFact>,
 }
 
 impl ExportTask {
@@ -205,7 +208,7 @@ fn start_now(
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
         let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
-        let PublishedBatch { files, history } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
+        let PublishedBatch { files, history, preview_only } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
@@ -222,7 +225,7 @@ fn start_now(
             }
             after.run(files, c.load(Ordering::Relaxed))
         });
-        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history });
+        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history, preview_only });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -270,7 +273,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
             });
         // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
         let history = if result.is_ok() { history } else { Vec::new() };
-        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history });
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history, preview_only: Vec::new() });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -324,7 +327,13 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                 }
                 Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
             });
-        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new() });
+        let _ = tx.send(ExportOutcome {
+            files: result,
+            photos: None,
+            cancelled: c.load(Ordering::Relaxed),
+            history: Vec::new(),
+            preview_only: Vec::new(),
+        });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -399,10 +408,39 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
+pub(crate) fn preview_only_note(files: &[Value]) -> Option<&'static str> {
+    files
+        .iter()
+        .any(|f| f["previewOnly"].is_string())
+        .then(|| crate::i18n::tr("Some RAW exports fell back to their embedded preview because full RAW decoding failed."))
+}
+
 pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
     files.iter().any(|f| f["transparencyWarning"].is_string()).then(|| {
         crate::i18n::tr("Exports from Smart Previews may have lost transparency. Reconnect the originals and export again to preserve transparency.")
     })
+}
+
+fn append_export_notes(m: &mut String, files: &[Value], photos: Option<&Value>, cancelled: bool, limit_from: Option<u8>) {
+    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
+        *m += " · ";
+        *m += &note;
+    }
+    if let Some(note) = transparency_note(files) {
+        *m += " · ";
+        *m += note;
+    }
+    if let Some(note) = preview_only_note(files) {
+        *m += " · ";
+        *m += note;
+    }
+    if cancelled {
+        *m += " · cancelled";
+    }
+    if let Some(photos) = photos {
+        *m += " · ";
+        *m += &apple_photos_note(photos);
+    }
 }
 
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
@@ -425,21 +463,7 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
-    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
-        m += " · ";
-        m += &note;
-    }
-    if let Some(note) = transparency_note(files) {
-        m += " · ";
-        m += note;
-    }
-    if cancelled {
-        m += " · cancelled";
-    }
-    if let Some(photos) = photos {
-        m += " · ";
-        m += &apple_photos_note(photos);
-    }
+    append_export_notes(&mut m, files, photos, cancelled, limit_from);
     m
 }
 
@@ -453,15 +477,17 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     };
     match task.rx.try_recv() {
-        Ok(ExportOutcome { files, photos, cancelled, history }) => {
+        Ok(ExportOutcome { files, photos, cancelled, history, preview_only }) => {
             let total = task.total;
             let warning = task.warning.clone();
             let limit_from = task.limit_from;
             app.export = None;
+            app.session.learn_preview_only_facts(&preview_only);
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
-            let warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
+            let warned =
+                files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some() || preview_only_note(files).is_some());
             let save_error = app.session.record_history_exports(history).err();
             let mut msg = match files {
                 Ok(files) => {
