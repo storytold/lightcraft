@@ -129,7 +129,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
     let step = along(cell_size);
     // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
     // `grid::follow_active`
-    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
+    let mut follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
         != crate::panels::grid::Follow::Stay;
     // a wheel notch scrolls a third of its length; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
@@ -140,6 +140,10 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
     // where it was (or, with it out of view, the photo in the middle). A strip that only got shorter scrolls just far
     // enough to keep an active photo that was in view whole
     let last_cells = egui::Id::unique("film-cells");
+    // the active photo while the strip still scrolls to it, until its middle shows or the user scrolls
+    let heading_key = egui::Id::unique("film-heading");
+    let scrolled = wheel != egui::Vec2::ZERO || child.input(|i| i.pointer.press_origin().is_some_and(|at| r.contains(at)));
+    let heading = !scrolled && active.is_some() && child.data(|d| d.get_temp::<Option<PhotoId>>(heading_key)).flatten() == active;
     if let Some((was_upright, was_step, saved, span)) = ui.ctx().data(|d| d.get_temp::<(bool, f32, f32, f32)>(last_cells))
         && let moved = (was_upright, was_step) != (upright, step)
         && (moved || length < span)
@@ -165,8 +169,8 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
             // the far end wins in a strip shorter than a cell
             active_at.map_or(start, |at| start.min(at - step / 2.0).max(at + step / 2.0 - length))
         };
-        // setting an offset cancels a scroll still under way (to a photo just selected), so a strip that only got
-        // shorter sets one when it has to move
+        // the photo it scrolls to is elsewhere now, and setting an offset cancels that scroll: it starts again from here
+        follow |= heading;
         if moved || offset != start {
             area = area.scroll_offset(vec(offset.max(0.0), 0.0));
         }
@@ -182,12 +186,17 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, upright: boo
         // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
         let mut pointer = false;
         let cell = |i: usize| Rect::from_min_size(area.min + vec(i as f32 * step, 0.0), cell_size);
-        if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
+        let mut still_heading = None;
+        if (follow || heading)
+            && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id))
+        {
             let at = i as f32 * step;
-            if at < start || at + step > start + span {
+            if follow && (at < start || at + step > start + span) {
                 ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
             }
+            still_heading = active.filter(|_| !(start..=start + span).contains(&(at + step / 2.0)));
         }
+        ui.data_mut(|d| d.insert_temp(heading_key, still_heading));
         // the cells in view and a few more on each side
         let first = ((start / step).ceil().max(0.0) as usize).saturating_sub(5).min(ids.len());
         let last = (((start + span) / step).max(0.0) as usize).saturating_add(5).min(ids.len());

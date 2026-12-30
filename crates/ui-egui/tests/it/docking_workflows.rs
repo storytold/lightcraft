@@ -651,3 +651,48 @@ fn panel_close_preserves_locked_panels_and_their_saved_places() {
         }
     }
 }
+
+/// The panel menu's commands about a group mean the tabs on show: they leave a filmstrip the view hides where it is, and
+/// reach every tab a narrow window put there (wanikhawar on #6560).
+#[test]
+fn closing_a_group_closes_the_tabs_it_shows() {
+    use egui::accesskit::Role;
+
+    let shown = |h: &Harness<'_, LightcraftApp>, panel| h.state().ui.docking.as_ref().unwrap().layout().contains(&panel);
+    let choose = |h: &mut Harness<'_, LightcraftApp>, tab: &str, row: &str| {
+        h.get_by_role_and_label(Role::Tab, tab).click_button(PointerButton::Secondary);
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::MenuItem, row).click();
+        h.run_steps(6);
+    };
+    for (view, row, library) in [
+        ("view.photoGrid", "Close Other Panels in Group", true),
+        ("view.photoGrid", "Close Tab Group", false),
+        ("view.people", "Close Other Panels in Group", true),
+    ] {
+        let mut h = harness(None, 1400.0, 1.0);
+        for panel in ["presets", "filmstrip"] {
+            h.state_mut().run("ui.dock", json!({"operation":"open","panel":panel})).unwrap();
+            h.state_mut().run("ui.dock", json!({"operation":"move","panel":panel,"target":"library","zone":"center"})).unwrap();
+        }
+        h.state_mut().run(view, json!({})).unwrap();
+        h.run_steps(6);
+        choose(&mut h, "Library", row);
+        assert_eq!((shown(&h, Panel::Library), shown(&h, Panel::Presets)), (library, false), "{view} {row}");
+        assert!(shown(&h, Panel::Filmstrip), "{view} {row}: hidden there, not closed");
+        h.state_mut().run("view.detail", json!({})).unwrap();
+        h.run_steps(6);
+        assert!(h.query_by_role_and_label(Role::Tab, "Filmstrip").is_some(), "{view} {row}: back in Detail");
+    }
+
+    // Presets has a column of its own that a narrow window merges into that of Tools
+    let mut h = harness(None, 1500.0, 1.0);
+    h.state_mut().run("ui.dock", json!({"operation":"open","panel":"presets"})).unwrap();
+    h.run_steps(6);
+    h.set_size(egui::vec2(900.0, 900.0));
+    h.run_steps(8);
+    let left = |name| h.get_by_role_and_label(Role::Tab, name).rect().left();
+    assert!((left("Presets") - left("Tools")).abs() < 200.0, "Presets is a tab beside Tools");
+    choose(&mut h, "Tools", "Close Other Panels in Group");
+    assert_eq!([Panel::Library, Panel::Presets, Panel::Tools].map(|panel| shown(&h, panel)), [true, false, true]);
+}

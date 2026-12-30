@@ -1062,3 +1062,50 @@ fn a_scope_under_the_photo_leaves_the_strip_its_share() {
         assert!((share - crate::state::FILM_SHARE).abs() < 0.02, "{size:?}: the strip has {strip} of {}", photo + strip);
     }
 }
+
+/// `ui.set` with the strip's height or its width sizes only a strip that has it: the other way round, the split keeps
+/// what it stores (wanikhawar on #6560).
+#[test]
+fn a_size_for_the_other_way_round_leaves_the_split_alone() {
+    for (side, own, other) in [("bottom", "filmHeight", "filmWidth"), ("left", "filmWidth", "filmHeight")] {
+        for size in other_sizes(side, 0.7, 600.0) {
+            let mut h = restored(side, size);
+            let (saved, was) = (layout(&h), strip(&h));
+            set(&mut h, json!({other: 260}));
+            assert_eq!((layout(&h), strip(&h)), (saved, was), "{side} {size:?}: {other}");
+            set(&mut h, json!({own: 180}));
+            assert_ne!(strip(&h), was, "{side} {size:?}: {own}");
+        }
+    }
+}
+
+/// A strip that turns, moves or gets thicker while it still scrolls to a newly selected photo goes on to it, unless the
+/// user scrolls it elsewhere first (wanikhawar on #6560).
+#[test]
+fn a_strip_laid_out_anew_goes_on_to_a_new_photo() {
+    let changes: [(&str, &str, fn(&mut Headless)); 4] = [
+        ("left", "turned by a narrow window", |h| resize(h, 900.0)),
+        ("bottom", "docked at the side", |h| dock(h, "left")),
+        ("right", "docked below", |h| dock(h, "bottom")),
+        ("bottom", "thicker", |h| set(h, json!({"filmHeight": 260}))),
+    ];
+    for (side, how, change) in changes {
+        for scrolled in [false, true] {
+            let mut h = loupe();
+            dock(&mut h, side);
+            let ids = h.app.session.visible_cloned();
+            let far = ids[ids.len() - 6].0;
+            h.app.run("library.select", json!({"ids": [far]})).unwrap();
+            h.step();
+            h.step();
+            assert!(!active_in_view(&h), "{side}: still scrolling");
+            if scrolled {
+                h.settle(SETTLE);
+                scroll(&mut h, -5000.0);
+                assert!(!active_in_view(&h), "{side}: scrolled away");
+            }
+            change(&mut h);
+            assert_eq!(active_in_view(&h), !scrolled, "{side}: {how}");
+        }
+    }
+}

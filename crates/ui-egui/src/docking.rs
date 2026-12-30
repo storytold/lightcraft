@@ -1245,10 +1245,10 @@ fn strip_beside_photo(workspace: &Workspace) -> Option<f32> {
 }
 
 /// Gives the filmstrip `height` or `width`, whichever its place has.
-fn resize_strip(workspace: &mut Workspace, height: f32, width: f32) -> Result<(), String> {
+fn resize_strip(workspace: &mut Workspace, height: Option<f32>, width: Option<f32>) -> Result<(), String> {
     let layout = workspace.layout();
     let Some((axis, _)) = strip_size(layout) else { return Ok(()) };
-    let points = if axis == Axis::X { width } else { height };
+    let Some(points) = (if axis == Axis::X { width } else { height }) else { return Ok(()) };
     let action = match strip_split(layout) {
         Some((split, second)) => Action::resize_split(split, if second { SplitSize::FixedSecond(points) } else { SplitSize::FixedFirst(points) }),
         None => Action::resize_column(Panel::Filmstrip, points),
@@ -1281,7 +1281,7 @@ fn keep_strip_size<T>(workspace: &mut Workspace, ui: &crate::UiState, edit: impl
         None => false,
     };
     if anew {
-        resize_strip(workspace, ui.film_height, ui.film_width)?;
+        resize_strip(workspace, Some(ui.film_height), Some(ui.film_width))?;
     }
     Ok(done)
 }
@@ -1333,7 +1333,7 @@ fn strip_below(workspace: &Workspace, height: f32) -> Option<(Workspace, Option<
     let (mut shown, gone) = without_strip(workspace);
     let below = DockPlacement::Split(DockSide::Bottom);
     shown.model.apply(Action::open_at(Panel::Filmstrip, Panel::Canvas, below), false, permissions).ok()?;
-    resize_strip(&mut shown, height, height).ok()?;
+    resize_strip(&mut shown, Some(height), Some(height)).ok()?;
     Some((shown, gone))
 }
 
@@ -1366,7 +1366,7 @@ fn cap_strip(workspace: &mut Workspace, high: f32) {
         && let fits = crate::state::film_height(height, shared)
         && fits < height
     {
-        let _ = resize_strip(workspace, fits, fits);
+        let _ = resize_strip(workspace, Some(fits), Some(fits));
     }
 }
 
@@ -1844,7 +1844,7 @@ fn narrowed(workspace: &Workspace, room: f32) -> Workspace {
     // (one at its least gives nothing, and a split that stores a share keeps it)
     if let Some(width) = strip.filter(|width| above_min(*width) > 0.0) {
         let width = width - above_min(width) * share;
-        let _ = resize_strip(&mut narrowed, width, width);
+        let _ = resize_strip(&mut narrowed, Some(width), Some(width));
     }
     narrowed
 }
@@ -2280,9 +2280,21 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             }
             action => action,
         };
-        apply_drawn(app, action, moved);
+        for action in closing_shown(app, fit.layout(), action) {
+            apply_drawn(app, action, moved);
+        }
     }
     remember_rendered(ui.ctx(), app);
+}
+
+/// An action that closes several panels of a group or window, as the panels `shown` has there: the saved one can hold a
+/// filmstrip the view hides, or less than a narrow window merged into it. Any other action stands.
+fn closing_shown(app: &crate::LightcraftApp, shown: &Layout<Panel>, action: Action<Panel>) -> Vec<Action<Panel>> {
+    let closed = shown.closed_by(&action).unwrap_or_default();
+    if closed.is_empty() || current(app).layout().closed_by(&action).is_ok_and(|saved| saved == closed) {
+        return vec![action];
+    }
+    closed.into_iter().map(Action::close).collect()
 }
 
 /// Applies an action of the area's to the saved layout, or says why not. A drop on the strip a narrow window put under
@@ -2345,9 +2357,9 @@ pub(crate) fn set_widths(state: &mut crate::UiState, params: &Value) -> Result<(
         return Ok(());
     };
     validate(workspace)?;
-    if params.get("filmHeight").is_some() || params.get("filmWidth").is_some() {
-        resize_strip(workspace, state.film_height, state.film_width)?;
-    }
+    // the other one is only remembered: written back, it would replace a split that stores a share or the photo's size
+    let named = |key: &str, size: f32| params.get(key).is_some().then_some(size);
+    resize_strip(workspace, named("filmHeight", state.film_height), named("filmWidth", state.film_width))?;
     for (key, panel, width) in [("leftWidth", Panel::Library, state.left_width), ("rightWidth", Panel::Tools, state.right_width)] {
         if params.get(key).is_none() {
             continue;
