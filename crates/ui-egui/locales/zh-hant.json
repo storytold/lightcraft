@@ -2571,5 +2571,6 @@
   "Force Quit": "強制結束",
   "Cancel Quit": "取消結束",
   "Waiting for Trash to finish": "正在等待垃圾桶作業完成",
-  "Wait for Move Files to Trash to finish before switching libraries": "請等檔案移至垃圾桶完成後再切換照片庫"
+  "Wait for Move Files to Trash to finish before switching libraries": "請等檔案移至垃圾桶完成後再切換照片庫",
+  "the craft-fonts families": "craft-fonts 字型系列"
 }

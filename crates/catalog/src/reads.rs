@@ -7,8 +7,6 @@
 //! (crop and orientation change a photo's shown size), and so does any filter or rule that tests a smart album whose
 //! rules read it. Those follow every develop edit ([`Catalog::filter_reads`]).
 
-use std::collections::HashSet;
-
 use crate::{AlbumId, Aspects, Catalog, Filter, Rule, RuleSet, Sort, SortKey};
 
 /// Smart-album rule fields whose matches don't depend on a photo's develop state. Every other field (including one
@@ -157,15 +155,15 @@ impl Sort {
             | SortKey::Flag
             | SortKey::FileSize
             | SortKey::Random
-            | SortKey::Custom => false,
+            | SortKey::Custom
+            | SortKey::DeleteDate => false,
         }
     }
 }
 
 impl Catalog {
     /// Whether which photos `filter` lets through can change with a develop edit: the filter's own fields and rules,
-    /// and those of every smart album it tests, directly or through other smart albums (loops in saved rules end the
-    /// search).
+    /// and those of every smart album it tests, including through folders (loops in saved rules end the search).
     pub fn filter_reads_develop(&self, filter: &Filter) -> bool {
         filter.reads_develop() || self.albums_test(filter.albums_tested(), Filter::reads_develop)
     }
@@ -176,13 +174,12 @@ impl Catalog {
         rules.reads_develop() || self.albums_test(rules.albums_tested(), Filter::reads_develop)
     }
 
-    /// Whether what album `id` holds can change with a develop edit (a smart album whose rules, or those of the
-    /// smart albums they test, read develop state). Plain albums never do.
+    /// Whether what album or folder `id` holds can change with a develop edit through a smart album's rules.
     pub fn album_reads_develop(&self, id: AlbumId) -> bool {
         self.albums_test(vec![id], Filter::reads_develop)
     }
 
-    /// Whether a query can change membership as the clock moves, including smart albums it tests.
+    /// Whether a query can change membership as the clock moves, including smart albums it tests or shows in a folder.
     pub fn filter_depends_on_clock(&self, filter: &Filter) -> bool {
         filter.depends_on_now() || self.albums_test(filter.albums_tested(), Filter::depends_on_now)
     }
@@ -192,19 +189,8 @@ impl Catalog {
         rules.depends_on_now() || self.albums_test(rules.albums_tested(), Filter::depends_on_now)
     }
 
-    fn albums_test(&self, mut next: Vec<AlbumId>, reads: impl Fn(&Filter) -> bool) -> bool {
-        let mut seen: HashSet<AlbumId> = HashSet::new();
-        while let Some(id) = next.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(rules) = self.album(id).and_then(|a| a.smart.as_deref()) else { continue };
-            if reads(rules) {
-                return true;
-            }
-            next.extend(rules.albums_tested());
-        }
-        false
+    fn albums_test(&self, start: Vec<AlbumId>, reads: impl Fn(&Filter) -> bool) -> bool {
+        self.album_search(start, |id| self.album(id).filter(|a| !a.folder).and_then(|a| a.smart.as_deref()).is_some_and(&reads))
     }
 
     /// What of a photo `filter` can read: everything but develop state, unless it (or a smart album it tests) reads
@@ -326,7 +312,10 @@ mod tests {
         s.light.exposure = 1.0;
         let set =
             Op::SetDevelop { id: PhotoId(1), settings: Arc::new(s.clone()), label: "Exposure".into(), edited: Some("2026-02-01T00:00:00".into()) };
-        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), start: false } };
+        let step = Op::PushHistory {
+            id: PhotoId(1),
+            step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), start: false, control: None },
+        };
         c.apply(Op::Batch { ops: vec![set, step] }).unwrap();
         assert!(c.unchanged_for(start, Aspects::ALL_BUT_DEVELOP));
         assert!(!c.unchanged_for(start, Aspects::ALL));

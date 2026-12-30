@@ -478,7 +478,7 @@ fn the_parent_of_a_listed_keyword_is_a_keyword() {
 #[test]
 fn deleted_photos_dont_hold_keywords() {
     let (mut c, ids) = lib(&[&["Weddings"], &["travel"]]);
-    c.apply(Op::SetDeleted { id: ids[0], deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: ids[0], deleted: true, deleted_at: None }).unwrap();
     assert!(!c.has_keyword("weddings"));
     assert!(c.create_keyword_ops("weddings", KeywordInfo::default(), &[]).is_ok());
     c.apply(Op::SetKeyword { path: "Weddings".into(), info: Some(KeywordInfo::default()) }).unwrap();

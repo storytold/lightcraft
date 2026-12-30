@@ -366,6 +366,26 @@ fn the_desktop_session_adds_to_apple_photos_in_the_background() {
     assert!(!lightcraft_engine::Session::new().apple_photos_background);
 }
 
+/// The Photo Servers are the user's, not a library's: a desktop session that opens no library (the launch that asks, a
+/// `--memory` session, a library that failed to open) lists them too, so Settings ▸ Integrations shows them and File ▸
+/// Import from Photo Server can be enabled.
+#[test]
+fn a_session_that_opens_no_library_still_lists_the_saved_photo_servers() {
+    let d = dir("no-library-servers");
+    let store = d.join("immich.json");
+    let mut writer = Session::new().with_fs();
+    writer.immich_store = Some(store.clone());
+    writer.execute("immich.servers", &serde_json::json!({"add": {"url": "http://127.0.0.1:9", "apiKey": "secret", "name": "Home"}})).unwrap();
+    let missing = Launch::Open { dir: Some(d.join("gone").join("Lib")), alt_asks: true, remembered: true };
+    let launches = [(false, Launch::Ask), (true, Launch::Open { dir: None, alt_asks: false, remembered: false }), (false, missing)];
+    for (in_memory, launch) in launches {
+        let (s, _) = crate::session::open_session_with_servers(in_memory, &launch, false, Some(store.clone()));
+        assert!(s.library.is_none() || in_memory, "no library is open");
+        assert_eq!(s.immich_servers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Home"], "{launch:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Issue #1290: with Settings ▸ At launch ▸ Ask me nothing is opened (nor seeded with demo
 /// photos) before the user chooses, and the settings are still saved while the list shows (a
 /// removed entry is kept), unlike the failed-library window's temporary session.
@@ -621,14 +641,16 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     assert!(writer.migration);
     app.notices.clear();
     writer.path = Some(path.clone());
-    let blocked = path.with_extension("json.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    // The settings stay readable with their legacy content: only the write fails.
+    let fault = lightcraft_engine::catalog::safe_file::fail_writes_after(0);
     writer.finish_migration(&mut app, false);
     assert!(writer.failing);
     writer.finish_migration(&mut app, false);
     assert_eq!(app.notices.len(), 1);
+    assert!(app.notices[0].text.contains("saving the app settings failed"), "{}", app.notices[0].text);
     assert!(writer.migration);
-    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#);
+    drop(fault);
     // A second instance saved a different library while our startup write was blocked.
     std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
     app.notices.clear();
@@ -1465,7 +1487,7 @@ fn ui_json_is_written_atomically() {
     std::fs::write(&path, b"old").unwrap();
     write_atomic(&path, b"{\"new\": true}").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": true}");
-    assert!(!d.join("ui.json.tmp").exists());
+    assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     // a failed write leaves the old file
     let missing = d.join("gone").join("ui.json");
     assert!(write_atomic(&missing, b"x").is_err());
@@ -1475,6 +1497,41 @@ fn ui_json_is_written_atomically() {
     let (loaded, warning, ..) = load_prefs_at(&path, true);
     assert!(loaded.is_some() && warning.is_none());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another program (a virus scanner, the search indexer) has `ui.json` open for a moment, without
+/// allowing it to be deleted or renamed: the save waits for it and goes through, rather than
+/// failing with "Access is denied" at once.
+#[cfg(windows)]
+#[test]
+fn ui_json_save_waits_for_a_file_another_program_has_open_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let d = dir("held");
+    let path = d.join("ui.json");
+    std::fs::write(&path, b"{}").unwrap();
+    // (shared for reading and writing, not for deleting)
+    let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+    // The file is let go by the writer's own hook, when its first rename was refused and it is about
+    // to wait and try again: no timing is involved, and a writer that gave up at once would fail
+    // the save (or never reach the hook).
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Some(held)));
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let _hook = lightcraft_engine::catalog::safe_file::on_rename_wait({
+        let (held, waits) = (held.clone(), waits.clone());
+        move || {
+            waits.set(waits.get() + 1);
+            drop(held.borrow_mut().take());
+        }
+    });
+    let mut ui = UiState::default();
+    ui.settings.library_path = "held-library".into();
+    let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+    writer.save_ui(&ui, false).unwrap();
+    assert!(waits.get() >= 1, "the save waited for the held file, and then went through");
+    assert!(held.borrow().is_none());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["settings"]["libraryPath"], "held-library");
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// Given what the settings remember of the window, when the app's window is built, then it

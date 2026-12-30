@@ -3670,5 +3670,6 @@
   "Force Quit": "Sofort beenden",
   "Cancel Quit": "Beenden abbrechen",
   "Waiting for Trash to finish": "Warten auf den Papierkorb-Vorgang",
-  "Wait for Move Files to Trash to finish before switching libraries": "Vor dem Wechsel der Bibliothek warten, bis die Dateien in den Papierkorb gelegt sind"
+  "Wait for Move Files to Trash to finish before switching libraries": "Vor dem Wechsel der Bibliothek warten, bis die Dateien in den Papierkorb gelegt sind",
+  "the craft-fonts families": "die craft-fonts-Schriftfamilien"
 }

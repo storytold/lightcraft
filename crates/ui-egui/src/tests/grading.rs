@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lightcraft_catalog::{MemStore, Op};
+use lightcraft_catalog::{Flag, MemStore, Op};
 use lightcraft_develop::Mask;
 use lightcraft_engine::library::LibraryStores;
 use serde_json::json;
@@ -61,6 +61,39 @@ fn three_way_is_the_default_with_three_equal_wheels() {
     for tab in ["3way", "shadows", "midtones", "highlights"] {
         assert!(widget(&h, &format!("icon:grading-{tab}")).is_some(), "tab {tab}");
     }
+}
+
+#[test]
+fn each_single_wheel_has_a_color_swatch_and_a_preset_is_one_undo_step() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    assert!(widget(&h, "icon:gradingColor").is_none());
+    for (key, name) in [("shadows", "Shadows Color"), ("midtones", "Midtones Color"), ("highlights", "Highlights Color"), ("global", "Global Color")]
+    {
+        click(&mut h, &format!("icon:grading-{key}"));
+        let id = crate::control::widget_hit(&h.app, "icon:gradingColor").expect("the single wheel's swatch").id;
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let node = tree.nodes.iter().find(|(node_id, _)| *node_id == id.accesskit_id()).map(|(_, node)| node).unwrap();
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert_eq!(node.label(), Some(name));
+    }
+
+    h.app.run("develop.set", json!({"values": {"grading.global.hue": 20, "grading.global.sat": 10, "grading.global.lum": 17}})).unwrap();
+    h.step();
+    let swatch_value = |h: &Headless| {
+        let id = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id;
+        h.view.accesskit.as_ref().unwrap().nodes.iter().find(|(node_id, _)| *node_id == id.accesskit_id()).unwrap().1.value().unwrap().to_owned()
+    };
+    let before = swatch_value(&h);
+    let undo = h.app.session.undo.len();
+    click(&mut h, "icon:gradingColor");
+    click(&mut h, "gradingColor:teal");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(wheel_value(&h, "global"), (180.0, 60.0));
+    assert_ne!(swatch_value(&h), before);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.step();
+    assert_eq!(swatch_value(&h), before);
 }
 
 #[test]
@@ -1020,6 +1053,25 @@ fn arrows_adjust_only_the_focused_wheel_and_tab_leaves_it() {
     assert_eq!(others(&h), before);
     press_key(&mut h, "Tab", false);
     assert_ne!(focused_stop(&h), Some(wheel), "Tab leaves the wheel");
+}
+
+/// Issue #7094: the wheel has no use for Cmd/Ctrl or Alt with an arrow, so those stay the app's shortcuts
+/// (but Alt+Up and Alt+Down, which the framework reads as closing and opening a list on every control).
+#[test]
+fn an_arrow_shortcut_works_while_a_wheel_has_the_focus() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 30.0, 50.0);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.reject", Some("Alt+Right")).unwrap();
+    let wheel = tab_to_wheel(&mut h, "midtones");
+    let photo = h.app.session.active().unwrap();
+    for (key, held, flag) in [("ArrowUp", "cmd", Flag::Pick), ("ArrowRight", "alt", Flag::Reject)] {
+        let r = h.request("ui.key", json!({"key": key, held: true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.catalog.photo(photo).unwrap().flag, flag, "{held}+{key}");
+        assert_eq!(wheel_value(&h, "midtones"), (30.0, 50.0), "{held}+{key} leaves the wheel's color");
+        assert_eq!(focused_stop(&h), Some(wheel));
+    }
 }
 
 #[test]

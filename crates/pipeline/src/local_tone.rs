@@ -54,8 +54,8 @@ pub(crate) fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings,
             Some(wp) => wp.frame(&o2t, x, y)?.1,
             None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
         };
-        let (u, v) = user.map(s.x / ow, s.y / oh, 1.0, 1.0);
-        Some(lt.placement.active(u, v))
+        // (in the EXIF-oriented source: craft-develop takes it from there to the active area)
+        Some(user.map(s.x / ow, s.y / oh, 1.0, 1.0))
     });
     crate::bridge::put_craft_rgb32f(img, craft);
 }
