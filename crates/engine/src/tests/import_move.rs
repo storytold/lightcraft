@@ -992,7 +992,8 @@ fn an_abandoned_import_keeps_a_preexisting_backup() {
     let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
     assert!(dest.join("a.png").is_file() && dest.join("b.png").is_file(), "both copies were made");
     assert!(backup.join("b.png").is_file(), "the missing backup was made");
-    prepared.discard_uncommitted(&s);
+    prepared.discard_uncommitted(&mut s);
+    s.finish_import_cleanup();
     assert!(!dest.join("a.png").exists() && !dest.join("b.png").exists(), "the copies are removed");
     assert!(backup.join("a.png").is_file(), "the backup that was already there stays");
     assert!(!backup.join("b.png").exists(), "the backup this import made is removed");
