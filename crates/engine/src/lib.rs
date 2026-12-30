@@ -1070,7 +1070,8 @@ pub struct Session {
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The photo the clipboard was copied from (an Upright correction moves only between entries of
-    /// the same file: [`crate::upright_transfer`]).
+    /// the same file: [`crate::upright_transfer`]). It follows that file when a step moves, renames
+    /// or converts it ([`Session::follow_copied_file`]).
     pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
@@ -1879,6 +1880,8 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
+        // (a relink can point at another picture: what was copied stays the old file's)
+        let copied = (label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&op)).flatten();
         let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
@@ -1887,6 +1890,7 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
+        self.follow_copied_file(copied);
         let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd });
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
@@ -1923,6 +1927,22 @@ impl Session {
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
             interaction.rebase(photo.develop.clone(), photo.edited.clone(), from_history);
+        }
+    }
+
+    /// The photo `op` moves with the file the copied settings came from
+    /// ([`upright_transfer::UprightSource::moved_by`]). Ask before applying `op`.
+    pub(crate) fn copied_file_moved_by(&self, op: &Op) -> Option<PhotoId> {
+        self.clipboard_source.as_ref().filter(|from| from.taken_in(&self.library_identity))?.moved_by(&self.catalog, op)
+    }
+
+    /// Keep the copied settings' source at its file, once the step that moves `photo`
+    /// ([`Session::copied_file_moved_by`]) was applied, whole, in part or not at all.
+    pub(crate) fn follow_copied_file(&mut self, photo: Option<PhotoId>) {
+        if let Some(p) = photo.and_then(|id| self.catalog.photo(id))
+            && let Some(from) = self.clipboard_source.as_mut()
+        {
+            from.follow(p);
         }
     }
 
@@ -2866,6 +2886,14 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        let copied = (entry.label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&entry.op)).flatten();
+        let result = self.apply_step_with_files(entry, fs);
+        // (also after a failure: the library follows the files that could not be moved back)
+        self.follow_copied_file(copied);
+        result
+    }
+
+    fn apply_step_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
