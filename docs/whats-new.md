@@ -555,6 +555,11 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### The choice of an AI Denoise or face model is saved while another program looks at the file
+- On Windows, choosing or removing an AI Denoise or face model, or turning face recognition on or off, no longer fails at
+  once when a virus scanner or the search indexer has the settings file open for a moment. It is tried again for a short
+  while, as other settings files are (issue #7456).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
