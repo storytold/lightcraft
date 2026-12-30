@@ -33,7 +33,7 @@ pub struct ExportTask {
     warning: Option<String>,
     /// The JPEG quality asked for when a file-size limit is set: the toast says when the limit
     /// settled below it ([`limit_quality_note`]).
-    limit_from: Option<u8>,
+    limit_from: Option<SizeLimit>,
 }
 
 struct ExportOutcome {
@@ -192,7 +192,7 @@ fn start_now(
     let write = app.services.write_shared.clone().ok_or("no background writer")?;
     let publish_new = app.services.publish_new;
     let total = items.len();
-    let limit_from = opts.limit_kb.map(|_| opts.quality);
+    let limit_from = SizeLimit::of(&opts);
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
@@ -363,14 +363,27 @@ pub fn apple_photos_note(outcome: &Value) -> String {
 /// (`lightcraft_engine::export::TIGHT_LIMIT_BITS_PER_PIXEL`); this reports what the encode did.
 const LOW_LIMIT_QUALITY: u64 = 40;
 
-/// The toast's account of a file-size limit set with quality `requested`: the lowest quality it
+/// A file-size limit as an export was asked for: the format it writes (resolved, whatever the file is named) and
+/// the requested quality.
+#[derive(Clone, Copy)]
+pub(crate) struct SizeLimit {
+    pub format: lightcraft_engine::export::ExportFormat,
+    pub quality: u8,
+}
+
+impl SizeLimit {
+    /// The limit `o` sets, if it sets one.
+    pub(crate) fn of(o: &ExportOptions) -> Option<Self> {
+        o.limit_kb.map(|_| Self { format: o.format, quality: o.quality })
+    }
+}
+
+/// The toast's account of a file-size limit: the lowest quality it
 /// settled on across `files`, and what to do when that is low. None when the limit lowered no file.
-pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
+pub(crate) fn limit_quality_note(files: &[Value], limit: SizeLimit) -> Option<String> {
+    let SizeLimit { format, quality: requested } = limit;
     let q = files.iter().filter_map(|f| f.get("quality").and_then(Value::as_u64)).filter(|&q| q < u64::from(requested)).min()?;
-    let heic = files.iter().any(|f| {
-        let ext = f["path"].as_str().and_then(|p| std::path::Path::new(p).extension()).and_then(|e| e.to_str());
-        ext.and_then(lightcraft_engine::export::ExportFormat::parse) == Some(lightcraft_engine::export::ExportFormat::Heic)
-    });
+    let heic = format == lightcraft_engine::export::ExportFormat::Heic;
     Some(match (heic, q < LOW_LIMIT_QUALITY) {
         (false, false) => crate::i18n::tr_format!("JPEG quality {q} to fit the size limit", q = q),
         (false, true) => {
@@ -416,7 +429,7 @@ pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
 
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
 /// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
-pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
+pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<SizeLimit>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
@@ -434,7 +447,7 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
     }
-    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
+    if let Some(note) = limit_from.and_then(|l| limit_quality_note(files, l)) {
         m += " · ";
         m += &note;
     }
@@ -770,21 +783,30 @@ mod tests {
     /// and, when it is low, what keeps more; nothing when the limit lowered nothing.
     #[test]
     fn a_size_limit_quality_reads_well() {
-        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg"})], 90), None);
-        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg", "quality": 90})], 90), None, "the limit changed nothing");
-        let fine = limit_quality_note(&[json!({"path": "a.jpg", "quality": 90}), json!({"path": "b.jpg", "quality": 72})], 90);
+        use lightcraft_engine::export::ExportFormat;
+        let jpeg = SizeLimit { format: ExportFormat::Jpeg, quality: 90 };
+        // the format is the one exported, not what the file is called
+        let heic = SizeLimit { format: ExportFormat::Heic, quality: 90 };
+        for path in ["out", "a.jpg"] {
+            let note = limit_quality_note(&[json!({"path": path, "quality": 72})], heic);
+            assert_eq!(note.as_deref(), Some("HEIC quality 72 to fit the size limit"), "{path}");
+        }
+        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg"})], jpeg), None);
+        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg", "quality": 90})], jpeg), None, "the limit changed nothing");
+        let fine = limit_quality_note(&[json!({"path": "a.jpg", "quality": 90}), json!({"path": "b.jpg", "quality": 72})], jpeg);
         assert_eq!(fine.as_deref(), Some("JPEG quality 72 to fit the size limit"));
-        let low = limit_quality_note(&[json!({"path": "a.jpg", "quality": 12}), json!({"error": "disk full"})], 90);
+        let low = limit_quality_note(&[json!({"path": "a.jpg", "quality": 12}), json!({"error": "disk full"})], jpeg);
         assert_eq!(low.as_deref(), Some("JPEG quality 12 to fit the size limit (a smaller size or a larger limit keeps more quality)"));
     }
 
     /// The whole toast line: the size limit's note comes before " · cancelled" and only with a limit.
     #[test]
     fn the_export_summary_names_the_size_limit_quality() {
+        let jpeg = Some(SizeLimit { format: lightcraft_engine::export::ExportFormat::Jpeg, quality: 90 });
         let files = [json!({"path": "a.jpg", "quality": 72})];
         assert_eq!(export_summary(&files, None, 1, false, None), "Exported 1 of 1 photo");
-        assert_eq!(export_summary(&files, None, 1, false, Some(90)), "Exported 1 of 1 photo · JPEG quality 72 to fit the size limit");
-        assert_eq!(export_summary(&files, None, 2, true, Some(90)), "Exported 1 of 2 photos · JPEG quality 72 to fit the size limit · cancelled");
+        assert_eq!(export_summary(&files, None, 1, false, jpeg), "Exported 1 of 1 photo · JPEG quality 72 to fit the size limit");
+        assert_eq!(export_summary(&files, None, 2, true, jpeg), "Exported 1 of 2 photos · JPEG quality 72 to fit the size limit · cancelled");
     }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's

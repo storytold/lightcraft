@@ -283,11 +283,8 @@ impl ExportOptions {
             }
             match k.as_str() {
                 "format" => {
-                    match ExportFormat::parse(string(cmd, k, v)?) {
-                        None => return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|heic|jxl|dng|original"))),
-                        // refused before anything is rendered
-                        Some(f) if !f.available() => return Err(bad(format!("`{k}`: HEIC export is not available in this build"))),
-                        Some(_) => {}
+                    if ExportFormat::parse(string(cmd, k, v)?).is_none() {
+                        return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|heic|jxl|dng|original")));
                     }
                 }
                 "quality" => {
@@ -367,6 +364,11 @@ impl ExportOptions {
                 }
                 _ => return Err(bad(unknown_key("parameter", k, &known))),
             }
+        }
+        // the format written, however it was named (`format` or the extension of `path`): refused before anything is
+        // loaded or rendered
+        if format.is_some_and(|f| !f.available()) {
+            return Err(bad("HEIC export is not available in this build".into()));
         }
         // A rendered file with metadata off can still show a creator or copyright in
         // its watermark. Original and DNG exports always write an XMP packet.
