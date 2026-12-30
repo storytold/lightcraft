@@ -96,7 +96,7 @@ fn commit_interaction(app: &mut LightcraftApp, ui: &egui::Ui, dragging: bool, st
     if !drag_ends(ui, dragging, stopped) {
         return false;
     }
-    let _ = app.run("develop.endInteraction", json!({}));
+    app.end_held_drag();
     true
 }
 
@@ -229,7 +229,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         && near_curve(q) <= PARAM_GRAB
     {
         let x = from_screen_x(q);
-        let _ = app.run("develop.beginInteraction", json!({"label": "Parametric Curve"}));
+        app.begin_held_drag("Parametric Curve");
         let region = model.region_at(x);
         let initial_amount = model.amount(region);
         let start_pos = to_screen(x, model.at(x));
@@ -239,6 +239,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
     }
     if let Some((region, x, initial_amount, start_y)) = dragged
         && resp.dragged()
+        && app.holds_drag()
     {
         // Follow the pointer's motion from where the curve was grabbed, so the press itself moves
         // nothing and the line tracks the hand. ⌥ = a tenth of the motion, as the point curve does.
@@ -385,10 +386,10 @@ impl CurveTarget {
             CurveTarget::Mask(mask) => Some((app.session.library_generation(), photo.0, mask)),
         }
     }
-    /// Whether a point drag of channel `ch` remembered for this target goes on. A mask's belongs to the interaction it
-    /// began, on that mask, and is noted as `shown` by a live pass (see [`frame_begin`]).
+    /// Whether a point drag of channel `ch` remembered for this target goes on. It belongs to the interaction it began; a
+    /// mask's also to that mask, and it is noted as `shown` by a live pass (see [`frame_begin`]).
     fn resume_drag(self, app: &mut LightcraftApp, ch: &str, shown: bool) -> bool {
-        let CurveTarget::Mask(mask) = self else { return true };
+        let CurveTarget::Mask(mask) = self else { return app.holds_drag() };
         let Some(drag) = app.ui.mask_curve_drag.as_mut().filter(|d| d.mask == mask && d.channel == ch && d.owner.is_live(&app.session)) else {
             return false;
         };
@@ -614,8 +615,8 @@ pub(crate) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
     // drag a new point, click empty space to add, double-click a point to delete it
     let drag_id = egui::Id::unique(("curve-drag", key, &ch));
     let settle_id = egui::Id::unique(("curve-settle", key, &ch));
-    // the point drag under way (stored as an `Option`, so a stale value can be cleared); a mask's lasts no longer than
-    // the interaction it began
+    // the point drag under way (stored as an `Option`, so a stale value can be cleared); it lasts no longer than the
+    // interaction it began
     let mut drag: Option<PointDrag> =
         ui.data(|dd| dd.get_temp::<Option<PointDrag>>(drag_id)).flatten().filter(|_| target.resume_drag(app, &ch, live));
     let dragging = drag.map(|d| d.i);
@@ -648,7 +649,7 @@ pub(crate) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         };
         // a press that grabs nothing and may add nothing starts no interaction (it would never be closed)
         if let Some((point, added)) = grabbed {
-            let _ = app.run("develop.beginInteraction", json!({"label": target.label()}));
+            app.begin_held_drag(target.label());
             target.note_drag(app, &ch);
             start_drag_settle::<Point>(app, ui, settle_id, q, target);
             drag = Some(point);

@@ -2054,8 +2054,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     // a handle drag still held (automation: the pointer is busy) ends where it is, its own undo
                     // step: the gradient tool takes the photo's drags from now on and never sees its release
                     if matches!(app.gesture, Some(crate::panels::detail::Gesture::MaskHandle { .. })) {
-                        app.gesture = None;
-                        let _ = app.run("develop.endInteraction", json!({}));
+                        crate::panels::detail::end_handle_drag(app);
                     }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;

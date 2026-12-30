@@ -1836,7 +1836,7 @@ impl Session {
         self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], None)
     }
 
-    /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
+    /// A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
     /// it leaves is where the interaction comes back to, and the drag's own previews from then on are drawn on top
     /// of it (CodeRabbit #4750). `changed` is the op that was applied.
     fn follow_edit_in_interaction(&mut self, changed: &Op) {
@@ -2756,39 +2756,47 @@ impl Session {
             _ => {}
         }
         let album_order = self.album_removal_order(&e.op);
-        // Finish the drag with its original Auto Sync selection. A new edit
-        // clears redo, so hold this entry out of the stack until it commits.
-        if (album_order.is_some() || e.album_selection.is_some())
-            && let Err(err) = self.end_interaction()
-        {
+        // A drag ends here, as it does with Undo: its edit is a step of its own, with its original Auto Sync
+        // selection, and what is redone may show another photo. A new edit clears redo, so hold this entry out of the
+        // stack until it commits. (Its mark goes by the drag, which is over by the time the step is done again.)
+        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
+        let log_start = self.pending_log.len();
+        if let Err(err) = self.end_interaction() {
             self.redo.push(e);
             return Err(err);
         }
-        let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
-        let displaced = self.displaced_masks(&e.op);
+        let dragged = self.photos_changed_since(log_start);
+        // (the photos of a step that leaves the sidecars alone: the drag's edit is not written to them either)
+        let left_alone = if e.leave_sidecars { changed_photos(&e.op) } else { HashSet::new() };
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
-                match self.rest_of_partial_step(&mut e, &err) {
+                let rest = self.rest_of_partial_step(&mut e, &err);
+                let left_alone = if rest.is_some() { left_alone } else { HashSet::new() };
+                match rest {
                     Some(rest) => self.undo.push(rest),
                     None => self.redo.push(e),
                 }
+                // (the command writes no sidecar when it fails, so the drag's is written here. The step is back on its
+                // stack by now: a sidecar it could not move is moved before a new one would take its place)
+                self.auto_write_dragged(dragged, &left_alone);
                 return Err(err);
             }
         };
         let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
+        // (nor when the step leaves the sidecars alone, when its files are still to go to the Trash, or when there is no
+        // command. After the step, so that a photo whose shared sidecar the step gave to another one writes its own)
+        if e.leave_sidecars || self.skip_auto_write || self.depth == 0 {
+            self.auto_write_dragged(dragged, &left_alone);
+        }
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
-        // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
-        // white balance from before the redo back)
-        self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
-        forget_mask_marks(&mut self.undo, displaced);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,

@@ -563,17 +563,25 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         t.text_label,
     );
     if wheel_input && resp.drag_started() {
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
+        app.begin_held_drag(&crate::i18n::tr_format!("{label} Grading", label = label));
+    }
+    // a click is an edit of its own: in an interaction that a script, say, has open on the photo it would only be a preview,
+    // and go when that one is cancelled
+    if wheel_input
+        && (resp.clicked() || double_clicked)
+        && let Err(error) = app.try_end_drag()
+    {
+        app.toast_error(ui.ctx(), error);
     }
     if wheel_input
-        && (resp.dragged() || resp.clicked())
+        && (resp.clicked() || (resp.dragged() && app.holds_drag()))
         && let Some(q) = pointer
     {
         let (hue, sat) = grab.map_or_else(|| wheel_pick(q - c, rad, None), |g| g.pick(q - c, rad));
         let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
     }
-    if wheel_input && (drag_ended || resp.clicked()) {
-        let _ = app.run("develop.endInteraction", json!({}));
+    if wheel_input && drag_ended {
+        app.end_held_drag();
     }
     // released, or Esc (egui ends a drag on it)
     if drag_ended {

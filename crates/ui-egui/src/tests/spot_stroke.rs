@@ -418,6 +418,42 @@ fn a_pin_drag_ends_when_the_spots_change_under_it() {
     }
 }
 
+/// Redo while a pin is held ends its drag as a step of its own, and then deletes the first spot again: another spot has the
+/// held one's place in the list, and the rest of the movement leaves it where it is.
+#[test]
+fn a_pin_drag_ended_by_redo_moves_no_other_spot() {
+    let mut h = remove_tool();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.step();
+    };
+    for x in [0.2, 0.4, 0.6] {
+        run(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, 0.4]], "size": 0.03}));
+    }
+    run(&mut h, "spot.delete", json!({"index": 0}));
+    run(&mut h, "edit.undo", json!({}));
+    let all = spots(&h);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    pointer(&mut h, "drag", 0.4, 0.6);
+    let dragged = spots(&h);
+    assert!(dragged[1].points[0].y > all[1].points[0].y + 0.1, "the drag moves its spot: {:?}", dragged[1]);
+    run(&mut h, "edit.redo", json!({}));
+    let (left, steps) = (spots(&h), h.app.session.undo.len());
+    assert_eq!(left.last(), all.last(), "the last spot is where it was");
+    pointer(&mut h, "drag", 0.4, 0.7);
+    turn(&mut h);
+    pointer(&mut h, "drag", 0.4, 0.8);
+    pointer(&mut h, "up", 0.4, 0.8);
+    assert_eq!(spots(&h), left);
+    assert_eq!(h.app.session.undo.len(), steps);
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(spots(&h), dragged, "undo takes the redone deletion back");
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(spots(&h), all, "and then the drag");
+}
+
 /// The spot that takes the dragged one's place in the list can lie where that one was, with another size: the drag and the
 /// wheel leave it alone.
 #[test]

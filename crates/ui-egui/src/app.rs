@@ -283,6 +283,7 @@ impl LightcraftApp {
             next_widget_hits: vec![],
             gesture: None,
             crop_owner: None,
+            held_drag: None,
             wb_loupe: Default::default(),
             space_hand: None,
             brush_live: None,
@@ -447,6 +448,41 @@ impl LightcraftApp {
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
     pub(crate) fn end_drag(&mut self) {
         let _ = self.try_end_drag();
+    }
+
+    /// Begin the undo step of a pointer drag. The drag edits only while [`LightcraftApp::holds_drag`] and lets go with
+    /// [`LightcraftApp::end_held_drag`].
+    pub(crate) fn begin_held_drag(&mut self, label: &str) {
+        let before = self.session.interaction_serial();
+        let _ = self.run("develop.beginInteraction", serde_json::json!({"label": label}));
+        // (a begin that was refused may leave another client's interaction open)
+        let begun = self.session.interaction_serial().filter(|serial| Some(*serial) != before);
+        self.held_drag = begun.map(|serial| (self.session.library_generation(), serial));
+    }
+
+    /// Whether the pointer drag's undo step still runs, on the photo that is shown. Once something else (an undo, a redo,
+    /// a script) has ended it, or another photo is the active one, the drag is over though the button is still down: each
+    /// move after that would be an undo step of its own, or another photo's.
+    pub(crate) fn holds_drag(&mut self) -> bool {
+        let Some((library, serial)) = self.held_drag else { return false };
+        let running = self.session.interaction.as_ref().filter(|i| i.serial == serial && self.session.library_generation() == library);
+        let here = running.map(|i| Some(i.photo) == self.session.active());
+        if here == Some(true) {
+            return true;
+        }
+        self.held_drag = None;
+        if here == Some(false) {
+            self.end_drag();
+        }
+        false
+    }
+
+    /// Let go of the pointer drag: its edits are one undo step, unless something else ended that before.
+    pub(crate) fn end_held_drag(&mut self) {
+        if self.holds_drag() {
+            self.end_drag();
+        }
+        self.held_drag = None;
     }
 
     /// A command that ends a drag must report a failed write to its caller.

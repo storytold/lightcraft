@@ -578,6 +578,10 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Redo during a drag
+- Redo pressed while a slider or a handle is still held first ends that drag, as Undo does. The drag is its own undo
+  step, and when the redone step shows another photo, the rest of the movement no longer changes that photo.
+
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
   original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode

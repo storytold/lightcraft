@@ -5555,6 +5555,37 @@ fn a_gradient_picked_mid_handle_drag_ends_the_drag_first() {
     h.settle(SETTLE);
 }
 
+/// Redo while a gradient's handle is held ends its drag as a step of its own. The rest of the movement moves nothing
+/// and adds no undo step, and the next press drags again.
+#[test]
+fn a_handle_drag_ended_by_redo_moves_no_mask() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]}));
+    exec(&mut h, "photo.rate", json!({"rating": 4}));
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    let shape = |h: &Headless| develop(h).masks[0].components[0].shape.clone();
+    let before = shape(&h);
+    // (anywhere on the photo drags the selected linear gradient)
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "drag", "x": 0.4, "y": 0.5}]));
+    let moved = shape(&h);
+    assert_ne!(moved, before, "the drag moved it");
+    exec(&mut h, "edit.redo", json!({}));
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.45, "y": 0.5}, {"kind": "drag", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.55, "y": 0.5}]));
+    assert_eq!(shape(&h), moved, "the rest of the drag moves nothing");
+    assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the release lets go");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), moved, "undo takes the redone rating back");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(shape(&h), before, "and then the drag");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "up", "x": 0.4, "y": 0.5}]));
+    assert_ne!(shape(&h), before, "the next press drags again");
+    h.settle(SETTLE);
+}
+
 /// A gradient asked for with a bad `op` while a Brush stroke is held is refused before anything changes: the stroke
 /// goes on.
 #[test]
@@ -5918,7 +5949,7 @@ fn ui_set_keeps_an_open_component_rename() {
 }
 
 /// PR #7005: a committed change of a range's samples (A to B) is taken back; a drag changes the masks and puts back
-/// exact A, Pick is pressed on it, and Redo brings B in before the drag ends. Whatever changed the masks in the drag
+/// exact A, Pick is pressed on it, and Redo ends the drag and brings B in. Whatever changed the masks in the drag
 /// (the range turned into a Linear, or swapped for another range by a merge), the A Pick was pressed on is no step's,
 /// so Pick goes down rather than follow to B. A drag of Exposure alone leaves the range the step's: Pick follows.
 #[test]
@@ -5953,11 +5984,10 @@ fn a_redo_over_a_range_put_back_in_a_drag_puts_the_eyedropper_down() {
         h.settle(SETTLE);
         click(&mut h, "button:colorPick0");
         assert_eq!(target(&h), (Some(0), "colorRange".to_owned()), "Pick on A ({form})");
-        let serial = h.app.session.interaction_serial();
-        assert!(serial.is_some(), "the drag is still open ({form})");
+        assert!(h.app.session.interaction_serial().is_some(), "the drag is still open ({form})");
         let before = samples_by_component(&h);
         exec(&mut h, "edit.redo", json!({}));
-        assert_eq!(h.app.session.interaction_serial(), serial, "Redo left the drag open ({form})");
+        assert!(h.app.session.interaction_serial().is_none(), "Redo ended the drag ({form})");
         assert_ne!(samples_by_component(&h), before, "B is in ({form})");
         if form == "exposure" {
             assert_eq!(target(&h), (Some(0), "colorRange".to_owned()), "Pick follows the range the step changed");

@@ -61,10 +61,11 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
         && let Some(handle) = hit(q)
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Lens Blur Shape"}));
+        app.begin_held_drag("Lens Blur Shape");
         app.gesture = Some(Gesture::LensBlurArea { handle, original: area });
     }
     if resp.dragged()
+        && app.holds_drag()
         && let (Some(Gesture::LensBlurArea { handle, original }), Some(q)) = (app.gesture.clone(), resp.interact_pointer_pos())
     {
         let n = map.norm(q);
@@ -79,7 +80,7 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::LensBlurArea { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.end_held_drag();
     }
 }
 

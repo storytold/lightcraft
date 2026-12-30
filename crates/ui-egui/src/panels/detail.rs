@@ -28,7 +28,7 @@ mod look_ahead;
 mod masks;
 mod pins;
 mod point_pick;
-pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
+pub(crate) use masks::{end_handle_drag, forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
 mod wb_loupe;
 mod window;
@@ -157,6 +157,9 @@ pub enum Gesture {
         comp: usize,
         handle: u8,
         original_shape: MaskShape,
+        /// `None` once something else (an undo, a redo, a script) ended the drag's undo step: the rest of the drag
+        /// moves nothing.
+        held: Option<masks::HeldMask>,
     },
     /// Guided Upright: a guide being drawn from `a` (normalized transformed coordinates).
     Guide {
@@ -1955,10 +1958,11 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     if resp.drag_started()
         && let Some(q) = resp.interact_pointer_pos()
     {
-        let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
+        app.begin_held_drag("Targeted Adjustment");
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
     }
     if resp.dragged()
+        && app.holds_drag()
         && let Some(Gesture::Targeted { at, acc }) = &mut app.gesture
     {
         *acc -= resp.drag_delta().y * 0.5;
@@ -1975,7 +1979,7 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.end_held_drag();
     }
 }
 
@@ -2039,7 +2043,7 @@ pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
 /// stroke.
 pub(crate) fn mask_gesture(app: &LightcraftApp) -> bool {
-    matches!(app.gesture, Some(Gesture::MaskHandle { .. } | Gesture::Brush { .. }))
+    matches!(app.gesture, Some(Gesture::MaskHandle { held: Some(_), .. } | Gesture::Brush { .. }))
 }
 
 /// Whether the selected mask `m` has an AI selection (an Object click or a description) still
