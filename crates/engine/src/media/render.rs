@@ -40,6 +40,9 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// An export: it fails when its source can't render the measured look its settings name, rather than come out with
+    /// the starting look ([`crate::camera_looks::missing`]).
+    pub needs_look: bool,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
@@ -72,6 +75,9 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
+    /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
+    /// photo's local tone mapping salts the keys of its renders, not of a picture that never went through them.
+    pub embedded: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
@@ -145,6 +151,8 @@ pub struct RenderResult {
     /// A slide job's result: the size in pixels of the photo's render the slide was composed
     /// from, which sets where the slide's layout put the photo ([`RenderJob::with_slide`]).
     pub slide_photo: Option<[usize; 2]>,
+    /// The automatic perspective correction the photo was rendered with, when the settings only name it.
+    pub solved_upright: Option<lightcraft_pipeline::upright::Solved>,
 }
 
 impl RenderJob {
@@ -157,6 +165,12 @@ impl RenderJob {
                 SourceRef::File { .. } | SourceRef::Demo { .. } => true,
                 SourceRef::Fit { .. } | SourceRef::Smart { .. } => false,
             }
+    }
+
+    /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
+    /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
+    pub(crate) fn reads_denoised(&self) -> bool {
+        self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
@@ -289,14 +303,25 @@ impl RenderJob {
             return self;
         }
         let mut s = (*self.settings).clone();
-        let g = &mut s.grading;
-        for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
-            if off {
-                *wheel = lightcraft_develop::Wheel::default();
-            }
-        }
+        hide_grading_wheels(&mut s.grading, hidden);
         let bits = hidden.iter().enumerate().fold(0u64, |b, (i, h)| b | ((*h as u64) << i));
         self.view_settings(s, bits)
+    }
+
+    /// Preview Blending at full saturation for wheels that already have a tint.
+    /// Like the wheel eyes, this affects only the view render and skips its persistent caches.
+    pub fn with_saturated_grading(self) -> Self {
+        let mut grading = self.settings.grading;
+        for wheel in [&mut grading.shadows, &mut grading.midtones, &mut grading.highlights, &mut grading.global] {
+            if wheel.sat > 0.0 {
+                wheel.sat = 100.0;
+            }
+        }
+        if grading == self.settings.grading {
+            return self;
+        }
+        let s = DevelopSettings { grading, ..(*self.settings).clone() };
+        self.view_settings(s, 1 << 5)
     }
 
     /// Preview the global edits alone. The masks and their individual visibility stay on the
@@ -392,6 +417,7 @@ impl RenderJob {
             display: None,
             frame: None,
             slide_photo: None,
+            solved_upright: None,
         }
     }
 
@@ -480,6 +506,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                solved_upright: None,
             };
         }
         let kept = self.cache_reads().find_map(|(cache, key)| {
@@ -511,6 +538,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                solved_upright: None,
             };
         }
         if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
@@ -542,6 +570,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                solved_upright: None,
             };
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
@@ -572,6 +601,25 @@ impl RenderJob {
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
+                let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
+                // (a preview build keeps the picture itself, and must not keep one without the look as the photo's)
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look || require_thumbnail) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(why.to_string()),
+                        gpu_fallback: None,
+                        loaded: (!was_loaded).then_some(source),
+                        quick: None,
+                        display: None,
+                        frame: None,
+                        slide_photo: None,
+                        solved_upright: None,
+                    };
+                }
                 let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
                 if self.request.alpha && info.alpha.as_ref().is_some_and(|a| !fits_alpha(a, (src.width, src.height))) {
                     return self.failed("the source transparency does not match the image".into());
@@ -592,6 +640,7 @@ impl RenderJob {
                         display: self.display.as_ref().map(|d| d.id()),
                         frame: None,
                         slide_photo: None,
+                        solved_upright: None,
                     };
                 }
                 // Views and exports use the GPU when there is one (waiting for the device if it is
@@ -623,8 +672,11 @@ impl RenderJob {
                         display: None,
                         frame: None,
                         slide_photo: None,
+                        solved_upright: None,
                     };
                 }
+                // (from the analysis the render uses too, which is kept)
+                let solved_upright = lightcraft_pipeline::upright::Solved::of(src, &info, &self.settings);
                 let pixels_needed = self.cache.is_some()
                     || (self.view_cache.is_some() && self.request.quality == Quality::Full)
                     || (self.display.is_some() && self.slide.is_some());
@@ -652,6 +704,7 @@ impl RenderJob {
                                 display: None,
                                 frame: None,
                                 slide_photo: None,
+                                solved_upright: None,
                             };
                         }
                     }
@@ -676,6 +729,7 @@ impl RenderJob {
                             display,
                             frame: Some(frame),
                             slide_photo: None,
+                            solved_upright,
                         };
                     }
                     Some(OnScreen::Pixels(r, fallback)) => (r, fallback),
@@ -712,15 +766,13 @@ impl RenderJob {
                 };
                 // A product can disappear after this job gets its key. Show the plain fallback, but
                 // keep it out of the slots reserved for the denoised render.
-                let missing_denoise = self.settings.denoise_amount() > 0.0
-                    && source.denoised.is_none()
-                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                let missing_denoise = self.reads_denoised() && source.denoised.is_none();
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
                 // The camera profiles can change between making the job and reading the file.
                 let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
-                let can_keep = !missing_denoise && !proxy_fallback && same_profiles;
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles && missing_look.is_none();
                 let saved = if require_thumbnail && !same_profiles {
                     // (a preview build keeps the picture itself, and must not count this one as built)
                     Err("the camera profiles changed while the preview was built: build it again".into())
@@ -760,6 +812,7 @@ impl RenderJob {
                     display,
                     frame: None,
                     slide_photo: None,
+                    solved_upright,
                 }
             }
             Err(e) => self.failed(e),
@@ -848,6 +901,7 @@ pub fn develop_reporting(
     (rendered, fallback)
 }
 
+/// Render `src` with `s`: on the GPU when it handles the render, else on the CPU (with the reason the GPU fell back).
 fn develop_image(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
@@ -926,5 +980,13 @@ fn develop_on_screen(
     #[cfg(target_arch = "wasm32")]
     {
         display.is_none().then(|| OnScreen::Pixels(develop(src, info, s, req, stages, false), None))
+    }
+}
+
+fn hide_grading_wheels(g: &mut lightcraft_develop::ColorGrading, hidden: [bool; 4]) {
+    for (off, wheel) in hidden.into_iter().zip([&mut g.shadows, &mut g.midtones, &mut g.highlights, &mut g.global]) {
+        if off {
+            *wheel = lightcraft_develop::Wheel::default();
+        }
     }
 }

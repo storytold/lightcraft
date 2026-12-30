@@ -2535,5 +2535,6 @@
   "Force Quit": "Paksa Keluar",
   "Cancel Quit": "Batal Keluar",
   "Waiting for Trash to finish": "Menunggu operasi Tempat Sampah selesai",
-  "Wait for Move Files to Trash to finish before switching libraries": "Tunggu hingga pemindahan file ke Tempat Sampah selesai sebelum berganti pustaka"
+  "Wait for Move Files to Trash to finish before switching libraries": "Tunggu hingga pemindahan file ke Tempat Sampah selesai sebelum berganti pustaka",
+  "the craft-fonts families": "keluarga font craft-fonts"
 }

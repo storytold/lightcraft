@@ -1724,6 +1724,135 @@ fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
     assert!(after.contains(&target), "the focused cell is still built after scrolling out of view: {target}; cells: {after:?}");
 }
 
+/// Alt+Shift+P opens the Profile Browser from the keymap default.
+#[test]
+fn alt_shift_p_opens_the_profile_browser() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.settle(SETTLE);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "panel.profiles"), Some("Alt+Shift+P"), "declared default");
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "Alt+Shift+P opens the browser");
+    h.settle(SETTLE);
+}
+
+/// Holding Alt+Shift+P past key-repeat must not flicker the browser: `panel.profiles` toggles
+/// Profiles ⇄ Edit, so only a fresh press may fire it. egui marks `repeat` from `keys_down`
+/// (first down is not a repeat; later downs while the key is held are), so the chord is held
+/// across the ticks rather than released between them.
+#[test]
+fn alt_shift_p_ignores_key_repeat() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.settle(SETTLE);
+    // first down opens (egui: not a repeat); no up yet — the chord stays held
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "down"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "the first press opens the browser");
+    // further downs while the key is held are key-repeat ticks and must not toggle
+    for i in 0..5 {
+        h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "down"}), t);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "key repeat {i} must not toggle the browser closed while the chord is held");
+    }
+    // release, then a fresh press still toggles
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true, "action": "up"}), t);
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a second press toggles back to Edit when Tools is exposed");
+}
+
+/// The app rebuilds Alt+digit and Shift+Tab presses itself (egui never sees them), so it has to
+/// tell their repeats apart: held, a rebound one must not flicker the browser either.
+#[test]
+fn held_rebuilt_chords_toggle_the_profile_browser_once() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let cases = [("Alt+3", json!({"key": "3", "alt": true})), ("Shift+Tab", json!({"key": "tab", "shift": true}))];
+    for (shortcut, chord) in cases {
+        h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+        h.settle(SETTLE);
+        h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": shortcut})).unwrap();
+        h.settle(SETTLE);
+        let mut down = chord.clone();
+        down["action"] = json!("down");
+        for i in 0..4 {
+            h.request("ui.key", down.clone(), t);
+            h.settle(SETTLE);
+            h.step();
+            assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "{shortcut}: held press {i}");
+        }
+        let mut up = chord.clone();
+        up["action"] = json!("up");
+        h.request("ui.key", up, t);
+        h.settle(SETTLE);
+        h.request("ui.key", chord, t);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "{shortcut}: a second press toggles back");
+    }
+}
+
+/// Rebinding `panel.profiles` to a clipboard chord must work even though the host routes
+/// Cmd+C / Cmd+X / Cmd+V as clipboard events rather than key presses.
+#[test]
+fn rebound_clipboard_chords_open_the_profile_browser() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let cases = [("Cmd+C", egui::Event::Copy), ("Cmd+X", egui::Event::Cut), ("Cmd+V", egui::Event::Paste("text".into()))];
+    for (shortcut, event) in cases {
+        h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+        h.settle(SETTLE);
+        h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": shortcut})).unwrap();
+        h.events.push(event);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "{shortcut} opens the browser through its routed clipboard event");
+    }
+}
+
+/// The host's clipboard events carry no repeat flag, so a held clipboard chord still toggles on
+/// each host repeat (egui-winit emits a fresh Clipboard event per repeat tick).
+#[test]
+fn held_clipboard_chords_have_no_repeat_flag() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": "Cmd+C"})).unwrap();
+    h.events.push(egui::Event::Copy);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "first copy opens the browser");
+    h.events.push(egui::Event::Copy);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a repeat copy toggles it back: clipboard events have no repeat flag");
+}
+
+/// Rebinding `panel.profiles` to Escape must work even though the runtime routes Escape as the
+/// window's Cancel intent rather than a raw key press.
+#[test]
+fn escape_can_be_bound_to_panel_profiles() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": "Escape"})).unwrap();
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "Escape opens the browser when rebound");
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]
@@ -2366,6 +2495,81 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     assert!(wrote.load(Ordering::Relaxed));
     app.run("dialog.export", json!({})).unwrap();
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
+}
+
+/// A control caller of Export with Previous to a saved folder is answered once the folder has been checked: with the
+/// files written, the Export dialog it opened, or the error, which the window still shows (issue #5729).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_answers_a_control_caller_when_the_folder_check_ends() {
+    use crate::control::{ControlRequest, Outcome};
+    use std::sync::{Arc, Mutex};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<String>::new()));
+    let writer = written.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |path, _| {
+            writer.lock().unwrap().push(path.to_owned());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let last = json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32});
+    app.session.last_export = Some(last.clone());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    let ctx = egui::Context::default();
+    let t = Duration::from_secs(10);
+    let ask = |app: &mut LightcraftApp| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "app.exportPrevious"}));
+        let outcome = crate::control::handle(app, &ctx, &request);
+        assert!(matches!(outcome, Outcome::Later), "answered when the check ends, not with a background marker");
+        reply
+    };
+
+    // the folder is there: the answer names the files written
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let files = answer["result"]["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 1, "{answer}");
+    assert!(written.lock().unwrap().iter().any(|w| Some(w.as_str()) == files[0]["path"].as_str()), "{answer}");
+
+    // the settings change during the check: the caller gets the refusal, and the window still says it
+    written.lock().unwrap().clear();
+    app.ui.toast = None;
+    let reply = ask(&mut app);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "jpeg"}));
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(!toast.is_empty() && answer["error"].as_str() == Some(toast.as_str()), "{answer} / {toast}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the saved folder is now a file: the caller gets the error, and the window still says it
+    std::fs::remove_dir(&previous).unwrap();
+    std::fs::write(&previous, b"not a folder").unwrap();
+    app.session.last_export = Some(last.clone());
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert!(app.ui.toast.take().is_some_and(|t| answer["error"].as_str() == Some(t.0.as_str())), "{answer}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the folder is gone: the caller is told the Export dialog opened to choose another
+    std::fs::remove_file(&previous).unwrap();
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["result"]["dialog"], "export", "{answer}");
+    assert!(app.ui.dialog.is_some());
 }
 
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
@@ -5441,7 +5645,7 @@ fn import_review_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert_eq!(opts.selected_paths().len(), 4, "duplicate and unchecked photo left out");
-        opts.new_album = "Card 1".into();
+        opts.new_album = Some("Card 1".into());
         opts.keywords = "cardone, 2026".into();
     } else {
         panic!("no import dialog");
@@ -5985,7 +6189,7 @@ fn a_refused_backup_folder_creates_no_album() {
         opts.set_transfer(true, false);
         opts.destination = dest.to_string_lossy().to_string();
         opts.backup = dest.join("bk").to_string_lossy().to_string();
-        opts.new_album = "Backup refused".into();
+        opts.new_album = Some("Backup refused".into());
     } else {
         panic!("no import dialog");
     }
@@ -6235,7 +6439,8 @@ fn display_profile_converts_previews() {
     use crate::render::Slot;
     let dir = std::env::temp_dir().join(format!("lightcraft-display-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p3 = dir.join("p3.icc");
+    // The command, the saved setting and the loader must agree on the exact filename.
+    let p3 = dir.join("p3.icc\u{a0}");
     std::fs::write(&p3, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)).unwrap();
     let bad = dir.join("bad.icc");
     std::fs::write(&bad, b"not a profile").unwrap();
@@ -6460,7 +6665,12 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
     assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
-    h.request("ui.scroll", json!({"dy": 700.0}), t);
+    // Back to the top of the tab, deterministically: a large wheel delta clamps the scroll
+    // offset to 0 no matter how tall the appearance cards are (the -700 wheel above animates,
+    // so undoing it by an equal and opposite delta can leave a residual offset on fonts whose
+    // metrics differ — FreeBSD's, for one — which would clip the rows at the top of the
+    // next tab).
+    h.request("ui.scroll", json!({"dy": 100000.0}), t);
     for _ in 0..4 {
         h.step();
     }

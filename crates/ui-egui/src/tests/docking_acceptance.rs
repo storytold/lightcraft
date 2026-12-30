@@ -272,6 +272,205 @@ fn crop_canvas_double_click_reveals_edit_in_actual_custom_workspace() {
     assert_eq!(serde_json::to_value(h.app.session.catalog.photo(id).unwrap().as_ref()).unwrap(), photo);
 }
 
+// Release in the first pass with a new window, before its egui layer has settled over the dock.
+fn release_under_new_window(h: &mut Headless, key: &str, panel: &str, ids: &[u64]) {
+    let row = rect(h, key);
+    let pos = row.center();
+    h.app.synthetic.push(Event::PointerButton {
+        pos: egui::pos2(700.0, 500.0),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    h.app.synthetic.push(Event::PointerMoved(pos));
+    h.step();
+    h.app.ui.dragging_photos = Some(ids.to_vec());
+    let selection = h.app.session.selection.clone();
+    let revision = h.app.session.catalog.revision;
+    let undo = h.app.session.undo.len();
+    h.app.run("ui.dock", json!({"operation":"float","panel":panel,"rect":[row.left()-20.0,row.top()-40.0,480,500]})).unwrap();
+    h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    let row = rect(h, key);
+    assert!(row.contains(pos));
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.left_top()));
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.right_bottom()));
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.catalog.revision, revision);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
+fn fully_covered_album_rejects_photos_but_floating_library_accepts_them() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    h.step();
+    h.step();
+    let key = format!("source:album:{album}");
+    let ids: Vec<_> = h.app.session.visible_cloned().iter().take(2).map(|id| id.0).collect();
+    release_under_new_window(&mut h, &key, "tools", &ids);
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[500,100,350,750]}));
+    let target = rect(&h, &key).center();
+    h.app.ui.dragging_photos = Some(ids.clone());
+    release(&mut h, target);
+    assert_eq!(
+        h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos,
+        ids.into_iter().map(lightcraft_catalog::PhotoId).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_window_moved_over_a_floating_album_blocks_release_until_library_is_raised() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[400,100,400,750]}));
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[900,100,330,700]}));
+    let row = rect(&h, &key);
+    let pos = row.center();
+    let exposed = row.left_center() + egui::vec2(32.0, 0.0);
+    let owner = h.view.ctx.layer_id_at(pos).unwrap();
+    let id = h.app.session.visible_cloned()[0];
+    h.app.synthetic.push(Event::PointerButton {
+        pos: egui::pos2(840.0, 500.0),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    h.app.synthetic.push(Event::PointerMoved(pos));
+    h.step();
+    assert_eq!(h.view.ctx.layer_id_at(pos), Some(owner));
+    h.app.ui.dragging_photos = Some(vec![id.0]);
+    let selection = h.app.session.selection.clone();
+    let undo = h.app.session.undo.len();
+    h.app.run("ui.dock", json!({"operation":"moveFloating","panel":"tools","rect":[pos.x-40.0,row.top()-60.0,330,700]})).unwrap();
+    h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(rect(&h, &key).contains(pos));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    // Raise the Library through its exposed side. The same partial intersection is now behind it.
+    h.step();
+    assert_ne!(h.view.ctx.layer_id_at(pos), Some(owner));
+    assert_eq!(h.view.ctx.layer_id_at(exposed), Some(owner));
+    release(&mut h, exposed);
+    assert_eq!(h.view.ctx.layer_id_at(pos), Some(owner));
+    h.app.ui.dragging_photos = Some(vec![id.0]);
+    release(&mut h, pos);
+    assert_eq!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos, vec![id]);
+}
+
+/// Drags `ids` over the row `key` of the floating Library, runs `command`, and lets the photos go in the pass that
+/// follows it. Returns the pass's pointer position after checking that the row is still under it and that nothing
+/// was selected or put on the Undo history.
+fn release_after_command(h: &mut Headless, key: &str, press: egui::Pos2, ids: &[u64], command: serde_json::Value) -> egui::Pos2 {
+    let pos = rect(h, key).center();
+    h.app.synthetic.push(Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.app.synthetic.push(Event::PointerMoved(pos));
+    h.step();
+    h.app.ui.dragging_photos = Some(ids.to_vec());
+    let selection = h.app.session.selection.clone();
+    let revision = h.app.session.catalog.revision;
+    let undo = h.app.session.undo.len();
+    h.app.run("ui.dock", command).unwrap();
+    h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(rect(h, key).contains(pos));
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.catalog.revision, revision);
+    assert_eq!(h.app.session.undo.len(), undo);
+    pos
+}
+
+#[test]
+fn a_window_floated_over_part_of_a_floating_album_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    let row = rect(&h, &key);
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"operation":"float","panel":"tools","rect":[row.center().x - 40.0, row.top() - 60.0, 330, 700]});
+    let pos = release_after_command(&mut h, &key, egui::pos2(900.0, 500.0), &ids, command);
+    // Tools covers the pointer but not the row's left end
+    assert!(rect(&h, "panel:right_panel").contains(pos));
+    assert!(!rect(&h, "panel:right_panel").contains(rect(&h, &key).left_center()));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
+#[test]
+fn a_window_moved_over_the_whole_floating_album_row_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[900,100,330,700]}));
+    let row = rect(&h, &key);
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"operation":"moveFloating","panel":"tools","rect":[row.left() - 20.0, row.top() - 40.0, 480, 500]});
+    let library = h.view.ctx.layer_id_at(row.center()).expect("Library is under the row");
+    let pos = release_after_command(&mut h, &key, egui::pos2(1300.0, 500.0), &ids, command);
+    let row = rect(&h, &key);
+    for point in [row.left_top(), row.right_bottom(), pos] {
+        assert!(crate::docking::floating_frame_at(&h.view.ctx, point));
+    }
+    // once the moved window's layer has settled, one layer other than Library's is on top of the row's corners and
+    // of the pointer (Library's frame also holds these points, so the frame check above does not tell the two apart)
+    h.step();
+    let tools = h.view.ctx.layer_id_at(pos).expect("a layer is under the pointer");
+    assert_ne!(tools, library);
+    for point in [row.left_top(), row.right_bottom()] {
+        assert_eq!(h.view.ctx.layer_id_at(point), Some(tools));
+    }
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
+#[test]
+fn a_minimized_window_restored_over_part_of_a_floating_album_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    let row = rect(&h, &key);
+    let pos = row.center();
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[pos.x - 40.0, row.top() - 60.0, 330, 700]}));
+    dock(&mut h, json!({"action": craft::behavior::dock::Action::set_minimized(Panel::Tools, true)}));
+    // the strip does not reach the pointer: the saved rect is the expanded one, the frame on screen the strip
+    let library = h.view.ctx.layer_id_at(pos);
+    assert_eq!(library, h.view.ctx.layer_id_at(row.left_center()));
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"action": craft::behavior::dock::Action::set_minimized(Panel::Tools, false)});
+    release_after_command(&mut h, &key, egui::pos2(900.0, 500.0), &ids, command);
+    assert!(rect(&h, "panel:right_panel").contains(pos));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
+#[test]
+fn fully_covered_keyword_rejects_photos_but_floating_tools_accepts_them() {
+    let mut h = app();
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.app.run("keyword.create", json!({"name":"A Dock Keyword"})).unwrap();
+    h.app.ui.presets = true;
+    h.step();
+    h.step();
+    let key = "keywordRow:A Dock Keyword";
+    let id = h.app.session.visible_cloned()[0];
+    let before = h.app.session.catalog.photo(id).unwrap().meta.keywords.clone();
+    release_under_new_window(&mut h, key, "presets", &[id.0]);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.keywords, before);
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[500,100,350,750]}));
+    let target = rect(&h, key).center();
+    h.app.ui.dragging_photos = Some(vec![id.0]);
+    release(&mut h, target);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.keywords.iter().any(|word| word.as_str() == "A Dock Keyword"));
+}
+
 #[test]
 fn floating_panel_blocks_photo_album_drop_then_uncovered_target_adds_exact_selection() {
     let mut h = app();

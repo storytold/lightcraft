@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
-pub use segmask::{SegMask, with_grid_interner};
+pub use segmask::{SegMask, interning_grids, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -56,7 +56,7 @@ impl DevelopSettings {
 
     /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
     /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
-    /// Blur, and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
     /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
     /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
     /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
@@ -86,6 +86,8 @@ impl DevelopSettings {
             lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
             lens_blur.insert("shape".into(), serde_json::json!(b.shape));
             lens_blur.insert("area".into(), serde_json::json!(b.area));
+            // a Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+            lens_blur.insert("bokeh".into(), serde_json::json!(b.bokeh));
         }
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);
@@ -167,10 +169,10 @@ impl DevelopSettings {
     }
 
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
-    /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves in 0..1, and a
-    /// crop with no area left as it was in `before`. The angle is kept within ±45° (not finite: 0). Unrotated, the crop
-    /// is clipped to the photo first; a turned crop may reach past 0..1 and is bounded where the photo's size is known
-    /// (`CropGeometry::bounded`, applied by the pipeline).
+    /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves (the Tone
+    /// Curve's and each mask's local Curve) in 0..1, and a crop with no area left as it was in `before`. The angle is
+    /// kept within ±45° (not finite: 0). Unrotated, the crop is clipped to the photo first; a turned crop may reach past
+    /// 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
@@ -179,7 +181,9 @@ impl DevelopSettings {
         }
         self.negative = self.negative.sanitized();
         let c = &mut self.curve;
-        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
+        let masks = self.masks.iter_mut().map(|m| &mut m.curve);
+        let local = masks.flat_map(|c| [&mut c.master, &mut c.red, &mut c.green, &mut c.blue]);
+        for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().chain(local).flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
         let g = &mut self.crop.geometry;
@@ -286,7 +290,7 @@ impl DevelopSettings {
     }
 
     /// Reset every control in `section` to its default, and the settings of the section that are not
-    /// controls (the creative profile, the curve, the white balance mode).
+    /// controls (the creative profile, the curve, the white balance mode, the bokeh shape).
     pub fn reset_section(&mut self, section: Section) {
         for c in controls::in_section(section) {
             controls::set(self, c.id, c.default);
@@ -312,6 +316,7 @@ impl DevelopSettings {
             // the preset, the mode, the picks and the measurement are not controls: the whole
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
+            Section::LensBlur => self.lens_blur.bokeh = Bokeh::default(),
             _ => {}
         }
     }
@@ -383,6 +388,7 @@ impl DevelopSettings {
                     || a.blur_strokes != b.blur_strokes
                     || a.shape != b.shape
                     || a.area != b.area
+                    || a.bokeh != b.bokeh
             }
             _ => false,
         }
@@ -541,6 +547,38 @@ mod tests {
     }
 
     #[test]
+    fn a_masks_local_curve_is_written_only_when_it_has_points() {
+        use lightcraft_geom::Point;
+        let mut s = DevelopSettings::default();
+        s.masks.push(Mask { id: 1, ..Default::default() });
+        // no curve: the mask's JSON (and so `hash64`) is what it was before masks had one
+        let plain = s.to_json();
+        assert!(plain["masks"][0].get("curve").is_none());
+        let old = json!({"masks": [{"id": 1, "name": "Mask 1", "visible": true, "invert": false, "components": [], "adjust": {}}]});
+        assert_eq!(DevelopSettings::from_json(&old).unwrap().masks[0].curve, PointCurves::default());
+        // a curve is kept channel by channel, and only the channels that have points are written
+        s.masks[0].curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.65), Point::new(1.0, 1.0)];
+        s.masks[0].curve.blue = vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)];
+        let v = s.to_json();
+        assert_eq!(v["masks"][0]["curve"].as_object().map(|o| o.len()), Some(2));
+        let back = DevelopSettings::from_json(&v).unwrap();
+        assert_eq!(back, s);
+        assert_ne!(back.hash64(), DevelopSettings::from_json(&plain).unwrap().hash64());
+        // points along the whole diagonal are linear but still kept as the editor placed them
+        let mut diag = PointCurves { red: vec![Point::new(0.0, 0.0), Point::new(0.4, 0.4), Point::new(1.0, 1.0)], ..Default::default() };
+        assert!(diag.is_identity() && !diag.is_empty());
+        // a lone point draws no curve; a second one off the diagonal does
+        diag.channel_mut("rgb").unwrap().push(Point::new(0.2, 0.3));
+        assert!(diag.is_identity() && diag.master.len() == 1);
+        diag.channel_mut("rgb").unwrap().push(Point::new(1.0, 1.0));
+        assert!(!diag.is_identity());
+        assert!(diag.channel("alpha").is_none());
+        // ends moved in along it are not: the curve holds flat past them
+        let inset = PointCurves { blue: vec![Point::new(0.25, 0.25), Point::new(1.0, 1.0)], ..Default::default() };
+        assert!(!inset.is_identity());
+    }
+
+    #[test]
     fn white_balance_scale_reads_absent_as_legacy_and_writes_only_kelvin() {
         // settings from before the scale existed: no field, `Legacy`, and written back without it
         let old = json!({"wb": {"mode": "custom", "temp": 5800.0, "tint": 3.0}});
@@ -590,6 +628,26 @@ mod tests {
         assert!(on.to_json().get("hdr").is_some());
         assert_ne!(on.hash64(), s.hash64());
         assert_eq!(DevelopSettings::from_json(&on.to_json()).unwrap(), on);
+    }
+
+    #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
     }
 
     #[test]
@@ -708,6 +766,13 @@ mod tests {
         assert_eq!(m.effective().adjust, adjust);
         assert!(m.effective().point_colors.is_empty());
         assert_eq!(m.point_colors.len(), 1, "the stored samples stay");
+        // and curve the mask's local Curve
+        let mut m = Mask { adjust, ..Default::default() };
+        m.curve.red.push(lightcraft_geom::Point::new(0.5, 0.7));
+        m.set_section_enabled("curve", false);
+        assert_eq!(m.effective().adjust, adjust);
+        assert!(m.effective().curve.is_empty());
+        assert_eq!(m.curve.red.len(), 1, "the stored points stay");
         // back on: same JSON and hash as before
         s.masks[0].set_section_enabled("tone", true);
         assert_eq!(s.hash64(), on_hash);
@@ -739,6 +804,9 @@ mod tests {
         // point curves stay in 0..1, as an imported XMP curve does
         let m = base.merged(&json!({"curve": {"master": [{"x": -3, "y": 0}, {"x": 1, "y": 1e308}]}})).unwrap();
         assert_eq!(m.curve.master, vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 1.0)]);
+        // and so do a mask's local Curves
+        let m = base.merged(&json!({"masks": [{"id": 1, "curve": {"blue": [{"x": 2, "y": -1}, {"x": 0.5, "y": 0.5}]}}]})).unwrap();
+        assert_eq!(m.masks[0].curve.blue, vec![lightcraft_geom::Point::new(1.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5)]);
         // a crop with no area is left out, as XMP import leaves out one whose edges are inverted
         for rect in
             [json!({"x0": 0.9, "x1": 0.1, "y0": 0, "y1": 1}), json!({"x0": 1e308, "x1": -1e308, "y0": 0, "y1": 1}), json!({"x0": 0.5, "x1": 0.5})]
@@ -803,6 +871,18 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
     }
 
     #[test]
@@ -936,6 +1016,16 @@ mod tests {
         straight.curve.master =
             vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
         assert!(marked(&straight).is_empty());
+
+        // a bokeh shape alone is a Lens Blur edit, and going back to Circle clears it
+        let mut ringed = base.clone();
+        ringed.lens_blur.bokeh = Bokeh::Ring;
+        assert_eq!(marked(&ringed), ["lensBlur"]);
+        let mut reset = ringed.clone();
+        ringed.lens_blur.bokeh = Bokeh::Circle;
+        assert!(marked(&ringed).is_empty());
+        reset.reset_section(Section::LensBlur);
+        assert!(marked(&reset).is_empty(), "resetting the section clears it too");
 
         // a switch left explicitly off at amount 0 renders as the unset one
         let mut switched = base.clone();

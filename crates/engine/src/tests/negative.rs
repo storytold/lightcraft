@@ -160,8 +160,10 @@ fn the_measurement_is_taken_inside_the_crop_and_orientation() {
     let cropped = negative(&s).measured.unwrap();
     assert_ne!(whole, cropped, "the measurement follows the crop");
     assert!(cropped.base.iter().chain(&cropped.black).chain(&cropped.white).all(|v| v.is_finite()));
-    // the crop is in the oriented photo: the same box after a turn covers other pixels of the scan
+    // the crop is in the oriented photo: the same box after a turn covers other pixels of the scan (a turn turns the
+    // crop with the photo, so the box is set again)
     s.execute("photo.rotateRight", &json!({})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.5, 0.5, 1.0, 1.0]})).unwrap();
     s.execute("develop.negative", &json!({"on": false, "measure": true})).unwrap();
     let turned = negative(&s).measured.unwrap();
     assert_ne!(cropped, turned, "the measurement follows the orientation");
@@ -1030,7 +1032,7 @@ mod auto_wb_follows {
         d.wb.tint = 9.0;
         let auto = d.wb;
         let settings = std::sync::Arc::new(d);
-        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone(), start: false };
+        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone(), start: false, control: None };
         let ops = vec![
             lightcraft_catalog::Op::SetDevelop { id, settings, label: "Auto step".into(), edited: None },
             lightcraft_catalog::Op::PushHistory { id, step },

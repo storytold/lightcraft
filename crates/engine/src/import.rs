@@ -36,10 +36,13 @@ use crate::Session;
 use crate::media::ProbeInfo;
 
 mod auto_read;
+pub(crate) mod claims;
 mod commit;
 mod defaults;
 mod files;
 mod job;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod leftovers;
 mod naming;
 mod negative_read;
 mod reads;
