@@ -340,15 +340,25 @@ fn a_folder_named_with_a_space_at_its_edge_is_not_its_neighbor() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// Pump until the job ends (at most `max` times); returns the pump's last reply.
+/// Pump until the job ends, for at most a minute; returns the pump's last reply. A read's files are read by a worker,
+/// which a busy computer can keep waiting: pumps that find nothing new only take time. `max` is a loose cap on how
+/// many times the reported progress can change; it does not bound the number of pumps.
 fn pump_until_done(f: &mut Fixture, max: usize) -> Value {
-    for _ in 0..max {
+    let started = std::time::Instant::now();
+    let (mut pumps, mut done) = (0, Value::Null);
+    while pumps < max && started.elapsed() < std::time::Duration::from_secs(60) {
         let r = f.s.execute("folder.metadataPump", &json!({"budgetMs": 1})).unwrap();
         if r["running"] == false {
             return r;
         }
+        if r["done"] == done {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else {
+            pumps += 1;
+            done = r["done"].clone();
+        }
     }
-    panic!("the job did not end in {max} pumps");
+    panic!("the job did not end within a minute or {max} changes of its progress: {done} done");
 }
 
 /// Pump with no budget until `n` photos of a background read are done; returns the pump's reply. A read's files are
