@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use lightcraft_catalog::safe_file::same_file;
+use lightcraft_catalog::safe_file::{same_file, same_file_identity};
 use lightcraft_catalog::{Aspects, Catalog, Meta, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
@@ -168,10 +168,19 @@ pub(crate) fn redo_find(cat: &Catalog, op: &mut Op) {
     ops.extend(extra);
 }
 
+/// Whether `path` and `destination` name one file: the same string, or the same file under another spelling (case, a
+/// symlinked folder, `..`). The files' identities decide where they can be read: [`same_file`] alone also takes two
+/// files a case-sensitive Windows folder holds as `IMG.JPG` and `img.jpg`, of one size, for one.
+fn one_file(path: &str, destination: &str) -> bool {
+    path == destination
+        || lightcraft_sysmem::quiet_drive_errors(|| {
+            let (a, b) = (Path::new(path), Path::new(destination));
+            same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
+        })
+}
+
 fn at_destination(member: &Photo, root: PhotoId, destination: &str) -> bool {
-    member.copy_of.unwrap_or(member.id) == root
-        && matches!(&member.source, Source::File { path } if path == destination
-            || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(destination))))
+    member.copy_of.unwrap_or(member.id) == root && matches!(&member.source, Source::File { path } if one_file(path, destination))
 }
 
 /// Redo restores paths and file facts without probing the original. The destination
@@ -382,8 +391,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // A virtual copy has its original's content facts. At another file that can't be read they are not its own:
         // unknown until Reload reads it. (An original without a hash counts as never read, so it keeps its facts.)
         // The same file under another spelling (case, a symlinked folder, `..`) is not a move, as in `at_destination`.
-        let moved = !matches!(&ph.source, Source::File { path } if *path == abs
-            || lightcraft_sysmem::quiet_drive_errors(|| same_file(Path::new(path), Path::new(&abs))));
+        let moved = !matches!(&ph.source, Source::File { path } if one_file(path, &abs));
         if moved && ph.copy_of.is_some() && ph.content_hash.is_some() {
             ops.push(Op::SetContent {
                 id,
