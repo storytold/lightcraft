@@ -55,6 +55,8 @@ pub(crate) use auto_read::read_pool as auto_read_pool;
 pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use commit::instant_in;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
 pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};

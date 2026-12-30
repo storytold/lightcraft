@@ -256,6 +256,15 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Synchronize Folder finds newer sidecars in every time zone
+- Synchronize Folder now tells an XMP sidecar saved after the import from an older one whatever the computer's time
+  zone. Before, east of UTC it missed a sidecar another app saved within the first hours after the import (eight in
+  Singapore), and west of UTC it offered sidecars older than the import as updates.
+- Dates are compared in the computer's current time zone. Photos imported or edited with version 0.21 or earlier have
+  dates stored in UTC, which this reads as local: for that many hours after the import, east of UTC an older sidecar
+  can be listed and west of UTC a newer one can be missed. **Photo ▸ Metadata ▸ Read Metadata from File** reads a
+  sidecar whatever its date.
+
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
   takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera
