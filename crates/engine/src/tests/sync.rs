@@ -1268,6 +1268,29 @@ fn a_sidecar_whose_file_changes_before_apply_is_rejected() {
 }
 
 #[test]
+fn sidecar_with_catalog_edit_and_constant_file_stamp_is_rejected() {
+    let dir = Scratch::new("sidecar-catalog-edit-const-stamp");
+    let mut s = library(&dir);
+    let (id, path) = {
+        let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap();
+        (a.id, a.library_file().unwrap().to_string())
+    };
+    write_sidecar(&path, 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (_, mut commit) = readied(&mut s, &dir, choice);
+    let stamp = crate::sync::FileStamp::read(&path);
+    assert!(stamp.is_some());
+    // Edit the photo in the catalog while leaving the file on disk (and its stamp) untouched.
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+    let sc = crate::sidecar::SidecarData { rating: Some(5), ..Default::default() };
+    commit.apply_sidecars_checked(&mut s, vec![(id, path.clone(), stamp, Ok(sc))], &[true]);
+    let r = commit.finish(&mut s);
+    assert_eq!(r.read, 0, "{r:?}");
+    assert!(r.failed.iter().any(|(p, _)| *p == path), "{r:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 2, "catalog edit must stay when stamp is unchanged");
+}
+
+#[test]
 fn review_synchronize_reuses_only_unchanged_photo_frame_probes() {
     use std::sync::{
         Arc,

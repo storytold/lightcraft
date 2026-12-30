@@ -82,9 +82,19 @@ impl Direction {
 struct Fetched {
     /// The original's stamp from before anything was read.
     stamp: Option<FileStamp>,
+    /// Whether the original's stamp changed before the worker finished reading.
+    stamp_changed: bool,
     /// The packet ([`acquire_packet`]); an error is the reason, as text.
     read: std::result::Result<Option<PacketRead>, String>,
     probe: OriginalProbe,
+}
+
+/// Final stamp checks for a paced read running off the UI thread before committing.
+struct Validation {
+    reads: Vec<Read>,
+    lookups: Vec<SidecarLookup>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    result: Receiver<Vec<bool>>,
 }
 
 /// A photo's files being read on a worker thread for a read (the packet, its orientation and, where its crop or
@@ -145,8 +155,9 @@ fn fetch_on_worker(
                 (read, probe)
             })
             .unwrap_or_else(|e| (Err(e), OriginalProbe::default()));
+            let stamp_changed = FileStamp::read(&path) != stamp;
             // (nobody is left to tell when the job was stopped or dropped meanwhile)
-            let _ = send.send(Fetched { stamp, read, probe });
+            let _ = send.send(Fetched { stamp, stamp_changed, read, probe });
         })
         .ok()?;
     Some(receive)
@@ -229,6 +240,8 @@ pub struct FolderMetadataJob {
     reads: Vec<Read>,
     /// The next photo's files, being read for a paced read.
     probing: Option<Probing>,
+    /// Final stamp checks running off the UI thread after all photos of a paced read finished.
+    validating: Option<Validation>,
     warnings: Vec<crate::import::ImportWarning>,
     failed: Vec<Value>,
 }
@@ -285,6 +298,7 @@ impl FolderMetadataJob {
             backups: Vec::new(),
             reads: Vec::new(),
             probing: None,
+            validating: None,
             warnings: Vec::new(),
             failed: Vec::new(),
         })
@@ -425,10 +439,7 @@ impl FolderMetadataJob {
                 }
                 Ok(fetched) => {
                     // what was read no longer says what the file or the catalog holds
-                    let stale = photo.is_none_or(|now| {
-                        !same_file_facts(now, &probing.photo)
-                            || matches!(&now.source, Source::File { path } if FileStamp::read(path) != fetched.stamp)
-                    });
+                    let stale = photo.is_none_or(|now| !same_file_facts(now, &probing.photo)) || fetched.stamp_changed;
                     if stale {
                         return Poll::Ready(Err(EngineError::Other("the file changed while it was being read: read it again".into())));
                     }
@@ -449,7 +460,7 @@ impl FolderMetadataJob {
             },
         };
         let (stamp, read, found) = match fetched {
-            Some(Fetched { stamp, read, probe }) => (stamp, read.map_err(EngineError::Other), probe),
+            Some(Fetched { stamp, read, probe, .. }) => (stamp, read.map_err(EngineError::Other), probe),
             None => {
                 if paced
                     && let Some(photo) = photo
@@ -477,6 +488,11 @@ impl FolderMetadataJob {
                     }
                     _ => OriginalProbe::default(),
                 };
+                if let Some(Source::File { path }) = photo.map(|p| &p.source)
+                    && FileStamp::read(path) != stamp
+                {
+                    return Poll::Ready(Err(EngineError::Other("the file changed while it was being read: read it again".into())));
+                }
                 (stamp, read, found)
             }
         };
@@ -487,12 +503,67 @@ impl FolderMetadataJob {
         }
     }
 
+    /// Spawn a cancellable worker to verify the final file stamps for `self.reads` off the UI
+    /// thread. Falls back to finishing inline only if a worker thread cannot be spawned.
+    fn start_validation(&mut self, s: &Session) {
+        let reads = std::mem::take(&mut self.reads);
+        if reads.is_empty() {
+            return;
+        }
+        let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+        let checks: Vec<(String, Option<FileStamp>)> = reads
+            .iter()
+            .map(|r| {
+                let path = match &r.photo.source {
+                    Source::File { path } => path.clone(),
+                    _ => String::new(),
+                };
+                (path, r.stamp.clone())
+            })
+            .collect();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (send, result) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("lc-folder-validate".into())
+            .spawn(move || {
+                let flags = crate::sync::check_sidecar_stamps(&checks, &worker_cancel);
+                let _ = send.send(flags);
+            })
+            .is_ok()
+        {
+            self.validating = Some(Validation { reads, lookups, cancel, result });
+        } else {
+            self.reads = reads;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_blocked_validation(&mut self, s: &Session) -> (Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<Vec<bool>>) {
+        let reads = std::mem::take(&mut self.reads);
+        let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (send, result) = std::sync::mpsc::channel();
+        self.validating = Some(Validation { reads, lookups, cancel: cancel.clone(), result });
+        (cancel, send)
+    }
+
     /// Ends the job: a read commits what it read as one undo step, except for a photo that was
     /// edited, deleted or moved since its file was read, or whose own sidecar is another one now (the naming preference
     /// changed, or a file that owns the shared one was imported): it goes to `failed`. The result is
     /// `{total, done, cancelled, written, merged, backups, failed}` for a save and
     /// `{total, done, cancelled, read, failed, warnings?}` for a read.
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
+        if let Some(v) = self.validating.take() {
+            v.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return self.finish_inner(s, v.reads, v.lookups, Some(&[]));
+        }
+        let reads = std::mem::take(&mut self.reads);
+        let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
+        self.finish_inner(s, reads, lookups, None)
+    }
+
+    fn finish_inner(mut self, s: &mut Session, reads: Vec<Read>, lookups: Vec<SidecarLookup>, stamps_ok: Option<&[bool]>) -> Result<Value> {
         let (total, done, cancelled) = (self.items.len(), self.next, self.cancelled);
         let mut result = match self.direction {
             Direction::Save => json!({"written": self.written, "merged": self.merged, "backups": self.backups, "failed": self.failed}),
@@ -500,14 +571,15 @@ impl FolderMetadataJob {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
                 let mut kept = Vec::new();
-                let reads = std::mem::take(&mut self.reads);
-                let lookups = s.sidecar_lookups(&reads.iter().map(|r| r.id).collect::<Vec<_>>());
-                for (r, lookup) in reads.into_iter().zip(lookups) {
+                for (i, (r, lookup)) in reads.into_iter().zip(lookups).enumerate() {
                     let valid = r.lookup == lookup
                         && s.catalog.photo(r.id).is_some_and(|now| {
                             unchanged_for_read(now, &r.photo)
                                 && same_file_facts(now, &r.photo)
-                                && matches!(&now.source, Source::File { path } if FileStamp::read(path) == r.stamp)
+                                && match stamps_ok {
+                                    Some(flags) => flags.get(i).copied().unwrap_or(false),
+                                    None => matches!(&now.source, Source::File { path } if FileStamp::read(path) == r.stamp),
+                                }
                         });
                     if valid {
                         ops.push(r.op);
@@ -570,6 +642,30 @@ fn run(s: &mut Session, p: &Value, direction: Direction) -> Result<Value> {
     job.finish(s)
 }
 
+/// Poll an in-flight off-thread validation for `pump` within `budget`.
+fn pump_validation(s: &mut Session, mut job: FolderMetadataJob, v: Validation, began: web_time::Instant, budget: Duration) -> Result<Value> {
+    if job.task.is_cancelled() {
+        job.cancelled = true;
+        v.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(json!({"running": false, "result": job.finish_inner(s, v.reads, v.lookups, Some(&[]))?}));
+    }
+    loop {
+        match v.result.try_recv() {
+            Ok(flags) => return Ok(json!({"running": false, "result": job.finish_inner(s, v.reads, v.lookups, Some(&flags))?})),
+            Err(TryRecvError::Disconnected) => {
+                return Ok(json!({"running": false, "result": job.finish_inner(s, v.reads, v.lookups, Some(&[]))?}));
+            }
+            Err(TryRecvError::Empty) if began.elapsed() >= budget => {
+                let status = json!({"running": true, "done": job.done(), "total": job.total()});
+                job.validating = Some(v);
+                s.folder_metadata = Some(job);
+                return Ok(status);
+            }
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 /// `folder.metadataPump`: does photos of the background job for about `budgetMs`, and ends it when
 /// the last is done or its row was stopped.
 fn pump(s: &mut Session, p: &Value) -> Result<Value> {
@@ -577,6 +673,9 @@ fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(mut job) = s.folder_metadata.take() else { return Ok(json!({"running": false})) };
     let began = web_time::Instant::now();
     job.last_active = began;
+    if let Some(v) = job.validating.take() {
+        return pump_validation(s, job, v, began, budget);
+    }
     // (the job is out of the session while it works, so a panic below drops it and its row)
     let more = loop {
         match job.advance(s, true) {
@@ -591,6 +690,14 @@ fn pump(s: &mut Session, p: &Value) -> Result<Value> {
         let status = json!({"running": true, "done": job.done(), "total": job.total()});
         s.folder_metadata = Some(job);
         return Ok(status);
+    }
+    if job.direction == Direction::Read && !job.reads.is_empty() && !job.task.is_cancelled() {
+        job.start_validation(s);
+        if job.validating.is_some() {
+            let status = json!({"running": true, "done": job.done(), "total": job.total()});
+            s.folder_metadata = Some(job);
+            return Ok(status);
+        }
     }
     Ok(json!({"running": false, "result": job.finish(s)?}))
 }

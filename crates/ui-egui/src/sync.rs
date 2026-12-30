@@ -378,6 +378,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         crashed,
         rx,
         commit: Some(commit),
+        validating: None,
         stopping: false,
         not_saved: Vec::new(),
         failed: Vec::new(),
@@ -551,6 +552,8 @@ pub struct SyncRun {
     /// Steps that ended in an error of their own (a caught panic), which no later save puts right.
     failed: Vec<String>,
     commit: Option<SyncCommit>,
+    /// Final file-stamp checks for a `SyncStep::Sidecars` batch running off the UI thread.
+    validating: Option<SidecarValidation>,
     /// Cancel was pressed: nothing new is started; what was readied is still committed. Whether
     /// that left work undone is decided when the worker ends (a Cancel after the last piece was
     /// handed over stops nothing).
@@ -559,6 +562,27 @@ pub struct SyncRun {
     guard: TaskGuard,
     /// The control channel's request it answers at the end, in place of the toast that says it went well.
     asked: Option<Asked>,
+}
+
+struct SidecarValidation {
+    read: Vec<lightcraft_engine::sync::SidecarRead>,
+    rx: std::sync::mpsc::Receiver<Vec<bool>>,
+}
+
+fn start_sidecar_validation(
+    read: Vec<lightcraft_engine::sync::SidecarRead>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> std::result::Result<SidecarValidation, (Vec<lightcraft_engine::sync::SidecarRead>, Vec<bool>)> {
+    let checks: Vec<(String, Option<lightcraft_engine::sync::FileStamp>)> =
+        read.iter().map(|(_, path, stamp, _)| (path.clone(), stamp.clone())).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    match std::thread::Builder::new().name("lc-sync-stamps".into()).spawn(move || {
+        let flags = lightcraft_engine::sync::check_sidecar_stamps(&checks, &cancel);
+        let _ = tx.send(flags);
+    }) {
+        Ok(_) => Ok(SidecarValidation { read, rx }),
+        Err(_) => Err((read, vec![false; 0])),
+    }
 }
 
 impl SyncRun {
@@ -600,6 +624,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
         commit: None,
+        validating: None,
         stopping: false,
         not_saved: Vec::new(),
         failed: Vec::new(),
@@ -629,6 +654,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
         commit: Some(commit),
+        validating: None,
         stopping: false,
         not_saved: Vec::new(),
         failed: Vec::new(),
@@ -668,6 +694,73 @@ fn note_error(e: &EngineError, failed: &mut Vec<String>, not_saved: &mut Vec<Str
     list.push(e.to_string());
 }
 
+fn run_sync_op(app: &mut LightcraftApp, failed: &mut Vec<String>, not_saved: &mut Vec<String>, f: impl FnOnce(&mut lightcraft_engine::Session)) {
+    if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
+        f(s);
+        Ok(Value::Null)
+    }) {
+        note_error(&e, failed, not_saved);
+    }
+}
+
+fn poll_pending_validation(
+    app: &mut LightcraftApp,
+    commit: &mut SyncCommit,
+    v: SidecarValidation,
+    (failed, not_saved): (&mut Vec<String>, &mut Vec<String>),
+) -> (Option<SidecarValidation>, bool) {
+    match v.rx.try_recv() {
+        Ok(flags) => {
+            run_sync_op(app, failed, not_saved, |s| commit.apply_sidecars_checked(s, v.read, &flags));
+            (None, true)
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            run_sync_op(app, failed, not_saved, |s| commit.apply_sidecars_checked(s, v.read, &[]));
+            (None, false)
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => (Some(v), false),
+    }
+}
+
+fn poll_sync_steps(
+    app: &mut LightcraftApp,
+    commit: &mut SyncCommit,
+    mut validating: Option<SidecarValidation>,
+    failed: &mut Vec<String>,
+    not_saved: &mut Vec<String>,
+) -> (Option<SidecarValidation>, bool, bool) {
+    let mut committed = false;
+    loop {
+        if let Some(v) = validating.take() {
+            let (still, did_commit) = poll_pending_validation(app, commit, v, (failed, not_saved));
+            committed |= did_commit;
+            if still.is_some() {
+                return (still, committed, false);
+            }
+        }
+        let next = match app.sync_run.as_ref() {
+            Some(run) => run.rx.try_recv(),
+            None => return (None, committed, true),
+        };
+        match next {
+            Ok(SyncStep::Sidecars(read)) if !read.is_empty() => {
+                let cancel = app.sync_run.as_ref().map(|r| r.progress.files.cancel.clone()).unwrap_or_default();
+                match start_sidecar_validation(read, cancel) {
+                    Ok(v) => return (Some(v), committed, false),
+                    Err((read, flags)) => run_sync_op(app, failed, not_saved, |s| commit.apply_sidecars_checked(s, read, &flags)),
+                }
+            }
+            Ok(step) => {
+                // (a step that went in but couldn't be saved — a full disk — is said at the end)
+                committed = true;
+                run_sync_op(app, failed, not_saved, |s| commit.apply(s, step));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (None, committed, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (None, committed, true),
+        }
+    }
+}
+
 /// Commit what the worker readied (called every frame); when it is done, one undo step and a
 /// word on what happened.
 pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -690,26 +783,15 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if trashing && !closed {
         return;
     }
-    let mut steps = Vec::new();
-    let finished = loop {
-        match run.rx.try_recv() {
-            Ok(step) => steps.push(step),
-            Err(std::sync::mpsc::TryRecvError::Empty) => break false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
-        }
-    };
     let Some(mut commit) = run.commit.take() else { return };
-    let committed = !steps.is_empty();
+    let validating = run.validating.take();
     let (mut failed, mut not_saved) = (Vec::new(), Vec::new());
-    for step in steps {
-        // (a step that went in but couldn't be saved — a full disk — is said at the end)
-        if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
-            commit.apply(s, step);
-            Ok(Value::Null)
-        }) {
-            note_error(&e, &mut failed, &mut not_saved);
-        }
-    }
+    let (validating, committed, finished) = if closed {
+        drop(validating);
+        (None, false, true)
+    } else {
+        poll_sync_steps(app, &mut commit, validating, &mut failed, &mut not_saved)
+    };
     // a sidecar can take a mask away, whose id the next new mask gets: whether O hid its overlay goes with it, as
     // after every command (`LightcraftApp::after_command`)
     if committed && !app.ui.mask_overlay_hidden.is_empty() {
@@ -718,7 +800,8 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(run) = app.sync_run.as_mut() else { return };
     run.failed.extend(failed);
     run.not_saved.extend(not_saved);
-    if !finished && !closed {
+    if (!finished || validating.is_some()) && !closed {
+        run.validating = validating;
         run.commit = Some(commit);
         return;
     }

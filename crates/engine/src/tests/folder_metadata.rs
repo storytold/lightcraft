@@ -654,6 +654,35 @@ fn a_photo_whose_file_changes_before_finish_is_not_applied() {
     assert_eq!(f.rating("three.png"), 3);
 }
 
+#[test]
+fn paced_read_validation_does_not_block_and_rechecks_catalog_facts() {
+    let mut f = Fixture::new("paced-validation-blocked");
+    saved_at_three(&mut f);
+    let mut job = FolderMetadataJob::plan(&f.s, Direction::Read, &f.folder("a")).unwrap();
+    while job.step(&mut f.s) {}
+    let (cancel, send) = job.install_blocked_validation(&f.s);
+    f.s.folder_metadata = Some(job);
+
+    // A stalled validation worker does not block `folder.metadataPump` past its budget.
+    let status = f.s.execute("folder.metadataPump", &json!({"budgetMs": 5})).unwrap();
+    assert_eq!(status["running"], true, "{status}");
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Edit one photo in the catalog while the file stamp stays constant.
+    let one_id = f.id("one.png");
+    f.s.execute("photo.rate", &json!({"ids": [one_id.0], "rating": 5})).unwrap();
+
+    // Unblock validation reporting all file stamps unchanged; the catalog-edited photo is still rejected.
+    send.send(vec![true, true, true]).unwrap();
+    let done = f.s.execute("folder.metadataPump", &json!({"budgetMs": 50})).unwrap();
+    assert_eq!(done["running"], false, "{done}");
+    let r = &done["result"];
+    assert_eq!((count(r, "read"), count(r, "failed")), (2, 1), "{r}");
+    assert_eq!(f.rating("one.png"), 5, "catalog edit must stay when file stamp is unchanged: {r}");
+    assert_eq!(f.rating("two.png"), 3);
+    assert_eq!(f.rating("three.png"), 3);
+}
+
 /// A photo the job has read when the naming changes was read from a sidecar that isn't its own any more: it is left as
 /// it is, and the photos read afterwards follow the new naming (#7271).
 #[test]

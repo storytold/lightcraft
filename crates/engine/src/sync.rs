@@ -1314,10 +1314,17 @@ fn file_changed_since(stamp: Option<&FileStamp>, path: &str, failed: &mut Vec<(S
     changed
 }
 
+/// Verify each sidecar read's original file stamp on a worker thread, stopping when `cancel` is
+/// set. Returns `true` when the file still matches `stamp`, `false` when changed or cancelled.
+pub fn check_sidecar_stamps(checks: &[(String, Option<FileStamp>)], cancel: &std::sync::atomic::AtomicBool) -> Vec<bool> {
+    checks
+        .iter()
+        .map(|(path, stamp)| !cancel.load(std::sync::atomic::Ordering::Relaxed) && FileStamp::read(path).as_ref() == stamp.as_ref())
+        .collect()
+}
+
 impl SyncCommit {
-    /// Put a step into the catalog (no file is touched). A part that fails is reported in the
-    /// end, and the rest is still done.
-    pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+    fn apply_tracked(&mut self, s: &mut Session, f: impl FnOnce(&mut Self, &mut Session)) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
             self.report.library_changed = true;
@@ -1327,11 +1334,23 @@ impl SyncCommit {
         if self.after_last.is_some_and(|last| last != (commits, s.undo.len())) {
             self.interleaved = true;
         }
-        self.apply_step(s, step);
+        f(self, s);
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
             self.after_last = Some((s.commits(), s.undo.len()));
         }
+    }
+
+    /// Put a step into the catalog (no file is touched). A part that fails is reported in the
+    /// end, and the rest is still done.
+    pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+        self.apply_tracked(s, |this, s| this.apply_step(s, step));
+    }
+
+    /// Apply a [`SyncStep::Sidecars`] batch whose file stamps were already checked off the UI
+    /// thread ([`check_sidecar_stamps`]), rechecking only in-memory catalog state.
+    pub fn apply_sidecars_checked(&mut self, s: &mut Session, read: Vec<SidecarRead>, stamps_ok: &[bool]) {
+        self.apply_tracked(s, |this, s| this.apply_sidecars(s, read, Some(stamps_ok)));
     }
 
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
@@ -1375,12 +1394,14 @@ impl SyncCommit {
                 }
             }
             SyncStep::Reloads(found) => self.reloads.extend(found),
-            SyncStep::Sidecars(read) => self.apply_sidecars(s, read),
+            SyncStep::Sidecars(read) => self.apply_sidecars(s, read, None),
         }
     }
 
     /// Apply the sidecars read, as one commit; the files that changed are reloaded with them.
-    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>) {
+    /// When `stamps_ok` is `Some`, file stamps were already verified off the UI thread so only
+    /// in-memory catalog facts are rechecked here.
+    fn apply_sidecars(&mut self, s: &mut Session, read: Vec<SidecarRead>, stamps_ok: Option<&[bool]>) {
         let report = &mut self.report;
         // Only count kept profiles if the commit goes through, matching a failed nested command.
         let before = s.take_kept_own_profile();
@@ -1388,12 +1409,22 @@ impl SyncCommit {
         let mut held = Vec::new();
         // an entry's warnings and held crop count only once its metadata is in the library
         let mut warnings = Vec::new();
-        for (id, path, stamp, sc) in read {
+        for (i, (id, path, stamp, sc)) in read.into_iter().enumerate() {
             let reload = self.reloads.remove(&id);
-            if !still_of(s, id, &path, &mut report.failed)
-                || edited_since(s, id, &path, &self.asked_with, &mut report.failed)
-                || file_changed_since(stamp.as_ref(), &path, &mut report.failed)
-            {
+            if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
+                continue;
+            }
+            let stamp_changed = match stamps_ok {
+                Some(flags) => {
+                    let ok = flags.get(i).copied().unwrap_or(false);
+                    if !ok {
+                        report.failed.push((path.clone(), "the file changed while it was being read: read it again".into()));
+                    }
+                    !ok
+                }
+                None => file_changed_since(stamp.as_ref(), &path, &mut report.failed),
+            };
+            if stamp_changed {
                 continue;
             }
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
