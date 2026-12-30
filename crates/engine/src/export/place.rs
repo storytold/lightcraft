@@ -337,7 +337,9 @@ impl<'a> Placer<'a> {
         let position = self.placed;
         self.placed += 1;
         let exact = self.to.exact.as_deref();
-        let dir = if exact.is_some() { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
+        // (a photo that failed and has no folder says why it failed: one gone from the library has none either)
+        let no_folder = exact.is_some() || (source_dir.is_none() && e.is_err());
+        let dir = if no_folder { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let conflict = self.o.conflict;
         let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
