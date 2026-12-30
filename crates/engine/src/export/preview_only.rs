@@ -74,23 +74,44 @@ pub struct PreviewUse {
     file_name: String,
     /// The export was allowed for this photo ([`ExportOptions::allows_preview_of`]).
     allowed: bool,
-    /// The hash of the file's bytes as the library read them, or as they were when the export was allowed
-    /// ([`fingerprint`]). `None`: not known, so no file can be told to be the one allowed.
-    known: Option<Hash128>,
+    known: Known,
     refused: OnceLock<String>,
 }
 
+/// The hash of the file's bytes as the library read them, or as they were when the export was allowed ([`fingerprint`]).
+/// `None`: not known, so no file can be told to be the one allowed.
+enum Known {
+    Now(Option<Hash128>),
+    /// Which `file` was allowed is known already ([`allowed_files`]), so its bytes are read only when they are asked for,
+    /// on the export's worker: the window's thread, which sets the export up, must not wait for a whole raw.
+    Later {
+        photo: Arc<Photo>,
+        file: String,
+        hash: OnceLock<Option<Hash128>>,
+    },
+}
+
+impl Known {
+    fn hash(&self) -> Option<Hash128> {
+        match self {
+            Known::Now(hash) => *hash,
+            Known::Later { photo, file, hash } => *hash.get_or_init(|| fingerprint(photo, Some(file))),
+        }
+    }
+}
+
 impl PreviewUse {
-    pub(super) fn of(p: &Photo, o: &ExportOptions) -> Self {
+    pub(super) fn of(p: &Arc<Photo>, o: &ExportOptions) -> Self {
         let allowed = o.allows_preview_of(p.id);
         let known = match crate::cmd::missing::stored_hash(p) {
-            Some(hash) => Hash128::parse(hash),
+            Some(hash) => Known::Now(Hash128::parse(hash)),
             // (also a raw the library doesn't list as preview-only: that can turn out while it is exported, when another file
             // can be in its place)
-            None if allowed && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some()) => {
-                fingerprint(p, o.preview_only_files.get(&p.id).map(String::as_str))
-            }
-            None => None,
+            None if allowed && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some()) => match o.preview_only_files.get(&p.id) {
+                Some(file) => Known::Later { photo: p.clone(), file: file.clone(), hash: OnceLock::new() },
+                None => Known::Now(fingerprint(p, None)),
+            },
+            None => Known::Now(None),
         };
         PreviewUse { file_name: p.file_name.clone(), allowed, known, refused: OnceLock::new() }
     }
@@ -99,7 +120,7 @@ impl PreviewUse {
     pub(crate) fn check(&self, bytes: &[u8]) -> Result<(), String> {
         const RELOAD: &str = "Reload it from disk, then export again.";
         const ALLOW: &str = "To export from the preview, name this photo's id in `allowPreviewOnly`.";
-        let (why, then) = match (self.allowed, self.known.map(|hash| lightcraft_preview::hash_bytes(bytes) == hash)) {
+        let (why, then) = match (self.allowed, self.known.hash().map(|hash| lightcraft_preview::hash_bytes(bytes) == hash)) {
             (true, Some(true)) => return Ok(()),
             (true, Some(false)) => (
                 "the file was replaced or changed after the library read it, so the choice to export from its embedded JPEG preview doesn't hold",
@@ -154,8 +175,9 @@ impl ExportOptions {
 }
 
 /// The hash of the bytes of a photo's file that the library took in without reading all of them (a Lightroom import
-/// describes a raw from its headers), read when its embedded JPEG is allowed. `None` when the file can't be read, or is
-/// not the one imported any more by its size or modification time, or not the one `allowed` ([`allowed_files`]).
+/// describes a raw from its headers), read when its embedded JPEG is allowed, or later when it is known which file was
+/// `allowed` ([`allowed_files`]). `None` when the file can't be read, is not that one, or is not the one imported any more
+/// by its size or modification time.
 fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
     use std::io::Read;
     let Source::File { path } = &p.source else { return None };

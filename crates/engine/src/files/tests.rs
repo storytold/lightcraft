@@ -2434,6 +2434,57 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Setting up an export happens on the window's thread. When the file the preview was allowed for is noted already, as the
+/// Export dialog's worker does, the raw isn't read there, but by the export: which still finds another file at its place.
+#[test]
+fn setting_up_an_export_does_not_read_a_file_noted_before() {
+    use crate::export::{BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_batch};
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-noted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("headers.cr3");
+    let imported = sparse_cr3_with_preview();
+    let mut other = imported.clone();
+    *other.last_mut().unwrap() = 1;
+    let write = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+    };
+    write(&imported);
+    let mut s = crate::Session::new().with_fs();
+    let headers = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[path.to_string_lossy().into_owned()], &headers).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let noted = allowed_files(&PreviewOnlyPhotos::among(&s.catalog, &[id]).unhashed);
+    assert!(noted.get(&id).is_some_and(|file| !file.is_empty()), "a real sparse import");
+    let allowed = ExportOptions {
+        format: ExportFormat::Png,
+        resize: Some(Resize::long_edge(16)),
+        allow_preview_only: true,
+        preview_only_photos: Some(vec![id]),
+        preview_only_files: noted.into(),
+        ..Default::default()
+    };
+
+    for replaced in [false, true] {
+        // (taken by this thread's next read of a whole file)
+        BEFORE_HASH.set(Some(Box::new(|| ())));
+        let waiting = prepare_batch(&mut s, &[id], &allowed).unwrap().pop().unwrap();
+        assert!(BEFORE_HASH.take().is_some(), "the file was read while the export was set up");
+        if replaced {
+            // (the same size and time)
+            write(&other);
+        }
+        match waiting.run() {
+            Ok(_) => assert!(!replaced, "another file was exported"),
+            Err(e) => assert!(replaced && e.contains("headers.cr3"), "{e}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A raw imported from its headers alone can turn out to have only its embedded preview when the export decodes it: the
 /// library has neither a hash of its file nor that reason. The permission holds for it, given for every photo of the
 /// export or for this one by its id, and still only for the file it had then.
