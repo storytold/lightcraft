@@ -1,10 +1,11 @@
-//! Denoising a whole Bayer mosaic with a tile model: cut it into overlapping tiles, run the model on each, bring
+[... earlier output omitted: 1 lines, 114 characters dropped from the start ...]
 //! each tile's scale back to the input's, keep clipped highlights (and, for a model that needs it, strongly saturated
 //! near-white areas) as they were, and blend the tiles together.
 //!
 //! The model itself is a [`TileRunner`], so everything around it (packing, tiling, scale matching, highlight
 //! protection, blending, cancelling, progress) is tested without one.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lightcraft_raster::Rgb32f;
@@ -18,6 +19,10 @@ use crate::tiles::{starts, weight};
 pub const MAX_PIXELS: usize = 110_000_000;
 /// A tile whose mean signal is below this (white = 1) is too dark to measure its scale from.
 const MIN_SIGNAL: f32 = 0.003;
+/// Cells of the picture around a tile that highlight protection reads: the saturation support looks a cell beside,
+/// across and then down, and the 3 × 3 spread a cell further, so a tile's protection does not depend on where its
+/// edges fall.
+const HALO: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -161,7 +166,22 @@ pub fn denoise_bayer(
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(Error::Model("numbers that are not finite".into()));
                 }
-                finish_tile(&input, &mut out, p, (bx, ax, by, ay));
+                // the tile with `HALO` cells of the picture around it, packed the same way, for highlight protection
+                let mut around = Vec::new();
+                if p.clip.is_some() {
+                    let e = p.tile + 2 * HALO;
+                    around = allocate(4 * e * e, 0f32)?;
+                    let origin = (x0 as isize - HALO as isize, y0 as isize - HALO as isize);
+                    if !pack_tile(mosaic, layout, TileRegion { mosaic_size: (width, height), cell_origin: origin, tile_size: e }, &mut around) {
+                        return Err(Error::Input("a tile could not be packed".into()));
+                    }
+                }
+                // the cells of `around` that count, across and down: the tile's own (a picture smaller than a tile is
+                // padded by mirroring) and the picture's; cells past the picture's edge count as little as they do
+                // past a tile's edge when the tile is the whole picture
+                let span = |at: usize, n: usize| HALO.saturating_sub(at)..(HALO + p.tile).max((HALO + n).saturating_sub(at)).min(p.tile + 2 * HALO);
+                let valid = (span(x0, nx), span(y0, ny));
+                finish_tile(&input, &around, valid, &mut out, p, (bx, ax, by, ay));
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(Error::Model("numbers that are not finite after scale matching or highlight protection".into()));
                 }
@@ -234,8 +254,9 @@ pub fn denoise_bayer(
 }
 
 /// Bring a tile's output to the input's scale and keep clipped highlights, and with `protect_saturated` strongly
-/// saturated areas from 75 % of `clip` up, as they were (in place).
-fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, bool, bool)) {
+/// saturated areas from 75 % of `clip` up, as they were (in place). `around` is the tile with [`HALO`] cells around
+/// it and `valid` the columns and rows of it that count.
+fn finish_tile(input: &[f32], around: &[f32], valid: (Range<usize>, Range<usize>), out: &mut [f32], p: &Params, edges: (bool, bool, bool, bool)) {
     let t = p.tile;
     let side = 2 * t;
     if let Gain::MatchMean { nominal, max_deviation } = p.gain {
@@ -269,7 +290,7 @@ fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, b
         }
     }
     if let Some(clip) = p.clip {
-        protect_clipped(input, out, t, clip, p.protect_saturated);
+        protect_clipped(around, valid, out, t, clip, p.protect_saturated);
     }
 }
 
@@ -282,23 +303,29 @@ fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, b
 /// checkerboard (#4845). That needs no clipped sample in the tile. A line one cell wide of such cells (a sharp neutral
 /// edge across them, say) is left alone, as are two cells whose bright samples are not the same ones (a thin neutral
 /// line across both); an area two cells wide or more counts.
-fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32, protect_saturated: bool) {
+///
+/// `around` is the tile's `t × t` cells with [`HALO`] cells of the picture around them, as four planes; only its
+/// columns and rows in `valid` count, and only the tile's own cells change.
+fn protect_clipped(around: &[f32], valid: (Range<usize>, Range<usize>), out: &mut [f32], t: usize, clip: f32, protect_saturated: bool) {
     let side = 2 * t;
-    let plane = t * t;
+    let e = t + 2 * HALO;
+    let plane = e * e;
     let (Some(r), Some(g1), Some(g2), Some(b)) =
-        (input.get(0..plane), input.get(plane..2 * plane), input.get(2 * plane..3 * plane), input.get(3 * plane..4 * plane))
+        (around.get(0..plane), around.get(plane..2 * plane), around.get(2 * plane..3 * plane), around.get(3 * plane..4 * plane))
     else {
         return;
     };
+    let (xs, ys) = valid;
+    let counts = |i: usize| xs.contains(&(i % e)) && ys.contains(&(i / e));
     let cell = |i: usize| [r[i], g1[i], g2[i], b[i]];
-    let clipped = (0..plane).any(|i| cell(i).iter().any(|&v| v >= clip));
+    let clipped = (0..plane).any(|i| counts(i) && cell(i).iter().any(|&v| v >= clip));
     if !clipped && !protect_saturated {
         return;
     }
     let lo = clip - 0.03;
     let mut at_white = vec![0f32; plane];
     let mut saturated = vec![0f32; plane];
-    for i in 0..plane {
+    for i in (0..plane).filter(|&i| counts(i)) {
         let v = cell(i);
         let hi = v.iter().copied().fold(f32::MIN, f32::max);
         let low = v.iter().copied().fold(f32::MAX, f32::min);
@@ -309,10 +336,10 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32, protect_
             saturated[i] = saturated_near_white(hi, low, clip);
         }
     }
-    // the cells of the tile next to cell `i`, across or down
+    // the cells that count next to cell `i`, across or down
     let beside = |i: usize, horizontal: bool| {
-        let (at, step) = if horizontal { (i % t, 1) } else { (i / t, t) };
-        [(at > 0).then(|| i - step), (at + 1 < t).then(|| i + step)].into_iter().flatten()
+        let (at, step, span) = if horizontal { (i % e, 1, &xs) } else { (i / e, e, &ys) };
+        [(at > span.start).then(|| i - step), (at + 1 < span.end).then(|| i + step)].into_iter().flatten()
     };
     // A cell with one sample near white and another near black is also what a sharp neutral edge across the cell
     // looks like, and that is one cell wide; a patch of one saturated colour is wider, and its cells are near white in
@@ -343,7 +370,7 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32, protect_
     m = dilate(&dilate(&m, true), false);
     for j in 0..t {
         for i in 0..t {
-            let k = j * t + i;
+            let k = (j + HALO) * e + i + HALO;
             let s = m[k];
             if s <= 0.0 {
                 continue;
@@ -807,6 +834,35 @@ mod tests {
             let off = |a: &Rgb32f| a.data.iter().flatten().zip(plain.data.iter().flatten()).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
             assert!(off(&bare) > 0.01, "patch {xs:?} × {ys:?}: the stand-in adds no checkerboard");
             assert!(off(&got) < 1e-5, "patch {xs:?} × {ys:?}: {} of the checkerboard is left", off(&got));
+        }
+    }
+
+    #[test]
+    fn saturated_patches_across_a_tile_edge_are_protected_like_inside_one() {
+        // 64 cells across and down in tiles of 32 with no overlap: two tiles each way that meet at cell 32 (sample
+        // 64), so a strip two cells wide over samples 62..66 is one cell wide in each tile
+        let layout = Layout { dx: 0, dy: 0 };
+        let (w, h) = (128usize, 128usize);
+        assert_eq!(grid(w, h, layout, 32, 0), (vec![0, 32], vec![0, 32]));
+        let checker = Checker { mock: Mock { tile: 32, scale: 1.0 }, delta: 0.05, always: false };
+        for vertical in [true, false] {
+            for strip in [40..44, 62..66] {
+                let m: Vec<f32> = (0..w * h)
+                    .map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        let rgb = if strip.contains(if vertical { &x } else { &y }) { [0.6, 0.02, 0.95] } else { [0.4, 0.4, 0.4] };
+                        rgb[[0, 1, 1, 2][(y % 2) * 2 + x % 2]]
+                    })
+                    .collect();
+                let mut p = params(32, 0, Gain::None);
+                let bare = denoise_bayer(&m, w, h, layout, &checker, &p, &Control::default()).unwrap();
+                let plain = denoise_bayer(&m, w, h, layout, &Mock { tile: 32, scale: 1.0 }, &p, &Control::default()).unwrap();
+                p.clip = Some(0.99);
+                let got = denoise_bayer(&m, w, h, layout, &checker, &p, &Control::default()).unwrap();
+                let off = |a: &Rgb32f| a.data.iter().flatten().zip(plain.data.iter().flatten()).fold(0f32, |most, (a, b)| most.max((a - b).abs()));
+                assert!(off(&bare) > 0.01, "strip {strip:?} (vertical: {vertical}): the stand-in adds no checkerboard");
+                assert!(off(&got) < 1e-5, "strip {strip:?} (vertical: {vertical}): {} of the checkerboard is left", off(&got));
+            }
         }
     }
 
