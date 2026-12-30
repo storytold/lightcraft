@@ -1,6 +1,7 @@
 //! Back and Forward (`view.historyBack`, `view.historyForward`): the albums, folders and views visited, each with the
 //! photos that were selected there (issue #7302).
 
+use lightcraft_catalog::PhotoId;
 use lightcraft_engine::{Browse, LibrarySource, Selection};
 use serde_json::{Value, json};
 
@@ -199,9 +200,23 @@ pub(crate) fn note(app: &mut LightcraftApp) {
 
 /// Go one place back or forward. A place that is gone (a deleted album, a folder without photos) is passed over.
 pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String> {
-    let_go(app)?;
     note(app);
+    // (a refusal leaves what is held as it is, so that it can still be cancelled)
+    if leads_somewhere(app, forward) {
+        let_go(app)?;
+        note(app);
+    }
     step(app, forward, true)
+}
+
+/// Whether a place `forward` or back is neither the one on show nor a deleted album.
+fn leads_somewhere(app: &LightcraftApp, forward: bool) -> bool {
+    let here = Place::of(app);
+    let side = if forward { &app.visited.forward } else { &app.visited.back };
+    side.iter().any(|visit| {
+        let gone = matches!(visit.place.source, LibrarySource::Album(id) if app.session.catalog.album(id).is_none());
+        !gone && !(visit.place == here && visit.shows_source(app))
+    })
 }
 
 /// End what is held: a slider or brush must not go on with the photo of another place.
@@ -295,12 +310,16 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
     Ok(())
 }
 
-/// Show the view of `visit`, or its photo in Detail when the photos to compare are gone.
+/// Show the view of `visit`, or its photo in Detail when there is nothing to compare it with.
 fn open_view(app: &mut LightcraftApp, visit: &Visit) {
     app.ui.view = match visit.place.view {
         ViewMode::PhotoGrid | ViewMode::SquareGrid => app.ui.grid(),
         ViewMode::Compare => {
-            app.ui.compare = visit.compared;
+            // (a filter set since can hide one of the pair: the rating keys would act on a photo that isn't compared)
+            let (active, shown) = (app.session.active(), app.session.visible());
+            app.ui.compare = visit.compared.filter(|&(a, b)| {
+                [a, b].iter().all(|id| shown.contains(&PhotoId(*id))) && active.is_none_or(|active| active.0 == a || active.0 == b)
+            });
             if crate::panels::compare::compare_pair(app).is_some() { ViewMode::Compare } else { ViewMode::Detail }
         }
         ViewMode::Reference if app.run("view.reference", json!({})).is_err() => ViewMode::Detail,

@@ -166,6 +166,61 @@ fn the_maps_location_filter_does_not_choose_what_other_views_select() {
     }
 }
 
+/// A filter set since Compare was left can hide its photos: the rating keys act on a photo on show, not on one beside it.
+#[test]
+fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
+    for (kept, view) in [(1, ViewMode::Detail), (2, ViewMode::Compare)] {
+        let mut h = demo();
+        let all: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
+        let (pair, others) = (&all[..2], &all[2..2 + kept]);
+        run(&mut h, "photo.setMeta", json!({"ids": others, "addKeywords": ["zzkept"]}));
+        run(&mut h, "photo.rate", json!({"ids": all[..4], "rating": 1}));
+        run(&mut h, "library.select", json!({"ids": pair}));
+        run(&mut h, "view.compare", json!({}));
+        run(&mut h, "view.map", json!({}));
+        run(&mut h, "library.filter", json!({"keyword": "zzkept"}));
+        run(&mut h, "library.select", json!({"ids": [others[0]]}));
+
+        press(&mut h, "back");
+        assert_eq!((h.app.ui.view, active(&h)), (view, others[0]));
+        if view == ViewMode::Compare {
+            let (a, b) = h.app.ui.compare.unwrap();
+            assert!(a != b && others.contains(&a) && others.contains(&b), "{a} and {b} of {others:?}");
+        }
+        let r = h.request("ui.key", json!({"key": "3"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let rated: Vec<u64> = h.app.session.catalog.photos().filter(|p| all[..4].contains(&p.id.0) && p.rating == 3).map(|p| p.id.0).collect();
+        assert_eq!(rated, [others[0]]);
+    }
+}
+
+/// Back or Forward with nowhere to go leaves an edit in progress open, so that Cancel still takes it back.
+#[test]
+fn a_refused_step_leaves_a_drag_to_cancel() {
+    let mut h = demo();
+    let (_, gone) = album(&mut h, "Gone", 0..5);
+    run(&mut h, "library.source", json!({"kind": "album", "id": gone}));
+    h.app.visited = Default::default();
+    h.step();
+    run(&mut h, "library.source", json!({"kind": "all"}));
+    run(&mut h, "album.delete", json!({"id": gone}));
+    assert!(h.app.visited.can_go(false) && !h.app.visited.can_go(true));
+    let photo = h.app.session.active().unwrap();
+    let exposure = |h: &Headless| h.app.session.develop_of(photo).unwrap().light.exposure;
+    let before = exposure(&h);
+    // (nothing is ahead, and only the deleted album is behind)
+    for command in ["view.historyForward", "view.historyBack"] {
+        run(&mut h, "develop.beginInteraction", json!({"label": "Exposure"}));
+        run(&mut h, "develop.set", json!({"control": "light.exposure", "value": before + 1.0}));
+        assert_ne!(exposure(&h), before);
+        let r = h.request("engine.execute", json!({"command": command, "params": {}}), T);
+        assert_eq!(r["ok"], false, "{command}: {r}");
+        run(&mut h, "develop.cancelInteraction", json!({}));
+        assert_eq!(exposure(&h), before, "{command}");
+    }
+}
+
 /// A brush still held on a photo doesn't go on painting on the place gone to.
 #[test]
 fn back_puts_a_held_brush_down() {
