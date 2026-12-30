@@ -645,7 +645,7 @@ fn template_drag_feedback(ctx: &egui::Context, t: &Tokens, pu: &mut PrintUi) {
         |ui| {
             // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong)));
+                ui.label(egui::RichText::new(name).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
@@ -1051,10 +1051,11 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     let sheet = Sheet { page: Rect::from_center_size(inner.center(), vec2(pw as f32, ph as f32) * scale), scale };
     register(ui, "print:page", sheet.page);
 
-    painter.rect_filled(sheet.page.translate(vec2(2.0, 3.0)), 0.0, Color32::from_black_alpha(70));
+    painter.rect_filled(sheet.page.translate(vec2(2.0, 3.0)), 0.0, t.shade(70));
+    // data: the page, border, stroke and mark colours are the print's own settings
     let bg = st.page.background;
     painter.rect_filled(sheet.page, 0.0, Color32::from_rgb(bg[0], bg[1], bg[2]));
-    let guide = Stroke::new(1.0, Color32::from_rgb(90, 160, 240));
+    let guide = Stroke::new(1.0, t.page_guide);
     if g.show_rulers {
         rulers(&painter, t, &sheet, area, pw, ph, g.units);
     }
@@ -1066,7 +1067,7 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     if g.show_page_grid
         && let Some(a) = area_in
     {
-        let faint = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 120, 120, 70));
+        let faint = Stroke::new(1.0, t.page_grid);
         let step = g.grid_size.max(0.05);
         let mut x = 0.0;
         while a.x + x <= a.right() + 1e-9 && x < 200.0 {
@@ -1298,8 +1299,9 @@ fn paint_cell(
     inches: &layout::Rect,
 ) -> Option<Rect> {
     let im = &st.image;
+    let t = Tokens::get(ui.ctx());
     if st.guides.show_cells {
-        painter.rect_stroke(cell, 0.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 150, 190, 150)), StrokeKind::Inside);
+        painter.rect_stroke(cell, 0.0, Stroke::new(1.0, t.page_cell), StrokeKind::Inside);
     }
     let border = if st.layout.style.is_package() && im.border_enabled {
         (im.border_width as f32 * sheet.scale).min(cell.width().min(cell.height()).max(2.0) / 2.0 - 1.0).max(0.0)
@@ -1347,9 +1349,8 @@ fn paint_cell(
             clip.add(egui::Shape::mesh(mesh));
         }
         None => {
-            // the page is paper in every theme (its colour is the print's, not the theme's), so
-            // these stay fixed greys: a photo still to come, and an empty cell
-            clip.rect_filled(shown, 0.0, if photo.is_some() { Color32::from_gray(52) } else { Color32::from_gray(200) });
+            // a photo still to come, and an empty cell
+            clip.rect_filled(shown, 0.0, if photo.is_some() { t.page_photo } else { t.page_empty });
         }
     }
     if im.stroke_enabled && im.stroke_width_pt > 0.0 {
@@ -1359,10 +1360,10 @@ fn paint_cell(
     }
     if st.guides.show_dimensions {
         let text = format!("{} × {}", fmt_len(inches.w, st.guides.units), fmt_len(inches.h, st.guides.units));
-        let galley = painter.layout_no_wrap(text, Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+        let galley = painter.layout_no_wrap(text, Tokens::role(ui, TypeRole::Caption), t.photo_mark);
         let at = pos2(cell.center().x - galley.size().x / 2.0, cell.bottom() - galley.size().y - 3.0);
-        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, Color32::from_black_alpha(160));
-        painter.galley(at, galley, Color32::WHITE);
+        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, t.shade(160));
+        painter.galley(at, galley, t.photo_mark);
     }
     Some(visible)
 }
