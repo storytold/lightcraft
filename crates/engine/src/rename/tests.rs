@@ -161,14 +161,26 @@ fn file_photo(id: u64, path: &str) -> Photo {
 }
 
 /// `Rejects/Rejects/A.dng` goes to where `Rejects/a.jpg` leaves with its `a.xmp`: that one is in nobody's way, but another
-/// file `A.xmp` there, on a volume that tells the two apart, is.
+/// file `A.xmp` there, on a volume that tells the two apart, is. `A.nef`, one folder further down, follows the DNG or stays
+/// with it.
 #[test]
 fn only_the_sidecar_that_leaves_is_out_of_the_way() {
     let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
     let plan =
         |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
-    let plans = [plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"), plan(2, "/s/Rejects/Rejects/A.dng", "/s/Rejects/A.dng")];
-    let photos = [("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.xmp", "jx"), ("/s/Rejects/Rejects/A.dng", "d"), ("/s/Rejects/Rejects/A.xmp", "dx")];
+    let plans = [
+        plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"),
+        plan(2, "/s/Rejects/Rejects/A.dng", "/s/Rejects/A.dng"),
+        plan(3, "/s/Rejects/Rejects/Rejects/A.nef", "/s/Rejects/Rejects/A.nef"),
+    ];
+    let photos = [
+        ("/s/Rejects/a.jpg", "j"),
+        ("/s/Rejects/a.xmp", "jx"),
+        ("/s/Rejects/Rejects/A.dng", "d"),
+        ("/s/Rejects/Rejects/A.xmp", "dx"),
+        ("/s/Rejects/Rejects/Rejects/A.nef", "n"),
+        ("/s/Rejects/Rejects/Rejects/A.xmp", "nx"),
+    ];
     let mut s = Session::new();
     for (id, plan) in (1..).zip(&plans) {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &plan.from)) }).unwrap();
@@ -179,7 +191,7 @@ fn only_the_sidecar_that_leaves_is_out_of_the_way() {
             fs.files.borrow_mut().push(("/s/Rejects/A.xmp".into(), b"other".to_vec()));
         }
         let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
-        let expected = if another { vec![host("/s/Rejects/Rejects/A.dng")] } else { Vec::new() };
+        let expected = if another { vec![host("/s/Rejects/Rejects/A.dng"), host("/s/Rejects/Rejects/Rejects/A.nef")] } else { Vec::new() };
         assert_eq!(refused, expected, "folds case: {ci}, another: {another}");
     }
 }

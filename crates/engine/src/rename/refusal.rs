@@ -27,19 +27,24 @@ impl Unchanged<'_> {
     }
 
     fn departs(&self, p: &Path) -> bool {
-        if self.departing.is_empty() {
-            return false;
-        }
-        let alike = self.departing.get(&folded_path(&p.to_string_lossy()));
-        alike.is_some_and(|all| all.iter().any(|(sidecar, photo)| *photo != self.photo && self.files.same_file(sidecar, p)))
+        departs_before(self.files, self.departing, p, self.photo)
     }
+}
+
+/// Whether the file `p` leaves with another photo than `photo`.
+fn departs_before(files: &dyn MoveFs, departing: &Departing<'_>, p: &Path, photo: &str) -> bool {
+    if departing.is_empty() {
+        return false;
+    }
+    let alike = departing.get(&folded_path(&p.to_string_lossy()));
+    alike.is_some_and(|all| all.iter().any(|(sidecar, of)| *of != photo && files.same_file(sidecar, p)))
 }
 
 /// The sidecars that `moves` take out of a folder that some of them lead to, each with its photo.
 fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String)], shares: &StemShares) -> Departing<'m> {
     let into: HashSet<&Path> = moves.iter().filter_map(|(_, to)| Path::new(to).parent()).collect();
     let leaving: HashSet<&Path> = moves.iter().map(|(from, _)| Path::new(from)).collect();
-    let mut departing = Departing::new();
+    let mut asked = Vec::new();
     for (from, to) in moves.iter().filter(|(from, _)| Path::new(from).parent().is_some_and(|dir| into.contains(dir))) {
         let share = share_of(shares, from, to).unwrap_or_default();
         for (sidecar, naming, upper) in own_sidecars(files, from, share, &HashMap::new()) {
@@ -47,14 +52,26 @@ fn departing_sidecars<'m>(files: &ListedSources<'_>, moves: &'m [(String, String
             let copied = naming == SidecarNaming::Stem
                 && !matches!(share, StemShare::Owner | StemShare::Demoted)
                 && files.staying_photo(Path::new(from), &leaving);
-            // (and one that is at the photo's new place already stays)
-            let (_, there) = sidecar_destination(to, share, naming, upper);
-            if !copied && (!files.exists(&there) || is_respelling(files, &sidecar, &there)) {
-                departing.entry(folded_path(&sidecar.to_string_lossy())).or_default().push((sidecar, from.as_str()));
+            if !copied {
+                asked.push((sidecar, sidecar_destination(to, share, naming, upper).1, from.as_str()));
             }
         }
     }
-    departing
+    // One whose place is taken stays, unless what is there leaves first: that can be the next one of a chain.
+    let mut departing = Departing::new();
+    loop {
+        let before = asked.len();
+        asked.retain(|(sidecar, there, photo)| {
+            let goes = !files.exists(there) || is_respelling(files, sidecar, there) || departs_before(files, &departing, there, photo);
+            if goes {
+                departing.entry(folded_path(&sidecar.to_string_lossy())).or_default().push((sidecar.clone(), *photo));
+            }
+            !goes
+        });
+        if asked.len() == before {
+            return departing;
+        }
+    }
 }
 
 impl MoveFs for Unchanged<'_> {
