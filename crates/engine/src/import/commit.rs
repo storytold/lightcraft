@@ -1213,17 +1213,19 @@ pub fn commit_batch(
     let confirmed_hashes = keep_on_demand_hashes(s, &prepared.hashes, &mut ops);
     for item in prepared.items {
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
-        let (it, had_backup) = match it {
+        let (it, had_backup, retryable) = match it {
             PreparedItem::Ready(r) => match existing_by_path.get(import_path_key(&r.stored).as_ref()).copied() {
                 Some((existing, true)) if !opts.local => {
-                    promote_at_existing_path(r, existing, s, &mut batch.owners, &mut existing_by_path, &mut report)
+                    let (next, had_backup) = promote_at_existing_path(r, existing, s, &mut batch.owners, &mut existing_by_path, &mut report);
+                    let retryable = matches!(next, PreparedItem::Failed(..));
+                    (next, had_backup, retryable)
                 }
-                Some((existing, _)) => (ready_at_existing_path(r, existing, s, opts.local, &mut batch.owners, &mut report), false),
-                None => (PreparedItem::Ready(r), false),
+                Some((existing, _)) => (ready_at_existing_path(r, existing, s, opts.local, &mut batch.owners, &mut report), false, false),
+                None => (PreparedItem::Ready(r), false, false),
             },
-            other => (other, false),
+            other => (other, false, false),
         };
-        if let PreparedItem::Failed(ref p, _) = it {
+        if retryable && let PreparedItem::Failed(ref p, _) = it {
             finished.retain(|f| f != p);
         }
         match it {
@@ -2177,12 +2179,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let raw = dir.join("raw.cr3");
+        let orig = dir.join("orig.dng");
         let converted = dir.join("converted.dng");
         std::fs::write(&raw, b"input raw").unwrap();
-        std::fs::write(&converted, b"original dng").unwrap();
+        std::fs::write(&orig, b"original dng").unwrap();
         let orig_hash = lightcraft_preview::hash_bytes(b"original dng").to_string();
-        let copy = CopyOutput::new(std::fs::File::open(&converted).unwrap(), Some(&orig_hash), &converted.to_string_lossy());
-        // Replace the generated DNG after preparation and record a browsed Local photo at its path.
+        let copy = CopyOutput::new(std::fs::File::open(&orig).unwrap(), Some(&orig_hash), &orig.to_string_lossy());
+        // Simulate a different generated DNG at `converted` without writing over Windows's guarded handle.
         std::fs::write(&converted, b"different replacement bytes").unwrap();
         let mut s = Session::new();
         let local_id = s.catalog.alloc_photo_id();
