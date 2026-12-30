@@ -549,8 +549,9 @@ fn install_fonts_with_craft_and_os_fallback(
 
 /// Install the UI font stack with served craft-fonts faces (`fonts/ui/`) fetched on demand via
 /// `fetcher` (used on WASM; also exercised directly by tests). The fonts the web host lists (`host`) come before the
-/// app's served faces for the same script, as the host asked for them, and after the embedded ones: those draw their
-/// script before a host's font is there, and it isn't to change once a file arrives for some other text.
+/// app's served faces for the same script, as the host asked for them, and after the embedded ones and `chinese`: those
+/// draw their script before a host's font is there, and it isn't to change once a file arrives for some other text. They
+/// have no bold style, so bold text of their script can change to a host's font.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn install_fonts_with_served(
     ctx: &egui::Context,
@@ -606,12 +607,15 @@ pub(crate) fn install_fonts_with_served(
             .map(|face| face.name())
             .chain(host.iter().chain(served).filter(|face| face.has_script("Jpan")).map(|face| face.name()))
             .collect();
-        for family in [FontRef::proportional(), FontRef::named(FONT_SEMIBOLD), FontRef::monospace()] {
+        // (a host's Traditional Chinese font stays first: this face isn't made for that script)
+        let host_simplified: Vec<_> = host.iter().filter(|face| face.has_script("Hans") || face.has_script("Hani")).map(|face| face.name()).collect();
+        for (family, bold) in [(FontRef::proportional(), false), (FontRef::named(FONT_SEMIBOLD), true), (FontRef::monospace(), false)] {
             let chain = stack.chain(&family);
-            let mut index = chain.len();
-            if prefer_chinese {
-                index = chain.iter().position(|name| japanese.iter().any(|jp| name.starts_with(jp))).unwrap_or(index);
-            }
+            let is_one = |name: &str, faces: &[String]| faces.iter().any(|face| name.starts_with(face.as_str()));
+            let index = chain
+                .iter()
+                .position(|name| (prefer_chinese && is_one(name, &japanese)) || (!bold && is_one(name, &host_simplified)))
+                .unwrap_or(chain.len());
             stack.insert(&family, index, WEB_CHINESE_FONT, FontData::clone(data));
         }
     }
@@ -1873,6 +1877,7 @@ mod tests {
         fonts: Arc<crate::host_fonts::HostFonts>,
         fetcher: Arc<FakeFetcher>,
         embedded: &'static [lightcraft_engine::CraftFont],
+        chinese: Arc<FontData>,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1893,13 +1898,13 @@ mod tests {
             let fetcher = Arc::new(FakeFetcher { url: Self::URL, bytes: file, fetched: Default::default(), pending: Default::default() });
             let fonts = Arc::new(crate::host_fonts::HostFonts::new(host, fetcher.clone()));
             set_language(Locale::En);
-            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded };
+            let page = Self { ctx: egui::Context::default(), fonts, fetcher, embedded, chinese: web_chinese_test_face() };
             page.install();
             page
         }
 
         fn install(&self) {
-            install_fonts_with_served(&self.ctx, None, self.embedded, &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
+            install_fonts_with_served(&self.ctx, Some(&self.chinese), self.embedded, &self.fonts.faces(), OWN_ARABIC, Some(self.fonts.clone()));
         }
 
         /// Draw `text`, regular and strong: every file asked for so far.
@@ -1962,12 +1967,14 @@ mod tests {
             scripts: &["Thai"],
             bytes: include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
         }];
-        let page = HostPage::with(THAI[0].bytes, &[("Vazirmatn", HostPage::URL, "Arab,Thai")], THAI);
+        let page = HostPage::with(THAI[0].bytes, &[("Vazirmatn", HostPage::URL, "Arab,Thai,Hans")], THAI);
         page.draw("سلام");
         page.fetcher.flush();
+        page.install();
         page.draw("سلام");
         let order = page.ctx.fonts(|fonts| fonts.definitions().families[&FontFamily::Proportional].clone());
         let place = |family: &str| order.iter().position(|name| name.starts_with(family)).unwrap_or_else(|| panic!("no {family} in {order:?}"));
         assert!(place("Noto Sans Thai") < place("Vazirmatn"), "{order:?}");
+        assert!(place(WEB_CHINESE_FONT) < place("Vazirmatn"), "{order:?}");
     }
 }
