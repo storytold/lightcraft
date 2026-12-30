@@ -384,11 +384,28 @@ impl WorkerCore {
         };
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
         let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
+        // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
+        // (the curve's input checks at the diagnostic's own size)
+        if job.curve_input.is_none() {
+            check_brushes(&src.image, &info, job)?;
+        }
         Ok(Prepared { image: src.image, info, stages })
     }
 }
 
-/// A job's decoded source and what rendering it needs besides.
+fn check_brushes(image: &lightcraft_raster::Rgb32f, info: &SourceInfo, job: &WireJob) -> Result<(), String> {
+    #[cfg(test)]
+    BRUSH_CHECKS.with(|n| n.set(n.get() + 1));
+    lightcraft_engine::pipeline::check_brush_budget(image, info, &job.settings, &job.request())
+}
+
+#[cfg(test)]
+thread_local! {
+    static BRUSH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A job's decoded source and what rendering it needs besides. Its brush masks are within their budget
+/// (but a curve input's, which its render checks), whichever renderer draws it.
 pub struct Prepared {
     pub image: Arc<lightcraft_raster::Rgb32f>,
     pub info: SourceInfo,
@@ -400,10 +417,8 @@ impl Prepared {
     pub fn render(&self, job: &WireJob) -> Result<Rendered, String> {
         let (src, info, stages) = (&self.image, &self.info, self.stages.as_deref());
         if let Some(input) = job.curve_input {
-            // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
             return lightcraft_engine::pipeline::curve_input::render(src, info, &job.settings, &job.request(), stages, input);
         }
-        self.check(job)?;
         let rendered = match stages {
             Some(st) => lightcraft_engine::pipeline::render_cached(src, info, &job.settings, &job.request(), st),
             None => lightcraft_engine::pipeline::render(src, info, &job.settings, &job.request()),
@@ -411,19 +426,14 @@ impl Prepared {
         Ok(self.with_hdr_histogram(job, rendered))
     }
 
-    /// Render `job` on the worker's GPU device, or why the CPU must.
+    /// Render `job` on the worker's GPU device by the time `limit` is done, or why the CPU must.
     #[cfg(target_arch = "wasm32")]
-    pub async fn render_gpu(&self, job: &WireJob) -> Result<Rendered, lightcraft_gpu::Fallback> {
-        if job.curve_input.is_some() || self.check(job).is_err() {
+    pub async fn render_gpu(&self, job: &WireJob, limit: impl Future<Output = ()>) -> Result<Rendered, lightcraft_gpu::Fallback> {
+        if job.curve_input.is_some() {
             return Err(lightcraft_gpu::Fallback::NotTried);
         }
-        let r = lightcraft_gpu::web::try_render(&self.image, &self.info, &job.settings, &job.request(), self.stages.as_deref()).await?;
+        let r = lightcraft_gpu::web::try_render(&self.image, &self.info, &job.settings, &job.request(), self.stages.as_deref(), limit).await?;
         Ok(self.with_hdr_histogram(job, r))
-    }
-
-    /// An over-budget brush mask is an error for the caller, not a preview missing its later strokes.
-    fn check(&self, job: &WireJob) -> Result<(), String> {
-        lightcraft_engine::pipeline::check_brush_budget(&self.image, &self.info, &job.settings, &job.request())
     }
 
     /// The perspective correction `job` was rendered with, when its settings only name it
@@ -709,6 +719,26 @@ mod tests {
         let far = BrushStroke { points, size: 0.05, ..Default::default() };
         let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
         Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    }
+
+    /// Review of #7465: the check materializes the strokes, so an edit makes it once, before a renderer is chosen.
+    #[test]
+    fn a_brush_mask_is_checked_once_before_the_renderer_is_chosen() {
+        use lightcraft_engine::develop::MaskShape;
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        add_over_budget_brush(&mut wire);
+        let mut core = WorkerCore::default();
+        assert!(core.prepare(&wire, None).err().is_some_and(|e| e.contains("dabs")), "no renderer sees an over-budget mask");
+        for c in Arc::make_mut(&mut wire.settings).masks.iter_mut().flat_map(|m| &mut m.components) {
+            if let MaskShape::Brush { strokes } = &mut c.shape {
+                strokes.truncate(1);
+            }
+        }
+        BRUSH_CHECKS.with(|n| n.set(0));
+        core.prepare(&wire, None).unwrap().render(&wire).unwrap();
+        assert_eq!(BRUSH_CHECKS.with(std::cell::Cell::get), 1);
     }
 
     // an over-budget brush mask is an error for the caller, as on native

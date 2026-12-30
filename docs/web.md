@@ -181,7 +181,8 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   threads or `SharedArrayBuffer`. If no worker starts, rendering falls back to the main thread.
 - **Rendering on the GPU (`?gpu`).** Off by default. With `?gpu` each render worker opens a WebGPU device and
   tries the GPU first ([gpu-pipeline.md](gpu-pipeline.md)). Without WebGPU, before the device is ready, or when a
-  render can't run there, the CPU draws as usual. `web.stats` → `workers.gpuJobs` counts what the GPU drew.
+  render can't run there, the CPU draws as usual. A worker whose GPU leaves a render unanswered for 20 s draws
+  on the CPU from then on. `web.stats` → `workers.gpuJobs` counts what the GPU drew.
 - **Every develop control** (sliders, curves, mixer, grading, masking, crop…) works as it does
   on the desktop, since it's the same crate.
 - **Export downloads the file.** *Export…* (<kbd>⇧⌘E</kbd>) runs the same `app.export` path as

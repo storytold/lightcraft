@@ -150,14 +150,16 @@ struct Prepared {
     nbuf: usize,
 }
 
-/// Validation and internal error scopes. They belong to the thread that pushed them.
+/// Validation and internal error scopes, innermost first (see [`ErrorScopes`]). They belong to the thread that pushed
+/// them.
 fn push_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 2] {
-    [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::Internal)]
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    [device.push_error_scope(wgpu::ErrorFilter::Internal), validation]
 }
 
 /// The error the scopes caught, if any (popped innermost first). In a browser the answers come later.
 async fn pop_scopes(scopes: [wgpu::ErrorScopeGuard; 2]) -> Option<String> {
-    let [validation, internal] = scopes;
+    let [internal, validation] = scopes;
     // (both popped before the first is waited for)
     let (internal, validation) = (internal.pop(), validation.pop());
     let (internal, validation) = (internal.await, validation.await);
@@ -410,6 +412,8 @@ pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
 thread_local! {
     /// Polls on this thread panic as wgpu's do once a Vulkan or DX12 device is lost (#1858).
     static SIMULATED_LOST_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Readbacks on this thread never get an answer, as from a browser's stuck GPU process.
+    static SIMULATED_STUCK_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1020,6 +1024,10 @@ impl Gpu {
             return zeros();
         };
         let slice = staging.0.slice(..size);
+        #[cfg(test)]
+        if SIMULATED_STUCK_READBACK.with(std::cell::Cell::get) {
+            std::future::pending::<()>().await;
+        }
         #[cfg(target_arch = "wasm32")]
         if let Err(e) = map_later(&slice).await {
             let _ = index;
@@ -1357,23 +1365,21 @@ pub(crate) fn take_failure() -> Option<Failure> {
 
 /// wgpu error scopes around a render: out-of-memory, validation and internal errors raised by
 /// this thread's calls are captured (instead of reaching the uncaptured-error handler) and fail
-/// the render.
+/// the render. Innermost first: a render given up drops them in this order, and wgpu panics on any other.
 pub(crate) struct ErrorScopes([wgpu::ErrorScopeGuard; 3]);
 
 impl ErrorScopes {
     pub fn push(g: &Gpu) -> ErrorScopes {
-        ErrorScopes([
-            g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
-            g.device.push_error_scope(wgpu::ErrorFilter::Validation),
-            g.device.push_error_scope(wgpu::ErrorFilter::Internal),
-        ])
+        let oom = g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = g.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        ErrorScopes([internal, validation, oom])
     }
 
     /// Pop the scopes: the most telling error captured (out of memory first — an allocation
     /// failure makes later commands invalid too — then internal, then validation).
     pub async fn pop(self) -> Option<Failure> {
-        let [oom, validation, internal] = self.0;
-        // scopes pop in reverse order of their creation
+        let [internal, validation, oom] = self.0;
         let (internal, validation, oom) = (internal.pop(), validation.pop(), oom.pop());
         let (internal, validation, oom) = (internal.await, validation.await, oom.await);
         if let Some(e) = oom {
@@ -2078,6 +2084,49 @@ mod tests {
             println!("CHILD: skip: the renders found room anyway");
             return;
         }
+        println!("CHILD: survived");
+    }
+
+    /// Review of #7465: in a browser, a render can be given up while it waits for a readback, and one that is never
+    /// answered ends at its limit.
+    #[test]
+    fn a_render_waiting_for_a_readback_can_be_given_up() {
+        if let Err(why) = run_child("stuck_readback_child") {
+            lightcraft_testkit::skip!(Gpu, "{why}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_render_waiting_for_a_readback_can_be_given_up"]
+    fn stuck_readback_child() {
+        use std::future::{pending, ready};
+        if crate::device().is_none() {
+            println!("CHILD: no GPU");
+            return;
+        }
+        let src = std::sync::Arc::new(lightcraft_scenes::demo_library()[0].render(320, 200));
+        let (info, req) = (lightcraft_pipeline::SourceInfo::default(), lightcraft_pipeline::RenderRequest::fit(320, 200));
+        let settings = lightcraft_develop::DevelopSettings::default();
+        let stuck = |on| super::SIMULATED_STUCK_READBACK.with(|c| c.set(on));
+        let render = || {
+            let r = crate::web::try_render(&src, &info, &settings, &req, None, pending());
+            pollster::block_on(r).map(|_| ())
+        };
+        stuck(true);
+        {
+            let mut waiting = std::pin::pin!(crate::web::try_render(&src, &info, &settings, &req, None, pending()));
+            assert!(waiting.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            stuck(false);
+            for _ in 0..2 {
+                assert_eq!(render(), Err(crate::Fallback::NotTried), "one render at a time");
+            }
+        }
+        assert_eq!(render(), Ok(()));
+        stuck(true);
+        let late = pollster::block_on(crate::web::try_render(&src, &info, &settings, &req, None, ready(())));
+        assert!(matches!(late, Err(crate::Fallback::Failed(_))));
+        stuck(false);
+        assert_eq!(render(), Err(crate::Fallback::NotTried), "the next one doesn't wait for a stuck GPU");
         println!("CHILD: survived");
     }
 

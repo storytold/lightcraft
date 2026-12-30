@@ -94,6 +94,25 @@ pub fn worker_main(store: String, gpu: bool) {
     });
 }
 
+/// Longest wait for a render on the GPU (they take a fraction of a second): then the CPU draws it, and what comes after.
+const GPU_LIMIT_MS: i32 = 20_000;
+
+/// Wait `ms`, from the first poll on. Dropped earlier, it leaves no timer behind.
+async fn sleep(scope: &web_sys::DedicatedWorkerGlobalScope, ms: i32) {
+    struct Timer<'a>(&'a web_sys::DedicatedWorkerGlobalScope, i32);
+    impl Drop for Timer<'_> {
+        fn drop(&mut self) {
+            self.0.clear_timeout_with_handle(self.1);
+        }
+    }
+    let mut timer = None;
+    let done = js_sys::Promise::new(&mut |resolve, _| {
+        timer = scope.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).ok().map(|id| Timer(scope, id));
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(done).await;
+    drop(timer);
+}
+
 /// Run one job message and post the result.
 async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Backend>, msg: JsValue) {
     let id = get(&msg, "id");
@@ -137,7 +156,7 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
             None => None,
         };
         let prepared = CORE.with(|c| c.borrow_mut().prepare(&job, original.as_deref()))?;
-        let rendered = match prepared.render_gpu(&job).await {
+        let rendered = match prepared.render_gpu(&job, sleep(scope, GPU_LIMIT_MS)).await {
             Ok(r) => {
                 set(&out, "gpu", &true.into());
                 r

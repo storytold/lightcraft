@@ -56,7 +56,7 @@ mod vram {
         None
     }
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub mod web;
 
 #[cfg(not(target_arch = "wasm32"))]
