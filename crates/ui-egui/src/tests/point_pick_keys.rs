@@ -15,8 +15,12 @@ const T: Duration = Duration::from_secs(20);
 /// Detail view with the Edit panel open on the sections that hold the pickers' buttons, and the
 /// AccessKit tree switched on.
 fn edit() -> Headless {
+    edit_at_height(1100.0)
+}
+
+fn edit_at_height(height: f32) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1400.0, 1100.0], 1.0);
+    let mut h = Headless::new(app, [1400.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.right = crate::state::RightPanel::Edit;
@@ -179,6 +183,149 @@ fn point_color_has_a_cursor_that_samples_a_color() {
     key(&mut h, "enter", false);
     assert_eq!(h.app.ui.tool, "");
     assert_eq!(develop(&h).point_colors.len(), 1, "pointColor.pick added a point");
+}
+
+fn grading_edit() -> Headless {
+    let mut h = edit_at_height(1600.0);
+    h.app.ui.grading_mode = "shadows".into();
+    if !h.app.ui.flyout_open("grading") {
+        h.app.ui.toggle_flyout("grading");
+    }
+    h.app.run("develop.set", json!({"values": {"grading.shadows.lum": -15}})).unwrap();
+    h.step();
+    h.step();
+    h
+}
+
+fn arm_grading_with_mouse(h: &mut Headless) {
+    for id in ["icon:gradingColor", "gradingColor:photo"] {
+        let r = h.request("ui.clickWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+    }
+    assert_eq!(h.app.ui.tool, "gradingPicker");
+}
+
+#[test]
+fn the_grading_picker_survives_ui_updates_but_not_losing_its_photo() {
+    let mut h = grading_edit();
+    let photo = h.app.session.active().unwrap();
+    arm_grading_with_mouse(&mut h);
+    let r = h.request("ui.set", json!({"histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.tool, "gradingPicker");
+
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    assert!(h.app.session.active().is_none());
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    assert!(h.app.ui.tool.is_empty());
+
+    arm_grading_with_mouse(&mut h);
+    h.app.session = lightcraft_engine::Session::with_demo();
+    assert_eq!(h.app.session.active(), Some(photo), "the new library reuses the ID");
+    h.step();
+    assert!(h.app.ui.tool.is_empty());
+}
+
+#[test]
+fn the_grading_eyedropper_opens_detail_and_only_stays_armed_there() {
+    let mut h = grading_edit();
+    let before = develop(&h).grading;
+    let undo = h.app.session.undo.len();
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    arm_grading_with_mouse(&mut h);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    let swatch = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id.accesskit_id();
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, node) = tree.nodes.iter().find(|(id, _)| *id == swatch).unwrap();
+    assert_eq!(node.description(), Some("Color Grading eyedropper is active"));
+    assert!(cursor_node(&h).is_some());
+
+    for (i, leave) in [json!({"fullscreen": true}), json!({"view": "photoGrid"})].into_iter().enumerate() {
+        if i > 0 {
+            arm_grading_with_mouse(&mut h);
+        }
+        let r = h.request("ui.set", leave, T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.ui.tool.is_empty());
+        assert!(h.app.ui.grading_pick_target.is_none());
+        let r = h.request("ui.set", json!({"view": "detail", "fullscreen": false}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let center = h.app.image_rect.unwrap().center();
+        click_at(&mut h, center);
+        assert_eq!(develop(&h).grading, before);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn the_grading_eyedropper_can_be_opened_and_used_by_keyboard() {
+    let mut h = grading_edit();
+    let swatch = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id;
+    for _ in 0..200 {
+        if crate::text_field::has_focus_id(&h.view.ctx, swatch) {
+            break;
+        }
+        key(&mut h, "tab", false);
+    }
+    assert_focus_on_button(&h, "Shadows Color");
+    key(&mut h, "enter", false);
+    for _ in 0..8 {
+        if focused_node(&h).1 == "Pick Color from Photo" {
+            break;
+        }
+        key(&mut h, "down", false);
+    }
+    assert_eq!(focused_node(&h).1, "Pick Color from Photo");
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "gradingPicker");
+    tab_to_cursor(&mut h);
+    assert_eq!(cursor_node(&h).unwrap().0, "Color Grading sample point");
+    key(&mut h, "right", true);
+    let point = cursor_at(&h);
+    let before = develop(&h).grading;
+    let undo = h.app.session.undo.len();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.ui.tool, "");
+    assert!(cursor_node(&h).is_none());
+    assert_focus_on_button(&h, "Shadows Color");
+    let picked = develop(&h).grading;
+    assert_ne!(picked, before);
+    assert_eq!(picked.shadows.lum, before.shadows.lum);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).grading, before);
+
+    let mut mouse = grading_edit();
+    arm_grading_with_mouse(&mut mouse);
+    click_at(&mut mouse, point);
+    assert_eq!(mouse.app.ui.tool, "");
+    assert_eq!(develop(&mouse).grading, picked);
+}
+
+#[test]
+fn leaving_the_grading_target_or_pressing_escape_cancels_the_pick() {
+    let mut h = grading_edit();
+    let before = develop(&h).grading;
+    arm_grading_with_mouse(&mut h);
+    tab_to_cursor(&mut h);
+    key(&mut h, "escape", false);
+    assert_eq!(h.app.ui.tool, "");
+    assert!(cursor_node(&h).is_none());
+    assert_focus_on_button(&h, "Shadows Color");
+    assert_eq!(develop(&h).grading, before);
+
+    arm_grading_with_mouse(&mut h);
+    h.app.ui.grading_mode = "highlights".into();
+    h.step();
+    let center = h.app.image_rect.unwrap().center();
+    click_at(&mut h, center);
+    assert_eq!(h.app.ui.tool, "");
+    assert_eq!(develop(&h).grading, before);
 }
 
 #[test]

@@ -64,6 +64,39 @@ fn three_way_is_the_default_with_three_equal_wheels() {
 }
 
 #[test]
+fn each_single_wheel_has_a_color_swatch_and_a_preset_is_one_undo_step() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    assert!(widget(&h, "icon:gradingColor").is_none());
+    for (key, name) in [("shadows", "Shadows Color"), ("midtones", "Midtones Color"), ("highlights", "Highlights Color"), ("global", "Global Color")]
+    {
+        click(&mut h, &format!("icon:grading-{key}"));
+        let id = crate::control::widget_hit(&h.app, "icon:gradingColor").expect("the single wheel's swatch").id;
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let node = tree.nodes.iter().find(|(node_id, _)| *node_id == id.accesskit_id()).map(|(_, node)| node).unwrap();
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert_eq!(node.label(), Some(name));
+    }
+
+    h.app.run("develop.set", json!({"values": {"grading.global.hue": 20, "grading.global.sat": 10, "grading.global.lum": 17}})).unwrap();
+    h.step();
+    let swatch_value = |h: &Headless| {
+        let id = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id;
+        h.view.accesskit.as_ref().unwrap().nodes.iter().find(|(node_id, _)| *node_id == id.accesskit_id()).unwrap().1.value().unwrap().to_owned()
+    };
+    let before = swatch_value(&h);
+    let undo = h.app.session.undo.len();
+    click(&mut h, "icon:gradingColor");
+    click(&mut h, "gradingColor:teal");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(wheel_value(&h, "global"), (180.0, 60.0));
+    assert_ne!(swatch_value(&h), before);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.step();
+    assert_eq!(swatch_value(&h), before);
+}
+
+#[test]
 fn three_way_targets_are_separate_at_minimum_panel_width() {
     let mut h = demo_at_width(crate::state::RIGHT_WIDTH.min);
     let keys = ["shadows", "midtones", "highlights"];
