@@ -24,7 +24,7 @@ const PROBE_EDGE: usize = 384;
 
 /// The sRGB-encoded colour (0..1) at normalized image point `(x, y)` of the active photo rendered
 /// with its settings changed by `neutral`, averaged over 3 × 3 proxy pixels.
-pub(crate) fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOnce(&mut DevelopSettings)) -> Result<[f32; 3]> {
+fn probe(s: &mut Session, c: &str, x: f64, y: f64, neutral: impl FnOnce(&mut DevelopSettings)) -> Result<[f32; 3]> {
     probe_with(s, c, x, y, neutral, PROBE_EDGE, |src, info, d, req| Ok(lightcraft_pipeline::render(src, info, d, req).image))
 }
 
@@ -77,6 +77,15 @@ fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput
     lightcraft_pipeline::colorops::sample(&src, &s.source_info(id), &d, pos, input).map_err(|e| bad(c, e))
 }
 
+/// The photo's colour (OkLCh) entering Color Grading at `(x, y)`, including any active source corrections.
+pub(super) fn grading_sample(s: &mut Session, c: &str, x: f64, y: f64) -> Result<[f32; 3]> {
+    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    let src = s.corrected_source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
+    lightcraft_pipeline::colorops::sample_grading(&src, &s.source_info(id), &d, pos).map_err(|e| bad(c, e))
+}
+
 /// The colour (OkLCh) a new Point Color sample of mask `mask` sees at `(x, y)`: the colour entering the mask's stage,
 /// moved by the samples the mask already holds (also while their eye is off: the new one is for when it is on).
 pub(crate) fn mask_point_sample(s: &mut Session, c: &str, x: f64, y: f64, mask: u32) -> Result<[f32; 3]> {
@@ -91,16 +100,21 @@ pub(crate) fn mask_point_sample(s: &mut Session, c: &str, x: f64, y: f64, mask: 
 /// reading afterwards, without the mask's alpha, see [`mask_point_sample`]). A black & white photo is sampled in
 /// colour, as the photo's own picker does (and a B&W profile is swapped for the colour one).
 fn before_mask_point_color(d: &mut DevelopSettings, mask: u32) {
-    d.treatment = Treatment::Color;
-    if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {
-        d.profile.id = "lc.color".into();
-    }
+    sample_in_color(d);
     let mut own_or_later = false;
     for m in &mut d.masks {
         own_or_later |= m.id == mask;
         if own_or_later {
             m.point_colors.clear();
         }
+    }
+}
+
+/// Sample the colour of the photo even when it is developed in black and white.
+fn sample_in_color(d: &mut DevelopSettings) {
+    d.treatment = Treatment::Color;
+    if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {
+        d.profile.id = "lc.color".into();
     }
 }
 
