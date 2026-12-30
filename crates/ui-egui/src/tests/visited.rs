@@ -99,14 +99,50 @@ fn back_and_forward_return_to_the_album_view_and_photo_left() {
 fn back_passes_over_a_deleted_album() {
     let mut h = demo();
     let ((trip, trip_id), (_, gone_id)) = (album(&mut h, "Trip", 0..5), album(&mut h, "Gone", 5..9));
-    for id in [trip_id, gone_id] {
-        let r = h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": id}}), T);
+    let show = |id: u64| json!({"command": "library.source", "params": {"kind": "album", "id": id}});
+    let replies = [trip_id, gone_id].map(|id| h.send("engine.execute", show(id)).unwrap());
+    h.step();
+    for reply in replies {
+        let r = reply.try_recv().expect("answered within the one frame");
         assert_eq!(r["ok"], true, "{r}");
     }
     run(&mut h, "library.source", json!({"kind": "all"}));
     run(&mut h, "album.delete", json!({"id": gone_id}));
     run(&mut h, "view.historyBack", json!({}));
     assert_eq!(h.app.session.source, trip);
+}
+
+/// Leaving an edited photo keeps a version of it. When that can't be written to disk, the place is reached all the same,
+/// not taken for one that is gone, and the error is told.
+#[test]
+fn back_stops_at_the_album_reached_when_the_version_of_the_photo_left_is_not_saved() {
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1300.0, 800.0], 1.0);
+    h.step();
+    let ((trip, trip_id), (home, home_id)) = (album(&mut h, "Trip", 0..5), album(&mut h, "Home", 5..9));
+    // (All Photos, where it started, is behind Trip)
+    run(&mut h, "library.source", json!({"kind": "album", "id": trip_id}));
+    let selected = h.app.session.visible()[2].0;
+    run(&mut h, "library.select", json!({"ids": [selected]}));
+    run(&mut h, "library.source", json!({"kind": "album", "id": home_id}));
+    run(&mut h, "develop.set", json!({"control": "light.exposure", "value": 1.0}));
+
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = h.request("engine.execute", json!({"command": "view.historyBack", "params": {}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("not written to disk"), "{r}");
+    assert_eq!((h.app.session.source, active(&h)), (trip, selected));
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    run(&mut h, "view.historyForward", json!({}));
+    assert_eq!(h.app.session.source, home);
 }
 
 /// Only leaving a photo for the place it was opened from counts as going back: from view to view, each is a new place.
@@ -169,7 +205,10 @@ fn the_maps_location_filter_does_not_choose_what_other_views_select() {
 /// A filter set since Compare was left can hide its photos: the rating keys act on a photo on show, not on one beside it.
 #[test]
 fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
-    for (kept, view) in [(1, ViewMode::Detail), (2, ViewMode::Compare)] {
+    // (selected after the filter, of all photos: one it shows, that one and a hidden one, or still the hidden pair)
+    let selections: [&[usize]; 3] = [&[2], &[0, 2], &[]];
+    let cases = [(1, ViewMode::Detail), (2, ViewMode::Compare)];
+    for ((kept, view), selected) in cases.into_iter().flat_map(|case| selections.map(|selected| (case, selected))) {
         let mut h = demo();
         let all: Vec<u64> = h.app.session.visible().iter().map(|id| id.0).collect();
         let (pair, others) = (&all[..2], &all[2..2 + kept]);
@@ -179,7 +218,10 @@ fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
         run(&mut h, "view.compare", json!({}));
         run(&mut h, "view.map", json!({}));
         run(&mut h, "library.filter", json!({"keyword": "zzkept"}));
-        run(&mut h, "library.select", json!({"ids": [others[0]]}));
+        if !selected.is_empty() {
+            let ids: Vec<u64> = selected.iter().map(|&at| all[at]).collect();
+            run(&mut h, "library.select", json!({"ids": ids, "active": others[0]}));
+        }
 
         press(&mut h, "back");
         assert_eq!((h.app.ui.view, active(&h)), (view, others[0]));

@@ -5,8 +5,8 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::{Browse, LibrarySource, Selection};
 use serde_json::{Value, json};
 
-use crate::LightcraftApp;
 use crate::state::ViewMode;
+use crate::{ErrorKind, LightcraftApp};
 
 /// How many places are kept each way.
 const KEPT: usize = 50;
@@ -206,7 +206,9 @@ pub(crate) fn go(app: &mut LightcraftApp, forward: bool) -> Result<Value, String
         let_go(app)?;
         note(app);
     }
-    step(app, forward, true)
+    let (reached, unsaved) = step(app, forward, true)?;
+    // (as `library.source` fails when it showed the source, but couldn't save the version of the photo left)
+    unsaved.map_or(Ok(reached), Err)
 }
 
 /// Whether a place `forward` or back is neither the one on show nor a deleted album.
@@ -239,11 +241,19 @@ pub(crate) fn pass_over(app: &mut LightcraftApp) -> bool {
             side.retain(|visit| folder(visit).as_ref() != Some(&gone));
         }
     }
-    let_go(app).is_ok() && (step(app, forward, false).is_ok() || step(app, !forward, false).is_ok())
+    if let_go(app).is_err() {
+        return false;
+    }
+    let Ok((_, unsaved)) = step(app, forward, false).or_else(|_| step(app, !forward, false)) else { return false };
+    if let Some(why) = unsaved {
+        app.toast_error_now(why);
+    }
+    true
 }
 
-/// Go to the next place `forward` or back; `keep` the one on show on the other side.
-fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, String> {
+/// Go to the next place `forward` or back; `keep` the one on show on the other side. The second value is the error of
+/// a save that failed on the way: the place is on show all the same.
+fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<(Value, Option<String>), String> {
     while let Some(visit) = app.visited.side(forward).pop() {
         // (what lay between is gone)
         if visit.shows_source(app) && visit.place == Place::of(app) {
@@ -251,15 +261,18 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
         }
         // (the photos of that view, not those the Map's location filter leaves of the one on show)
         crate::panels::map::narrow_for(app, visit.place.view);
-        if let Err(why) = open_source(app, &visit) {
-            crate::panels::map::narrow_for(app, app.ui.view);
-            // (a Local folder isn't gone: another job is reading files, and it can be opened later)
-            if visit.place.source == LibrarySource::Folder {
-                app.visited.side(forward).push(visit);
-                return Err(why);
+        let unsaved = match open_source(app, &visit) {
+            Ok(unsaved) => unsaved,
+            Err(why) => {
+                crate::panels::map::narrow_for(app, app.ui.view);
+                // (a Local folder isn't gone: another job is reading files, and it can be opened later)
+                if visit.place.source == LibrarySource::Folder {
+                    app.visited.side(forward).push(visit);
+                    return Err(why);
+                }
+                continue;
             }
-            continue;
-        }
+        };
         if app.ui.fullscreen {
             crate::panels::slideshow::end(app);
         }
@@ -270,16 +283,29 @@ fn step(app: &mut LightcraftApp, forward: bool, keep: bool) -> Result<Value, Str
         app.visited.now = Some(now);
         app.visited.side(!forward).extend(left.filter(|_| keep));
         let (back, forward) = (app.visited.back.len(), app.visited.forward.len());
-        return Ok(json!({"source": app.session.source, "view": app.ui.view, "back": back, "forward": forward}));
+        return Ok((json!({"source": app.session.source, "view": app.ui.view, "back": back, "forward": forward}), unsaved));
     }
     Err(crate::i18n::tr(if forward { "There is nothing to go forward to" } else { "There is nothing to go back to" }).to_owned())
 }
 
+/// Run `id`. A failed save (of the automatic version of the photo left) goes into `unsaved`: the command took effect.
+fn run(app: &mut LightcraftApp, id: &str, params: Value, unsaved: &mut Option<String>) -> Result<(), String> {
+    match app.run_typed(id, params) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind == ErrorKind::NotSaved => {
+            unsaved.get_or_insert(e.message);
+            Ok(())
+        }
+        Err(e) => Err(e.message),
+    }
+}
+
 /// Show the source of `visit`, with the photos that were selected in it. In the source on show already the
 /// selection stays: the photo stepped to in Detail is the active one in the grid. Not in the Map when its location
-/// filter leaves that selection out.
-fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
+/// filter leaves that selection out. The value is the error of a save that failed ([`run`]).
+fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<Option<String>, String> {
     let place = &visit.place;
+    let mut unsaved = None;
     let same = visit.shows_source(app);
     if !same {
         let source = |kind: &str| json!({"kind": kind});
@@ -293,21 +319,33 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<(), String> {
             LibrarySource::LibraryFolder => json!({"kind": "libraryFolder", "path": place.folder}),
             LibrarySource::Folder => json!(place.browse.clone().map(|browse| Browse { path: visit.asked.clone().unwrap_or(browse.path), ..browse })),
         };
-        app.run(if place.source == LibrarySource::Folder { "library.browse" } else { "library.source" }, params)?;
+        run(app, if place.source == LibrarySource::Folder { "library.browse" } else { "library.source" }, params, &mut unsaved)?;
     }
     let compares = matches!(place.view, ViewMode::Compare | ViewMode::Survey);
     if !same || compares || app.session.narrow.is_some() {
         let shown: std::collections::HashSet<_> = app.session.visible().iter().copied().collect();
         if same && !compares && app.session.selection.ids.iter().all(|id| shown.contains(id)) {
-            return Ok(());
+            return Ok(unsaved);
         }
-        let ids: Vec<u64> = visit.selection.ids.iter().filter(|id| shown.contains(id)).map(|id| id.0).collect();
-        if !ids.is_empty() || visit.unselected {
-            let active = visit.selection.active.filter(|id| shown.contains(id)).map(|id| id.0);
-            app.run("library.select", json!({"ids": ids, "active": active.or(ids.last().copied())}))?;
+        let on_show = |from: &Selection| {
+            let ids: Vec<PhotoId> = from.ids.iter().copied().filter(|id| shown.contains(id)).collect();
+            Selection { active: from.active.filter(|id| shown.contains(id)).or(ids.last().copied()), ids }
+        };
+        let mut chosen = on_show(&visit.selection);
+        let compare = place.view == ViewMode::Compare;
+        if compare && chosen.ids.is_empty() && !visit.unselected {
+            // (its pair is made of what is selected, which a filter set since can hide)
+            chosen = on_show(&app.session.selection);
+            if chosen.ids.is_empty() {
+                chosen = app.session.visible().first().copied().map(Selection::single).unwrap_or_default();
+            }
+        }
+        if !chosen.ids.is_empty() || visit.unselected || compare {
+            let ids: Vec<u64> = chosen.ids.iter().map(|id| id.0).collect();
+            run(app, "library.select", json!({"ids": ids, "active": chosen.active.map(|id| id.0)}), &mut unsaved)?;
         }
     }
-    Ok(())
+    Ok(unsaved)
 }
 
 /// Show the view of `visit`, or its photo in Detail when there is nothing to compare it with.

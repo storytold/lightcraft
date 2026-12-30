@@ -279,7 +279,8 @@ last two being how many places are left each way, and fail when there is none. G
 ahead. The history is that of the open library and isn't saved. A place that is gone is passed over. Whether a Local
 folder is gone or out of reach (an ejected card, a share that is offline) shows only when it is read, after the reply:
 then the step goes on to the next place, or returns to the one it left when there is none (`library.state` has the
-source).
+source). As with `library.source`, the error that something is "saved in memory but not written to disk" comes after the
+place is on show.
 
 Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
 The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
