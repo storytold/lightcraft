@@ -101,8 +101,12 @@ fn read_manifest(dir: &Path) -> HashMap<String, StagedFile> {
     text.lines().filter_map(|l| serde_json::from_str::<StagedFile>(l).ok()).map(|e| (e.path.clone(), e)).collect()
 }
 
-/// Rewrite the record with just `entries` (written next to it, then renamed over it).
+/// Rewrite the record with just `entries` (written next to it, then renamed over it). Nothing is written when the
+/// staging folder or its parent has become a link ([`real_folders`]).
 fn write_manifest(dir: &Path, entries: &[&StagedFile]) {
+    if !real_folders(dir) {
+        return;
+    }
     let mut text = String::new();
     for e in entries {
         if let Ok(line) = serde_json::to_string(e) {
@@ -697,6 +701,11 @@ fn owned(d: &Path) -> bool {
     matches!((mine, theirs), (Ok(a), Ok(b)) if a == b)
 }
 
+/// `dir` and its parent are real folders, not links.
+fn real_folders(dir: &Path) -> bool {
+    [dir.parent(), Some(dir)].into_iter().all(|d| d.is_some_and(|d| d.symlink_metadata().is_ok_and(|m| m.file_type().is_dir())))
+}
+
 /// Every folder between `dir` and `folder` that exists already is a real folder, not a link: a
 /// file made below it stays in `dir`. Missing folders are fine (they are made as real folders).
 fn no_links_below(dir: &Path, folder: &Path) -> bool {
@@ -760,8 +769,7 @@ fn fetch_one(source: &dyn Source, f: &CameraFile, dir: &Path, path: &Path, cance
 /// is removed.
 fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known, cancel: &AtomicBool) {
     let ours = dir.parent().and_then(|p| p.file_name()).is_some_and(|n| n == STAGING);
-    let real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir());
-    if !ours || !real_dir(dir) || !dir.parent().is_some_and(real_dir) {
+    if !ours || !real_folders(dir) {
         return;
     }
     let files = crate::import::expand_within(&[dir.to_string_lossy().to_string()], None, crate::walk::Limits::default()).0;
@@ -778,12 +786,20 @@ fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known, cancel: &At
     if cancel.load(Ordering::Relaxed) {
         return;
     }
+    remove_unused(dir, &unused);
+}
+
+/// Remove the `unused` files chosen in staging folder `dir`, then its empty folders. Choosing them can take long (a slow
+/// drive), so the folders are looked at again here: nothing is removed through a link that has taken a folder's place.
+fn remove_unused(dir: &Path, unused: &[PathBuf]) {
     for f in unused {
-        if f.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            let _ = std::fs::remove_file(&f);
+        if real_folders(dir) && reached_without_links(dir, f) && f.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(f);
         }
     }
-    remove_empty_dirs(dir, 0);
+    if real_folders(dir) {
+        remove_empty_dirs(dir, 0);
+    }
 }
 
 /// Every folder between `dir` and `file` is a real folder, not a link (which could lead out of it).
@@ -1528,7 +1544,7 @@ mod tests {
         let outside = dir.parent().unwrap().parent().unwrap().join("Originals");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("KEEP.RAF"), b"x").unwrap();
-        let cam = fake(vec![file("DCIM/100", "A.RAF", 10, None)]);
+        let cam = fake(vec![file("DCIM/100", "A.RAF", 10, Some("2026-10-11T09:00:00"))]);
         let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
         assert_eq!(r.fetched, 1);
         assert!(!dir.join("DCIM/099_OLD").exists(), "stale files and their empty folder are gone");
@@ -1540,6 +1556,23 @@ mod tests {
         clean_staging(&other, &HashSet::new(), &Known::default(), &GO);
         assert!(other.join("MINE.RAF").is_file());
         let _ = std::fs::remove_dir_all(&other);
+        // a folder that became a link after its files were chosen: nothing is removed or written through it
+        let chosen = dir.join("DCIM/100/A.RAF");
+        std::fs::create_dir_all(dir.join("DCIM/EMPTY")).unwrap();
+        let away = dir.parent().unwrap().parent().unwrap().join("away");
+        for folder in [dir.join("DCIM"), dir.to_path_buf(), dir.parent().unwrap().to_path_buf()] {
+            std::fs::rename(&folder, &away).unwrap();
+            link_folder(&away, &folder);
+            remove_unused(&dir, std::slice::from_ref(&chosen));
+            assert!(chosen.is_file() && dir.join("DCIM/EMPTY").is_dir(), "{folder:?}");
+            // (with a link inside the staging folder, the record beside it is still the folder's own)
+            if dir.starts_with(&folder) {
+                write_manifest(&dir, &[]);
+                assert!(!read_manifest(&dir).is_empty(), "{folder:?}");
+            }
+            std::fs::remove_dir(&folder).or_else(|_| std::fs::remove_file(&folder)).unwrap();
+            std::fs::rename(&away, &folder).unwrap();
+        }
     }
 
     #[test]
