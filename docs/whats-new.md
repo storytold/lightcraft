@@ -3,8 +3,9 @@
 ## Unreleased
 
 ### Convert Negative and Edit point to each other
-- With a conversion on, Convert Negative says that more adjustments, like Vibrance, are in Edit. On a converted photo
-  the Edit panel says "Converted from a negative", and **Conversion Settings** opens the conversion again.
+- With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
+  Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
+  conversion again.
 
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders

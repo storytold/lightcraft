@@ -384,7 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(gap.stack);
         if shown {
-            let note = crate::i18n::tr("More adjustments, like Vibrance, are in Edit.");
+            let note = crate::i18n::tr("These are negative conversion edits. Further settings are in Edit, after conversion.");
             let r = ui.label(egui::RichText::new(note).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
             register(ui, "negativeNote", r.rect);
             ui.add_space(gap.stack);
