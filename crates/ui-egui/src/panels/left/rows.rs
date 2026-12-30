@@ -962,6 +962,8 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
     let windowed = !build_all && rows.len() > WINDOW_FROM;
+    // Reserve the mark column for the whole list, even when its only colour label scrolls out of view.
+    let has_marks = rows.iter().any(|row| row.mark.is_some());
     let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
     let (mut rows, above, below) = if windowed { built_rows(ui, &rows, salt, want.as_ref()) } else { (rows.into_owned(), 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
@@ -980,7 +982,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     if above > 0.0 {
         ui.add_space(above);
     }
-    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source);
+    let draw = |ui: &mut egui::Ui| show_side_list(ui, &spec, &source, has_marks);
     // Headers and the title do not register source rows and keep their original List style.
     let out = if source.rows.iter().any(|row| row.register) {
         let origin = ui.cursor().min;
@@ -1025,10 +1027,9 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, m
     out
 }
 
-fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
+fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows, has_marks: bool) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
-    let has_marks = source.rows.iter().any(|row| row.mark.is_some());
     let ctx = ui.ctx().clone();
     let env = Env::of(ui);
     let style = StyleCx::of_env(&ctx, &env);

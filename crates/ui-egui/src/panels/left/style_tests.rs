@@ -69,6 +69,45 @@ fn painted_count_in_slot(h: &Headless, key: &str, slot: egui::Rect, count: usize
 }
 
 #[test]
+fn scrolling_past_the_only_folder_mark_keeps_the_sidebar_layout_stable() {
+    use super::rows::{ROW_HEIGHT, SideRow, SideSpec, cached_list, content_width, indent_step, settle_layout, side_list};
+    use crate::headless::HeadlessView;
+
+    // Enough siblings for the list to build only a window. Hide counts so the mark
+    // is the only reason to leave space after the names.
+    for cached in [false, true] {
+        let mut rows: Vec<_> = (0..100).map(|i| SideRow::new(format!("folder:{i}"), "folder", format!("Folder {i}")).depth(4)).collect();
+        rows[1].mark = Some(egui::Color32::RED);
+        let mut view = HeadlessView::new();
+        let size = egui::vec2(210.0, 174.0);
+        let mut frame = 0;
+        let mut layout = |rows: &[SideRow], offset: f32, mark_visible: bool| {
+            frame += 1;
+            let raw = HeadlessView::raw_input(size, 1.0, frame as f64 / 60.0, vec![]);
+            view.run(raw, |ui| {
+                egui::ScrollArea::vertical().vertical_scroll_offset(offset).show(ui, |ui| {
+                    let spec = SideSpec::new("folders", "Folders", false);
+                    if cached {
+                        cached_list(ui, spec, rows);
+                    } else {
+                        side_list(ui, spec, rows.to_vec());
+                    }
+                });
+            });
+            let widgets = crate::widgets::take_registry(&view.ctx);
+            assert_eq!(widgets.iter().any(|(id, _)| id == "labelMark:folder:1"), mark_visible);
+            settle_layout(&view.ctx, size.x);
+            (content_width(&view.ctx), indent_step(&view.ctx))
+        };
+        let top = layout(&rows, 0.0, true);
+        assert_eq!(layout(&rows, 40.0 * ROW_HEIGHT, false), top);
+        assert_eq!(layout(&rows, 0.0, true), top);
+        rows[1].mark = None;
+        assert!(layout(&rows, 0.0, false).0 < top.0, "removing the last mark should release its space");
+    }
+}
+
+#[test]
 fn library_sidebar_preserves_full_counts_when_selection_moves_and_styles_date_rows() {
     // Normal width exercises the real SDK count column. A fixed narrow column can keep its
     // automation rectangle and still elide the count, so also require the unabridged paint text.
