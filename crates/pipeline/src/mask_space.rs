@@ -190,8 +190,14 @@ fn shown_at(f: &Frame, p: Point) -> Option<Point> {
 pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Option<Spot> {
     let mut on = edited.clone();
     attach_spot(&mut on, frame);
-    // (the source of a fill that the image shows nowhere came as it is on the photo)
-    if own.on_photo && on.on_photo && edited.mode == SpotMode::Fill && edited.source_offset == own.source_offset {
+    let f = frame.for_mask(true);
+    // the source of a fill that the image shows nowhere came as it is on the photo; any other was placed on the image
+    let source_hidden = || {
+        let first = own.points.iter().find(|p| shown_at(&f, **p).is_some());
+        first.zip(own.source_offset).is_some_and(|(p, o)| shown_at(&f, *p + o.to_vec()).is_none())
+    };
+    let unchanged = edited.mode == SpotMode::Fill && edited.source_offset == own.source_offset;
+    if own.on_photo && on.on_photo && unchanged && source_hidden() {
         on.source_offset = own.source_offset;
     }
     if !own.on_photo || on.points.len() == own.points.len() {
@@ -200,7 +206,6 @@ pub fn attach_edited(own: &Spot, edited: &Spot, frame: &Frame) -> Option<Spot> {
     if !on.on_photo {
         return None;
     }
-    let f = frame.for_mask(true);
     let shown: Vec<bool> = own.points.iter().map(|p| shown_at(&f, *p).is_some()).collect();
     if let (Some(was), Some(&now)) = (shown.iter().position(|s| *s).and_then(|i| own.points.get(i)), on.points.first()) {
         let by = now - *was;
@@ -646,6 +651,14 @@ mod tests {
         let moved = attach_edited(&fill, &moved, &frame).unwrap();
         assert!(moved.on_photo && (moved.points[0].x - 0.2).abs() > 1e-6, "{moved:?}");
         assert_eq!(moved.source_offset, source_offset);
+        // a source on show can be given the very offset it has on the photo: it moves there
+        let source_offset = Some(Point::new(0.3, 0.0));
+        let fill = Spot { mode: SpotMode::Fill, points: vec![target], source_offset, on_photo: true, ..Default::default() };
+        let mut edited = spot_on_frame(&fill, &frame).into_owned();
+        assert!(edited.source_offset.unwrap().x > 0.301, "{edited:?}");
+        edited.source_offset = source_offset;
+        let now = spot_on_frame(&attach_edited(&fill, &edited, &frame).unwrap(), &frame).source_offset.unwrap();
+        assert!((now.x - 0.3).abs() < 1e-4 && now.y.abs() < 1e-4, "{now:?}");
     }
 
     /// Strong distortion folds a place far out of the picture back into it: a spot with one stays on the frame, where
