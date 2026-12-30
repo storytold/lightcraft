@@ -800,22 +800,45 @@ fn lightroom_profile_bookkeeping_is_not_reported() {
 }
 
 /// Non-rendering fields are the digests of LightCraft's own state and Lightroom's analysis and
-/// seed values; a dropped local correction changes the render whatever its component is named
-/// (#3050, #4434).
+/// seed values; a dropped local correction changes the render whatever its component is named,
+/// and so does a Point Color variance away from the one Lightroom writes for none (#3050, #4434).
 #[test]
 fn digests_and_analysis_are_non_rendering_but_adjustments_are_not() {
-    assert!(non_rendering("AutoToneDigest"));
+    assert!(non_rendering(&Props::new(), "AutoToneDigest"));
     // Lightroom writes these beside their digests: checksums too, just not suffix-shaped
-    assert!(non_rendering("AutoToneDigestNoSat"));
-    assert!(non_rendering("InputDigestVersion"));
-    // constant -50 on every photo of a shoot, element-form: Lightroom's analysis, not an adjustment
-    assert!(non_rendering("ColorVariance"));
+    assert!(non_rendering(&Props::new(), "AutoToneDigestNoSat"));
+    assert!(non_rendering(&Props::new(), "InputDigestVersion"));
     // the grain RNG seed only reproduces the grain pattern another app generated
-    assert!(non_rendering("GrainSeed"));
+    assert!(non_rendering(&Props::new(), "GrainSeed"));
     // a real adjustment and any dropped component stay adjustments
-    assert!(!non_rendering("Vibrance"));
-    assert!(!non_rendering("Spot: FutureDigest"), "a dropped spot changes the render");
-    assert!(!non_rendering("Mask: FutureDigest"), "so does a dropped mask");
+    assert!(!non_rendering(&Props::new(), "Vibrance"));
+    assert!(!non_rendering(&Props::new(), "Spot: FutureDigest"), "a dropped spot changes the render");
+    assert!(!non_rendering(&Props::new(), "Mask: FutureDigest"), "so does a dropped mask");
+}
+
+/// `crs:ColorVariance` joins the skipped metadata only at the value Lightroom writes for no
+/// Point Color variance: an edited or unreadable packet is an adjustment whose effect on the
+/// render is unverified (#4434).
+#[test]
+fn color_variance_is_skipped_only_at_the_value_lightroom_writes_for_none() {
+    let variance = |inner: &str| {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:ColorVariance><rdf:Seq>{inner}</rdf:Seq></crs:ColorVariance></rdf:Description>"#
+        );
+        props(&x)
+    };
+    // the constant -50 on every photo of a shoot, element-form
+    assert!(non_rendering(&variance(r#"<rdf:li>-50.000000</rdf:li>"#), "ColorVariance"));
+    // the same value stated as an attribute, as another tool writes it
+    let stated = props(
+        r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ColorVariance="-50"/>"#,
+    );
+    assert!(non_rendering(&stated, "ColorVariance"));
+    // a variance the user set, values we do not read, and none at all stay adjustments
+    assert!(!non_rendering(&variance(r#"<rdf:li>-12.500000</rdf:li>"#), "ColorVariance"));
+    assert!(!non_rendering(&variance(r#"<rdf:li>-50.000000</rdf:li><rdf:li>4.000000</rdf:li>"#), "ColorVariance"));
+    assert!(!non_rendering(&variance(r#"<rdf:li>unset</rdf:li>"#), "ColorVariance"));
+    assert!(!non_rendering(&Props::new(), "ColorVariance"), "no value read is no verified default");
 }
 
 #[test]
