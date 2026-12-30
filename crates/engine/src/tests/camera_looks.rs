@@ -146,6 +146,22 @@ fn a_photo_with_a_look_is_not_converted_to_dng() {
     }
 }
 
+/// A virtual copy relinked to a raw of its own stays on that raw, so its look doesn't hold the original back. (There is
+/// no file to convert here: the conversion gets as far as reading it.)
+#[test]
+fn a_look_on_a_relinked_copy_does_not_stop_the_original_from_converting() {
+    let mut s = Session::new();
+    let mut copy = photo(2, "b.RAF", "RAF");
+    copy.copy_of = Some(PhotoId(1));
+    for p in [photo(1, "a.RAF", "RAF"), copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [2]})).unwrap();
+    s.execute("develop.profile", &json!({"id": VELVIA})).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({"ids": [1]})).map_or_else(|e| e.to_string(), |r| r.to_string());
+    assert!(!r.contains("doesn't render on a DNG"), "{r}");
+}
+
 /// The camera colour a decoder records for an X-T4 raw (our own matrix, close to the camera's; a table that turns hues),
 /// and a picture of rising greys and colours, some outside Rec.2020, as the decode for a look has it.
 fn x_t4_raw() -> (Rgb32f, SourceInfo) {
@@ -303,17 +319,47 @@ fn a_look_renders_and_exports_from_a_smart_preview() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Take the photo's original away and leave it a smart preview made before they kept the camera's colour.
+fn leave_an_older_smart_preview(s: &mut Session, id: PhotoId, src: &Path) {
+    let (plain, info) = x_t4_raw_plain();
+    let path = proxy_path(s, id);
+    std::fs::write(&path, crate::smart::encode(&plain, Some(&SourceInfo { camera_rgb: None, ..info })).unwrap()).unwrap();
+    std::fs::rename(src, src.with_extension("offline")).unwrap();
+    forget(s, id);
+}
+
+/// Build Previews doesn't keep such a photo without its look as its preview, and counts it as failed. Once the original
+/// is back, the photo is built.
+#[test]
+fn a_preview_build_never_keeps_a_photo_without_its_look() {
+    use crate::cmd::previews::{already_built, jobs_for};
+    let (mut s, id, src, lib) = library_with_a_look("build");
+    leave_an_older_smart_preview(&mut s, id, &src);
+    let build = |s: &mut Session, force: bool| {
+        let r = s.execute("library.buildPreviews", &json!({"ids": [id.0], "edge": 256, "wait": true, "force": force})).unwrap();
+        r["failed"].as_u64().unwrap()
+    };
+    for force in [false, true] {
+        assert_eq!(build(&mut s, force), 1, "force: {force}");
+        for job in jobs_for(&mut s, id, Some(256)) {
+            assert!(job.view_reads().chain(job.cache_reads()).all(|(cache, key)| cache.get(key).is_none()), "force: {force}");
+        }
+    }
+    std::fs::rename(src.with_extension("offline"), &src).unwrap();
+    forget(&mut s, id);
+    assert_eq!(build(&mut s, false), 0);
+    assert!(already_built(&jobs_for(&mut s, id, Some(256))));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// A smart preview made before they kept the camera's colour can't render a look. The photo is shown with its starting
 /// look and says so, that render is not kept as the photo's, and an export fails instead of coming out without the look.
 /// Another profile exports as usual.
 #[test]
 fn an_older_smart_preview_never_drops_a_look_silently() {
     let (mut s, id, src, lib) = library_with_a_look("older");
-    let (plain, info) = x_t4_raw_plain();
-    let path = proxy_path(&s, id);
-    std::fs::write(&path, crate::smart::encode(&plain, Some(&SourceInfo { camera_rgb: None, ..info })).unwrap()).unwrap();
-    std::fs::rename(&src, src.with_extension("offline")).unwrap();
-    forget(&mut s, id);
+    leave_an_older_smart_preview(&mut s, id, &src);
 
     assert!(s.render_now(id, 96, 64).is_ok(), "the photo still shows");
     let why = s.missing_look(id).expect("and says what is missing").to_string();

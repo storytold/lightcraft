@@ -1288,7 +1288,7 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     let regions: Vec<_> = (0..5001).map(|i| region(0.1, Some(if i == 0 { "ANN" } else { "Ann" }))).collect();
     set_regions(&mut s, a, regions);
     set_regions(&mut s, b, vec![region(0.2, Some("Ann"))]);
-    s.commit("delete", Op::SetDeleted { id: b, deleted: true }).unwrap();
+    s.commit("delete", Op::SetDeleted { id: b, deleted: true, deleted_at: None }).unwrap();
     let listed = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
     assert_eq!((listed["total"].clone(), listed["confirmed"].as_array().unwrap().len()), (json!(5001), 5000));
     let r = s.execute("faces.renamePerson", &json!({"from": "ann", "to": "Ada"})).unwrap();

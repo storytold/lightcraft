@@ -93,6 +93,11 @@ pub struct ScopeFrame {
     pub space: lightcraft_engine::pipeline::OutputSpace,
     /// The photo, in `space` (encoded 8-bit), small (its long edge about [`crate::panels::scopes::EDGE`]).
     pub image: Arc<lightcraft_raster::Rgba8>,
+    /// The settings it was rendered with: the edit may have moved on since.
+    pub develop: Arc<lightcraft_develop::DevelopSettings>,
+    /// The perspective correction it was rendered with, when that is an automatic one the edit names but doesn't hold
+    /// ([`RenderResult::solved_upright`]).
+    pub upright: Option<lightcraft_pipeline::upright::Solved>,
 }
 
 /// The active plot and Lab histogram can be visible together. Share one
@@ -426,6 +431,30 @@ impl PhotoSampling {
     }
 }
 
+/// How many job keys of a slot [`Renderer::want_preview_state`] remembers once their jobs are done; a job still
+/// running or waiting is only forgotten past [`PREVIEW_ASKS_LIMIT`] keys.
+const PREVIEW_ASKS_KEPT: usize = 256;
+
+/// The most job keys of a slot [`Renderer::want_preview_state`] remembers, whatever their jobs are doing (a job
+/// replaced while it waited never reports back).
+const PREVIEW_ASKS_LIMIT: usize = 1024;
+
+/// One job key a slot was asked for: whether it carried the Blending preview's saturated grading, and whether its
+/// result has come back.
+struct PreviewAsk {
+    key: u64,
+    saturated: bool,
+    done: bool,
+}
+
+/// What one slot was asked for with the Blending preview: its recent job keys (oldest first), and whether the newest
+/// ask has the saturated grading.
+#[derive(Default)]
+struct PreviewAsks {
+    keys: std::collections::VecDeque<PreviewAsk>,
+    saturated: bool,
+}
+
 /// Immutable identity captured when a request is submitted, not when its result is collected.
 struct Requested {
     look: Option<(u64, bool)>,
@@ -657,13 +686,17 @@ pub struct Renderer {
     texture_zoom: HashMap<Slot, crate::state::Zoom>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// For the slots that show the Blending preview ([`Slot::Main`], [`Slot::Region`], [`Slot::Scopes`], [`Slot::HdrHistogram`]):
+    /// whether each recent job key was asked with its saturated grading, and whether the newest ask has it
+    /// ([`Self::want_preview_state`]).
+    preview_asks: HashMap<Slot, PreviewAsks>,
     /// Current curve diagnostic: photo, request key and unquantized input histogram.
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
     pub scope_frame: Option<ScopeFrame>,
-    /// The colour space each recent [`Slot::Scopes`] request asked for, by job key (a finished frame
+    /// The colour space and settings of each recent [`Slot::Scopes`] request, by job key (a finished frame
     /// is in the space it was asked for, which may no longer be the one wanted).
-    scope_spaces: Vec<(u64, lightcraft_engine::pipeline::OutputSpace)>,
+    scope_requests: Vec<(u64, lightcraft_engine::pipeline::OutputSpace, Arc<lightcraft_develop::DevelopSettings>)>,
     /// The last measurement of each scope (at most one per scope, of any frame, so a scope brought to the
     /// front shows its last plot while the new one is made), and the one being made on a worker thread
     /// ([`Renderer::advance_scope_measurement`]).
@@ -904,9 +937,10 @@ impl Renderer {
             textures: HashMap::new(),
             texture_zoom: HashMap::new(),
             live_hdr_histogram: None,
+            preview_asks: HashMap::new(),
             curve_histogram: None,
             scope_frame: None,
-            scope_spaces: Vec::new(),
+            scope_requests: Vec::new(),
             scope_measurements: Vec::new(),
             scope_measuring: None,
             scope_measure_failed: Vec::new(),
@@ -1353,12 +1387,13 @@ impl Renderer {
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         let superseded = self.supersede_ahead(slot);
+        let displaced = self.pending.get(&slot).map(|p| p.0);
         self.pending.insert(slot, (job.key, priority));
         if slot == Slot::Scopes {
-            self.scope_spaces.retain(|(k, _)| *k != job.key);
-            self.scope_spaces.push((job.key, job.request.space));
-            let extra = self.scope_spaces.len().saturating_sub(16);
-            self.scope_spaces.drain(..extra);
+            self.scope_requests.retain(|(k, ..)| *k != job.key);
+            self.scope_requests.push((job.key, job.request.space, job.settings.clone()));
+            let extra = self.scope_requests.len().saturating_sub(16);
+            self.scope_requests.drain(..extra);
         }
         job.request_id = lightcraft_preview::next_tick();
         self.requests.insert(
@@ -1372,6 +1407,9 @@ impl Renderer {
             let waiting = self.queue.len();
             self.queue.retain(|q| q.slot != slot);
             self.settle_superseded(superseded, self.queue.len() != waiting);
+            if self.queue.len() != waiting {
+                self.preview_ask_never_runs(slot, displaced);
+            }
             self.queue.push(Queued { slot, priority, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
@@ -1394,6 +1432,9 @@ impl Renderer {
             }),
         );
         self.settle_superseded(superseded, replaced);
+        if replaced {
+            self.preview_ask_never_runs(slot, displaced);
+        }
     }
 
     /// Prepare a visible import preview at its size bucket, retaining a sharper existing texture.
@@ -1931,7 +1972,7 @@ impl Renderer {
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
-        self.scope_spaces.clear();
+        self.scope_requests.clear();
         self.scope_measurements.clear();
         if let Some((key, _)) = &mut self.scope_measuring {
             *key = None;
@@ -2484,14 +2525,21 @@ impl Renderer {
     /// Keep the result of a slot that measures the photo instead of showing it
     /// ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`], [`Slot::Scopes`]); whether it changed
     /// anything.
-    fn keep_measurement(&mut self, slot: Slot, photo: PhotoId, key: u64, rendered: lightcraft_pipeline::Rendered) -> bool {
+    fn keep_measurement(
+        &mut self,
+        slot: Slot,
+        photo: PhotoId,
+        key: u64,
+        upright: Option<lightcraft_pipeline::upright::Solved>,
+        rendered: lightcraft_pipeline::Rendered,
+    ) -> bool {
         if slot != Slot::Scopes {
             return self.keep_histogram(slot, photo, key, rendered.histogram);
         }
         // (measured off the UI thread: [`Self::advance_scope_measurement`]; in the space it was asked in. A result too
         // old for that to be known is dropped, never guessed to be sRGB: the newest request's key is always known)
-        let Some(space) = self.scope_spaces.iter().rev().find(|(k, _)| *k == key).map(|(_, s)| *s) else { return false };
-        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image) });
+        let Some((_, space, develop)) = self.scope_requests.iter().rev().find(|(k, ..)| *k == key).cloned() else { return false };
+        self.scope_frame = Some(ScopeFrame { photo, key, space, image: Arc::new(rendered.image), develop, upright });
         true
     }
 
@@ -2523,6 +2571,13 @@ impl Renderer {
     /// Undo can reuse a frame without a new render to clear a later edit's error.
     pub(crate) fn scope_render_failed(&self, key: u64) -> bool {
         self.failed.get(&Slot::Scopes).is_some_and(|f| f.0 == key) && !self.is_pending(Slot::Scopes)
+    }
+
+    /// Whether the scopes' render last asked for failed for `photo`: a frame kept from before shows an earlier edit,
+    /// and no newer one is coming.
+    pub(crate) fn newest_scope_render_failed(&self, photo: PhotoId) -> bool {
+        let newest = self.preview_asks.get(&Slot::Scopes).and_then(|asks| asks.keys.back());
+        newest.is_some_and(|ask| self.failure_for_key(Slot::Scopes, photo, ask.key).is_some())
     }
 
     /// The key of a measurement of `frame`: the frame and the measured area together.
@@ -2635,12 +2690,113 @@ impl Renderer {
         true
     }
 
+    /// Say whether the job `key` of `slot` ([`Slot::Main`], [`Slot::Region`], [`Slot::Scopes`] or [`Slot::HdrHistogram`]), about to be
+    /// asked for, carries the Blending preview's saturated grading (`saturated`), or `None`: nothing is asked for
+    /// now. A superseded draft of the slot is still taken ([`Self::is_newer_draft`]), except one that was asked with
+    /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
+    /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is over is forgotten first (one whose job
+    /// came back or was replaced while it waited), so a job still running keeps its answer however many keys come
+    /// after it. The answer of what the slot shows (its texture, or the stored HDR histogram) is never forgotten
+    /// while it is shown. A stored HDR histogram of the other answer is dropped.
+    pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
+        // (what is shown keeps its answer: the checks of the shown colours read it)
+        let live = if slot == Slot::HdrHistogram { self.live_hdr_histogram.as_ref().map(|l| l.1) } else { None };
+        let shown = self.textures.get(&slot).map(|t| t.key).or(live);
+        let asks = self.preview_asks.entry(slot).or_default();
+        asks.saturated = saturated;
+        if let Some(key) = key {
+            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done)
+            let done = Some(key) == shown && asks.keys.iter().any(|ask| ask.key == key && ask.done);
+            asks.keys.retain(|ask| ask.key != key);
+            if asks.keys.len() >= PREVIEW_ASKS_KEPT {
+                if let Some(at) = asks.keys.iter().position(|ask| ask.done && Some(ask.key) != shown) {
+                    asks.keys.remove(at);
+                } else if asks.keys.len() >= PREVIEW_ASKS_LIMIT {
+                    asks.keys.pop_front();
+                }
+            }
+            asks.keys.push_back(PreviewAsk { key, saturated, done });
+        }
+        if slot == Slot::HdrHistogram && self.live_hdr_histogram.as_ref().is_some_and(|l| self.preview_superseded(slot, l.1)) {
+            self.live_hdr_histogram = None;
+        }
+    }
+
+    /// Whether the job `key` of `slot` was asked with the other saturated-grading answer than the one wanted now.
+    fn preview_superseded(&self, slot: Slot, key: u64) -> bool {
+        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == key && ask.saturated != asks.saturated))
+    }
+
+    /// The queued job `key` of `slot` (if one) was replaced by a newer one before it ran, so it never reports back:
+    /// its answer may be forgotten when room is needed.
+    fn preview_ask_never_runs(&mut self, slot: Slot, key: Option<u64>) {
+        if let Some(key) = key {
+            self.preview_ask_done(slot, key);
+        }
+    }
+
+    /// The result of the job `key` of `slot` has come back: its answer may be forgotten when room is needed.
+    fn preview_ask_done(&mut self, slot: Slot, key: u64) {
+        if let Some(ask) = self.preview_asks.get_mut(&slot).and_then(|asks| asks.keys.iter_mut().find(|ask| ask.key == key)) {
+            ask.done = true;
+        }
+    }
+
+    /// Say that Alt now wants (or no longer wants) the Blending preview's saturated grading, before the results of
+    /// the jobs asked for under the other answer are collected: they are then judged against it, not against the
+    /// answer of the previous frame.
+    pub fn want_preview_states(&mut self, saturated: bool) {
+        for slot in [Slot::Main, Slot::Region, Slot::Scopes] {
+            self.want_preview_state(slot, None, saturated);
+        }
+    }
+
+    /// Whether the texture `slot` shows was rendered with the saturated grading.
+    pub fn texture_saturated(&self, slot: Slot) -> bool {
+        let Some(tex) = self.textures.get(&slot) else { return false };
+        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == tex.key && ask.saturated))
+    }
+
+    /// Note that the job of `slot` whose result is `r` is done, and drop the result when it is the newest request of
+    /// the slot but was asked for with the other Blending preview answer than the one wanted now (Alt changed while
+    /// it ran): its colours are not shown, and the request is over so the view asks again for what it wants. Whether
+    /// the result was dropped.
+    fn settle_preview(&mut self, slot: Slot, r: &RenderResult, session: &Session) -> bool {
+        self.preview_ask_done(slot, r.key);
+        if self.requests.get(&slot).map(|request| request.id) != Some(r.request_id) || !self.preview_superseded(slot, r.key) {
+            return false;
+        }
+        self.completed += 1;
+        self.ahead_orphans.remove(&r.request_id);
+        self.requests.remove(&slot);
+        self.ahead_cost.remove(&slot);
+        if self.pending.get(&slot).is_some_and(|p| p.0 == r.key) {
+            self.pending.remove(&slot);
+        }
+        self.discarded += 1;
+        self.decided(|| {
+            let source = session.catalog.photo(r.photo).map(|p| &p.source);
+            format!("{}: abandoned, asked with the other Blending preview", render_subject(slot, r.photo, source))
+        });
+        true
+    }
+
+    /// Whether the stored [`Self::live_hdr_histogram`] was rendered with the saturated grading.
+    pub fn live_hdr_histogram_saturated(&self) -> bool {
+        let Some(live) = &self.live_hdr_histogram else { return false };
+        self.preview_asks.get(&Slot::HdrHistogram).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == live.1 && ask.saturated))
+    }
+
     /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
     /// whether it changed anything.
     fn keep_histogram(&mut self, slot: Slot, photo: PhotoId, key: u64, histogram: Histogram) -> bool {
         if slot == Slot::CurveHistogram {
             self.curve_histogram = Some((photo, key, histogram));
             return true;
+        }
+        // (a draft asked for before Alt was pressed or released: its colours are not the ones now wanted)
+        if self.preview_superseded(Slot::HdrHistogram, key) {
+            return false;
         }
         // (an HDR histogram slot whose render has no HDR histogram changes nothing)
         let hdr = histogram.hdr.is_some();
@@ -2672,10 +2828,12 @@ impl Renderer {
         Slot::Preview
     }
 
-    /// A superseded result an interactive view still takes: a draft newer than what it shows.
+    /// A superseded result an interactive view still takes: a draft newer than what it shows, and not one asked
+    /// for with the other Blending preview answer ([`Self::want_preview_state`]).
     fn is_newer_draft(&self, slot: Slot, r: &RenderResult) -> bool {
         slot.is_view()
             && self.requests.contains_key(&slot)
+            && !self.preview_superseded(slot, r.key)
             && r.request_id >= self.epoch
             && self.shown_ids.get(&slot).is_none_or(|shown| r.request_id > *shown)
             && r.rendered.is_ok()
@@ -2778,12 +2936,13 @@ impl Renderer {
 
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
-        let finished = self.take_finished(inline_ms);
+        let mut finished = self.take_finished(inline_ms);
         // A render can finish between polls, leaving no pending work once its result is collected.
         #[cfg(not(target_arch = "wasm32"))]
         if !finished.is_empty() {
             self.idle = None;
         }
+        finished.retain(|(slot, r, ..)| !self.settle_preview(*slot, r, session));
         self.dispatch();
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
@@ -2891,7 +3050,7 @@ impl Renderer {
                 continue;
             }
             if matches!(slot, Slot::CurveHistogram | Slot::HdrHistogram | Slot::Scopes) {
-                changed |= self.keep_measurement(slot, r.photo, r.key, rendered);
+                changed |= self.keep_measurement(slot, r.photo, r.key, r.solved_upright, rendered);
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
@@ -3492,7 +3651,7 @@ fn lab_and_plot_results_follow_the_frame_and_fail_on_their_own() {
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
     let mut r = Renderer::default();
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), develop: Default::default(), upright: None });
     let measure = |key, plot, lab| ScopeOutcome::measure(photo, key, ScopeRequest { plot, lab }, Srgb, None, &image);
     let shown = |r: &Renderer| r.lab_measurement().map(|m| m.key);
 
@@ -3532,7 +3691,7 @@ fn forgetting_scopes_waits_for_the_worker_and_discards_its_outcome() {
 
     r.forget_all();
     // A different library can reuse the same photo id and frame key.
-    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone() });
+    r.scope_frame = Some(ScopeFrame { photo, key, space: Srgb, image: image.clone(), develop: Default::default(), upright: None });
     r.measure_scopes = vec![Waveform];
     assert!(!r.advance_scope_measurement(&ctx));
     let stale = ScopeOutcome::measure(photo, key, ScopeRequest { plot: Some(Waveform), lab: false }, Srgb, None, &image);
@@ -3548,7 +3707,7 @@ fn drawn_scopes_take_turns_and_a_failure_blocks_only_its_own() {
     use crate::state::Scope::{Vectorscope, Waveform};
     use lightcraft_engine::pipeline::OutputSpace::Srgb;
     let (photo, image) = (PhotoId(1), lightcraft_raster::Rgba8 { width: 1, height: 1, data: vec![[255; 4]] });
-    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()) });
+    let frame = |key| Some(ScopeFrame { photo, key, space: Srgb, image: Arc::new(image.clone()), develop: Default::default(), upright: None });
     let ctx = egui::Context::default();
     // Waits for the worker under way; what it starts next is left running.
     let arrive = |r: &mut Renderer| {
@@ -3892,6 +4051,7 @@ mod color_image_tests {
             display: None,
             frame: None,
             slide_photo: None,
+            solved_upright: None,
         };
         let histogram = Histogram::of_srgb8(&image);
         let ok = Renderer::run_for(|| result(Ok(lightcraft_pipeline::Rendered { image: image.clone(), histogram, deep: None, alpha: None })), &None);

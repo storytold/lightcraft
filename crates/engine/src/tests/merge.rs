@@ -1161,10 +1161,10 @@ fn a_panorama_of_photos_too_large_for_memory_is_made_from_smaller_frames() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A computer whose memory can't be read (Windows, for now) has a guessed allowance (8 GB of RAM):
-/// the plan follows it, but a merge it would refuse runs as it did before merges were planned
-/// (full size, one photo at a time), since HDR merges like five 67 MP raws (measured at ~5.5 GB)
-/// ran there before and may well fit. No check before a decode refuses on the guess either.
+/// A computer whose memory can't be read has a guessed allowance (8 GB of RAM): the plan follows
+/// it, but a merge it would refuse runs as it did before merges were planned (full size, one photo
+/// at a time), since HDR merges like five 67 MP raws (measured at ~5.5 GB) ran that way before and
+/// may well fit. No check before a decode refuses on the guess either.
 #[test]
 fn a_guessed_memory_never_refuses_a_merge() {
     use crate::merge::{Memory, PhotoSize, plan_memory};

@@ -6,6 +6,8 @@
 //!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
 //! - `engine.executeWithColorArea {command, params}`: `engine.execute` for `mask.sampleColor` with an
 //!   opposite corner `x2` / `y2` (an older app refuses it instead of sampling the first corner alone)
+//! - `engine.executeWithClippingEnd {command, params}`: `engine.execute` for `view.clipping` with `which`
+//!   (an older app refuses it instead of switching the warnings of both ends)
 //! - `engine.executeWithTrash {command, params}`: Empty Recently Deleted with explicit file options
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
@@ -454,7 +456,7 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
 }
 
 /// Older hosts reject the option-specific methods before dispatch so they cannot silently ignore
-/// file options or sample one point for a colour area.
+/// file options, sample one point for a colour area or switch both clipping ends for one.
 fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
     let p = &req.params;
     let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
@@ -474,6 +476,9 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
         if id != "mask.sampleColor" || !corner {
             return Err("expected mask.sampleColor with x2 or y2");
         }
+    }
+    if req.method == "engine.executeWithClippingEnd" && (id != "view.clipping" || params.get("which").is_none_or(Value::is_null)) {
+        return Err("expected view.clipping with which");
     }
     Ok((id, params))
 }
@@ -629,6 +634,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    if let Err(why) = app.check_interaction(id, &params) {
+        return wrap(Err(why.into()));
+    }
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
@@ -656,14 +664,16 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     }
     // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
     // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply). So is an Undo
-    // or Redo of Move Files to Trash, once its files have moved
-    let history = matches!(id, "edit.undo" | "edit.redo");
-    if history {
+    // or Redo of Move Files to Trash, once its files have moved. Export with Previous to a saved folder is answered
+    // when the folder has been checked, with what the export then gave or the error, and Open Original in Other Editor
+    // once its files have been checked and the editor was started
+    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious" | "photo.openOriginalInExternal");
+    if later {
         app.tasks.reply_later = Some(req.reply.clone());
     }
     let r = app.run(id, params);
     ctx.request_repaint();
-    if app.tasks.reply_later.take().is_none() && history && r.is_ok() {
+    if app.tasks.reply_later.take().is_none() && later && r.is_ok() {
         return Outcome::Later;
     }
     wrap(r)
@@ -737,7 +747,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         | "command"
         | "engine.executeWithFileTypes"
         | "engine.executeWithTrash"
-        | "engine.executeWithColorArea" => execute(app, ctx, req),
+        | "engine.executeWithColorArea"
+        | "engine.executeWithClippingEnd" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -855,6 +866,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (an eyedropper armed by this request samples the mask's first Color Range, not an earlier pick's; one
                     // that another panel has put away keeps its target through a request that doesn't arm it)
                     u.color_range_target = app.ui.color_range_target.clone().filter(|_| app.ui.tool == "colorRange" || u.tool != "colorRange");
+                    if app.ui.tool == "gradingPicker" {
+                        u.grading_pick_target = app.ui.grading_pick_target;
+                    }
+                    u.cancel_stale_grading_pick(&app.session);
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -885,8 +900,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.renaming_component = app.ui.renaming_component.take();
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
+                    u.mask_curve_drag = app.ui.mask_curve_drag.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
+                    u.pixel_pins = std::mem::take(&mut app.ui.pixel_pins);
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
@@ -1013,14 +1030,20 @@ fn export_here(
     ids: &[lightcraft_catalog::PhotoId],
     opts: &lightcraft_engine::export::ExportOptions,
     to: &lightcraft_engine::export::Destination,
-) -> Result<Vec<Value>, String> {
-    use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
+) -> Result<(Vec<Value>, Option<String>), String> {
+    use lightcraft_engine::export::{Disk, PublishedBatch, all_failed, prepare_batch, run_batch_with_history};
     let write = app.services.write.as_mut().ok_or("no writer")?;
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
-    all_failed(&files).map_or(Ok(files), Err)
+    let PublishedBatch { files, history } =
+        run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
+    let not_saved = app.session.record_history_exports(history).err().map(|e| e.to_string());
+    if let Some(error) = &not_saved {
+        log::warn!("export: the History boundaries of the written files were not saved: {error}");
+    }
+    let files = files?;
+    all_failed(&files).map_or(Ok((files, not_saved)), Err)
 }
 
 /// Export the selected photos (UI command `app.export`). Params: see
@@ -1078,6 +1101,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     // it ends (the Export dialog, Export with Previous, Export with Preset)
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
+        crate::export_task::check_room(app)?;
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
@@ -1085,8 +1109,11 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             Some(after) => after,
             None => app.session.after_export(&opts)?,
         };
-        let files = export_here(app, &ids, &opts, &to)?;
+        let (files, not_saved) = export_here(app, &ids, &opts, &to)?;
         let mut out = json!({"files": files});
+        if let Some(error) = not_saved {
+            out["notSaved"] = json!(error);
+        }
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
         // `export.photosImports` reports it. A window-less run (snapshot scripts) waits.
@@ -1318,6 +1345,8 @@ pub(crate) fn gesture_events_at(
                 other => return Err(format!("ui.key: action {other:?} (press, down or up)")),
             };
             for pressed in [down.then_some(true), up.then_some(false)].into_iter().flatten() {
+                // egui overwrites `repeat` from its keys_down set: a first down is not a repeat,
+                // later downs while the key is held are (see egui InputState::begin_pass).
                 app.synthetic.push(egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: m });
             }
             ctx.request_repaint();
@@ -1507,7 +1536,7 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     );
     let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
     assert_eq!(reply["ok"], true, "{reply}");
-    assert!(app.ui.show_clipping);
+    assert!(app.ui.show_clipping.any());
     assert!(app.ui.lens_download_checked);
     assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
     assert_eq!(app.ui.lens_lookup_library, Some(library));

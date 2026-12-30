@@ -211,13 +211,17 @@ pub fn max_inscribed_scale(w: f64, h: f64, angle_deg: f64, cw: f64, ch: f64) -> 
     s1.min(s2)
 }
 
-/// The biggest crop of the image's own aspect (or `aspect` if given) that fits at `angle_deg`.
+/// The biggest crop of the image's own aspect (or `aspect` if given) that fits at `angle_deg`. An edge that lies on the
+/// photo's own is exactly 0 or 1, so the whole photo is [`Rect::UNIT`] at any size: a last bit less, as 4024 px gave,
+/// counts as a crop (issue #7398).
 pub fn crop_fit_angle(w: f64, h: f64, angle_deg: f64, aspect: Option<f64>) -> CropGeometry {
     let a = aspect.unwrap_or(w / h);
     let base = Rect::new(0.0, 0.0, w, h).fit_aspect(a);
     let s = max_inscribed_scale(w, h, angle_deg, base.width(), base.height()).min(1.0);
     let r = Rect::from_center(Point::new(w / 2.0, h / 2.0), base.width() * s, base.height() * s);
-    CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle: angle_deg }
+    let on_edge = |v: f64| if (v - v.round()).abs() < 1e-12 { v.round() } else { v };
+    let r = r.scale(1.0 / w, 1.0 / h);
+    CropGeometry { rect: Rect::new(on_edge(r.x0), on_edge(r.y0), on_edge(r.x1), on_edge(r.y1)), angle: angle_deg }
 }
 
 #[cfg(test)]
@@ -257,6 +261,21 @@ mod tests {
         // a zero-size crop is left as it was
         let line = CropGeometry { rect: Rect::new(0.5, 0.2, 0.5, 0.8), angle: 0.0 };
         assert_eq!(line.bounded(w, h), line);
+    }
+
+    /// Issue #7398: the largest crop of a photo's own aspect is the whole photo, whatever its size rounds to.
+    #[test]
+    fn the_largest_crop_of_the_photos_own_aspect_is_the_whole_photo() {
+        for w in (40..12_000).step_by(37) {
+            for h in [w * 2 / 3, w * 3 / 4, w / 2 + 1, w] {
+                for (w, h) in [(f64::from(w), f64::from(h)), (f64::from(h), f64::from(w))] {
+                    assert_eq!(crop_fit_angle(w, h, 0.0, None).rect, Rect::UNIT, "{w}x{h}");
+                }
+            }
+        }
+        for (w, h, a) in [(6048.0, 4024.0, 6048.0 / 4024.0), (4024.0, 6048.0, 4024.0 / 6048.0), (7728.0, 5152.0, 3.0 / 2.0)] {
+            assert_eq!(crop_fit_angle(w, h, 0.0, Some(a)).rect, Rect::UNIT, "{w}x{h} at {a}");
+        }
     }
 
     #[test]

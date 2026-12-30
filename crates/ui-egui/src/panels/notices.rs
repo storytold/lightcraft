@@ -190,8 +190,88 @@ pub enum HostImport {
     Idle,
     /// The host is holding or classifying opens.
     Pending,
-    /// Quit Anyway gave up these opens. The host discards them and resets this state.
+    /// Quit Anyway gave up these opens. The host puts them aside and resets this state.
     Discard,
+    /// The quit was cancelled after all: the host takes back what it put aside and resets this state.
+    Restore,
+}
+
+/// Files that Quit Anyway gave up while they waited to be imported. The app may still ask about unsaved changes, and a
+/// Cancel there brings them back (issue #6948).
+#[derive(Default)]
+pub(crate) struct GivenUp {
+    /// Files that waited for the running import, for the library open now.
+    waiting: Vec<String>,
+    /// Files that waited for a library to open.
+    pending: Vec<String>,
+    /// An import that had its files but had not started (issue #7455).
+    import: Option<crate::import::ImportTask>,
+    /// The host put opens of its own aside.
+    host: bool,
+}
+
+impl GivenUp {
+    /// Take the files not imported yet out of `app`, so that [`may_close`] does not ask about them again.
+    pub(crate) fn take(app: &mut LightcraftApp) {
+        app.quit_given_up.waiting.append(&mut app.waiting_import.files);
+        app.waiting_import = Default::default();
+        if let Some(problem) = &mut app.library_problem {
+            app.quit_given_up.pending.append(&mut problem.pending_import);
+        }
+        if app.import.as_ref().is_some_and(|t| !t.listed()) {
+            app.quit_given_up.import = app.import.take();
+        }
+        Self::take_from_host(app);
+    }
+
+    fn take_from_host(app: &mut LightcraftApp) {
+        app.quit_given_up.host |= matches!(app.host_import, HostImport::Pending | HostImport::Restore);
+        app.host_import = HostImport::Discard;
+    }
+
+    /// The quit was cancelled: give everything back.
+    pub(crate) fn restore(app: &mut LightcraftApp) {
+        let GivenUp { waiting, pending, import, host } = std::mem::take(&mut app.quit_given_up);
+        // (none began meanwhile: [`crate::import::running`])
+        if app.import.is_none() {
+            app.import = import;
+        }
+        app.waiting_import.files.extend(waiting);
+        match &mut app.library_problem {
+            Some(problem) => problem.pending_import.extend(pending),
+            None => app.waiting_import.files.extend(pending),
+        }
+        if host {
+            app.host_import = HostImport::Restore;
+        }
+    }
+
+    /// Whether an import that had not started waits for the quit to be decided.
+    pub(crate) fn holds_import(&self) -> bool {
+        self.import.is_some()
+    }
+
+    /// Whether some of the files are meant for the library open now: it must stay open until the quit is decided.
+    pub(crate) fn needs_library(app: &LightcraftApp) -> bool {
+        let given = &app.quit_given_up;
+        let host = given.host || app.host_import == HostImport::Restore;
+        !given.waiting.is_empty()
+            || given.holds_import()
+            || (!given.pending.is_empty() && app.library_problem.is_none())
+            || (host && !crate::panels::library_problem::holds_drops(app))
+    }
+}
+
+/// The app stays open without a question (a text edit the engine refuses): the quit is over, as after Cancel. Not while
+/// it still waits for an answer or for Trash work, which go on with it.
+pub(crate) fn quit_refused(app: &mut LightcraftApp) {
+    if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
+        return;
+    }
+    app.quit_confirmed = false;
+    app.quit_tasks_confirmed = false;
+    app.quit_force_trash = false;
+    GivenUp::restore(app);
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
@@ -262,6 +342,7 @@ fn may_close_with(app: &mut LightcraftApp, check_tasks: bool) -> bool {
     // a snapshot of everything in memory saves what the log couldn't take
     let mut closed = Ok(());
     if flushed.is_err() || app.session.unsaved().is_some() {
+        crate::lightroom_import::drain_index_before_close(app);
         closed = app.session.close_library();
         if let Err(e) = &closed {
             log::error!("quit: library not saved: {e}");
@@ -781,6 +862,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.quit_confirmed = false;
             app.quit_tasks_confirmed = false;
             app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -795,14 +877,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
-            app.waiting_import = Default::default();
-            if let Some(problem) = &mut app.library_problem {
-                problem.pending_import.clear();
-            }
-            app.host_import = HostImport::Discard;
-            if app.import.as_ref().is_some_and(|t| !t.listed()) {
-                app.import = None;
-            }
+            GivenUp::take(app);
             // unsaved changes still get their own question; the task warning was just accepted
             if may_close_after_tasks(app) {
                 app.ui.quit = true;
@@ -810,6 +885,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         } else {
             app.quit_tasks_confirmed = false;
             app.quit_force_trash = false;
+            GivenUp::restore(app);
         }
         return;
     }
@@ -840,13 +916,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
-                app.host_import = HostImport::Discard;
+                GivenUp::take_from_host(app);
                 app.ui.quit = true;
             }
             Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
                 app.quit_tasks_confirmed = false;
                 app.quit_prompt = None;
                 app.quit_force_trash = false;
+                GivenUp::restore(app);
             }
         }
         return;
