@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use lightcraft_catalog::{HistoryStep, Op, PhotoId, Version};
+use lightcraft_develop::presets::PresetFallbacks;
 use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, Treatment, Upright, WbMode, controls};
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_box, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
@@ -377,6 +378,32 @@ pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, 
         && super::converts_alike(before, next)
 }
 
+/// Whether the commit of `next`, which the settings `partial` give a photo that has `before`, works out Auto on the
+/// photo's own pixels ([`Session::refresh_auto_wb_in`]). That read brings the as-shot white too, so the header needn't be
+/// read for it first.
+fn commit_works_out_auto(partial: &Value, before: &DevelopSettings, next: &DevelopSettings) -> bool {
+    crate::needs_own_auto(before, next) && !preset_keeps_wb_numbers(partial, before, next)
+}
+
+/// [`Session::preset_composed_reporting`] for `preset.apply` on photo `id`, which has `before`: from the as-shot white
+/// its file has now, when the preset names one white balance number ([`Session::recheck_as_shot_wb`]).
+fn compose_to_apply(
+    s: &mut Session,
+    id: PhotoId,
+    before: &DevelopSettings,
+    preset: &Preset,
+    amount: f64,
+) -> Option<(DevelopSettings, bool, PresetFallbacks)> {
+    let composed = s.preset_composed_reporting(id, preset, amount)?;
+    let (next, _, fallbacks) = &composed;
+    // (one whose settings can't be merged changes nothing, the photo's as-shot white included)
+    let recheck = wb_partial_names_one_field(&preset.settings) && !fallbacks.merge_failed && !commit_works_out_auto(&preset.settings, before, next);
+    if recheck && s.recheck_as_shot_wb(&[id]) {
+        return s.preset_composed_reporting(id, preset, amount);
+    }
+    Some(composed)
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -731,7 +758,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             // (settings that are refused leave the photo's as-shot white as it is too)
             let mut d = merged(s)?;
-            if wb_partial_names_one_field(&partial) && s.recheck_as_shot_wb(&[id]) {
+            if wb_partial_names_one_field(&partial) && !commit_works_out_auto(&partial, &before, &d) && s.recheck_as_shot_wb(&[id]) {
                 d = merged(s)?;
             }
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
@@ -2064,10 +2091,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-                // (one whose settings can't be merged changes nothing, the photos' as-shot white included)
-                if wb_partial_names_one_field(&preset.settings) && DevelopSettings::default().merged(&preset.settings).is_ok() {
-                    s.recheck_as_shot_wb(&ids);
-                }
                 let (mut ops, mut kept_noop) = (Vec::new(), false);
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
@@ -2078,7 +2101,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // the same composition, white balance preparation and final scale as previews and import
                     // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance the preset brings out on the photo's own pixels ([`Session::refresh_auto_wb_in`])
                     // (a profile made for another camera than this photo's stays off it, counted for the report)
-                    let Some((mut next, kept_own, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
+                    let Some((mut next, kept_own, fallbacks)) = compose_to_apply(s, id, &before, &preset, amount) else { continue };
                     kept += usize::from(fallbacks.merge_failed);
                     masks_skipped += fallbacks.masks_skipped;
                     // (a preset that names only the balance choice measures the scan again)

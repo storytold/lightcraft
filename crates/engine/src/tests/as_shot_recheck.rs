@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use lightcraft_catalog::{MediaKind, PhotoId};
 use serde_json::{Value, json};
 
+use super::TestDir;
 use crate::Session;
 
 /// What an earlier build stored for a downsized Sony raw.
@@ -31,16 +32,14 @@ fn probing(s: &mut Session, white: (f64, f64), reads: &Arc<AtomicUsize>) {
 }
 
 /// Two raws imported while their white was read as `stored`; the first is the active one. The files read as
-/// [`RIGHT`] now.
-fn imported(tag: &str, stored: (f64, f64)) -> (Session, Vec<PhotoId>, Arc<AtomicUsize>) {
+/// [`RIGHT`] now. The directory comes first, so that it goes after the session that uses its files.
+fn imported(tag: &str, stored: (f64, f64)) -> (TestDir, Session, Vec<PhotoId>, Arc<AtomicUsize>) {
     imported_files(tag, stored, &["a.dng", "b.dng"])
 }
 
 /// [`imported`] for raws of these `names`.
-fn imported_files(tag: &str, stored: (f64, f64), names: &[&str]) -> (Session, Vec<PhotoId>, Arc<AtomicUsize>) {
-    let dir = std::env::temp_dir().join(format!("lc-as-shot-recheck-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn imported_files(tag: &str, stored: (f64, f64), names: &[&str]) -> (TestDir, Session, Vec<PhotoId>, Arc<AtomicUsize>) {
+    let dir = TestDir::new(&format!("as-shot-recheck-{tag}"));
     let paths: Vec<String> = names.iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
     for (i, p) in paths.iter().enumerate() {
         std::fs::write(p, [i as u8; 16]).unwrap();
@@ -54,7 +53,7 @@ fn imported_files(tag: &str, stored: (f64, f64), names: &[&str]) -> (Session, Ve
     s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
     probing(&mut s, RIGHT, &reads);
     reads.store(0, Ordering::Relaxed);
-    (s, ids, reads)
+    (dir, s, ids, reads)
 }
 
 fn wb(s: &Session, id: PhotoId) -> (f64, f64) {
@@ -82,7 +81,7 @@ fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() 
         ("preset.apply", |_| json!({"id": "user.warm"})),
     ];
     for (i, (command, params)) in cases.into_iter().enumerate() {
-        let (mut s, ids, reads) = imported(&format!("cmd{i}"), WRONG);
+        let (_dir, mut s, ids, reads) = imported(&format!("cmd{i}"), WRONG);
         s.add_presets(vec![preset.clone()]);
         let preset_id = s.presets.last().unwrap().id.clone();
         let mut params = params(ids[0]);
@@ -103,7 +102,7 @@ fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() 
 /// A scale once recorded for the file, which its camera has by itself now, doesn't stop the value from being read.
 #[test]
 fn a_recorded_scale_that_is_no_longer_needed_keeps_the_new_white() {
-    let (mut s, ids, _) = imported("scale", WRONG);
+    let (_dir, mut s, ids, _) = imported("scale", WRONG);
     s.catalog.apply(lightcraft_catalog::Op::SetSourceWb { id: ids[0], wb: Some(WRONG), relative: Some(false) }).unwrap();
     s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
     assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
@@ -127,7 +126,7 @@ fn one_number_named_with_custom_starts_from_the_same_white() {
         ("preset.apply", json!({"amount": 50}), 5000.0),
     ];
     for (i, (command, mut params, expected)) in cases.into_iter().enumerate() {
-        let (mut s, ids, _) = imported(&format!("custom{i}"), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("custom{i}"), WRONG);
         if command == "preset.apply" {
             s.add_presets(vec![preset.clone()]);
             params["id"] = json!(s.presets.last().unwrap().id);
@@ -147,7 +146,7 @@ fn auto_sync_starts_each_photo_from_its_own_white() {
         ("develop.merge", json!({"settings": {"wb": {"mode": "custom", "temp": 5500.0, "tint": 10.0, "scale": "kelvin"}}})),
     ];
     for (i, (command, params)) in edits.into_iter().enumerate() {
-        let (mut s, ids, _) = imported(&format!("sync{i}"), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("sync{i}"), WRONG);
         s.execute("develop.wb", &json!({"temp": 3000, "tint": 10})).unwrap();
         s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
         s.auto_sync = true;
@@ -162,7 +161,7 @@ fn auto_sync_starts_each_photo_from_its_own_white() {
 /// the catalog had for it: the photo Auto Sync carries it to keeps its own.
 #[test]
 fn auto_sync_carries_only_the_number_that_moved() {
-    let (mut s, ids, _) = imported("moved", WRONG);
+    let (_dir, mut s, ids, _) = imported("moved", WRONG);
     s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
     s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
@@ -174,7 +173,7 @@ fn auto_sync_carries_only_the_number_that_moved() {
 /// The active photo need not be a selected one: its own stored white still says which number moved.
 #[test]
 fn auto_sync_reads_the_white_of_an_active_photo_outside_the_selection() {
-    let (mut s, ids, _) = imported_files("outside", WRONG, &["a.dng", "b.dng", "c.dng"]);
+    let (_dir, mut s, ids, _) = imported_files("outside", WRONG, &["a.dng", "b.dng", "c.dng"]);
     for (id, tint) in [(ids[1], 42), (ids[2], 7)] {
         s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         s.execute("develop.wb", &json!({"temp": 3000, "tint": tint})).unwrap();
@@ -199,7 +198,7 @@ fn only_the_white_of_the_photos_own_file_is_taken() {
         (Some(""), Some(""), WRONG),
     ];
     for (i, (stored, found, white)) in cases.into_iter().enumerate() {
-        let (mut s, ids, reads) = imported(&format!("content{i}"), WRONG);
+        let (_dir, mut s, ids, reads) = imported(&format!("content{i}"), WRONG);
         let p = s.catalog.photo(ids[0]).unwrap().clone();
         let op = lightcraft_catalog::Op::SetContent {
             id: ids[0],
@@ -236,7 +235,7 @@ fn refused_settings_record_no_white() {
         builtin: false,
         favorite: false,
     };
-    let (mut s, ids, reads) = imported("refused", WRONG);
+    let (_dir, mut s, ids, reads) = imported("refused", WRONG);
     let before = s.develop_of(ids[0]).unwrap();
     let logged = s.pending_log.len();
     assert!(s.execute("develop.merge", &json!({"settings": refused})).is_err());
@@ -247,7 +246,7 @@ fn refused_settings_record_no_white() {
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5500.0, "scale": "kelvin"}}})).unwrap();
     assert_eq!((wb(&s, ids[0]), reads.load(Ordering::Relaxed)), ((5500.0, RIGHT.1), 1));
 
-    let (mut s, ids, reads) = imported("refused preset", WRONG);
+    let (_dir, mut s, ids, reads) = imported("refused preset", WRONG);
     s.presets.push(preset);
     s.execute("preset.apply", &json!({"id": "user.refused"})).unwrap();
     assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(WRONG), 0));
@@ -256,7 +255,7 @@ fn refused_settings_record_no_white() {
 /// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.
 #[test]
 fn a_drag_tries_an_unreadable_file_once() {
-    let (mut s, ids, reads) = imported("drag", WRONG);
+    let (_dir, mut s, ids, reads) = imported("drag", WRONG);
     let count = reads.clone();
     s.media.file_probe = Some(Arc::new(move |_| {
         count.fetch_add(1, Ordering::Relaxed);
@@ -282,7 +281,7 @@ fn a_drag_tries_an_unreadable_file_once() {
 #[test]
 fn an_edit_keeps_the_white_it_started_from() {
     for drag in [false, true] {
-        let (mut s, ids, reads) = imported(&format!("started-{drag}"), WRONG);
+        let (_dir, mut s, ids, reads) = imported(&format!("started-{drag}"), WRONG);
         s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
         s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
         s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
@@ -323,7 +322,7 @@ fn decoding(s: &mut Session, loads: &Arc<AtomicUsize>) {
 #[test]
 fn a_decode_that_arrives_in_a_drag_leaves_the_other_number_alone() {
     for tint in [None, Some(-30.0)] {
-        let (mut s, ids, _) = imported(&format!("decoded-{}", tint.is_some()), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("decoded-{}", tint.is_some()), WRONG);
         s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
         s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
         s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
@@ -372,7 +371,7 @@ fn a_drag_keeps_the_numbers_it_sets_at_the_end_of_their_sliders() {
     ];
     for (i, (edits, sets)) in cases.into_iter().enumerate() {
         for auto_sync in [false, true] {
-            let (mut s, ids, _) = imported(&format!("ends{i}-{auto_sync}"), WRONG);
+            let (_dir, mut s, ids, _) = imported(&format!("ends{i}-{auto_sync}"), WRONG);
             s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
             s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
             s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
@@ -404,7 +403,7 @@ fn a_decode_in_a_drag_changes_only_the_number_that_was_not_set() {
         (vec![set("wb.temp", 5500.0), ("develop.merge", json!({"settings": {"light": {"exposure": 1.0}}}))], (5500.0, RIGHT.1)),
     ];
     for (i, (edits, expected)) in cases.into_iter().enumerate() {
-        let (mut s, ids, _) = imported(&format!("decoded-ends{i}"), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("decoded-ends{i}"), WRONG);
         s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
         s.execute("develop.beginInteraction", &json!({"label": "White Balance"})).unwrap();
         for (command, params) in &edits {
@@ -429,7 +428,7 @@ fn a_decode_corrects_an_as_shot_number_taken_in_a_drag_from_custom() {
         (vec![("develop.set", json!({"control": "wb.temp", "value": 5500}))], (5500.0, 42.0)),
     ];
     for (i, (edits, expected)) in cases.into_iter().enumerate() {
-        let (mut s, ids, _) = imported(&format!("from-custom{i}"), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("from-custom{i}"), WRONG);
         s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
         for (id, tint) in [(ids[1], 11), (ids[0], 42)] {
             s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -455,7 +454,7 @@ fn a_decode_corrects_an_as_shot_number_taken_in_a_drag_from_custom() {
 fn a_drag_starts_with_no_number_set() {
     let (_, green) = slider_ends();
     for other_photo in [false, true] {
-        let (mut s, ids, _) = imported(&format!("next-{other_photo}"), WRONG);
+        let (_dir, mut s, ids, _) = imported(&format!("next-{other_photo}"), WRONG);
         s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
         s.execute("library.select", &json!({"ids": [ids[usize::from(other_photo)].0]})).unwrap();
         s.execute("develop.beginInteraction", &json!({"label": "Tint"})).unwrap();
@@ -474,26 +473,58 @@ fn a_drag_starts_with_no_number_set() {
     }
 }
 
-/// Auto reads each photo's pixels, which bring its as-shot white: its header isn't read beside them.
+/// Auto reads each photo's pixels, which bring its as-shot white: its header isn't read beside them, also when settings
+/// name a number with Auto. An edit that leaves the photos on As Shot, or that sets a number of their Auto, decodes
+/// nothing and reads the header.
 #[test]
 fn auto_white_balance_reads_the_file_once() {
-    let (mut s, ids, headers) = imported("auto", WRONG);
-    let loads = Arc::new(AtomicUsize::new(0));
-    decoding(&mut s, &loads);
-    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
-    s.auto_sync = true;
-    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
-    assert_eq!((headers.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)), (0, 2), "one decode of each photo");
-    for id in ids {
-        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(RIGHT));
-        assert_eq!(s.develop_of(id).unwrap().wb.mode, lightcraft_develop::WbMode::Auto);
+    let settings = json!({"wb": {"mode": "auto", "temp": 5500.0, "scale": "kelvin"}});
+    let preset = lightcraft_develop::Preset {
+        id: "user.auto".into(),
+        name: "Auto".into(),
+        group: "User".into(),
+        settings: settings.clone(),
+        builtin: false,
+        favorite: false,
+    };
+    // (below half amount a preset's Auto doesn't apply)
+    let cases = [
+        ("develop.wb", json!({"mode": "auto"}), true),
+        ("develop.merge", json!({"settings": settings}), true),
+        ("preset.apply", json!({}), true),
+        ("preset.apply", json!({"amount": 25}), false),
+    ];
+    for (i, (command, mut params, auto)) in cases.into_iter().enumerate() {
+        let (_dir, mut s, ids, headers) = imported(&format!("auto{i}"), WRONG);
+        let loads = Arc::new(AtomicUsize::new(0));
+        decoding(&mut s, &loads);
+        s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+        s.auto_sync = true;
+        if command == "preset.apply" {
+            s.add_presets(vec![preset.clone()]);
+            params["id"] = json!(s.presets.last().unwrap().id);
+        }
+        s.execute(command, &params).unwrap();
+        let reads = (headers.load(Ordering::Relaxed), loads.load(Ordering::Relaxed));
+        assert_eq!(reads, if auto { (0, 2) } else { (2, 0) }, "{command} {params}: one read of each photo");
+        for &id in &ids {
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(RIGHT), "{command} {params}");
+            assert_eq!(s.develop_of(id).unwrap().wb.mode == lightcraft_develop::WbMode::Auto, auto, "{command} {params}");
+        }
+        if auto {
+            s.auto_sync = false;
+            s.catalog.apply(lightcraft_catalog::Op::SetAsShotWb { id: ids[0], wb: Some(WRONG) }).unwrap();
+            s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5600.0, "scale": "kelvin"}}})).unwrap();
+            assert_eq!(headers.load(Ordering::Relaxed), 1, "{command} {params}: then a number of its Auto");
+        }
     }
 }
 
 /// An edit's read doesn't wait for the memory background work holds.
 #[test]
 fn the_read_does_not_wait_for_background_work() {
-    let path = std::env::temp_dir().join(format!("lc-as-shot-recheck-gate-{}.dng", std::process::id()));
+    let dir = TestDir::new("as-shot-recheck-gate");
+    let path = dir.join("a.dng");
     std::fs::write(&path, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let held = crate::memory::work_gate().acquire_urgent(usize::MAX);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -505,7 +536,6 @@ fn the_read_does_not_wait_for_background_work() {
     let read = rx.recv_timeout(std::time::Duration::from_secs(20));
     drop(held);
     reader.join().unwrap();
-    let _ = std::fs::remove_file(path);
     assert_eq!(read, Ok(true));
 }
 
@@ -514,16 +544,16 @@ fn the_read_does_not_wait_for_background_work() {
 #[test]
 fn other_photos_are_not_read_and_an_unreadable_one_is_still_edited() {
     let set = json!({"control": "wb.temp", "value": 5500});
-    let (mut s, ids, reads) = imported("plausible", (5200.0, 3.0));
+    let (_dir, mut s, ids, reads) = imported("plausible", (5200.0, 3.0));
     s.execute("develop.set", &set).unwrap();
     assert_eq!((wb(&s, ids[0]), reads.load(Ordering::Relaxed)), ((5500.0, 3.0), 0));
 
-    let (mut s, ids, reads) = imported("online-only", WRONG);
+    let (_dir, mut s, ids, reads) = imported("online-only", WRONG);
     s.media.online_only = |_| true;
     s.execute("develop.set", &set).unwrap();
     assert_eq!((wb(&s, ids[0]).0, reads.load(Ordering::Relaxed)), (5500.0, 0));
 
-    let (mut s, ids, reads) = imported("unreadable", WRONG);
+    let (_dir, mut s, ids, reads) = imported("unreadable", WRONG);
     s.media.file_probe = Some(Arc::new(|_| Err("offline".into())));
     s.execute("develop.set", &set).unwrap();
     assert_eq!(wb(&s, ids[0]).0, 5500.0);
