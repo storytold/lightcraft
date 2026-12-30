@@ -81,8 +81,7 @@ fn color_sample_with(s: &mut Session, c: &str, x: f64, y: f64, input: ColorInput
 pub(super) fn grading_sample(s: &mut Session, c: &str, x: f64, y: f64) -> Result<[f32; 3]> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let src = s.corrected_source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
-    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-    sample_in_color(&mut d);
+    let d = s.develop_of(id).unwrap_or_default();
     let pos = Point::new(x.clamp(0., 1.), y.clamp(0., 1.));
     lightcraft_pipeline::colorops::sample_grading(&src, &s.source_info(id), &d, pos).map_err(|e| bad(c, e))
 }
@@ -112,7 +111,7 @@ fn before_mask_point_color(d: &mut DevelopSettings, mask: u32) {
 }
 
 /// Sample the colour of the photo even when it is developed in black and white.
-pub(super) fn sample_in_color(d: &mut DevelopSettings) {
+fn sample_in_color(d: &mut DevelopSettings) {
     d.treatment = Treatment::Color;
     if d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.") {
         d.profile.id = "lc.color".into();

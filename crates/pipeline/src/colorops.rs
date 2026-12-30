@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use lightcraft_color::Mat3;
 use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MAX_POINT_COLORS, MixRow, PointColor, Process};
+use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MAX_POINT_COLORS, MixRow, PointColor, Process, Treatment};
 
 pub use craft_develop::colorops::{
     CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
@@ -45,8 +45,9 @@ pub fn sample(
     sample_target(src, info, settings, pos, Target::Color(input))
 }
 
-/// [`sample`] for the colour entering Color Grading: the photo's other colour tools applied, any grading of the settings
-/// or of a profile's look and any black & white conversion left out.
+/// [`sample`] for the colour entering Color Grading, with the photo's other colour tools applied.
+/// Imported looks contribute their edits in colour, including the mixer. Built-in monochrome profiles use the
+/// default colour profile for this sample. Grading and black & white conversion are left out.
 pub fn sample_grading(
     src: &lightcraft_raster::Rgb32f,
     info: &crate::SourceInfo,
@@ -75,14 +76,23 @@ fn sample_target(
     let color = |input: ColorInput| target == Target::Color(input);
     let mask_point = color(ColorInput::MaskPoint);
     let req = crate::RenderRequest::fit(384, 384);
-    let effective = settings.effective();
+    let grading = target == Target::Grading;
+    let mut effective = settings.effective();
+    if grading && (effective.profile.id == "lc.mono" || effective.profile.id.starts_with("lc.bw.")) {
+        effective.to_mut().profile.id = "lc.color".into();
+    }
     let rendition = crate::settings_for(&effective, &req);
     crate::check_brush_budget(src, info, &rendition, &req)?;
     let plan = crate::plan(src, info, &rendition, &req);
     let p = crate::prepare_for_finish(src, info, &plan, &req);
     let (w, h) = (plan.w, plan.h);
+    let mut resolved = plan.settings;
+    // An imported look can set B&W treatment. Build the colour stages with its other edits still applied.
+    if grading && resolved.treatment == Treatment::Bw {
+        resolved.to_mut().treatment = Treatment::Color;
+    }
     let mut fp = FinishParams::new(FinishParamsInput {
-        settings: &plan.settings,
+        settings: &resolved,
         frame: &plan.frame,
         info,
         image_size: (w, h),
@@ -402,23 +412,46 @@ mod tests {
 
     #[test]
     fn grading_probe_excludes_a_profiles_wheels_and_bw_conversion() {
-        let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.05, 0.25, 0.03]);
+        let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.35, 0.13, 0.03]);
         let pos = lightcraft_geom::Point::new(0.5, 0.5);
         let mut info = crate::SourceInfo::default();
-        let mut look = DevelopSettings { treatment: lightcraft_develop::Treatment::Bw, ..Default::default() };
+        let mut look = DevelopSettings::default();
+        look.light.exposure = 0.5;
+        info.profiles
+            .set("test:color-look", crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
+        look.treatment = Treatment::Bw;
         look.grading.global.hue = 20.0;
         look.grading.global.sat = 100.0;
         info.profiles
             .set("test:grading-look", crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), ..Default::default() });
         for process in [Process::V17, Process::V18] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.profile.id = "test:color-look".into();
             let plain = sample_grading(&src, &info, &s, pos).unwrap();
-            assert!(plain[1] > 0.0);
+            s.mixer.orange.sat = -60.0;
+            let adjusted = sample_grading(&src, &info, &s, pos).unwrap();
+            assert!(adjusted[1] > 0.0 && adjusted[1] < plain[1], "{process:?}: {adjusted:?} vs {plain:?}");
             s.profile.id = "test:grading-look".into();
             let resolved = crate::profiles::effective(&s, &info);
-            assert_eq!(resolved.treatment, lightcraft_develop::Treatment::Bw);
+            assert_eq!(resolved.treatment, Treatment::Bw);
             assert!(resolved.grading.global.sat > 0.0);
-            assert_eq!(sample_grading(&src, &info, &s, pos).unwrap(), plain);
+            assert_eq!(sample_grading(&src, &info, &s, pos).unwrap(), adjusted, "{process:?}");
+        }
+    }
+
+    #[test]
+    fn grading_probe_keeps_mixer_edits_in_black_and_white() {
+        let src = lightcraft_raster::Rgb32f::filled(32, 32, [0.35, 0.13, 0.03]);
+        let info = crate::SourceInfo::default();
+        let pos = lightcraft_geom::Point::new(0.5, 0.5);
+        let mut s = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+        s.profile.id = "lc.color".into();
+        s.mixer.orange.sat = -60.0;
+        let adjusted = sample_grading(&src, &info, &s, pos).unwrap();
+        for (profile, treatment) in [("lc.color", Treatment::Bw), ("lc.mono", Treatment::Color), ("lc.bw.red-filter", Treatment::Color)] {
+            s.profile.id = profile.into();
+            s.treatment = treatment;
+            assert_eq!(sample_grading(&src, &info, &s, pos).unwrap(), adjusted, "{profile} {treatment:?}");
         }
     }
 
