@@ -9,13 +9,15 @@
 //! The network runs on the client's own thread ([`lightcraft_storage::Worker`]); [`tick`] takes in
 //! what it finished between frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lightcraft_catalog::{PhotoId, Source};
-use lightcraft_storage::{AnswerPage, Error, Event, Intent, Link, RemoteFile, Request, Resolution, Saved, Snapshot, Worker, same_file};
+use lightcraft_storage::{
+    AnswerPage, Error, Event, Intent, Link, Opened, RemoteFile, Request, Resolution, Saved, Snapshot, Worker, same_file, sidecar_name,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -58,6 +60,23 @@ struct Connection {
     written: Written,
     /// Sidecars to send, by path: their photo, and when.
     pending: HashMap<PathBuf, (PathBuf, Instant)>,
+    /// The library that asked for the photo being downloaded.
+    opening: Option<u64>,
+    /// A downloaded photo that the library is importing.
+    importing: Option<(u64, Opened)>,
+    /// A photo whose downloaded edits are read once its new file has been.
+    reading: Option<(u64, PhotoId)>,
+    places: Places,
+}
+
+/// Where the library keeps the linked photos, to notice when it renames or moves one.
+#[derive(Default)]
+struct Places {
+    library: u64,
+    /// What `photos` was found from: the linked files, and how many photos the library had.
+    linked: Vec<PathBuf>,
+    count: usize,
+    photos: HashMap<PhotoId, PathBuf>,
 }
 
 impl Connection {
@@ -67,13 +86,13 @@ impl Connection {
 
     /// The linked sidecar of a linked photo.
     fn sidecar_of(&self, photo: &Link) -> Option<&Link> {
-        self.snapshot.links.iter().find(|link| link.craft_id == photo.craft_id && link.photo.as_ref().is_some_and(|of| of.file == photo.file))
+        self.snapshot.links.iter().find(|link| link.craft_id == photo.craft_id && link.photo_id() == Some(&photo.file))
     }
 
     /// The linked photo a sidecar belongs to.
     fn photo_of(&self, sidecar: &Link) -> Option<&Link> {
-        let of = sidecar.photo.as_ref()?;
-        self.snapshot.links.iter().find(|link| link.craft_id == sidecar.craft_id && link.file == of.file)
+        let photo = sidecar.photo_id()?;
+        self.snapshot.links.iter().find(|link| link.craft_id == sidecar.craft_id && link.file == photo)
     }
 }
 
@@ -119,6 +138,10 @@ fn connect_worker(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<(), St
         failed: false,
         written: Written::default(),
         pending: HashMap::new(),
+        opening: None,
+        importing: None,
+        reading: None,
+        places: Places::default(),
     });
     Ok(())
 }
@@ -141,28 +164,72 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((photo.into(), sidecar.into()));
         }));
     }
+    follow_moves(connection, &app.session);
+    // Before the news below: these edits were made for the photo versions known until now.
+    send_written(connection, ctx);
     let events: Vec<Event> = connection.worker.events().collect();
     connection.snapshot = connection.worker.snapshot();
-    send_written(connection, ctx);
     for event in events {
         handle(app, ctx, event);
     }
+    finish_open(app, ctx);
+}
+
+/// Tells the client where the library moved linked photos and their sidecars.
+fn follow_moves(connection: &mut Connection, session: &lightcraft_engine::Session) {
+    let library = session.library_generation();
+    let mut moves = Vec::new();
+    if connection.places.library == library {
+        for (id, path) in &mut connection.places.photos {
+            let Some(Source::File { path: now }) = session.catalog.photo(*id).map(|photo| &photo.source) else { continue };
+            let now = Path::new(now);
+            if now == path {
+                continue;
+            }
+            let old = std::mem::replace(path, now.into());
+            if let Some(sidecar) = connection.snapshot.links.iter().find(|link| same_file(&link.path, &old)).and_then(|photo| {
+                connection.snapshot.links.iter().find(|link| link.craft_id == photo.craft_id && link.photo_id() == Some(&photo.file))
+            }) {
+                let to = now.with_file_name(sidecar_name(&file_name(&old), &file_name(&sidecar.path), &file_name(now)));
+                if to.exists() {
+                    moves.push((sidecar.path.clone(), to));
+                }
+            }
+            moves.push((old, now.into()));
+        }
+    }
+    if !moves.is_empty() {
+        let to = |path: PathBuf| moves.iter().find(|(from, _)| *from == path).map_or(path, |(_, to)| to.clone());
+        connection.pending =
+            std::mem::take(&mut connection.pending).into_iter().map(|(sidecar, (photo, due))| (to(sidecar), (to(photo), due))).collect();
+        connection.worker.send(Request::Moved { files: moves });
+        // The links still name the old places until the client has followed.
+        return;
+    }
+    let photos = || connection.snapshot.links.iter().filter(|link| link.photo_id().is_none() && !link.file.is_empty()).map(|link| &link.path);
+    let places = &connection.places;
+    if places.library == library && places.count == session.catalog.len() && photos().eq(&places.linked) {
+        return;
+    }
+    let linked: Vec<PathBuf> = photos().cloned().collect();
+    let wanted: HashSet<&Path> = linked.iter().map(PathBuf::as_path).collect();
+    let found = session.catalog.photos().filter(|photo| photo.copy_of.is_none()).filter_map(|photo| match &photo.source {
+        Source::File { path } if wanted.contains(Path::new(path)) => Some((photo.id, path.into())),
+        _ => None,
+    });
+    connection.places = Places { library, count: session.catalog.len(), photos: found.collect(), linked };
 }
 
 fn send_written(connection: &mut Connection, ctx: &egui::Context) {
     let written = std::mem::take(&mut *connection.written.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     for (photo, sidecar) in written {
-        if connection.link(&photo).is_none() {
+        let version = connection.link(&photo).map(|link| link.version.clone());
+        // One that was just renamed is linked under its old name until the client has followed.
+        if version.is_none() && !connection.places.photos.values().any(|path| *path == photo) {
             continue;
         }
-        // The first upload creates the link that later saves are remembered by, so it does not wait.
-        let due = if connection.link(&sidecar).is_some() {
-            connection.worker.send(Request::Noted { path: sidecar.clone() });
-            Instant::now() + QUIET
-        } else {
-            Instant::now()
-        };
-        connection.pending.insert(sidecar, (photo, due));
+        connection.worker.send(Request::NoteSidecar { photo: photo.clone(), sidecar: sidecar.clone(), version });
+        connection.pending.insert(sidecar, (photo, Instant::now() + QUIET));
     }
     let now = Instant::now();
     let worker = &connection.worker;
@@ -199,8 +266,12 @@ fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
             }
         }
         Event::Opened(opened) => {
-            let changed = (opened.replaced, opened.sidecar_replaced);
-            match add_to_library(app, &opened.path, changed) {
+            let library = app.session.library_generation();
+            if app.storage_craft.connection.as_mut().and_then(|connection| connection.opening.take()) != Some(library) {
+                let line = "{} was downloaded for the library that was open before. Open it from Storage Craft again to add it to this one.";
+                return fail(app, ctx, crate::i18n::tr(line).replace("{}", &file_name(&opened.path)));
+            }
+            match add_to_library(app, library, &opened) {
                 Ok(()) => {
                     if matches!(app.ui.dialog, Some(Dialog::StorageCraft { .. })) {
                         app.ui.dialog = None;
@@ -208,19 +279,11 @@ fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
                 }
                 Err(error) => return fail(app, ctx, error),
             }
-            if opened.conflict {
-                conflict(app, ctx, &opened.path);
-            } else if opened.newer {
-                fail(
-                    app,
-                    ctx,
-                    crate::i18n::tr("Storage Craft has newer edits. This copy has changes that were not sent, so it was left as it is.").into(),
-                );
-            } else if opened.sidecar_outdated {
-                fail(app, ctx, crate::i18n::tr("The photo changed after these edits were made. Check that they still fit.").into());
+            if let Some(connection) = app.storage_craft.connection.as_mut() {
+                connection.importing = Some((library, opened));
             }
         }
-        // The only file saved this way is a photo that was just added; its edits follow it.
+        // A photo that was just added: its edits follow it. Sidecars that waited for the connection arrive here too.
         Event::Saved { path, saved: Saved::Current } => {
             let sidecar =
                 photo_at(app, &path).and_then(|id| lightcraft_engine::sidecar::find_sidecar(&path.to_string_lossy(), app.session.sidecar_naming(id)));
@@ -255,29 +318,62 @@ fn handle(app: &mut LightcraftApp, ctx: &egui::Context, event: Event) {
     }
 }
 
-/// Adds a linked copy where it is, or brings the photo the library has up to date, and shows it.
-fn add_to_library(app: &mut LightcraftApp, path: &Path, (photo, sidecar): (bool, bool)) -> Result<(), String> {
-    let id = match photo_at(app, path) {
-        Some(id) => {
-            if photo {
-                app.run("photo.reload", json!({"ids": [id.0]}))?;
-            }
-            if sidecar {
-                app.run("photo.readMetadataFromFile", json!({"ids": [id.0]}))?;
-            }
-            id
-        }
-        None => {
-            let report = app.run("library.import", json!({"paths": [path.to_string_lossy()], "mode": "add"}))?;
-            photo_at(app, path).ok_or_else(|| match report["failed"][0][1].as_str() {
-                Some(why) => why.to_string(),
-                // The library keeps one record of the same picture.
-                None => crate::i18n::tr("This photo is already in the library from another folder. Edits to that one are not sent to Storage Craft.")
-                    .into(),
-            })?
-        }
+/// Starts adding a linked copy where it is, or bringing the photo the library has up to date. [`finish_open`] goes on.
+fn add_to_library(app: &mut LightcraftApp, library: u64, opened: &Opened) -> Result<(), String> {
+    let Some(id) = photo_at(app, &opened.path) else {
+        return crate::import::start_paths(app, vec![opened.path.to_string_lossy().into_owned()]).map(|_| ());
     };
-    app.run("library.select", json!({"ids": [id.0]})).map(|_| ())
+    if opened.replaced {
+        app.run("photo.reload", json!({"ids": [id.0]}))?;
+    }
+    if opened.sidecar_replaced
+        && let Some(connection) = app.storage_craft.connection.as_mut()
+    {
+        connection.reading = Some((library, id));
+    }
+    Ok(())
+}
+
+/// Once the library has read a photo that was opened: shows it, and says what the person should know about it.
+fn finish_open(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let library = app.session.library_generation();
+    // Reading the edits while the photo's own file is still being read would find a changed photo, and drop them.
+    if !app.tasks.is_running(crate::reload::LABEL)
+        && let Some((of, id)) = app.storage_craft.connection.as_mut().and_then(|connection| connection.reading.take())
+        && of == library
+        && let Err(error) = app.run("photo.readMetadataFromFile", json!({"ids": [id.0]}))
+    {
+        fail(app, ctx, error);
+    }
+    if app.import.is_some() {
+        return;
+    }
+    let Some((of, opened)) = app.storage_craft.connection.as_mut().and_then(|connection| connection.importing.take()) else { return };
+    if of != library {
+        return;
+    }
+    let Some(id) = photo_at(app, &opened.path) else {
+        // The library keeps one record of the same picture.
+        let line =
+            "The library did not add {}, so edits to it are not sent to Storage Craft. The photo may already be in the library from another folder.";
+        return fail(app, ctx, crate::i18n::tr(line).replace("{}", &file_name(&opened.path)));
+    };
+    if let Err(error) = app.run("library.select", json!({"ids": [id.0]})) {
+        return fail(app, ctx, error);
+    }
+    let mut lines = Vec::new();
+    if opened.conflict {
+        lines.push(conflict_line(&opened.path));
+    } else if opened.newer {
+        let line = "Storage Craft has newer edits. This copy has changes that were not sent, so it was left as it is.";
+        lines.push(crate::i18n::tr(line).to_string());
+    }
+    if opened.sidecar_outdated {
+        lines.push(crate::i18n::tr("The photo changed after these edits were made. Check that they still fit.").to_string());
+    }
+    if !lines.is_empty() {
+        fail(app, ctx, lines.join(" "));
+    }
 }
 
 fn photo_at(app: &LightcraftApp, path: &Path) -> Option<PhotoId> {
@@ -297,11 +393,14 @@ fn active_path(app: &LightcraftApp) -> Option<PathBuf> {
 }
 
 fn conflict(app: &mut LightcraftApp, ctx: &egui::Context, path: &Path) {
-    let line = crate::i18n::tr_format!(
+    fail(app, ctx, conflict_line(path));
+}
+
+fn conflict_line(path: &Path) -> String {
+    crate::i18n::tr_format!(
         "Someone else also edited {}. Both versions are in Storage Craft. Choose File → Storage Craft… to decide which one is current.",
         file_name(path)
-    );
-    fail(app, ctx, line);
+    )
 }
 
 fn say(app: &mut LightcraftApp, line: String) {
@@ -367,7 +466,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut StorageDialog) {
             }
         }
         None => {
-            let line = "Connect with your Craft ID to open photos from Storage Craft and keep every saved edit as a version.";
+            let line = "Connect with your Craft ID to open photos from Storage Craft and keep your saved edits as versions.";
             ui.label(egui::RichText::new(crate::i18n::tr(line)).color(t.text_label));
             if button(ui, "button:storageConnect", crate::i18n::tr("Connect"), idle) {
                 ask = Some(Ask::Connect(Intent::Workspace));
@@ -473,8 +572,7 @@ fn photo(ui: &mut egui::Ui, connection: &Connection, active: Option<PathBuf>, id
             }
         }
         Some(link) => {
-            let waiting =
-                connection.sidecar_of(link).is_some_and(|sidecar| sidecar.waiting) || connection.pending.values().any(|(photo, _)| *photo == path);
+            let waiting = connection.sidecar_of(link).is_some_and(Link::is_unsent) || connection.pending.values().any(|(photo, _)| *photo == path);
             let line = if waiting { "{} has edits that are not in Storage Craft yet." } else { "{} is linked to Storage Craft." };
             ui.label(egui::RichText::new(crate::i18n::tr(line).replace("{}", &link.name)).color(t.text_label));
             if button(ui, "button:storageLatest", crate::i18n::tr("Get Latest Version"), idle && !waiting) {
@@ -488,7 +586,7 @@ fn photo(ui: &mut egui::Ui, connection: &Connection, active: Option<PathBuf>, id
                     granted: link.granted,
                 }));
             }
-            if let Some(sidecar) = connection.sidecar_of(link).filter(|sidecar| sidecar.waiting)
+            if let Some(sidecar) = connection.sidecar_of(link).filter(|sidecar| sidecar.is_unsent())
                 && button(ui, "button:storageSend", crate::i18n::tr("Send Now"), idle)
             {
                 *ask = Some(Ask::Send(link.path.clone(), sidecar.path.clone()));
@@ -510,6 +608,7 @@ fn live_label(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
 }
 
 fn run(app: &mut LightcraftApp, d: &StorageDialog, ask: Ask) {
+    let library = app.session.library_generation();
     let Some(connection) = app.storage_craft.connection.as_mut() else { return };
     connection.status.clear();
     let request = match ask {
@@ -520,7 +619,10 @@ fn run(app: &mut LightcraftApp, d: &StorageDialog, ask: Ask) {
             Request::Disconnect
         }
         Ask::Search => Request::Files { query: d.query.clone() },
-        Ask::Open(file) => Request::Open { file, sidecar: true },
+        Ask::Open(file) => {
+            connection.opening = Some(library);
+            Request::Open { file, sidecar: true }
+        }
         Ask::Add(path) => Request::SaveNew { name: file_name(&path), path },
         Ask::Resolve(path, action) => Request::Resolve { path, action },
         Ask::Send(photo, sidecar) => Request::SaveSidecar { photo, sidecar },

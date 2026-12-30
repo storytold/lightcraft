@@ -9,6 +9,7 @@ File ▸ Storage Craft… opens photos stored in Storage Craft and sends the edi
 * **Editing** never changes the photo. Edits go to the XMP sidecar beside it. Each sidecar the library writes (Save
   Metadata to File, or the automatic writes in Settings) is uploaded with the photo version it was made for. Automatic
   writes are sent once edits pause for three seconds.
+* **Renaming or moving** a linked photo in LightCraft keeps its link and its sidecar's. Its name in Storage Craft stays.
 * **A photo that changed later**, for example in PhotoCraft, still opens with its edits, with a note to check that they fit.
 * **Conflicts.** If someone else saved first, both versions are kept in Storage Craft, and the window asks which one is
   current. Nothing is overwritten.
@@ -20,7 +21,7 @@ File ▸ Storage Craft… opens photos stored in Storage Craft and sends the edi
   the second comparison and the end of the upload is still replaced.
 
 The client is `crates/storage`. All network and file work runs on its own thread (`Worker`); the window only sends
-requests and reads events. LightCraft and PhotoCraft carry the same client: craft-libs is where shared protocols belong,
+requests, which first note a save in `links.json`, and reads events. LightCraft and PhotoCraft carry the same client: craft-libs is where shared protocols belong,
 but an app's craft-libs pin moves on its own schedule. Change both copies together until it moves there.
 
 ## Connecting
@@ -42,6 +43,10 @@ The server must list the app in `STORAGE_APPS`:
 "lightcraft": {"name": "LightCraft", "clientType": "native", "callbackPath": "/storage/callback"}
 ```
 
+Keeping both versions of a conflict and choosing files from other apps also need a server that has file versioning and
+runs with `STORAGE_VERSIONING_ENABLED=true`. Without it, a save that meets a newer version is refused and stays on this
+computer.
+
 For development, `STORAGE_CRAFT_ORIGIN` names another server. Plain HTTP is accepted only for `127.0.0.1`.
 
 ## Tests
@@ -49,8 +54,8 @@ For development, `STORAGE_CRAFT_ORIGIN` names another server. Plain HTTP is acce
 The tests that need a server start one from a storytold/storagecraft checkout where `npm ci` has run, and skip without it:
 
 ```sh
-STORAGE_CRAFT_REPO=../storagecraft cargo test -p lightcraft-storage
-STORAGE_CRAFT_REPO=../storagecraft cargo test -p lightcraft-ui-egui --lib storage_craft
+STORAGE_CRAFT_REPO="$PWD/../storagecraft" cargo test -p lightcraft-storage
+STORAGE_CRAFT_REPO="$PWD/../storagecraft" cargo test -p lightcraft-ui-egui --lib storage_craft
 ```
 
 ## Limits

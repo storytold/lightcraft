@@ -11,7 +11,7 @@ use ureq::http::Method;
 
 use crate::connect::{AnswerPage, Connect, Intent, hash};
 use crate::http::Http;
-use crate::links::{Attempt, Links, write_atomically};
+use crate::links::{Attempt, Links, replace_unchanged, stamp};
 use crate::{Conflict, Error, Link, PhotoRef, Result};
 
 /// How an app is registered with Storage Craft, and where its copies live.
@@ -173,6 +173,8 @@ struct Decision {
     current_version_id: String,
     #[serde(default)]
     copy_id: Option<String>,
+    #[serde(default)]
+    copy_version_id: Option<String>,
 }
 
 /// The digests of a local file, taken before anything is sent.
@@ -225,9 +227,14 @@ impl Desktop {
         self.links.find(path)
     }
 
-    /// Forgets the link. The local file and Storage Craft keep their contents.
+    /// Forgets the link, and a photo's sidecar with it. The local files and Storage Craft keep their contents.
     pub fn unlink(&mut self, path: &Path) -> Result<()> {
         self.links.remove(path)
+    }
+
+    /// The app moved or renamed these files, each given as from and to. They keep their history.
+    pub fn moved(&mut self, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+        self.links.follow(moves)
     }
 
     pub fn disconnect(&mut self) {
@@ -361,26 +368,38 @@ impl Desktop {
             && !file.granted
             && let Some(found) = self.find_sidecar(&file.name, file.parent.as_deref())?
         {
-            let path = opened.path.with_file_name(local_name(&found.name));
-            let link = match self.link(&path) {
-                Some(link) if link.file == found.id && path.exists() => link.clone(),
+            // The copy may have another name here than the photo has in Storage Craft.
+            let named = opened.path.with_file_name(local_name(&sidecar_name(&file.name, &found.name, &file_name(&opened.path)?)));
+            let known = self.links.all.iter().find(|link| {
+                link.file == found.id
+                    && link.craft_id == account
+                    && link.origin == origin
+                    && link.path.parent() == opened.path.parent()
+                    && link.path.exists()
+            });
+            let link = match known {
+                Some(link) => link.clone(),
                 // Edits made here that were never sent.
-                _ if path.exists() => {
+                None if named.exists() => {
                     opened.newer = true;
                     return Ok(opened);
                 }
-                _ => self.new_link(path.clone(), &found)?,
+                None => self.new_link(named, &found)?,
             };
+            let path = link.path.clone();
             let pulled = self.pull(link)?;
             let conflict = self.link(&path).is_some_and(|link| link.conflict.is_some());
             opened.sidecar_replaced = pulled == Pulled::Replaced;
             opened.newer |= pulled == Pulled::Behind && !conflict;
             opened.conflict |= conflict;
             if let Some((photo, outdated)) = self.photo_link(&found.id)? {
-                opened.sidecar_outdated = outdated;
-                if let Some(link) = self.link(&path).cloned() {
-                    self.links.put(Link { photo: Some(photo), ..link })?;
-                }
+                // Edits still on their way say it better than what Storage Craft recorded before them.
+                let edits = self.link(&path).and_then(|link| link.edits_for.as_ref());
+                opened.sidecar_outdated = match (edits, self.link(&opened.path)) {
+                    (Some(edits), Some(photo)) => edits.version != photo.version,
+                    _ => outdated,
+                };
+                self.links.update(&path, &found.id, |link| link.photo = Some(photo))?;
             }
             opened.sidecar = Some(path);
         }
@@ -388,20 +407,23 @@ impl Desktop {
     }
 
     /// Records that the app saved this copy, so the save is sent later even if
-    /// the app closes before [`Self::save`] finishes.
+    /// the app closes before [`Self::save`] finishes. False when it is not linked.
     pub fn note_saved(&mut self, path: &Path) -> Result<bool> {
-        self.links.reload()?;
-        let Some(link) = self.link(path) else { return Ok(false) };
-        if !link.waiting && link.can_edit {
-            let link = Link { waiting: true, ..link.clone() };
-            self.links.put(link)?;
-        }
-        Ok(true)
+        self.links.note(path)
+    }
+
+    /// Records that the app saved a photo's sidecar, and which photo version the edits were made for (`None`: the one
+    /// here now). Works signed out, and lasts until the edits are sent. False when the photo is not linked.
+    pub fn note_sidecar(&mut self, photo: &Path, sidecar: &Path, version: Option<String>) -> Result<bool> {
+        self.links.note_sidecar(photo, sidecar, version)
     }
 
     /// Sends the local file as a new version based on the one it came from.
     pub fn save(&mut self, path: &Path, autosave: bool) -> Result<Saved> {
         let link = self.owned_link(path)?;
+        if link.edits_for.is_some() {
+            return Ok(self.send_sidecar(path)?.saved);
+        }
         if link.file.is_empty() {
             return self.save_new(path, &link.name);
         }
@@ -436,39 +458,72 @@ impl Desktop {
 
     /// Sends a photo's XMP sidecar and records the photo version it is for.
     pub fn save_sidecar(&mut self, photo: &Path, sidecar: &Path) -> Result<SidecarSaved> {
-        let photo = self.owned_link(photo)?;
-        let saved = match self.link(sidecar).cloned() {
-            Some(mut link) => {
-                self.check_account(&link)?;
-                // Changed edits belong to the photo as it is now. Until that is recorded below, no version is known.
-                if has_unsent(&link)?
-                    && let Some(photo) = &mut link.photo
-                {
-                    photo.version.clear();
-                }
-                self.upload(link, false)?
-            }
-            None => {
-                let name = file_name(sidecar)?;
-                let parent = photo.parent.clone().filter(|_| !photo.granted);
+        self.links.reload()?;
+        if self.link(sidecar).is_none_or(|link| link.edits_for.is_none()) && !self.note_sidecar(photo, sidecar, None)? {
+            return Err(Error::NotLinked);
+        }
+        self.send_sidecar(sidecar)
+    }
+
+    /// Sends what [`Self::note_sidecar`] recorded. A step that fails stays recorded for the next try.
+    fn send_sidecar(&mut self, path: &Path) -> Result<SidecarSaved> {
+        let mut link = self.owned_link(path)?;
+        if !link.can_edit {
+            return Err(Error::ViewOnly);
+        }
+        let photo = self
+            .links
+            .all
+            .iter()
+            .find(|photo| link.photo_id() == Some(&photo.file) && photo.craft_id == link.craft_id && photo.origin == link.origin)
+            .cloned();
+        let shared = self.versioning && photo.as_ref().is_some_and(|photo| !photo.granted);
+        let edits = link.edits_for.clone();
+        let saved = if link.file.is_empty() && link.attempt.is_none() {
+            let photo = photo.as_ref().ok_or(Error::NotLinked)?;
+            if !photo.granted {
+                link.parent.clone_from(&photo.parent);
                 // Someone else added edits for this photo since it was opened.
-                if !photo.granted && self.find_sidecar(&photo.name, parent.as_deref())?.is_some() {
+                if self.find_sidecar(&photo.name, photo.parent.as_deref())?.is_some() {
                     return Err(Error::WouldOverwrite);
                 }
-                self.add(sidecar, &name, parent, None)?
             }
+            link.name = self.untaken(&link.name, link.parent.as_deref())?;
+            self.upload(link, false)?
+        } else if link.waiting {
+            let first = link.file.is_empty();
+            match self.upload(link, false) {
+                // Someone else's file took the name since. The next try looks at it.
+                Err(Error::Refused { status: 409, code, message }) if first && !is_limit(&code) => {
+                    self.links.update(path, "", |link| link.attempt = None)?;
+                    return Err(Error::Refused { status: 409, code, message });
+                }
+                result => result?,
+            }
+        } else {
+            Saved::Unchanged
         };
-        let mut link = self.owned_link(sidecar)?;
-        // Unchanged edits still belong to the photo version they were made for.
-        if saved != Saved::Unchanged || link.photo.as_ref().is_none_or(|photo| photo.version.is_empty()) {
-            let reference = PhotoRef { file: photo.file, version: photo.version };
-            if !photo.granted && self.versioning && !self.link_photo(&link.file, &reference)? {
-                return Ok(SidecarSaved { saved, linked: false });
-            }
-            link.photo = Some(reference);
-            self.links.put(link)?;
+        let Some(noted) = edits else { return Ok(SidecarSaved { saved, linked: shared }) };
+        // Another window may have unlinked it while it was sent.
+        let Some(file) = self.link(path).map(|link| link.file.clone()).filter(|file| !file.is_empty()) else {
+            return Ok(SidecarSaved { saved, linked: false });
+        };
+        let mut reference = noted.clone();
+        if reference.version.is_empty() {
+            reference.version = photo.map(|photo| photo.version).unwrap_or_default();
         }
-        Ok(SidecarSaved { saved, linked: !photo.granted && self.versioning })
+        let linked = shared && self.link_photo(&file, &reference)?;
+        if shared && !linked {
+            reference.version.clear();
+        }
+        self.links.update(path, &file, |link| {
+            link.photo = Some(reference);
+            // A save made meanwhile in another window has its own.
+            if link.edits_for.as_ref() == Some(&noted) {
+                link.edits_for = None;
+            }
+        })?;
+        Ok(SidecarSaved { saved, linked })
     }
 
     /// Downloads a newer version if this copy has no unsent changes. Returns
@@ -484,6 +539,7 @@ impl Desktop {
 
     pub fn resolve(&mut self, path: &Path, action: Resolution) -> Result<Resolved> {
         let mut link = self.owned_link(path)?;
+        let file = link.file.clone();
         let Some(conflict) = link.conflict.clone() else { return Err(Error::Protocol("there is no conflict to resolve")) };
         // Otherwise the next save would carry unsent edits over the version just chosen.
         if action == Resolution::UseTheirs && has_unsent(&link)? {
@@ -500,10 +556,10 @@ impl Desktop {
                 match action {
                     Resolution::UseMine => {
                         link.version = decision.current_version_id;
-                        self.links.put(link)?;
+                        self.keep(&file, &link)?;
                     }
                     Resolution::UseTheirs => {
-                        self.links.put(link.clone())?;
+                        self.keep(&file, &link)?;
                         return match self.pull(link)? {
                             Pulled::Behind => Err(Error::UnsavedChanges),
                             pulled => Ok(Resolved { path: path.into(), replaced: pulled == Pulled::Replaced, undecided: false }),
@@ -511,10 +567,15 @@ impl Desktop {
                     }
                     Resolution::KeepBoth => {
                         link.file = decision.copy_id.ok_or(Error::Protocol("the copy has no ID"))?;
-                        (link.version, link.granted, link.attempt) = (String::new(), false, None);
-                        self.links.put(link.clone())?;
-                        // The copy exists either way. The next save asks again if this fails.
-                        let _ = self.describe(&mut link);
+                        // Not whatever is current by the time of the next save: that may be someone else's.
+                        link.version = decision.copy_version_id.ok_or(Error::Protocol("the copy has no version"))?;
+                        (link.granted, link.attempt) = (false, None);
+                        self.keep(&file, &link)?;
+                        // The copy exists either way, so a failure here only leaves the old name.
+                        if let Ok(item) = self.item(&link.file) {
+                            (link.name, link.parent) = (item.name, item.parent_id);
+                            self.keep(&link.file, &link)?;
+                        }
                     }
                 }
                 Ok(Resolved { path: path.into(), replaced: false, undecided: false })
@@ -531,7 +592,7 @@ impl Desktop {
                 let current = item.version_id.ok_or(Error::Protocol("the file has no version"))?;
                 link.conflict =
                     (code != "conflict_resolved" && current != conflict.version).then_some(Conflict { version: conflict.version, current });
-                self.links.put(link)?;
+                self.keep(&file, &link)?;
                 Err(Error::Refused { status: 409, code, message })
             }
             Err(error) => Err(error),
@@ -547,7 +608,7 @@ impl Desktop {
             .all
             .iter()
             .filter(|link| link.craft_id == account && link.origin == origin)
-            .filter(|link| link.waiting && link.can_edit && link.path.exists())
+            .filter(|link| link.is_unsent() && link.can_edit && link.path.exists())
             .map(|link| link.path.clone())
             .collect()
     }
@@ -598,20 +659,21 @@ impl Desktop {
             waiting: false,
             conflict: None,
             photo: None,
+            edits_for: None,
             attempt: None,
         })
     }
 
-    fn item(&mut self, id: &str) -> Result<Item> {
-        self.call(Method::GET, &format!("/v1/items/{id}"), &[], None)
+    /// Stores what a transfer changed in the link that led to `file`, unless it was unlinked meanwhile.
+    fn keep(&mut self, file: &str, link: &Link) -> Result<()> {
+        self.links.update(&link.path, file, |old| {
+            *old = Link { photo: old.photo.take(), edits_for: old.edits_for.take(), ..link.clone() };
+        })?;
+        Ok(())
     }
 
-    /// Reads the file's name and current version into a link that has none yet.
-    fn describe(&mut self, link: &mut Link) -> Result<()> {
-        let item = self.item(&link.file)?;
-        link.version = item.version_id.ok_or(Error::Protocol("the file has no version"))?;
-        (link.name, link.parent) = (item.name, item.parent_id);
-        self.links.put(link.clone())
+    fn item(&mut self, id: &str) -> Result<Item> {
+        self.call(Method::GET, &format!("/v1/items/{id}"), &[], None)
     }
 
     /// A name in `folder` that no other local copy uses.
@@ -627,21 +689,28 @@ impl Desktop {
     /// Downloads the current version unless the copy already has it. A copy
     /// with unsent changes is left alone.
     fn pull(&mut self, mut link: Link) -> Result<Pulled> {
+        let new = self.link(&link.path).is_none_or(|known| known.file != link.file);
         let item = self.item(&link.file)?;
         let current = item.version_id.clone().ok_or(Error::Protocol("the file has no version"))?;
         link.name = item.name;
         link.parent = item.parent_id;
         link.can_edit = item.capabilities.can_edit;
         // Someone may have settled the conflict in Storage Craft.
-        if link.conflict.is_some() && (item.open_conflicts == Some(0) || current == link.version) {
+        let settled = link.conflict.is_some() && (item.open_conflicts == Some(0) || current == link.version);
+        if settled {
             link.conflict = None;
         }
+        // Only what was asked for here: another window may have saved the copy meanwhile.
+        self.links.update(&link.path, &link.file, |old| {
+            (old.name, old.parent, old.can_edit) = (link.name.clone(), link.parent.clone(), link.can_edit);
+            if settled {
+                old.conflict = None;
+            }
+        })?;
         if current == link.version && link.path.exists() {
-            self.links.put(link)?;
             return Ok(Pulled::Current);
         }
         if link.conflict.is_some() || has_unsent(&link)? {
-            self.links.put(link)?;
             return Ok(Pulled::Behind);
         }
         let result = self.http.download(&format!("/v1/items/{}/content", link.file), item.size.unwrap_or_default());
@@ -667,11 +736,17 @@ impl Desktop {
             Ok(())
         };
         // The app may have saved this copy while the download ran.
-        write_atomically(&link.path, receive, || if has_unsent(&link)? { Err(Error::UnsavedChanges) } else { Ok(()) })?;
+        replace_unchanged(&link.path, receive, || has_unsent(&link))?;
         link.version = version;
         link.synced = URL_SAFE_NO_PAD.encode(hasher.finalize());
         (link.waiting, link.conflict, link.attempt) = (false, None, None);
-        self.links.put(link)?;
+        if new {
+            self.links.put(link)?;
+        } else {
+            self.keep(&link.file, &link)?;
+            // Edits that came from Storage Craft have their photo version there.
+            self.links.update(&link.path, &link.file, |link| link.edits_for = None)?;
+        }
         Ok(Pulled::Replaced)
     }
 
@@ -745,11 +820,9 @@ impl Desktop {
     fn add(&mut self, path: &Path, name: &str, parent: Option<String>, attempt: Option<Attempt>) -> Result<Saved> {
         let name = match &attempt {
             Some(attempt) => attempt.name.clone(),
-            None => {
-                let taken = self.siblings(parent.as_deref())?.into_iter().map(|item| item.name.to_lowercase()).collect::<Vec<_>>();
-                free_name(name, &taken)
-            }
+            None => self.untaken(name, parent.as_deref())?,
         };
+        std::fs::File::open(path)?;
         let link = Link {
             path: path.into(),
             origin: self.http.origin.to_string(),
@@ -764,9 +837,17 @@ impl Desktop {
             waiting: true,
             conflict: None,
             photo: None,
+            edits_for: None,
             attempt,
         };
+        self.links.put(link.clone())?;
         self.upload(link, false)
+    }
+
+    /// `name`, or a numbered one if the folder has it already.
+    fn untaken(&mut self, name: &str, parent: Option<&str>) -> Result<String> {
+        let taken = self.siblings(parent)?.into_iter().map(|item| item.name.to_lowercase()).collect::<Vec<_>>();
+        Ok(free_name(name, &taken))
     }
 
     /// Continues this copy as a new file in this app's folder. The link stays
@@ -777,13 +858,13 @@ impl Desktop {
         let result = self.add(&path, &copy_name(&original.name), None, attempt);
         if result.is_err() {
             let attempt = self.link(&path).and_then(|link| link.attempt.clone());
-            self.links.put(Link { attempt, ..original })?;
+            self.keep("", &Link { attempt, ..original })?;
         }
         result
     }
 
     /// The answer to an earlier upload may have been lost. If it finished, the
-    /// next save continues from it; otherwise its reserved space is returned.
+    /// next save continues from it; otherwise its reserved space is returned. The attempt stays when its fate is unknown.
     fn settle(&mut self, link: &mut Link) -> Result<()> {
         let Some(attempt) = link.attempt.clone() else { return Ok(()) };
         let upload = match self.begin(link, &attempt) {
@@ -793,6 +874,7 @@ impl Desktop {
         };
         if upload.status == "open" {
             let _ = self.http.json::<Value>(Method::DELETE, &format!("/v1/uploads/{}", upload.id), &[], None);
+            link.attempt = None;
             return Ok(());
         }
         let receipt: Receipt = self.call(Method::POST, &format!("/v1/uploads/{}/complete", upload.id), &[], None)?;
@@ -803,16 +885,15 @@ impl Desktop {
     /// Creates the file, or adds a version based on `link.version`.
     fn upload(&mut self, mut link: Link, autosave: bool) -> Result<Saved> {
         let mut source = Source::open(&link.path)?;
-        if source.sha256 == link.synced {
+        // The file that the stored link leads to, which the first upload of a new one changes.
+        let mut file = link.file.clone();
+        if source.sha256 == link.synced && link.attempt.is_none() {
             link.waiting = false;
-            self.links.put(link)?;
+            self.keep(&file, &link)?;
             return Ok(Saved::Unchanged);
         }
         link.waiting = true;
-        self.links.put(link.clone())?;
-        if !link.file.is_empty() && link.version.is_empty() {
-            self.describe(&mut link)?;
-        }
+        self.keep(&file, &link)?;
         let new_attempt = |link: &Link| Attempt {
             key: uuid::Uuid::new_v4().to_string(),
             sha256: source.sha256.clone(),
@@ -823,15 +904,22 @@ impl Desktop {
         let retry = link.attempt.as_ref().is_some_and(|attempt| attempt.sha256 == source.sha256 && attempt.name == link.name);
         if !retry {
             self.settle(&mut link)?;
+            // Contents that were put back count as unchanged only once no other upload can have replaced them.
+            if source.sha256 == link.synced && link.attempt.is_none() {
+                link.waiting = false;
+                self.keep(&file, &link)?;
+                return Ok(if link.conflict.is_some() { Saved::Conflict } else { Saved::Unchanged });
+            }
             link.waiting = true;
             link.attempt = Some(new_attempt(&link));
         }
-        self.links.put(link.clone())?;
+        self.keep(&file, &link)?;
+        file.clone_from(&link.file);
         let mut begun = self.begin_current(&link);
         if retry && matches!(&begun, Err(Error::Refused { status: 404 | 409 | 410, code, .. }) if !is_limit(code)) {
             // The earlier attempt expired, or was sent with different details.
             link.attempt = Some(new_attempt(&link));
-            self.links.put(link.clone())?;
+            self.keep(&file, &link)?;
             begun = self.begin_current(&link);
         }
         let upload = begun?;
@@ -873,7 +961,7 @@ impl Desktop {
         };
         accept(&mut link, receipt, source.sha256);
         let saved = if link.conflict.is_some() { Saved::Conflict } else { Saved::Current };
-        self.links.put(link)?;
+        self.keep(&file, &link)?;
         Ok(saved)
     }
 
@@ -905,7 +993,7 @@ impl Desktop {
         // The reservation would hold the owner's space for a day.
         let _ = self.http.json::<Value>(Method::DELETE, &format!("/v1/uploads/{}", upload.id), &[], None);
         link.attempt = None;
-        self.links.put(link.clone())?;
+        self.keep(&link.file, link)?;
         Err(Error::WouldOverwrite)
     }
 }
@@ -920,13 +1008,12 @@ fn accept(link: &mut Link, receipt: Receipt, sha256: String) {
 
 /// Whether the local file differs from the version it came from. A missing file
 /// has nothing to lose. One written while it was read counts as changed.
-fn has_unsent(link: &Link) -> Result<bool> {
+pub(crate) fn has_unsent(link: &Link) -> Result<bool> {
     if !link.path.try_exists()? {
         return Ok(false);
     }
-    let stamp = || std::fs::metadata(&link.path).and_then(|data| Ok((data.len(), data.modified()?)));
-    let before = stamp()?;
-    Ok(Source::open(&link.path)?.sha256 != link.synced || stamp()? != before)
+    let before = stamp(&link.path)?;
+    Ok(Source::open(&link.path)?.sha256 != link.synced || stamp(&link.path)? != before)
 }
 
 /// The refusals that a new request key cannot change.
@@ -934,8 +1021,15 @@ fn is_limit(code: &str) -> bool {
     matches!(code, "version_limit" | "quota_exceeded")
 }
 
-fn file_name(path: &Path) -> Result<String> {
+pub(crate) fn file_name(path: &Path) -> Result<String> {
     Ok(path.file_name().ok_or_else(|| Error::Disk("the file has no name".into()))?.to_string_lossy().into_owned())
+}
+
+/// The name `sidecar` gets when its photo `from` is called `to`: `a.xmp` becomes `b.xmp`, and `a.arw.xmp` `b.arw.xmp`.
+pub fn sidecar_name(from: &str, sidecar: &str, to: &str) -> String {
+    let (stem, extension) = split(sidecar);
+    let to = if stem.to_lowercase() == from.to_lowercase() { to } else { split(to).0 };
+    format!("{to}{extension}")
 }
 
 fn split(name: &str) -> (&str, &str) {

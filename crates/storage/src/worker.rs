@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use crate::links::Links;
 use crate::{Desktop, Error, Intent, Link, Opened, Options, RemoteFile, Resolution, Resolved, Result, Saved, SidecarSaved};
 
 /// Work for the background thread, done in order.
@@ -33,6 +34,17 @@ pub enum Request {
     SaveSidecar {
         photo: PathBuf,
         sidecar: PathBuf,
+    },
+    /// The app wrote a photo's sidecar, and a request to send it follows later.
+    NoteSidecar {
+        photo: PathBuf,
+        sidecar: PathBuf,
+        /// The photo version the edits were made for. `None` is the one here now.
+        version: Option<String>,
+    },
+    /// The app moved or renamed these files, each given as from and to.
+    Moved {
+        files: Vec<(PathBuf, PathBuf)>,
     },
     Refresh {
         path: PathBuf,
@@ -87,28 +99,22 @@ pub struct Snapshot {
     pub connecting: bool,
 }
 
-/// What the worker remembers between requests.
-#[derive(Default)]
-struct Kept {
-    /// New sidecars that could not be sent yet. Linked ones are remembered on disk.
-    sidecars: Vec<(PathBuf, PathBuf)>,
-    /// The last search, so that a refreshed list still answers it.
-    query: String,
-}
-
 /// Runs a [`Desktop`] on its own thread.
 pub struct Worker {
     requests: Sender<Request>,
     events: Receiver<Event>,
     snapshot: Arc<Mutex<Snapshot>>,
     stop: Arc<AtomicBool>,
+    folder: PathBuf,
 }
 
 impl Worker {
     /// `wake` runs after each event, for example to ask for a new frame.
     pub fn start(options: Options, wake: impl Fn() + Send + 'static) -> Result<Self> {
+        let folder = options.folder.clone();
         let mut desktop = Desktop::new(options)?;
-        let mut kept = Kept::default();
+        // The last search, so that a refreshed list still answers it.
+        let mut query = String::new();
         let (requests, inbox) = channel::<Request>();
         let (outbox, events) = channel();
         let snapshot = Arc::new(Mutex::new(Snapshot { links: desktop.links().to_vec(), ..Snapshot::default() }));
@@ -132,17 +138,27 @@ impl Worker {
                     stopping.store(false, Ordering::Relaxed);
                 }
                 publish(&desktop, true, connecting);
-                run(&mut desktop, &mut kept, request, &stopping, &|desktop| publish(desktop, true, false), &mut |event| {
+                run(&mut desktop, &mut query, request, &stopping, &|desktop| publish(desktop, true, false), &mut |event| {
                     let _ = outbox.send(event);
                     wake();
                 });
                 publish(&desktop, false, false);
             }
         })?;
-        Ok(Self { requests, events, snapshot, stop })
+        Ok(Self { requests, events, snapshot, stop, folder })
     }
 
+    /// Queues `request`. That a file was saved is on disk before this returns, because the app may quit while the
+    /// request waits behind a transfer.
     pub fn send(&self, request: Request) {
+        // The thread does the same when it gets there, and reports what fails.
+        let _ = match &request {
+            Request::Saved { path, .. } | Request::Noted { path } => Links::open(&self.folder).and_then(|mut links| links.note(path)),
+            Request::NoteSidecar { photo, sidecar, version } => {
+                Links::open(&self.folder).and_then(|mut links| links.note_sidecar(photo, sidecar, version.clone()))
+            }
+            _ => Ok(false),
+        };
         let _ = self.requests.send(request);
     }
 
@@ -166,7 +182,7 @@ impl Drop for Worker {
     }
 }
 
-fn run(desktop: &mut Desktop, kept: &mut Kept, request: Request, stop: &AtomicBool, connected: &dyn Fn(&Desktop), emit: &mut dyn FnMut(Event)) {
+fn run(desktop: &mut Desktop, query: &mut String, request: Request, stop: &AtomicBool, connected: &dyn Fn(&Desktop), emit: &mut dyn FnMut(Event)) {
     let path = match &request {
         Request::Saved { path, .. }
         | Request::Noted { path }
@@ -175,17 +191,17 @@ fn run(desktop: &mut Desktop, kept: &mut Kept, request: Request, stop: &AtomicBo
         | Request::Resolve { path, .. }
         | Request::SaveSeparately { path }
         | Request::Unlink { path } => Some(path.clone()),
-        Request::SaveSidecar { sidecar, .. } => Some(sidecar.clone()),
+        Request::SaveSidecar { sidecar, .. } | Request::NoteSidecar { sidecar, .. } => Some(sidecar.clone()),
         _ => None,
     };
-    if let Err(error) = perform(desktop, kept, request, stop, connected, emit) {
+    if let Err(error) = perform(desktop, query, request, stop, connected, emit) {
         emit(Event::Failed { path, error });
     }
 }
 
 fn perform(
     desktop: &mut Desktop,
-    kept: &mut Kept,
+    query: &mut String,
     request: Request,
     stop: &AtomicBool,
     connected: &dyn Fn(&Desktop),
@@ -199,23 +215,18 @@ fn perform(
             connected(desktop);
             emit(Event::Connected);
             // The waiting saves do not depend on the list.
-            if let Err(error) = list(desktop, &kept.query, emit) {
+            if let Err(error) = list(desktop, query, emit) {
                 emit(Event::Failed { path: None, error });
             }
             // Saves made while signed out go now, each with its own result.
-            for (photo, sidecar) in std::mem::take(&mut kept.sidecars) {
-                if let Err(error) = save_sidecar(desktop, &mut kept.sidecars, photo, sidecar.clone(), emit) {
-                    emit(Event::Failed { path: Some(sidecar), error });
-                }
-            }
             for path in desktop.unsent() {
                 save(desktop, path, false, emit);
             }
         }
         Request::Disconnect => desktop.disconnect(),
-        Request::Files { query } => {
-            kept.query = query;
-            list(desktop, &kept.query, emit)?;
+        Request::Files { query: wanted } => {
+            *query = wanted;
+            list(desktop, query, emit)?;
         }
         Request::Open { file, sidecar } => emit(Event::Opened(desktop.open(&file, sidecar)?)),
         Request::Saved { path, autosave } => {
@@ -230,17 +241,22 @@ fn perform(
             let saved = desktop.save_new(&path, &name)?;
             emit(Event::Saved { path, saved });
             // The new file belongs in the list. The save itself worked, so a failure here is not one.
-            let _ = list(desktop, &kept.query, emit);
+            let _ = list(desktop, query, emit);
         }
         Request::SaveSidecar { photo, sidecar } => {
-            save_sidecar(desktop, &mut kept.sidecars, photo, sidecar, emit)?;
+            let saved = desktop.save_sidecar(&photo, &sidecar)?;
+            emit(Event::SidecarSaved { path: sidecar, saved });
         }
+        Request::NoteSidecar { photo, sidecar, version } => {
+            desktop.note_sidecar(&photo, &sidecar, version)?;
+        }
+        Request::Moved { files } => desktop.moved(&files)?,
         Request::Refresh { path } => emit(Event::Refreshed(desktop.refresh(&path)?)),
         Request::Resolve { path, action } => emit(Event::Resolved(desktop.resolve(&path, action)?)),
         Request::SaveSeparately { path } => {
             let saved = desktop.save_separately(&path)?;
             emit(Event::Saved { path, saved });
-            let _ = list(desktop, &kept.query, emit);
+            let _ = list(desktop, query, emit);
         }
         Request::Unlink { path } => desktop.unlink(&path)?,
     }
@@ -250,27 +266,6 @@ fn perform(
 fn list(desktop: &mut Desktop, query: &str, emit: &mut dyn FnMut(Event)) -> Result<()> {
     let files = desktop.files(query)?;
     emit(Event::Files { files, more: desktop.more() });
-    Ok(())
-}
-
-/// Sends a sidecar, or keeps it for the next connection when Storage Craft is out of reach.
-fn save_sidecar(
-    desktop: &mut Desktop,
-    waiting: &mut Vec<(PathBuf, PathBuf)>,
-    photo: PathBuf,
-    sidecar: PathBuf,
-    emit: &mut dyn FnMut(Event),
-) -> Result<()> {
-    desktop.note_saved(&sidecar)?;
-    match desktop.save_sidecar(&photo, &sidecar) {
-        Ok(saved) => emit(Event::SidecarSaved { path: sidecar, saved }),
-        Err(error) => {
-            if matches!(error, Error::SignIn | Error::Offline(_)) && !waiting.iter().any(|(_, held)| *held == sidecar) {
-                waiting.push((photo, sidecar));
-            }
-            return Err(error);
-        }
-    }
     Ok(())
 }
 

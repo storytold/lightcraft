@@ -239,7 +239,7 @@ fn saves_made_while_signed_out_are_sent_after_connecting() {
     let folder = tempfile::tempdir().unwrap();
     let mut app = server.app("photocraft", folder.path());
     server.connect(&mut app, &[]);
-    let large = write(folder.path(), "large.psd", &"0123456789abcdef".repeat(600_000));
+    let large = write(folder.path(), "large.psd", &large("large")[..10_000_000]);
     app.save_new(&large, "large.psd").unwrap();
     app.disconnect();
     std::fs::write(&large, "edited offline").unwrap();
@@ -249,7 +249,11 @@ fn saves_made_while_signed_out_are_sent_after_connecting() {
     let file = app.link(&large).unwrap().file.clone();
     drop(app);
 
+    // The mark is on disk before the worker gets to it, which may be never.
+    edit_links(folder.path(), |links| links[0]["waiting"] = Value::Bool(false));
     let worker = Worker::start(server.options("photocraft", folder.path()), || {}).unwrap();
+    worker.send(Request::Noted { path: large.clone() });
+    assert!(server.app("photocraft", folder.path()).link(&large).unwrap().waiting);
     worker.send(Request::Connect(Intent::Workspace));
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut saved = None;
@@ -320,25 +324,120 @@ fn a_save_after_a_lost_answer_does_not_conflict_with_itself() {
     let file = app.link(&mine).unwrap().file.clone();
 
     // The links as they are on disk while the save runs: what a crash before the answer leaves.
-    std::fs::write(&mine, "0123456789abcdef".repeat(1_000_000)).unwrap();
+    std::fs::write(&mine, large("b")).unwrap();
     let stored = folder.path().join("photocraft/links.json");
-    let during = std::thread::scope(|scope| {
-        let seen = scope.spawn(|| {
-            loop {
-                let links = std::fs::read_to_string(&stored).unwrap_or_default();
-                if serde_json::from_str::<Value>(&links).is_ok_and(|links| links[0]["attempt"].is_object()) {
-                    return links;
-                }
-            }
-        });
-        assert_eq!(app.save(&mine, false), Ok(Saved::Current));
-        seen.join().unwrap()
-    });
+    let (saved, during) = while_sending(&mut app, &mine, &stored, || text(&stored));
+    assert_eq!(saved, Ok(Saved::Current));
     std::fs::write(&stored, during).unwrap();
 
     std::fs::write(&mine, "next").unwrap();
     assert_eq!(app.save(&mine, false), Ok(Saved::Current));
     assert_eq!(server.versions(&file).len(), 3);
+
+    // Going back to the contents before the lost save is a save too.
+    std::fs::write(&mine, large("c")).unwrap();
+    let (_, during) = while_sending(&mut app, &mine, &stored, || text(&stored));
+    std::fs::write(&stored, during).unwrap();
+    std::fs::write(&mine, "next").unwrap();
+    assert_eq!(app.save(&mine, false), Ok(Saved::Current));
+    assert_eq!(app.save(&mine, false), Ok(Saved::Unchanged));
+    let mut other = server.app("photocraft", &folder.path().join("laptop"));
+    server.connect(&mut other, &[]);
+    let copy = named(&mut other, "b.psd");
+    assert_eq!(text(&other.open(&copy, false).unwrap().path), "next");
+}
+
+/// Contents that take a moment to send.
+fn large(text: &str) -> String {
+    text.repeat(16_000_000)
+}
+
+/// Saves `path`, and runs `then` once its upload has begun.
+fn while_sending<T: Send>(app: &mut Desktop, path: &Path, links: &Path, then: impl FnOnce() -> T + Send) -> (lightcraft_storage::Result<Saved>, T) {
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let seen = scope.spawn(move || {
+            ready.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let sending = |links: Value| links.as_array().is_some_and(|links| links.iter().any(|link| link["attempt"].is_object()));
+            while !std::fs::read(links).is_ok_and(|bytes| serde_json::from_slice(&bytes).is_ok_and(sending)) {
+                assert!(std::time::Instant::now() < deadline, "the upload was not seen");
+            }
+            then()
+        });
+        started.recv().unwrap();
+        let saved = app.save(path, false);
+        (saved, seen.join().unwrap())
+    })
+}
+
+#[test]
+fn a_file_unlinked_while_it_is_sent_stays_unlinked() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut app = server.app("photocraft", folder.path());
+    server.connect(&mut app, &[]);
+    let mine = write(folder.path(), "c.psd", "base");
+    app.save_new(&mine, "c.psd").unwrap();
+    let mut window = server.app("photocraft", folder.path());
+    std::fs::write(&mine, large("d")).unwrap();
+    let links = folder.path().join("photocraft/links.json");
+    let (saved, unlinked) = while_sending(&mut app, &mine, &links, || window.unlink(&mine));
+    assert_eq!((saved, unlinked), (Ok(Saved::Current), Ok(())));
+    assert!(app.link(&mine).is_none());
+    assert_eq!(app.save(&mine, false), Err(Error::NotLinked));
+}
+
+#[test]
+fn edits_made_offline_keep_their_photo_version_through_a_restart_and_a_rename() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut first = server.app("lightcraft", folder.path());
+    server.connect(&mut first, &[]);
+    let photo = write(folder.path(), "DSC1.ARW", "raw");
+    first.save_new(&photo, "DSC1.ARW").unwrap();
+    first.disconnect();
+    // The first edits of a photo have no link of their own yet.
+    let xmp = write(folder.path(), "DSC1.xmp", "<one>");
+    assert!(first.note_sidecar(&photo, &xmp, None).unwrap());
+    assert_eq!(first.save_sidecar(&photo, &xmp), Err(Error::SignIn));
+    drop(first);
+    let (photo, xmp) = {
+        let moved = [folder.path().join("Trip.ARW"), folder.path().join("Trip.xmp")];
+        std::fs::rename(&photo, &moved[0]).unwrap();
+        std::fs::rename(&xmp, &moved[1]).unwrap();
+        let mut app = server.app("lightcraft", folder.path());
+        app.moved(&[(photo, moved[0].clone()), (xmp, moved[1].clone())]).unwrap();
+        moved.into()
+    };
+
+    let mut first = server.app("lightcraft", folder.path());
+    server.connect(&mut first, &[]);
+    assert_eq!(first.unsent(), std::slice::from_ref(&xmp));
+    assert_eq!(first.save(&xmp, false), Ok(Saved::Current));
+    assert!(first.unsent().is_empty());
+
+    // Another computer finds them beside the photo's stored name, and moves the photo on.
+    let mut second = server.app("lightcraft", &folder.path().join("laptop"));
+    server.connect(&mut second, &[]);
+    let file = named(&mut second, "DSC1.ARW");
+    let opened = second.open(&file, true).unwrap();
+    assert_eq!((opened.sidecar.as_deref().map(text).as_deref(), opened.sidecar_outdated), (Some("<one>"), false));
+    std::fs::write(&opened.path, "retouched").unwrap();
+    second.save(&opened.path, false).unwrap();
+
+    // Edits made before the new photo arrived here still belong to the old one.
+    std::fs::write(&xmp, "<two>").unwrap();
+    first.note_sidecar(&photo, &xmp, None).unwrap();
+    server.connect(&mut first, &[]);
+    assert!(first.open(&file, false).unwrap().replaced);
+    assert_eq!(first.save_sidecar(&photo, &xmp).unwrap().saved, Saved::Current);
+    let opened = first.open(&file, true).unwrap();
+    assert_eq!((opened.sidecar, opened.sidecar_outdated), (Some(xmp.clone()), true));
+
+    // Unlinking the photo leaves nothing behind that a different Craft ID could not use.
+    first.unlink(&photo).unwrap();
+    assert!(first.links().is_empty() && xmp.exists());
 }
 
 #[test]

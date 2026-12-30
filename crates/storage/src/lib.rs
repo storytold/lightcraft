@@ -17,7 +17,7 @@ mod links;
 mod worker;
 
 pub use connect::{AnswerPage, Connect, Intent};
-pub use desktop::{Desktop, Opened, Options, RemoteFile, Resolution, Resolved, Saved, SidecarSaved};
+pub use desktop::{Desktop, Opened, Options, RemoteFile, Resolution, Resolved, Saved, SidecarSaved, sidecar_name};
 pub use links::{Conflict, Link, PhotoRef, same_file};
 pub use worker::{Event, Request, Snapshot, Worker};
 

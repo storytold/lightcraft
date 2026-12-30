@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use lightcraft_storage::Options;
+use lightcraft_storage::{Desktop, Intent, Options};
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
@@ -95,12 +95,15 @@ fn sent(app: &LightcraftApp) -> bool {
     idle(app) && connection(app).snapshot.links.iter().any(|link| link.photo.is_some() && !link.waiting)
 }
 
+fn picture(width: usize) -> Vec<u8> {
+    let data = (0..width * 32).map(|i| [(i % width * 3) as u8, (i / width * 7) as u8, 90, 255]).collect();
+    let image = lightcraft_raster::Rgba8 { width, height: 32, data };
+    lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap()
+}
+
 fn photo(folder: &Path) -> PathBuf {
-    let data = (0..48 * 32).map(|i| [(i % 48 * 5) as u8, (i / 48 * 7) as u8, 90, 255]).collect();
-    let image = lightcraft_raster::Rgba8 { width: 48, height: 32, data };
-    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
     let path = folder.join("beach.png");
-    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&path, picture(48)).unwrap();
     path
 }
 
@@ -154,6 +157,52 @@ fn two_people_edit_one_photo_and_choose_the_current_edits() {
     assert_eq!(server.versions(&sidecar).len(), 3, "my edits stay in history");
     assert_eq!(server.versions(&file).len(), 1, "the photo itself never changes");
     assert_eq!(std::fs::read(&original).unwrap(), bytes);
+}
+
+#[test]
+fn a_renamed_photo_keeps_its_link_and_takes_in_a_new_photo_and_its_edits_together() {
+    let Some(server) = Server::start(true) else { return };
+    let folder = tempfile::tempdir().unwrap();
+    let mut mine = Person::new(folder.path(), Some(server.options("lightcraft", folder.path())));
+    let id = mine.command("library.import", json!({"paths": [photo(folder.path())], "mode": "add"}))["imported"][0].clone();
+    mine.command("library.select", json!({"ids": [id]}));
+    mine.edit("First");
+    mine.connect(&server);
+    mine.click("button:storageAdd");
+    mine.until("added", sent);
+
+    mine.command("photo.rename", json!({"ids": [id], "template": "shore"}));
+    mine.edit("Second");
+    mine.until("sent again", |app| {
+        sent(app) && connection(app).snapshot.links.iter().filter(|link| link.path.with_extension("") == folder.path().join("shore")).count() == 2
+    });
+    let links = connection(&mine.h.app).snapshot.links.clone();
+    let sidecar = links.iter().find(|link| link.photo.is_some()).unwrap();
+    mine.until("both versions", |_| server.versions(&sidecar.file).len() == 2);
+
+    // Another computer changes the photo and its edits.
+    let mut other = Desktop::new(server.options("lightcraft", &folder.path().join("other"))).unwrap();
+    let connect = other.begin_connect(Intent::Workspace).unwrap();
+    let page = connect.url.to_string();
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.approve(&page, &[]));
+        other.finish_connect(connect, &Default::default()).unwrap();
+    });
+    let file = other.files("beach").unwrap().into_iter().find(|file| file.name == "beach.png").unwrap();
+    let opened = other.open(&file, true).unwrap();
+    let (theirs, edits) = (opened.path, opened.sidecar.unwrap());
+    std::fs::write(&theirs, picture(64)).unwrap();
+    other.save(&theirs, false).unwrap();
+    std::fs::write(&edits, std::fs::read_to_string(&edits).unwrap().replace("Second", "Third")).unwrap();
+    other.save_sidecar(&theirs, &edits).unwrap();
+
+    mine.click("button:storageDisconnect");
+    mine.connect(&server);
+    mine.click("button:storageLatest");
+    mine.until("both arrive", |app| {
+        let photo = app.session.catalog.photo(app.session.active().unwrap()).unwrap();
+        photo.meta.title == "Third" && photo.width == 64
+    });
 }
 
 #[test]

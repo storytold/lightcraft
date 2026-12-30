@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
+use crate::desktop::{file_name, has_unsent, sidecar_name};
 use crate::{Error, Result};
+
+const PREFIX: &str = ".storage-craft-";
 
 /// A save that is stored in Storage Craft beside someone else's newer version.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,8 +65,23 @@ pub struct Link {
     pub conflict: Option<Conflict>,
     #[serde(default)]
     pub photo: Option<PhotoRef>,
+    /// What a sidecar's latest edits were made for, until Storage Craft has recorded it.
+    #[serde(default)]
+    pub edits_for: Option<PhotoRef>,
     #[serde(default)]
     pub(crate) attempt: Option<Attempt>,
+}
+
+impl Link {
+    /// The Storage Craft ID of the photo that this sidecar belongs to.
+    pub fn photo_id(&self) -> Option<&str> {
+        self.edits_for.as_ref().or(self.photo.as_ref()).map(|photo| photo.file.as_str())
+    }
+
+    /// Part of a save has not reached Storage Craft yet.
+    pub fn is_unsent(&self) -> bool {
+        self.waiting || self.edits_for.is_some()
+    }
 }
 
 /// The links of one app, in `links.json` in its Storage Craft folder.
@@ -98,8 +117,88 @@ impl Links {
         })
     }
 
+    /// Changes the link for `path` if it still leads to `file`. Another window may have unlinked it, and it stays so.
+    pub(crate) fn update(&mut self, path: &Path, file: &str, edit: impl FnOnce(&mut Link)) -> Result<bool> {
+        let mut found = false;
+        self.change(|all| {
+            if let Some(link) = all.iter_mut().find(|link| link.file == file && same_file(&link.path, path)) {
+                edit(link);
+                found = true;
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Removes a link, and those of a photo's sidecars.
     pub(crate) fn remove(&mut self, path: &Path) -> Result<()> {
-        self.change(|all| all.retain(|link| !same_file(&link.path, path)))
+        self.change(|all| {
+            let Some(at) = all.iter().position(|link| same_file(&link.path, path)) else { return };
+            let gone = all.remove(at);
+            all.retain(|link| {
+                gone.file.is_empty() || link.photo_id() != Some(&gone.file) || link.craft_id != gone.craft_id || link.origin != gone.origin
+            });
+        })
+    }
+
+    /// Follows files that the app moved, all at once so that two can trade names.
+    pub(crate) fn follow(&mut self, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+        self.change(|all| {
+            for link in all {
+                if let Some((_, to)) = moves.iter().find(|(from, _)| same_file(from, &link.path)) {
+                    link.path.clone_from(to);
+                }
+            }
+        })
+    }
+
+    /// See [`crate::Desktop::note_saved`].
+    pub(crate) fn note(&mut self, path: &Path) -> Result<bool> {
+        self.reload()?;
+        let Some(link) = self.find(path) else { return Ok(false) };
+        if !link.waiting && link.can_edit {
+            let file = link.file.clone();
+            self.update(path, &file, |link| link.waiting = true)?;
+        }
+        Ok(true)
+    }
+
+    /// See [`crate::Desktop::note_sidecar`].
+    pub(crate) fn note_sidecar(&mut self, photo: &Path, sidecar: &Path, version: Option<String>) -> Result<bool> {
+        self.reload()?;
+        let Some(photo) = self.find(photo).filter(|photo| !photo.file.is_empty()).cloned() else { return Ok(false) };
+        let edits = PhotoRef { file: photo.file, version: version.unwrap_or(photo.version) };
+        match self.find(sidecar).cloned() {
+            Some(link) if !link.can_edit => {}
+            Some(link) => {
+                // Unchanged edits still belong to the photo version they were made for.
+                let changed = link.attempt.is_some() || has_unsent(&link)?;
+                self.update(sidecar, &link.file, |link| {
+                    link.waiting = true;
+                    if changed {
+                        link.edits_for = Some(edits);
+                    }
+                })?;
+            }
+            None => self.put(Link {
+                path: sidecar.into(),
+                origin: photo.origin,
+                craft_id: photo.craft_id,
+                file: String::new(),
+                version: String::new(),
+                // Another computer looks for it beside the stored photo's name.
+                name: sidecar_name(&file_name(&photo.path)?, &file_name(sidecar)?, &photo.name),
+                parent: photo.parent.filter(|_| !photo.granted),
+                granted: false,
+                can_edit: true,
+                synced: String::new(),
+                waiting: true,
+                conflict: None,
+                photo: None,
+                edits_for: Some(edits),
+                attempt: None,
+            })?,
+        }
+        Ok(true)
     }
 
     /// Another window of the app may have changed the file, so read it again
@@ -113,7 +212,7 @@ impl Links {
         let mut next = read(&self.file)?;
         edit(&mut next);
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| Error::Protocol("unwritable links"))?;
-        write_atomically(&self.file, |out| Ok(out.write_all(&bytes)?), || Ok(()))?;
+        write_atomically(&self.file, |out| Ok(out.write_all(&bytes)?))?;
         self.all = next;
         Ok(())
     }
@@ -138,26 +237,85 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
                 || (a.file_name() == b.file_name() && same(a.parent().map(Path::canonicalize), b.parent().map(Path::canonicalize)))))
 }
 
-/// Writes beside the target, then renames over it, so a failure keeps the old
-/// file. `check` runs last and can still refuse. A symlink and the permissions stay.
-pub(crate) fn write_atomically(
-    path: &Path,
-    write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
-    check: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let target = path.canonicalize();
-    let path = target.as_deref().unwrap_or(path);
+type Write<'a> = &'a mut dyn std::io::Write;
+
+/// The file `path` stands for, and its new contents in a temporary file beside it.
+fn prepare(path: &Path, write: impl FnOnce(Write) -> Result<()>) -> Result<(PathBuf, NamedTempFile)> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.into());
     let folder = path.parent().ok_or_else(|| Error::Disk("the file has no folder".into()))?;
     std::fs::create_dir_all(folder)?;
-    let mut temporary = tempfile::Builder::new().prefix(".storage-craft-").tempfile_in(folder)?;
+    let mut temporary = tempfile::Builder::new().prefix(PREFIX).tempfile_in(folder)?;
     write(temporary.as_file_mut())?;
-    if let Ok(old) = std::fs::metadata(path) {
-        temporary.as_file().set_permissions(old.permissions())?;
+    if let Ok(old) = std::fs::metadata(&path) {
+        copy_access(&old, temporary.path())?;
     }
     temporary.as_file().sync_all()?;
-    check()?;
+    Ok((path, temporary))
+}
+
+/// Gives `to` the permissions of the file it replaces, and its group: the group's permissions were meant for that one.
+fn copy_access(from: &std::fs::Metadata, to: &Path) -> Result<()> {
+    #[allow(unused_mut)]
+    let mut permissions = from.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+        if std::fs::metadata(to)?.gid() != from.gid() && chown(to, None, Some(from.gid())).is_err() {
+            permissions.set_mode(permissions.mode() & !0o070);
+        }
+    }
+    Ok(std::fs::set_permissions(to, permissions)?)
+}
+
+/// Writes beside the target, then renames over it, so a failure keeps the old
+/// file. A symlink and the permissions stay.
+fn write_atomically(path: &Path, write: impl FnOnce(Write) -> Result<()>) -> Result<()> {
+    let (path, temporary) = prepare(path, write)?;
     temporary.persist(path).map_err(|error| Error::from(error.error))?;
     Ok(())
+}
+
+/// Like [`write_atomically`], for a file that the app may save at any moment. `changed` tells whether it has something
+/// to lose. The old file is set aside rather than replaced, so a save that lands after that answer is found and kept.
+pub(crate) fn replace_unchanged(path: &Path, write: impl FnOnce(Write) -> Result<()>, changed: impl FnOnce() -> Result<bool>) -> Result<()> {
+    let (path, temporary) = prepare(path, write)?;
+    let before = path.try_exists()?.then(|| stamp(&path)).transpose()?;
+    if changed()? {
+        return Err(Error::UnsavedChanges);
+    }
+    let Some(before) = before else { return place(temporary, &path) };
+    let folder = path.parent().ok_or_else(|| Error::Disk("the file has no folder".into()))?;
+    let aside = tempfile::Builder::new().prefix(PREFIX).tempfile_in(folder)?.into_temp_path();
+    std::fs::rename(&path, &aside)?;
+    let placed = match stamp(&aside) {
+        Ok(after) if after == before => place(temporary, &path),
+        Ok(_) => Err(Error::UnsavedChanges),
+        Err(error) => Err(error.into()),
+    };
+    if placed.is_err()
+        && let Err(error) = aside.persist_noclobber(&path)
+        && !path.try_exists()?
+    {
+        // This disk cannot rename without replacing.
+        error.path.persist(&path).map_err(|error| Error::from(error.error))?;
+    }
+    placed
+}
+
+/// Moves a new file to `path` unless one appeared there.
+fn place(temporary: NamedTempFile, path: &Path) -> Result<()> {
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(_) if path.try_exists()? => Err(Error::UnsavedChanges),
+        // This disk cannot rename without replacing.
+        Err(error) => error.file.persist(path).map(|_| ()).map_err(|error| error.error.into()),
+    }
+}
+
+/// Changes with every save of the file.
+pub(crate) fn stamp(path: &Path) -> std::io::Result<(u64, std::time::SystemTime)> {
+    let data = std::fs::metadata(path)?;
+    Ok((data.len(), data.modified()?))
 }
 
 #[cfg(all(test, unix))]
@@ -167,17 +325,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replacing_a_file_keeps_its_symlink_and_permissions_and_can_still_be_refused() {
+    fn replacing_a_file_keeps_its_symlink_and_permissions_and_any_save_that_lands_meanwhile() {
         let folder = tempfile::tempdir().unwrap();
         let (file, link) = (folder.path().join("a.psd"), folder.path().join("link.psd"));
         std::fs::write(&file, "old").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).unwrap();
         symlink(&file, &link).unwrap();
-        assert!(write_atomically(&link, |out| Ok(out.write_all(b"new")?), || Err(Error::UnsavedChanges)).is_err());
+        let replace = |changed: &dyn Fn() -> bool| replace_unchanged(&link, |out| Ok(out.write_all(b"new")?), || Ok(changed()));
+        assert!(replace(&|| true).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
-        write_atomically(&link, |out| Ok(out.write_all(b"new")?), || Ok(())).unwrap();
+        // The app saves just after the file was found unchanged.
+        let late = replace(&|| {
+            write_atomically(&file, |out| Ok(out.write_all(b"saved")?)).unwrap();
+            false
+        });
+        assert_eq!(late, Err(Error::UnsavedChanges));
+        assert_eq!(std::fs::read(&file).unwrap(), b"saved");
+        replace(&|| false).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert!(link.is_symlink());
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o664);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 2, "nothing is left beside it");
     }
 }
