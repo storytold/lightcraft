@@ -15,6 +15,10 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Print and contact sheets follow the grid's order
+- Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
+  or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
+
 ### Import: a reloaded Duplicate isn't taken for the original
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
