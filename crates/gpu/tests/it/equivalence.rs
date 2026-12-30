@@ -370,6 +370,32 @@ fn camera_chroma_ramps_stay_in_order_on_gpu() {
     }
 }
 
+/// A small light on dark ground and a dark patch in bright sky push the neighbourhood
+/// shift past opposite limits. Raising Shadows also moves the input to Highlights.
+#[test]
+fn v51_proraw_highlight_bounds_match_with_lifted_shadows() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(256, 128, |x, y| {
+        let level = match x {
+            59..69 if (59..69).contains(&y) => 0.48,
+            0..128 => 0.003,
+            187..197 if (59..69).contains(&y) => 0.02,
+            _ => 0.48,
+        };
+        [level; 3]
+    }));
+    let tone = Arc::unwrap_or_clone(proraw_tone()).with_highlight_reference(&src.data, src.width, None);
+    let info = SourceInfo { raw: true, proraw: Some(Arc::new(tone)), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V51.version(), ..Default::default() };
+    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
+    for ev in [0.0, -2.0] {
+        s.light.exposure = ev;
+        check(&format!("V51 ProRAW highlight bounds at {ev} EV"), &src, &info, &s, &RenderRequest::fit(256, 128));
+    }
+}
+
 /// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
 fn proraw_tone() -> Arc<lightcraft_pipeline::proraw::ProRawTone> {
     let n = lightcraft_pipeline::proraw::PRORAW_TONE_KNOTS;
