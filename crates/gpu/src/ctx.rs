@@ -761,9 +761,14 @@ impl Gpu {
     }
 
     /// Whether the GPU is still working on a render that timed out ([`FailKind::Timeout`]): the queue
-    /// is ordered, so another render would only wait behind it. Never blocks.
+    /// is ordered, so another render would only wait behind it. Never blocks. Once the process is ending
+    /// the device is not asked again ([`crate::exit`]), and stays behind.
     pub(crate) fn behind(&self) -> bool {
         let mut late = self.late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() {
+            return false;
+        }
+        let Some(_work) = crate::exit::enter() else { return true };
         late.retain(|index| matches!(self.wait(index.clone(), std::time::Duration::ZERO), Ok(false)));
         !late.is_empty()
     }
@@ -2048,6 +2053,13 @@ mod tests {
         }
         assert!(crate::available(), "{:?}", crate::unavailable_reason());
         assert_eq!(render(), Ok(()), "the GPU is used again: {:?}", crate::unavailable_reason());
+
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(true));
+        assert!(matches!(render(), Err(crate::Fallback::Failed(_))));
+        super::SIMULATED_SLOW_GPU.with(|c| c.set(false));
+        std::thread::sleep(std::time::Duration::from_millis(200)); // (the GPU has caught up)
+        crate::begin_shutdown();
+        assert!(!crate::available(), "the device is not polled once the process is ending");
         println!("CHILD: survived");
     }
 
