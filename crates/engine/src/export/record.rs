@@ -432,12 +432,13 @@ fn read_and_shorten(file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
     read_and_shorten_with(MAX_READ, file, to, &lightcraft_catalog::safe_file::write_atomic)
 }
 
-/// All that is new in the record, read `limit` bytes at a time.
+/// All that is new in the record, read `limit` bytes at a time. When a part can't be read, `to` stays: the next read has all of it.
 fn read_all(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> {
-    let mut all = read_up_to(limit, file, to)?;
+    let mut now = to.clone();
+    let mut all = read_up_to(limit, file, &mut now)?;
     while !all.whole {
-        let at = to.at;
-        let mut next = read_up_to(limit, file, to)?;
+        let at = now.at;
+        let mut next = read_up_to(limit, file, &mut now)?;
         if !next.anew {
             let again: HashSet<&str> = next.exports.iter().map(|written| written.path.as_str()).collect();
             all.exports.retain(|written| !again.contains(written.path.as_str()));
@@ -446,10 +447,11 @@ fn read_all(limit: u64, file: &Path, to: &mut ReadTo) -> std::io::Result<Added> 
             next = Added { exports: all.exports.split_off(extra), lines: all.lines + next.lines, anew: all.anew, ..next };
         }
         all = next;
-        if to.at == at {
+        if now.at == at {
             break; // (no export in all of that)
         }
     }
+    *to = now;
     Ok(all)
 }
 
