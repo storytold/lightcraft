@@ -4707,6 +4707,31 @@ fn import_restores_a_deleted_photo_duplicate_from_its_own_file() {
     }
 }
 
+/// Reload from Disk of a Duplicate whose file is as it was made: another file with that content is still the original's
+/// duplicate. Once the Duplicate's file has another content, a file with that one is the Duplicate's.
+#[test]
+fn a_reloaded_photo_duplicate_does_not_pass_for_its_original() {
+    let dir = super::TestDir::new("reload-photo-duplicate");
+    let (file, elsewhere) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&file, 3);
+    write_png(&elsewhere, 3);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let original = r["imported"][0].as_u64().unwrap();
+    let made = s.execute("photo.duplicate", &json!({"ids": [original]})).unwrap();
+    let copy = made["ids"][0].as_u64().unwrap();
+    let existing = |s: &mut Session| {
+        s.execute("photo.reload", &json!({"ids": [copy]})).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [elsewhere.to_string_lossy()]})).unwrap();
+        r["duplicates"][0]["existing"].as_u64()
+    };
+    assert_eq!(existing(&mut s), Some(original));
+
+    write_png(Path::new(&file_source_path(s.catalog.photo(PhotoId(copy)).unwrap())), 8);
+    write_png(&elsewhere, 8);
+    assert_eq!(existing(&mut s), Some(copy));
+}
+
 #[test]
 fn restore_refuses_an_unrelated_file_at_the_deleted_path() {
     let (mut s, src, id) = trashed_photo("trash-different-pixels");

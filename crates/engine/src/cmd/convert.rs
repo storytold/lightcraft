@@ -736,6 +736,13 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
     }
 }
 
+/// The content hash of `ph` after its file was read as `info`: the file's, but a Duplicate whose file still has the content
+/// it was made with keeps its `:dup<id>`, or it would pass for the photo that has that content.
+pub(crate) fn hash_after<'a>(ph: &'a lightcraft_catalog::Photo, info: &'a crate::media::ProbeInfo) -> Option<&'a str> {
+    let read = info.content_hash.as_deref();
+    if read.is_some() && read == super::missing::stored_hash(ph) { ph.content_hash.as_deref() } else { read }
+}
+
 /// Content facts after a caller's classification change, stamped for its effective format.
 pub(crate) fn content_facts_op(
     id: lightcraft_catalog::PhotoId,
@@ -752,7 +759,8 @@ pub(crate) fn content_facts_op(
     } else {
         lightcraft_catalog::preview_stamp_for(format, &info.preview_only)
     };
-    let same = info.content_hash == ph.content_hash
+    let hash = hash_after(ph, info);
+    let same = hash == ph.content_hash.as_deref()
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
@@ -762,7 +770,7 @@ pub(crate) fn content_facts_op(
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash.clone(),
+        content_hash: hash.map(str::to_owned),
         preview_only: info.preview_only.clone(),
         preview_checked,
     })
@@ -1171,7 +1179,7 @@ pub(crate) fn superseded_read_ops(
     let family: Vec<_> = targets.iter().filter_map(|id| cat.photo(*id)).filter(|c| shares_reload_source(c, ph)).collect();
     let root = cat.photo(ph.copy_of.unwrap_or(ph.id)).filter(|root| shares_reload_source(root, ph)).map(|root| &**root);
     let device = &without_film_gear(info, family.iter().map(|c| &c.meta).chain(root.map(|root| &root.meta)));
-    let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && c.content_hash == info.content_hash).collect();
+    let same_bytes: Vec<_> = family.into_iter().filter(|c| info.content_hash.is_some() && hash_after(c, info) == c.content_hash.as_deref()).collect();
     let shared = shared_names(root, same_bytes.iter().filter(|c| chosen(c.id)).map(|c| &c.meta).collect());
     let mut lookup = Vec::new();
     for c in &same_bytes {
@@ -1342,7 +1350,7 @@ pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op
 /// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
 /// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
 pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
-    info.content_hash != ph.content_hash
+    hash_after(ph, info) != ph.content_hash.as_deref()
         || info.file_size != ph.file_size
         || (info.width, info.height) != (ph.width, ph.height)
         || info.preview_only.is_some() != ph.preview_only.is_some()
