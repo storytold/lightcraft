@@ -72,7 +72,7 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn apply_wheel_color(s: &mut Session, command: &str, (name, title): (&str, &str), hue: f64, sat: f64) -> Result<Value> {
-    edit_if_changed(s, command, &format!("{title} Grading Color"), false, false, |d| {
+    edit_if_changed(s, command, &format!("{title} Grading Color"), None, false, |d| {
         let (wheel, _) = wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?;
         wheel.hue = hue;
         wheel.sat = sat;
