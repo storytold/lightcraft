@@ -29,6 +29,9 @@ impl Validated {
         }
         // Never hold the cache lock while decoding. Only reuse successful validations.
         if super::load_compatible(path, compatibility).is_err() {
+            if lock().remove(path).is_some() {
+                self.1.fetch_add(1, Ordering::Release);
+            }
             return false;
         }
         if let Some(key) = before
@@ -135,16 +138,31 @@ impl Availability {
     }
 
     /// Current `(len, modified)` identity of the highest-priority valid proxy for `photo`.
-    /// Reads only in-memory caches in background mode; validates candidates in priority order otherwise.
+    /// Reads only in-memory caches in background mode; in planning mode checks headers and
+    /// metadata without decoding JPEG pixels (#5986).
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn current_identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
         if self.is_background() {
             return self.identity(dir, photo);
         }
         for (path, compatibility) in super::PreviewPath::new(dir, photo).load_candidates() {
-            if self.validated.check(&path, compatibility) {
+            if self.cache_for(compatibility).is_gone(&path.to_string_lossy()) {
+                continue;
+            }
+            let meta = |p: &Path| {
+                let m = p.metadata().ok()?;
+                Some((m.len(), m.modified().ok()?))
+            };
+            let before = meta(&path);
+            let cached = {
                 let entries = self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                return entries.get(&path).filter(|key| key.2 == compatibility).map(|key| (key.0, key.1));
+                entries.get(&path).filter(|key| key.2 == compatibility && Some((key.0, key.1)) == before).map(|key| (key.0, key.1))
+            };
+            if let Some(id) = cached {
+                return Some(id);
+            }
+            if before.is_some() && super::compatible_header(&path, compatibility) && meta(&path) == before {
+                return before;
             }
         }
         None
@@ -156,11 +174,14 @@ impl Availability {
     }
 
     /// The cached `(len, modified)` identity of the first validated proxy file for `photo`.
-    /// Stops before a lower-priority cached fallback if a higher-priority candidate is not known gone.
-    /// Reads only the in-memory caches (no disk I/O).
+    /// Skips candidates already recorded as gone and stops before a lower-priority cached fallback
+    /// if a higher-priority candidate is not known gone. Reads only in-memory caches (no disk I/O).
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn identity(&self, dir: &Path, photo: &Photo) -> Option<(u64, std::time::SystemTime)> {
         for (path, compatibility) in super::PreviewPath::new(dir, photo).load_candidates() {
+            if self.cache_for(compatibility).is_gone(&path.to_string_lossy()) {
+                continue;
+            }
             let cached = {
                 let entries = self.validated.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 entries.get(&path).filter(|key| key.2 == compatibility).map(|key| (key.0, key.1))
@@ -168,9 +189,7 @@ impl Availability {
             if let Some(id) = cached {
                 return Some(id);
             }
-            if !self.cache_for(compatibility).is_gone(&path.to_string_lossy()) {
-                return None;
-            }
+            return None;
         }
         None
     }
@@ -281,14 +300,14 @@ mod tests {
         p.kind = lightcraft_catalog::MediaKind::Raw;
         let preview = crate::smart::PreviewPath::new(&dir, &p);
         let mut candidates = preview.load_candidates();
-        let (target, _) = candidates.next().unwrap();
+        let (target, target_compat) = candidates.next().unwrap();
         let (legacy, _) = candidates.last().unwrap();
         assert_ne!(target, legacy);
 
         let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
         std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         std::fs::write(&legacy, crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
-        let legacy_id = availability.current_identity(&dir, &p).expect("legacy proxy validates when target is absent");
+        let legacy_id = availability.current_identity(&dir, &p).expect("legacy proxy header checks when target is absent");
 
         // Write a higher-priority target proxy and invalidate it without touching the legacy entry.
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -296,8 +315,89 @@ mod tests {
         availability.invalidate(std::slice::from_ref(&target));
         assert_eq!(availability.identity(&dir, &p), None, "unvalidated target must not fall through to cached legacy identity");
 
-        let target_id = availability.current_identity(&dir, &p).expect("sync check validates the rebuilt target first");
+        let target_id = availability.current_identity(&dir, &p).expect("planning check sees the rebuilt target header first");
         assert_ne!(target_id, legacy_id);
+        assert_eq!(availability.identity(&dir, &p), None, "header-only planning check does not mark pixels validated");
+        assert!(availability.validated(&target, target_compat));
         assert_eq!(availability.identity(&dir, &p), Some(target_id), "cached lookup now returns the validated target identity");
+    }
+
+    #[test]
+    fn negative_recheck_evicts_cached_shard_and_falls_back_to_flat_proxy() {
+        let mut availability = Availability::default();
+        let dir = crate::tests::TestDir::new("smart-proxy-negative-recheck");
+        let mut p = Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "offline.DNG".into() },
+            "offline.DNG",
+            "DNG",
+            16,
+            16,
+            "",
+        );
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        let preview = crate::smart::PreviewPath::new(&dir, &p);
+        let mut candidates = preview.load_candidates();
+        let (target, target_compat) = candidates.next().unwrap();
+        let (legacy, legacy_compat) = candidates.last().unwrap();
+        assert_ne!(target, legacy);
+
+        let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&target, crate::smart::encode(&lightcraft_raster::Rgb32f::filled(16, 16, [0.8; 3]), Some(&facts)).unwrap()).unwrap();
+        std::fs::write(&legacy, crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.2; 3]), Some(&facts)).unwrap()).unwrap();
+        assert!(availability.validated(&target, target_compat));
+        assert!(availability.validated(&legacy, legacy_compat));
+        let legacy_meta = legacy.metadata().unwrap();
+        let legacy_id = (legacy_meta.len(), legacy_meta.modified().unwrap());
+
+        // Remove the shard so a negative recheck evicts its cached identity and bumps generation.
+        std::fs::remove_file(&target).unwrap();
+        let gen_before = availability.generation();
+        assert!(!availability.validated(&target, target_compat));
+        assert!(availability.generation() > gen_before, "failed recheck must bump generation");
+        let (wake, receive) = mpsc::channel();
+        availability.run_in_background(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let target_str = target.to_string_lossy().into_owned();
+        while !availability.cache_for(target_compat).is_gone(&target_str) {
+            let _ = availability.cache_for(target_compat).exists(&target_str);
+            let remaining = deadline.checked_duration_since(Instant::now()).expect("worker marks removed shard gone");
+            receive.recv_timeout(remaining).unwrap();
+        }
+        assert_eq!(availability.identity(&dir, &p), Some(legacy_id), "gone shard must skip to the valid flat fallback");
+    }
+
+    #[test]
+    fn planning_identity_uses_header_only_without_decoding_jpeg_pixels() {
+        let availability = Availability::default();
+        let dir = crate::tests::TestDir::new("smart-proxy-header-only");
+        let mut p = Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            lightcraft_catalog::Source::File { path: "offline.DNG".into() },
+            "offline.DNG",
+            "DNG",
+            8,
+            8,
+            "",
+        );
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        let preview = crate::smart::PreviewPath::new(&dir, &p);
+        let (target, target_compat) = preview.load_candidates().next().unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let facts = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        let mut bytes = crate::smart::encode(&lightcraft_raster::Rgb32f::filled(8, 8, [0.4; 3]), Some(&facts)).unwrap();
+        // Keep valid framing and facts header, corrupt only the JPEG payload bytes.
+        let jpeg = bytes.iter().enumerate().filter(|&(_, byte)| *byte == b'\n').nth(1).unwrap().0 + 1;
+        let end = bytes.len() - 2;
+        bytes[jpeg + 2..end].fill(0);
+        std::fs::write(&target, &bytes).unwrap();
+        assert!(crate::smart::compatible_header(&target, target_compat));
+        assert!(availability.current_identity(&dir, &p).is_some(), "planning identity reads header without decoding JPEG");
+        assert!(!availability.validated(&target, target_compat), "full validation still rejects corrupt JPEG pixels");
+        assert_eq!(availability.identity(&dir, &p), None);
     }
 }

@@ -325,7 +325,7 @@ const FACTS_MAX: usize = 512 * 1024 * 1024;
 const FILE_MAX: usize = 1024 * 1024 * 1024;
 
 /// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
-fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
+pub(super) fn compatible_header(path: &Path, compatibility: Compatibility) -> bool {
     compatible_facts(path, compatibility).unwrap_or(false)
 }
 

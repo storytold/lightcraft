@@ -652,7 +652,12 @@ impl MediaCache {
         let Some(dir) = &self.smart_dir else { return true };
         match self.smart_availability.current_identity(dir, p) {
             Some(current) => a.proxy_identity == Some(current),
-            None => true,
+            None => {
+                // Schedule background validation even without a grid badge so a rebuilt or
+                // removed proxy bumps generation and invalidates this cached source (#5986).
+                let _ = self.smart_availability.exists(dir, p);
+                true
+            }
         }
     }
 
