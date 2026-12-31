@@ -71,8 +71,10 @@ impl Catalog {
     /// two photos would be in the stack.
     pub fn group_ops(&mut self, top: PhotoId, members: &[PhotoId], collapsed: bool) -> Option<Op> {
         let mut order: Vec<PhotoId> = Vec::new();
-        let push = |order: &mut Vec<PhotoId>, p: PhotoId| {
-            if !order.contains(&p) && self.photos.contains_key(&p) {
+        // sets, not a search of the lists: a selection can be the whole library (CWE-407)
+        let mut seen = crate::DedupSet::new();
+        let mut push = |order: &mut Vec<PhotoId>, p: PhotoId| {
+            if self.photos.contains_key(&p) && seen.insert(p) {
                 order.push(p);
             }
         };
@@ -81,9 +83,10 @@ impl Catalog {
             push(&mut order, *m);
         }
         let mut touched: Vec<StackId> = Vec::new();
-        for p in order.clone() {
-            if let Some(s) = self.stack_of(p)
-                && !touched.contains(&s.id)
+        let mut seen_stacks = crate::DedupSet::new();
+        for p in &order {
+            if let Some(s) = self.stack_of(*p)
+                && seen_stacks.insert(s.id)
             {
                 touched.push(s.id);
             }
@@ -570,6 +573,37 @@ mod tests {
         assert_eq!(iso_seconds("2024-03-01").unwrap() - iso_seconds("2024-02-28").unwrap(), 2 * 86_400, "leap year");
         assert_eq!(iso_seconds("2000-01-01T00:00:00"), Some(946_684_800));
         assert_eq!(iso_seconds("garbage"), None);
+    }
+
+    /// A large selection keeps photo and stack deduplication linear in the candidates visited.
+    #[test]
+    fn a_large_group_is_gathered_once_each_in_order() {
+        const N: usize = 200_000;
+        let mut c = Catalog::new();
+        let add = |i: usize| Op::AddPhoto {
+            photo: Box::new(Photo::new(PhotoId(i as u64 + 1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00")),
+        };
+        c.apply(Op::Batch { ops: (0..N).map(add).collect() }).unwrap();
+        let ids: Vec<PhotoId> = (1..=N as u64).map(PhotoId).collect();
+        // every pair is a stack, and only each pair's first photo is picked (twice)
+        let pairs = ids
+            .chunks(2)
+            .enumerate()
+            .map(|(i, pair)| Op::AddStack { stack: Stack { id: StackId(i as u64 + 1), photos: pair.to_vec(), collapsed: true } });
+        c.apply(Op::Batch { ops: pairs.collect() }).unwrap();
+        let picked: Vec<PhotoId> = ids.iter().copied().step_by(2).collect();
+        let members = [picked.clone(), picked.clone()].concat();
+        let photo_work = crate::tests::dedup::key_work::<PhotoId>();
+        let stack_work = crate::tests::dedup::key_work::<StackId>();
+        let op = c.group_ops(picked[0], &members, false).unwrap();
+        crate::tests::dedup::assert_work::<PhotoId>(photo_work, 1 + members.len() + ids.len());
+        crate::tests::dedup::assert_work::<StackId>(stack_work, picked.len());
+        c.apply(op).unwrap();
+        assert_eq!(c.stacks().count(), 1);
+        let photos = &c.stack_of(picked[0]).unwrap().photos;
+        assert_eq!(photos.len(), N);
+        assert_eq!(photos[..picked.len()], picked[..], "the picked photos first, in order");
+        assert!(photos[picked.len()..].iter().eq(ids.iter().skip(1).step_by(2)), "then the rest of their stacks, in order");
     }
 
     #[test]

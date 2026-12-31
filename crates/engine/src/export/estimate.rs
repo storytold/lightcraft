@@ -203,7 +203,7 @@ fn render(sample: PreparedExport, cancel: &AtomicBool, online_only: fn(&std::pat
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    fits(sample.weight, crate::memory::available_ram(), crate::memory::total_ram(), crate::memory::export_gate().usage().1)?;
+    fits(sample.weight, crate::memory::available_ram(), crate::memory::addressable_ram(), crate::memory::export_gate().usage().1)?;
     let file = crate::guard::catch("estimating an export's size", || sample.run())??;
     Ok(Some(file.bytes.len() as u64))
 }
