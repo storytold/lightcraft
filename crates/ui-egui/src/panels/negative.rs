@@ -12,7 +12,7 @@
 use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{ControlSpec, DevelopSettings, controls};
 use lightcraft_pipeline::negative::film::PRESETS;
 use serde_json::{Value, json};
 
@@ -26,9 +26,8 @@ use crate::widgets::{divider, register, text_button, text_button_quiet};
 /// The Simple panel's sliders.
 const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative.contrast", "negative.temp", "negative.tint", "negative.saturation"];
 
-/// The tone sliders Advanced adds.
-const ADVANCED: [&str; 7] =
-    ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow", "negative.range"];
+/// The tone sliders Advanced adds, above Dynamic Range ([`range_slider`]).
+const ADVANCED: [&str; 6] = ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow"];
 
 /// The toning controls under the tone sliders: colour separation, then each tint under its small
 /// heading, then the roll-offs.
@@ -88,7 +87,8 @@ fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored
 
 /// Menu labels of the tone profiles, colour looks and white-balance presets, by the film model's
 /// names.
-const TONES: [(&str, &str); 13] = [
+const TONES: [(&str, &str); 14] = [
+    ("film", "Film"),
     ("lab_standard", "Lab Standard"),
     ("lab_soft", "Lab Soft"),
     ("lab_hard", "Lab Hard"),
@@ -439,13 +439,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     if n.advanced {
         divider(ui);
-        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, preset.tone.name())));
+        choice(app, ui, "tone", "Tone", &n.tone, &TONES, Some(label_of(&TONES, lightcraft_pipeline::negative::preset_tone(&d).name())));
         choice(app, ui, "look", "Color", &n.look, &LOOKS, Some(label_of(&LOOKS, preset.look.name())));
         let wb = if n.wb.is_empty() { "as_is" } else { n.wb.as_str() };
         choice(app, ui, "wb", "White Balance", wb, &WBS, None);
         for c in ADVANCED {
             control(app, ui, &d, c, true);
         }
+        range_slider(app, ui, &d);
         for (title, ids) in TONING {
             if let Some(title) = title {
                 crate::panels::edit::sub_title(ui, title);
@@ -482,6 +483,26 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             .font(Tokens::role(ui, TypeRole::Label))
             .color(t.text_dim),
         );
+    });
+}
+
+/// The slider's reset value: under its range, so no edit lands on it, and a reset is a change also where the range set
+/// is the automatic number.
+const RESET_RANGE: f64 = 0.0;
+
+/// The Dynamic Range slider: at the automatic range until one is set, and back to it on a reset. Any other edit sets the
+/// range, also to the automatic number.
+fn range_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    let Some(spec) = controls::find(controls::RANGE) else { return };
+    let spec = ControlSpec { default: RESET_RANGE, ..*spec };
+    let shown = lightcraft_pipeline::negative::dynamic_range(d);
+    let out = crate::widgets::slider_salted(ui, &spec, shown, true, None, egui::Id::unique(app.session.active()));
+    crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| {
+        if v == RESET_RANGE {
+            app.run("develop.resetControl", json!({"control": spec.id}))
+        } else {
+            app.run("develop.set", json!({"control": spec.id, "value": v}))
+        }
     });
 }
 

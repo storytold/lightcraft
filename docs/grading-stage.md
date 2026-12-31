@@ -1,6 +1,9 @@
-# Colour Grading, measured (process V18)
+# Colour Grading, measured (process V22)
 
 > **Changes:** [revision history](#revision-history)
+
+> **Starts at process V22** (#7576). This was made as part of V18, but 0.23.0 had shipped V18 and V19 before it was
+> merged, so photos on those two keep the rendering of 0.23.0. "V18" below is the name it was measured and written under.
 
 Process V18 renders Colour Grading (the shadows, midtones, highlights and global wheels with Blending and Balance) the
 way Lightroom does, with LightCraft's own model fitted to measurements of Camera Raw's output. V1 to V17 are unchanged
@@ -106,3 +109,4 @@ measured tables it replaces, and 6.98 and 1.52 before the series (V7).
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
 | 2026-12-03 | patch | The damping's chroma exponent is `exp(e)`, as the model computes it (review on #4084) |
+| 2026-12-31 | patch | Starts at V22 instead of V18, which 0.23.0 had shipped without it (#7576) |
