@@ -51,13 +51,13 @@ a zero Amount does not count (an omitted Amount defaults to 100% and counts), no
 set sliders are Sharpness, Noise, Moiré or Defringe (the global detail and defringe settings do not
 count either). Nor does what the import leaves out, which
 cannot count twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
-otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V18 and
+otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V22 and
 keeps its own colour model. A DNG with no usable preview, with a preview that names no application, or with
 only a separate XMP sidecar, is unchanged. The exposure offset below is looked up by make and model for such a DNG too.
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
-does not know. `default_tone::camera_ev` holds the offsets that came with V18, and `default_tone::camera_ev_later` the one
+does not know. `default_tone::camera_ev` holds the offsets that came with the curve, and `default_tone::camera_ev_later` the one
 added in V49:
 
 | Camera | Offset (stops) | Measured on |
@@ -86,7 +86,7 @@ Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness 
 α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
 
 A new offset changes how photos already edited through such a profile render, so it needs a process of its own. The
-loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from V18's, and `default_tone::for_source` adds it from
+loader puts the α7CR's in `SourceInfo::default_tone_later`, apart from those, and `default_tone::for_source` adds it from
 V49 on. V18 to V48 render as before. A smart preview is built without the imported profile, so it shows neither this
 curve nor the offset; its stored facts have a field for the offset all the same.
 
