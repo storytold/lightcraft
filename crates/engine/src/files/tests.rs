@@ -2446,7 +2446,8 @@ fn allowing_the_preview_of_a_header_only_import_is_for_the_file_it_has_then() {
 #[test]
 fn setting_up_an_export_does_not_read_a_file_noted_before() {
     use crate::export::{
-        BEFORE_HASH, ExportFormat, ExportOptions, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch, prepare_copy,
+        BEFORE_HASH, ExportFormat, ExportOptions, NO_STAMPS, PreviewOnlyPhotos, Resize, allowed_files, prepare_background, prepare_batch,
+        prepare_copy,
     };
     use std::time::{Duration, UNIX_EPOCH};
     let dir = std::env::temp_dir().join(format!("lc-preview-only-noted-{}", std::process::id()));
@@ -2494,44 +2495,41 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
 
     // (as a script asks for with `allowPreviewOnly: true`)
     let unnamed = ExportOptions { preview_only_photos: None, preview_only_files: Default::default(), ..allowed.clone() };
+    let run = |s: &mut crate::Session, copy: bool, change: &dyn Fn()| {
+        write(&imported);
+        BEFORE_HASH.set(Some(Box::new(|| ())));
+        let waiting = if copy { prepare_copy(s, id, &unnamed).unwrap() } else { prepare_background(s, &[id], &unnamed).unwrap().pop().unwrap() };
+        assert!(BEFORE_HASH.take().is_some(), "the file was read while the export was set up");
+        change();
+        if copy { waiting.clipboard_image(Default::default()).map(|_| ()) } else { waiting.run().map(|_| ()) }
+    };
+    let written_into = || write(&other);
+    let replaced = || {
+        std::fs::rename(&path, dir.join("replaced.cr3")).unwrap();
+        write(&other);
+    };
+    for copy in [false, true] {
+        assert_eq!(run(&mut s, copy, &|| ()), Ok(()));
+        // (the same size and time)
+        for change in [&written_into as &dyn Fn(), &replaced] {
+            let error = run(&mut s, copy, change).expect_err("another file was exported");
+            assert!(error.contains("headers.cr3"), "{error}");
+        }
+        // a drive that can't tell: the file may have been changed since, so it is refused
+        NO_STAMPS.set(true);
+        let error = run(&mut s, copy, &|| ()).expect_err("a file that can't be told from another was exported");
+        assert!(error.contains("headers.cr3") && error.contains("Export dialog"), "{error}");
+        NO_STAMPS.set(false);
+    }
+    // unless a worker has read all of the file that is allowed
+    NO_STAMPS.set(true);
     write(&imported);
-    for replaced in [false, true] {
-        BEFORE_HASH.set(Some(Box::new(|| ())));
-        let waiting = prepare_background(&mut s, &[id], &unnamed).unwrap().pop().unwrap();
-        assert!(BEFORE_HASH.take().is_some(), "the file was read while the background export was set up");
-        if replaced {
-            std::fs::rename(&path, dir.join("replaced.cr3")).unwrap();
-            write(&other);
-        }
-        match waiting.run() {
-            Ok(_) => assert!(!replaced, "another file was exported"),
-            Err(e) => assert!(replaced && e.contains("headers.cr3"), "{e}"),
-        }
-    }
-
-    // (only written, so the drive can give the time of its last change as its modification time)
-    let fresh = dir.join("fresh.cr3");
-    std::fs::write(&fresh, &imported).unwrap();
-    let modified = std::fs::metadata(&fresh).unwrap().modified().unwrap();
-    let mut s = crate::Session::new().with_fs();
-    let report = crate::import::import_with(&mut s, &[fresh.to_string_lossy().into_owned()], &headers).unwrap();
-    let id = lightcraft_catalog::PhotoId(report.imported[0]);
-    assert!(s.catalog.photo(id).unwrap().content_hash.is_none(), "a real sparse import");
-    let shown = ExportOptions { preview_only_photos: None, preview_only_files: Default::default(), ..allowed };
-    for replaced in [false, true] {
-        BEFORE_HASH.set(Some(Box::new(|| ())));
-        let waiting = prepare_copy(&mut s, id, &shown).unwrap();
-        assert!(BEFORE_HASH.take().is_some(), "the file was read while the copy was set up");
-        if replaced {
-            std::fs::rename(&fresh, dir.join("aside.cr3")).unwrap();
-            std::fs::write(&fresh, &other).unwrap();
-            std::fs::OpenOptions::new().write(true).open(&fresh).unwrap().set_modified(modified).unwrap();
-        }
-        match waiting.clipboard_image(Default::default()) {
-            Ok(image) => assert!(!replaced && image.is_some(), "another file was copied"),
-            Err(e) => assert!(replaced && e.contains("fresh.cr3"), "{e}"),
-        }
-    }
+    let named = ExportOptions { preview_only_files: allowed_files(&PreviewOnlyPhotos::among(&s.catalog, &[id]).unhashed).into(), ..allowed };
+    prepare_background(&mut s, &[id], &named).unwrap().pop().unwrap().run().unwrap();
+    let waiting = prepare_background(&mut s, &[id], &named).unwrap().pop().unwrap();
+    write(&other);
+    assert!(waiting.run().is_err(), "another file was exported");
+    NO_STAMPS.set(false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -92,8 +92,16 @@ fn an_estimate_starts_over_when_any_photo_turns_out_to_have_only_a_preview() {
     let id = *ids.iter().find(|id| sampled_photos(&ids).all(|sampled| sampled != **id)).unwrap();
     let (rendered, copied) = (ExportOptions::default(), ExportOptions { format: ExportFormat::Original, ..Default::default() });
     let before = [&rendered, &copied].map(|o| size_inputs(&s, &ids, o));
-    s.catalog.apply(only_preview(s.catalog.photo(id).unwrap())).unwrap();
-    assert_ne!(size_inputs(&s, &ids, &rendered), before[0]);
+    let mut found = only_preview(s.catalog.photo(id).unwrap());
+    s.catalog.apply(found.clone()).unwrap();
+    let now = size_inputs(&s, &ids, &rendered);
+    assert_ne!(now, before[0]);
+    // another such file at its place, of the same size
+    if let lightcraft_catalog::Op::SetContent { content_hash, .. } = &mut found {
+        *content_hash = Some("b".into());
+    }
+    s.catalog.apply(found).unwrap();
+    assert_ne!(size_inputs(&s, &ids, &rendered), now);
     assert_eq!(size_inputs(&s, &ids, &copied), before[1], "a copy asks for nothing");
 }
 

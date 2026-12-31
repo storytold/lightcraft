@@ -113,6 +113,11 @@ impl Known {
             Known::Later { photo, file, hash } => *hash.get_or_init(|| fingerprint(photo, Some(file))),
         }
     }
+
+    /// Whether nothing told the file from another when the export was set up.
+    fn unknown(&self) -> bool {
+        matches!(self, Known::Later { file, .. } if file == UNKNOWN)
+    }
 }
 
 impl PreviewUse {
@@ -134,6 +139,7 @@ impl PreviewUse {
     /// Asked with the bytes of a raw that can't be decoded, before its embedded JPEG is used instead.
     pub(crate) fn check(&self, bytes: &[u8]) -> Result<(), String> {
         const RELOAD: &str = "Reload it from disk, then export again.";
+        const DIALOG: &str = "Choose it in the Export dialog, which reads the whole file first.";
         const ALLOW: &str = "To export from the preview, name this photo's id in `allowPreviewOnly`.";
         let (why, then) = match (self.allowed, self.known.hash().map(|hash| lightcraft_preview::hash_bytes(bytes) == hash)) {
             (true, Some(true)) => return Ok(()),
@@ -141,6 +147,9 @@ impl PreviewUse {
                 "the file was replaced or changed after the library read it, so the choice to export from its embedded JPEG preview doesn't hold",
                 RELOAD,
             ),
+            (true, None) if self.known.unknown() => {
+                ("its drive doesn't tell whether the file was changed since its embedded JPEG preview was asked for", DIALOG)
+            }
             (true, None) => ("it can't be told whether this is still the file whose embedded JPEG preview was to be exported", RELOAD),
             (false, Some(false)) => (
                 "the file was replaced or changed after the library read it, and only the camera's embedded JPEG preview can be read from it now, not the raw data",
@@ -194,7 +203,9 @@ impl ExportOptions {
 /// `allowed` ([`allowed_files`], [`noting_files`]). `None` when the file can't be read, is not that one, or is not the one
 /// imported any more by its size or modification time.
 fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
-    use std::io::Read;
+    if allowed == Some(UNKNOWN) {
+        return None;
+    }
     let Source::File { path } = &p.source else { return None };
     // opened once: another file put at the path from here on is neither looked at nor read
     let file = crate::read_file::open_regular(path).ok()?;
@@ -208,47 +219,33 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
     if !is_imported() {
         return None;
     }
-    #[cfg(test)]
-    if let Some(change) = BEFORE_HASH.take() {
-        change();
-    }
-    let hash = crate::cmd::missing::hash_reader((&file).take(p.file_size))?;
-    let is_allowed = || {
-        allowed.is_none_or(|then| match identity(&file) {
-            Some((now, tells)) => now == then || (!tells && hash == then),
-            None => hash == then,
-        })
-    };
+    let hash = hash_of(&file, p.file_size)?;
+    let is_allowed = || allowed.is_none_or(|then| hash == then || stamp(&file).is_some_and(|now| now == then));
     // (asked again: the file can be written in place while it is read)
     if is_imported() && is_allowed() { Hash128::parse(&hash) } else { None }
 }
 
-/// [`super::prepare_export`] for a photo copied from the window, on the window's thread. A raw the library has no hash of can
-/// be on a slow drive: which file it has now is only noted here, and the worker reads it if its embedded JPEG is needed.
-/// That JPEG is refused when it can't be told which file it is ([`identity`]). A drive without a time of any change (FAT,
-/// exFAT) can't tell a file written into since, with the same size and its modification time put back: only reading the
-/// whole raw here would, and the window must not wait for that.
+/// [`super::prepare_export`] for a photo copied from the window, on the window's thread, which must not wait for a whole raw
+/// on a slow drive. Which file a raw without a hash has now is only noted here, and the worker reads all of it if its
+/// embedded JPEG is needed. Where nothing but the bytes would tell a later change ([`stamp`]), that JPEG is refused: the
+/// file the worker finds may not be the one there now.
 pub fn prepare_copy(session: &mut crate::Session, id: PhotoId, o: &ExportOptions) -> Result<super::PreparedExport, String> {
-    let o = noting_files(&session.catalog, &[id], o, |path| {
-        let now = crate::read_file::open_regular(path).ok().and_then(|file| identity(&file));
-        Some(now.map(|(file, _)| file).unwrap_or_default())
-    });
+    let o = noting_files(&session.catalog, &[id], o);
     super::prepare_export(session, id, &o, 1)
 }
 
-/// [`super::prepare_batch`] on the window's thread, for an export that runs on a worker. As in [`prepare_copy`], which file a
-/// raw without a hash has now is only noted, and the worker reads it if its embedded JPEG is needed. A file whose [`stamp`]
-/// doesn't tell a later change is still read whole here: read by the worker, one replaced meanwhile would pass for the one
-/// allowed. That is any file last changed by a write to its content, however long ago (a plain `cp` on Linux leaves it so),
-/// besides every file on a drive that keeps no time of other changes.
+/// [`super::prepare_batch`] on the window's thread, for an export that runs on a worker; as [`prepare_copy`].
 pub fn prepare_background(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<Vec<super::PreparedExport>, String> {
-    let o = noting_files(&session.catalog, ids, o, |path| stamp(&crate::read_file::open_regular(path).ok()?));
+    let o = noting_files(&session.catalog, ids, o);
     super::prepare_batch(session, ids, &o)
 }
 
-/// `o` with what `note` says of the file at the path of each photo that [`PreviewUse::of`] would read whole to tell its file;
-/// `None` leaves it to that.
-fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions, note: impl Fn(&str) -> Option<String>) -> ExportOptions {
+/// What stands for a file that nothing is known to tell from another: no file is that one.
+const UNKNOWN: &str = "";
+
+/// `o` with the [`stamp`] of the file of each photo that [`PreviewUse::of`] would read whole to tell its file, or
+/// [`UNKNOWN`].
+fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions) -> ExportOptions {
     let mut o = o.clone();
     if !o.format.is_rendered() {
         return o;
@@ -260,59 +257,60 @@ fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions, note: impl Fn
             && (p.kind == MediaKind::Raw || o.preview_only_photos.is_some())
             && crate::cmd::missing::stored_hash(p).is_none()
             && let Source::File { path } = &p.source
-            && let Some(file) = note(path)
         {
-            Arc::make_mut(&mut o.preview_only_files).insert(*id, file);
+            let file = crate::read_file::open_regular(path).ok().and_then(|file| stamp(&file));
+            Arc::make_mut(&mut o.preview_only_files).insert(*id, file.unwrap_or_else(|| UNKNOWN.to_owned()));
         }
     }
     o
 }
 
-/// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]; empty for one that can't be read, which no
-/// file matches. It waits for the disk and may read whole files ([`stamp`]), so it is not for the window's thread.
+/// Which files are at `paths` now, for [`ExportOptions::preview_only_files`]: the hash of all their bytes, or [`UNKNOWN`] for
+/// one that can't be read. Reading whole files takes a while, so it is not for the window's thread.
 pub fn allowed_files(paths: &HashMap<PhotoId, String>) -> HashMap<PhotoId, String> {
-    paths.iter().map(|(id, path)| (*id, which_file(path, stamp).unwrap_or_default())).collect()
+    paths.iter().map(|(id, path)| (*id, whole_hash(path).unwrap_or_else(|| UNKNOWN.to_owned()))).collect()
 }
 
-/// Which file is at `path`: its `stamp`, or the hash of its bytes when it has none.
-fn which_file(path: &str, stamp: impl FnOnce(&std::fs::File) -> Option<String>) -> Option<String> {
-    use std::io::Read;
+fn whole_hash(path: &str) -> Option<String> {
     // (opened once: another file put at the path from here on isn't the one read)
     let file = crate::read_file::open_regular(path).ok()?;
-    stamp(&file).or_else(|| {
-        let size = file.metadata().ok()?.len();
-        crate::cmd::missing::hash_reader((&file).take(size))
-    })
+    let size = file.metadata().ok()?.len();
+    hash_of(&file, size)
 }
 
-/// Which file of the disk `file` is, and when it last changed in any way. Another file at its place, or written into it,
-/// has another stamp also with the same size and modification time: a copy that keeps the dates can't set this one.
-/// `None` where the drive doesn't record it (FAT and exFAT: no such time, or the modification time again), so that only
-/// the bytes tell.
+/// The hash of the first `size` bytes of an open file.
+fn hash_of(file: &std::fs::File, size: u64) -> Option<String> {
+    #[cfg(test)]
+    if let Some(change) = BEFORE_HASH.take() {
+        change();
+    }
+    crate::cmd::missing::hash_reader(std::io::Read::take(file, size))
+}
+
+/// Which file of the disk `file` is, and when it last changed in any way, for the time until a worker has read it. Another
+/// file at its place, or written into it, has another stamp also with the same size and modification time: a copy that keeps
+/// the dates can't set this one. `None` where it can't be told whether the drive records it: FAT and exFAT have no such time
+/// or give the modification time again, which a file last changed by a write to its content has too.
 fn stamp(file: &std::fs::File) -> Option<String> {
-    identity(file).filter(|(_, tells)| *tells).map(|(stamp, _)| stamp)
-}
-
-/// The [`stamp`] of `file`, and whether its time is known to be that of any change. When it is the modification time, the
-/// drive may record no other, or nothing but the file's bytes was changed last. `None` where the drive gives neither a time
-/// that tells nor an id of the file.
-fn identity(file: &std::fs::File) -> Option<(String, bool)> {
+    #[cfg(test)]
+    if NO_STAMPS.get() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let now = file.metadata().ok()?;
         let changed = (now.ctime(), now.ctime_nsec());
-        Some((format!("{} {} {changed:?}", now.dev(), now.ino()), changed != (now.mtime(), now.mtime_nsec())))
+        // (0: a network or phone drive that has no such time to give)
+        (changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0).then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
     }
     #[cfg(windows)]
     {
         use lightcraft_catalog::safe_file::{open_file_change_time, open_file_id};
         use std::os::windows::fs::MetadataExt;
         let modified = file.metadata().ok()?.last_write_time();
-        let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified);
-        let id = open_file_id(file);
-        // (two files can have the same modification time, so that alone doesn't tell which one it is)
-        (changed.is_some() || id.is_some()).then(|| (format!("{id:?} {}", changed.unwrap_or(modified)), changed.is_some()))
+        let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified)?;
+        Some(format!("{:?} {changed}", open_file_id(file)))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -323,7 +321,9 @@ fn identity(file: &std::fs::File) -> Option<(String, bool)> {
 
 #[cfg(test)]
 thread_local! {
-    /// Called once, when [`fingerprint`] has looked at a file's size and time and is about to read its bytes (tests only).
+    /// Files have no [`stamp`], as on a drive that records no change time (tests only).
+    pub(crate) static NO_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Called once, when a file was opened and looked at and its bytes are about to be read (tests only).
     pub(crate) static BEFORE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -341,20 +341,22 @@ pub(super) fn check(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions) -> Result
 
 #[cfg(test)]
 mod tests {
-    /// On a drive that records no change time a file is told by its bytes: those of the file that was looked at, also when
-    /// another one is put at its path before they are read.
+    /// A file is told by its bytes: those of the file that was opened, also when another one is put at its path before they
+    /// are read.
     #[test]
-    fn a_file_without_a_change_time_is_read_through_the_handle_it_was_looked_at_with() {
+    fn a_file_is_read_through_the_handle_it_was_looked_at_with() {
         let dir = std::env::temp_dir().join(format!("lc-preview-only-handle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.nef");
         std::fs::write(&path, b"first").unwrap();
-        let told = super::which_file(&path.to_string_lossy(), |_| {
-            std::fs::rename(&path, dir.join("aside.nef")).unwrap();
-            std::fs::write(&path, b"other").unwrap();
-            None
-        });
+        let (from, aside) = (path.clone(), dir.join("aside.nef"));
+        super::BEFORE_HASH.set(Some(Box::new(move || {
+            std::fs::rename(&from, &aside).unwrap();
+            std::fs::write(&from, b"other").unwrap();
+        })));
+        let told = super::whole_hash(&path.to_string_lossy());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other", "the file was replaced after it was opened");
         assert_eq!(told, crate::cmd::missing::hash_reader(&b"first"[..]));
         let _ = std::fs::remove_dir_all(&dir);
     }
