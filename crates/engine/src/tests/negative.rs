@@ -3119,7 +3119,8 @@ fn a_failed_measurement_is_tried_again_in_other_channels_only() {
 /// channels than it was made in.
 #[test]
 fn updating_the_process_counts_the_raws_to_measure_again() {
-    let (mut s, ids) = roll(vec![orange_ramp(0.1), orange_ramp(0.1), orange_ramp(0.1)]);
+    // (converted, then switched off; converted; a film base picked and nothing measured; not a negative)
+    let (mut s, ids) = roll(vec![orange_ramp(0.1); 4]);
     for (i, id) in ids.iter().enumerate() {
         let id = crate::PhotoId(*id);
         let mut d = (*s.develop_of(id).unwrap()).clone();
@@ -3128,12 +3129,19 @@ fn updating_the_process_counts_the_raws_to_measure_again() {
         if i < 2 {
             s.execute("develop.negative", &json!({"photos": [id.0]})).unwrap();
         }
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        match i {
+            0 => d.negative.enabled = false,
+            2 => d.negative.base = Some([0.6, 0.2, 0.0]),
+            _ => continue,
+        }
+        s.set_develop(id, d, "older").unwrap();
     }
     let measured = |s: &Session| s.develop_of(crate::PhotoId(ids[0])).unwrap().negative.measured;
     let before = measured(&s);
     assert!(before.is_some());
     let r = s.execute("develop.updateProcess", &json!({"ids": ids})).unwrap();
-    assert_eq!((&r["changed"], &r["measureAgain"]), (&json!(3), &json!(2)), "{r}");
+    assert_eq!((&r["changed"], &r["measureAgain"]), (&json!(4), &json!(3)), "{r}");
     assert_eq!(measured(&s), before);
 }
 

@@ -182,7 +182,7 @@ its local tone mapping and the slider behavior fitted to raws stay off the posit
 is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V52
 its blue was cut to 0 there. Other files convert in linear sRGB in every process. Stored scan values (the
 measurement, the film base and the gray point) are in linear sRGB for both, so those of a raw can lie outside 0 to 1. A raw
-measured before the update keeps its measurement: **Measure Again** reads the blue that was cut.
+measured before the update keeps its measurement: **Measure Again** reads the blue that was cut. A film base or a gray point picked before the update is kept too: pick it again.
 
 In the pipeline it is the first step of the scene-linear stage ([`crates/pipeline/src/negative.rs`](../crates/pipeline/src/negative.rs)),
 before the camera's local tone mapping (up to process V52) and white balance, so the measurement, the selectors and the
