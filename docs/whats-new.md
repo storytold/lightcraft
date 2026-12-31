@@ -5,24 +5,28 @@
 ### A raw and its JPEG can show as one photo
 - A camera set to RAW+JPEG writes `DSC_0001.NEF` and `DSC_0001.JPG`, and the library showed every picture twice. Turn
   on View ▸ Stacks ▸ Keep RAW+JPEG Pairs Stacked (also in Settings ▸ Import), and each such pair becomes a collapsed
-  stack with the raw on top, in the library and in later imports (issues #332, #3439). A pair is a raw and a JPEG or
-  HEIF in the same folder with the same name, one of each; letter case doesn't matter. When the raw shows only its
-  embedded preview, the JPEG goes on top, unless you edited the raw. When both files are dated (by their capture time,
-  or else the file's own date), they must also be within two seconds of each other, so two cards' files of one name
-  copied into one folder stay two photos. Deleting the stacked photo deletes both, in a view
-  that lists both (in Missing Photos only the missing one goes). A raw and a JPEG you stacked by hand go together only
-  if they are such a pair; otherwise only the photo shown goes. Ratings
-  and flags still apply to each file on its own. Filters and smart albums go by the photo on top, so an edited raw
-  isn't listed as unedited because of its JPEG. A collapsed stack now counts as one photo in the sidebar's numbers, as
-  in the grid. Keyword and people counts still count each file.
+  stack with the raw on top, in the library and in later imports (issues #332, #3439). So do pairs you add to My
+  Photos from Local, restore from Recently Deleted, or duplicate. A pair is a raw and a JPEG or HEIF in the same
+  folder with the same name, one of each; letter case doesn't matter. When the raw shows only its embedded preview, or
+  you edited only the JPEG, the JPEG goes on top. A raw you edited goes on top. When both files are dated (by their
+  capture time, or else the file's own date), they must also be within two seconds of each other, so two cards' files
+  of one name copied into one folder stay two photos. Deleting the stacked photo deletes both, in a view that lists
+  both (in Missing Photos only the missing one goes). A raw and a JPEG you stacked by hand go together only if they
+  are such a pair; otherwise only the photo shown goes. Ratings and flags still apply to each file on its own. Filters
+  and smart albums go by the photo on top, so an edited raw isn't listed as unedited because of its JPEG. A collapsed
+  stack now counts as one photo in the sidebar's numbers, as in the grid. Keyword and people counts still count each
+  file.
 - Turning it off takes the pairs apart again. Photo ▸ Stack ▸ Stack RAW+JPEG Pairs stacks pairs without turning it
   on: those of the selected photos when several are selected, else those of all the photos shown.
-- Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
-  Deleted, stacked or not, and leaves every other photo alone. A JPEG stays when its raw shows only its embedded
-  preview, or its raw's file, read at the moment the JPEG would go, is not the one the library recorded (missing,
-  damaged or replaced) or can't be decoded. That also holds for Move Files to Trash from the question, erasing, and Redo. Reading the raws
-  takes a while for many pairs: it runs in the background, with its progress and a Cancel button under the top bar, and
-  no JPEG goes before the reading is done. Stopping it, opening another library or quitting deletes nothing.
+- Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to
+  Recently Deleted, stacked or not, and leaves every other photo alone. A JPEG stays when its raw shows only its
+  embedded preview, or its raw's file, read at the moment the JPEG would go, is not the one the library recorded
+  (missing, damaged or replaced) or can't be decoded. A JPEG with edits or saved versions of its own stays too, and
+  the notice counts it. That also holds for Move Files to Trash from the question, erasing, and Redo. Reading the raws
+  takes a while for many pairs: it runs in the background, with its progress and a Cancel button under the top bar,
+  and no JPEG goes before the reading is done. Stopping it, opening another library or quitting deletes nothing. When
+  a disk gives nothing for a minute, or a command without the app's window has read for a minute, the raws not read
+  yet are counted as not checked and their JPEGs stay. Run it again to go on.
 - Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
 
 ### A converted negative keeps its highlights for the Edit panel
