@@ -594,6 +594,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     let mut results: Vec<_> = items.into_iter().zip(results).collect();
     include_same_file_copies(s, results.iter_mut().map(|(item, _)| item));
     let mut accepted = Vec::new();
+    let mut current: Vec<PhotoId> = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
         let info = match info {
@@ -616,6 +617,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         };
         if item.read_ops(s, id, &info, &mut ops, &mut out.reloaded) {
             out.checked.extend(item.source_targets.iter().copied());
+            current.extend(item.source_targets.iter().copied());
             // Only photos still preview-only wait: another step may have promoted one meanwhile.
             let waiting = |id: &PhotoId| item.source_targets.contains(id) && s.catalog.photo(*id).is_some_and(|p| p.preview_only.is_some());
             let mut why: Vec<String> = item.held.iter().filter(|(id, _)| waiting(id)).map(|(_, why)| why.clone()).collect();
@@ -636,9 +638,10 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     drop_strangers(s);
     finished?;
     // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
+    // (not for a read that a later one has overtaken: what was learnt of the file since that one stays)
     // (all of them listed first: virtual copies share what is known, and it is gone for the next with the first)
     let differs = |id: &PhotoId| s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p));
-    let outdated: Vec<PhotoId> = out.checked.iter().copied().filter(differs).collect();
+    let outdated: Vec<PhotoId> = current.into_iter().filter(differs).collect();
     for id in outdated {
         s.media.forget_read(id);
     }

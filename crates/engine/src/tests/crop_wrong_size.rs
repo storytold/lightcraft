@@ -280,6 +280,39 @@ fn a_reload_of_the_file_put_back_takes_the_warning_back() {
     }
 }
 
+/// A read of the file that a later one has overtaken only fills in missing facts: what was found of the picture that
+/// took the file's place since then stays known, for the photo and its virtual copy.
+#[test]
+fn a_read_that_a_later_one_overtook_leaves_the_warning() {
+    use crate::cmd::{recheck, reload};
+    let dir = TestDir::new("crop-overtaken-read");
+    for rechecked in [true, false] {
+        let file = dir.join(format!("{rechecked}.png"));
+        let (mut s, id) = with_portrait(&file);
+        s.render_now(id, 64, 64).unwrap();
+        let r = s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+        let copy = lightcraft_catalog::PhotoId(r["ids"][0].as_u64().unwrap());
+        let older = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
+        let mut old = reload::file_probe(&s).unwrap()(&file.to_string_lossy()).unwrap();
+        old.meta.camera = "Old probe".into();
+        s.execute("photo.reload", &json!({"ids": [copy.0]})).unwrap();
+
+        std::fs::write(&file, png(1800, 1200)).unwrap();
+        s.media.forget_pixels(copy);
+        s.render_now(copy, 1200, 1200).unwrap();
+        assert!([id, copy].into_iter().all(|photo| s.stored_shape_is_wrong(photo)));
+        if rechecked {
+            recheck::apply(&mut s, older.into_iter().map(|item| (item, Ok(old.clone()))).collect()).unwrap();
+        } else {
+            reload::apply(&mut s, older, vec![Ok(old)]).unwrap();
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().meta.camera, "Old probe", "rechecked: {rechecked}");
+        for photo in [id, copy] {
+            assert!(s.stored_shape_is_wrong(photo), "rechecked: {rechecked}, copy: {}", photo == copy);
+        }
+    }
+}
+
 /// What was read of the picture in the photo's place counts for nothing once the photo's own file was put back and
 /// reloaded, or the photo relinked to a copy of it elsewhere, whether a render, the White Balance Selector or a build
 /// brings it, and whether the warning was there before: the catalog has the same content as then, so only the reload or
