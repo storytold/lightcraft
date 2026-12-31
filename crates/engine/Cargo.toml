@@ -24,7 +24,7 @@ lightcraft-develop = { workspace = true }
 lightcraft-scenes = { workspace = true }
 lightcraft-pipeline = { workspace = true }
 lightcraft-gpu = { workspace = true }
-# the memory the process may use (cgroup limits on Linux) for the budget
+# the memory the process may use (cgroup limits on Linux, job limits on Windows) for the budget
 lightcraft-sysmem = { workspace = true }
 lightcraft-catalog = { workspace = true }
 lightcraft-cameras = { workspace = true }
@@ -48,6 +48,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 ab_glyph = { workspace = true }
+# a zeroed buffer whose allocation can fail without ending the app (`read_file::zeroed`)
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 # Apply the font’s vertical substitutions and origins to Japanese watermarks.
 harfrust = { version = "0.16", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"

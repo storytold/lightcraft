@@ -17,6 +17,7 @@ use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
+use lightcraft_engine::pipeline::upright::Solved;
 use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
 use serde::{Deserialize, Serialize};
@@ -343,8 +344,9 @@ impl WorkerCore {
         }
     }
 
-    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
-    pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Rendered, String> {
+    /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked. Also returns the
+    /// perspective correction the render worked out ([`lightcraft_engine::media::RenderResult::solved_upright`]).
+    pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<Solved>), String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
@@ -377,7 +379,9 @@ impl WorkerCore {
         if let Some(input) = job.curve_input {
             let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
-            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+            let rendered =
+                lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+            return rendered.map(|rendered| (rendered, None));
         }
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
         lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
@@ -392,7 +396,7 @@ impl WorkerCore {
         if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok(rendered)
+        Ok((rendered, Solved::of(&src.image, &info, &job.settings)))
     }
 }
 
@@ -575,13 +579,29 @@ mod tests {
         assert_eq!(wire.curve_input, Some(CurveInput::Master));
         assert!(wire.thumb.is_none());
         let native = job.run().rendered.unwrap();
-        let remote = WorkerCore::default().render(&wire, None).unwrap();
+        let remote = WorkerCore::default().render(&wire, None).unwrap().0;
         assert_eq!(native.histogram, remote.histogram);
         assert_eq!(native.image, remote.image);
         assert!(remote.histogram.hdr.is_none(), "the backdrop's axes stay 0..1 for the preview rendition");
         let mut old = serde_json::to_value(&wire).unwrap();
         old.as_object_mut().unwrap().remove("curve_input");
         assert!(serde_json::from_value::<WireJob>(old).unwrap().curve_input.is_none());
+    }
+
+    /// The page learns which perspective correction a worker found for settings that only name one.
+    #[test]
+    fn a_worker_tells_the_correction_it_worked_out() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut settings = (*s.develop_of(id).unwrap()).clone();
+        settings.geometry.upright = lightcraft_engine::develop::Upright::Auto;
+        let op = lightcraft_engine::catalog::Op::SetDevelop { id, settings: settings.into(), label: "Imported settings".into(), edited: None };
+        s.catalog.apply(op).unwrap();
+        let job = s.render_job(id, 256, 256, false, true).unwrap();
+        let wire = WireJob::from_job(&job, false, "Scopes");
+        let (_, remote) = WorkerCore::default().render(&wire, None).unwrap();
+        assert!(remote.is_some_and(|solved| solved.fits(&s.develop_of(id).unwrap())));
+        assert_eq!(remote, job.run().solved_upright);
     }
 
     // Issue #229: a failed worker attempt must not shift the positions of the workers after it
@@ -628,7 +648,7 @@ mod tests {
         let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
         assert_eq!(wire.request().window, Some(win));
         let mut core = WorkerCore::default();
-        let a = core.render(&wire, None).unwrap();
+        let a = core.render(&wire, None).unwrap().0;
         let b = job.run().rendered.unwrap();
         assert_eq!((a.image.width, a.image.height), (160, 120));
         assert_eq!((b.image.width, b.image.height), (160, 120));
@@ -696,7 +716,7 @@ mod tests {
         let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
         assert_eq!(wire.request().space, OutputSpace::DisplayP3);
         let mut core = WorkerCore::default();
-        let p3 = core.render(&wire, None).unwrap();
+        let p3 = core.render(&wire, None).unwrap().0;
         // (the CPU reference, as `wire_job_renders_like_the_engine` uses)
         let source = job.source.load_source().unwrap();
         let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info), &job.settings, &job.request);
@@ -705,7 +725,7 @@ mod tests {
         old.as_object_mut().unwrap().remove("space");
         let old: WireJob = serde_json::from_value(old).unwrap();
         assert_eq!(old.request().space, OutputSpace::Srgb);
-        assert_ne!(core.render(&old, None).unwrap().image.data, p3.image.data, "sRGB is another rendering");
+        assert_ne!(core.render(&old, None).unwrap().0.image.data, p3.image.data, "sRGB is another rendering");
     }
 
     #[test]
@@ -721,7 +741,7 @@ mod tests {
         assert!(wire.thumb.is_some());
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&wire), None, "demo scenes are generated");
-        let a = core.render(&wire, None).unwrap();
+        let a = core.render(&wire, None).unwrap().0;
         // The worker uses the CPU. A native thumbnail job may use an already initialized GPU,
         // so exact serialization parity must use the engine's CPU reference (#3778), regardless
         // of test order. The window test above separately checks native CPU/GPU equivalence.
@@ -770,7 +790,7 @@ mod tests {
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&job).as_deref(), Some(hash.as_str()));
         assert!(core.render(&job, None).is_err());
-        let r = core.render(&job, Some(&bytes)).unwrap();
+        let r = core.render(&job, Some(&bytes)).unwrap().0;
         assert_eq!(r.image.width, 32);
         assert_eq!(core.needs_original(&job), None, "decoded source is kept");
         let mut reloaded = job.clone();
@@ -894,7 +914,7 @@ mod tests {
         s.execute("develop.profile", &serde_json::json!({"id": profile, "amount": 100})).unwrap();
         let job = s.thumb_job(id, 96).unwrap();
         let wire: WireJob = serde_json::from_str(&serde_json::to_string(&WireJob::from_job(&job, false, "Thumb")).unwrap()).unwrap();
-        let remote = WorkerCore::default().render(&wire, None).unwrap();
+        let remote = WorkerCore::default().render(&wire, None).unwrap().0;
         let source = job.source.load_source().unwrap();
         let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info.clone()), &job.settings, &job.request);
         let without = lightcraft_engine::pipeline::render(&source.image, &source.info_or(plain.info.clone()), &plain.settings, &plain.request);
@@ -933,7 +953,7 @@ mod tests {
         let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
         let mut core = WorkerCore::default();
         core.receive_profile(&wire).unwrap();
-        let remote = core.render(&wire, None).unwrap();
+        let remote = core.render(&wire, None).unwrap().0;
         let source = job.source.load_source().unwrap();
         let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info.clone()), &job.settings, &job.request);
         let without = lightcraft_engine::pipeline::render(&source.image, &source.info_or(plain.info.clone()), &plain.settings, &plain.request);
@@ -963,7 +983,7 @@ mod tests {
         assert!(sent.content.is_some(), "a worker that doesn't hold it gets its content");
         assert_eq!(sent.build().unwrap().fingerprint, want, "rebuilt from its content: the same fingerprint");
         core.receive_profile(&first).unwrap();
-        let a = core.render(&first, None).unwrap();
+        let a = core.render(&first, None).unwrap().0;
         // again: the worker holds it, so only its id and fingerprint cross
         let mut second = WireJob::from_job(&job, false, "Thumb");
         second.ship_profile(&mut mirror);
@@ -971,7 +991,7 @@ mod tests {
         assert!(second.profile.as_ref().is_some_and(|p| p.content.is_none() && p.fingerprint() == Some(want)));
         assert!(serde_json::to_string(&second).unwrap().len() < serde_json::to_string(&first).unwrap().len());
         core.receive_profile(&second).unwrap();
-        assert_eq!(core.render(&second, None).unwrap().image.data, a.image.data);
+        assert_eq!(core.render(&second, None).unwrap().0.image.data, a.image.data);
         // a worker that doesn't hold it can't render it from the id alone: an error, never pixels without the profile
         assert!(WorkerCore::default().render(&second, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);

@@ -95,6 +95,14 @@ length is used when the camera isn't listed or its crop factor is unknown) and t
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
 
+A panorama merged in Lightroom (`aux:IsMergedPanorama` is true in the XMP embedded in the file; a sidecar's flag
+does not count here) gets no database profile: its source frames were corrected before they were stitched (#7059).
+A correction in the file itself and a profile chosen by hand still apply. Just opening a library does not remove a
+database profile that a panorama got earlier, and neither does a render that reads the file again: a render keeps
+using the profile the catalog holds. It is removed when the catalog's copy is refreshed from the file, by a successful
+Reload from Disk or `library.refreshLensProfiles` with `all: true`, and when the desktop app looks database profiles
+up again after a database download.
+
 Some cameras record no lens model at all, only the lens specification: Nikon DSLRs write the lens's focal range and
 maximum apertures in their maker note (tag `0x0084`) and no Exif `LensModel`, whatever lens is mounted. For such a
 file the lens is looked up by a name built from the specification, `24-70mm f/2.8` (`18-55mm f/3.5-5.6`,
@@ -167,8 +175,10 @@ profile yourself: with **Enable Lens Corrections** ticked, Optics ▸ **Lens Pro
 camera's mount and for the mounts the database lists as fitting it (EF lenses on an EF-S body, adapted M42 lenses;
 every lens when the database doesn't know the camera); type part of a name to narrow the list, and click the lens or
 reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
-wheel on the closed field don't step through the lenses: each step would change the photo. `lens.profiles` lists the same names and
-`photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
+wheel on the closed field don't step through the lenses: each step would change the photo. The list is in name order;
+Settings ▸ General ▸ Lens profiles ▸ **Lens list order** can sort it by lens maker, then shortest focal length, then
+name, which lists a maker's older and newer names for one family close together. `lens.profiles {id?, order?}` lists the same
+names (`order` is `name` or `maker`) and `photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
 
 The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a
 prime, not a zoom), and the photo's **Lens** field takes the profile's name, so the Optics panel ("Profile: … (chosen)"),

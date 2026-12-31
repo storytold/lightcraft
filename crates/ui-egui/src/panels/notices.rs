@@ -204,6 +204,8 @@ pub(crate) struct GivenUp {
     waiting: Vec<String>,
     /// Files that waited for a library to open.
     pending: Vec<String>,
+    /// An import that had its files but had not started (issue #7455).
+    import: Option<crate::import::ImportTask>,
     /// The host put opens of its own aside.
     host: bool,
 }
@@ -216,6 +218,9 @@ impl GivenUp {
         if let Some(problem) = &mut app.library_problem {
             app.quit_given_up.pending.append(&mut problem.pending_import);
         }
+        if app.import.as_ref().is_some_and(|t| !t.listed()) {
+            app.quit_given_up.import = app.import.take();
+        }
         Self::take_from_host(app);
     }
 
@@ -226,7 +231,11 @@ impl GivenUp {
 
     /// The quit was cancelled: give everything back.
     pub(crate) fn restore(app: &mut LightcraftApp) {
-        let GivenUp { waiting, pending, host } = std::mem::take(&mut app.quit_given_up);
+        let GivenUp { waiting, pending, import, host } = std::mem::take(&mut app.quit_given_up);
+        // (none began meanwhile: [`crate::import::running`])
+        if app.import.is_none() {
+            app.import = import;
+        }
         app.waiting_import.files.extend(waiting);
         match &mut app.library_problem {
             Some(problem) => problem.pending_import.extend(pending),
@@ -237,11 +246,17 @@ impl GivenUp {
         }
     }
 
+    /// Whether an import that had not started waits for the quit to be decided.
+    pub(crate) fn holds_import(&self) -> bool {
+        self.import.is_some()
+    }
+
     /// Whether some of the files are meant for the library open now: it must stay open until the quit is decided.
     pub(crate) fn needs_library(app: &LightcraftApp) -> bool {
         let given = &app.quit_given_up;
         let host = given.host || app.host_import == HostImport::Restore;
         !given.waiting.is_empty()
+            || given.holds_import()
             || (!given.pending.is_empty() && app.library_problem.is_none())
             || (host && !crate::panels::library_problem::holds_drops(app))
     }
@@ -863,9 +878,6 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             GivenUp::take(app);
-            if app.import.as_ref().is_some_and(|t| !t.listed()) {
-                app.import = None;
-            }
             // unsaved changes still get their own question; the task warning was just accepted
             if may_close_after_tasks(app) {
                 app.ui.quit = true;
