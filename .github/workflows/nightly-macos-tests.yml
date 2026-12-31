@@ -1,11 +1,10 @@
 name: Nightly macOS tests
 
 # The workspace's tests on macOS, each night and on demand. Pull requests and main run the Linux
-# gate (ci.yml) and the scoped Windows leg (ci-windows.yml): the org's macOS runners are kept for
-# release builds, and nightly-macos.yml builds the macOS package without running its tests. This
-# one leg a night finds a macOS-only failure within a day, not at release time or from a user
-# (#1050, gap 9; #989 is the precedent: main did not compile on macOS and 12 tests failed there,
-# and nothing in CI could catch it).
+# gate (ci.yml) and the scoped Windows leg (ci-windows.yml): macOS runners are shared with release
+# builds (nightly-macos.yml), and nightly-macos.yml builds the macOS package without running the
+# tests. This one leg a night finds a macOS-only failure within a day, not at release time or from a
+# user (#1050, gap 9; in #989 main did not compile on macOS and 12 tests failed there, unseen by CI).
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -28,18 +27,19 @@ jobs:
       os: '["macos-latest"]'
       # Same craft-fonts commit as ci.yml, release.yml and freebsd.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      # Every test, and all of their failures in one run. The GPU equivalence tests run on the
-      # runner's Metal device with no opt-in (#1050 measured them passing there). The steps of
-      # `cargo xtask ci` that do not differ by platform (fmt, clippy, wasm, parity, layers,
-      # assets) run once on Linux in ci.yml.
-      command: cargo test --workspace --locked --no-fail-fast
-      # No nextest: this command is cargo test, and the demo scene cache is per process, so
-      # nextest is slower here (the reason ci.yml passes tools: "").
+      # Every test and doctest, and all of their failures in one run, with build jobs and test threads
+      # held to the runner's free memory: plain `cargo test --workspace` has no such limit, and the
+      # ui-egui tests can run a machine out of memory (#3057, xtask/src/test.rs). The GPU tests run on
+      # the runner's Metal device. The other steps of `cargo xtask ci` run on Linux in ci.yml.
+      command: cargo xtask test --keep-going --doc
+      # The demo scene cache is per process, so nextest is slower here (as in ci.yml).
       tools: ""
-      # A cold run measured 67 min of build before the first test (dispatch 52999353625 on
-      # 2026-12-31: 72 equivalence tests passed on Metal, 64 binaries ok, 0 failed, then the
-      # 90-min leg cap cut the suite short). The gate stops at 140 and the leg at 150, so a cold
-      # build plus the whole suite fits with room for a suite that grows; nightly runs on main
-      # save their cache, so later nights are warm.
+      # No wasm build here, so no wasm target.
+      targets: ""
+      # Smaller, faster test builds, as in ci.yml: panics keep file:line, backtraces lose function names.
+      dev-strip: true
+      dev-debug: "0"
+      # A cold build took 67 minutes on macos-latest on 31 Dec 2026, and a 90-minute leg stopped during
+      # the ui-egui tests. The gate stops before the leg does, so a hung test still gets its log.
       timeout-minutes: 150
       gate-timeout-minutes: 140
