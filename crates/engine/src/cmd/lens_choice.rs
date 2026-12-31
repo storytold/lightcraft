@@ -70,7 +70,9 @@ pub(crate) fn ops_for(
     for f in std::iter::once(&**ph).chain(s.catalog.photos().filter(|c| c.copy_of == Some(id) && c.source == ph.source && !c.deleted).map(|c| &**c)) {
         // (its old masks and heal spots go onto the photo first, or the new correction would move it under them)
         let on_photo = s.on_photo(f.id);
-        let attached = on_photo.is_some();
+        // (under an automatic Upright without its correction their place takes the photo's pixels: the commit works it out)
+        let waiting = f.develop.spots.iter().any(|spot| !spot.on_photo) && crate::spots_need_upright(&f.develop, &f.develop);
+        let attached = on_photo.is_some() || waiting;
         ops.push(Op::SetEmbeddedLens { id: f.id, lens: Some(Box::new(lens)) });
         if f.meta.lens != name {
             let mut meta = f.meta.clone();

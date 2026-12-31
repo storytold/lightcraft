@@ -1326,8 +1326,33 @@ impl crate::Session {
         asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
-        use rayon::prelude::*;
         let reads = self.frame_reads(asked, level);
+        self.load_reads(reads, level)
+    }
+
+    /// [`Session::sources_with`], with the lens corrections that an edit is about to give photos (`lenses`) in place of
+    /// their own.
+    pub(crate) fn sources_with_lenses(
+        &mut self,
+        asked: &[(PhotoId, Option<Arc<DevelopSettings>>)],
+        lenses: &std::collections::HashMap<PhotoId, crate::GivenLens>,
+        level: SourceLevel,
+    ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+        let mut reads = self.frame_reads(asked, level);
+        for read in &mut reads {
+            if let (Some(photo), Some(lens)) = (&mut read.photo, lenses.get(&read.id))
+                && photo.embedded_lens != *lens
+            {
+                Arc::make_mut(photo).embedded_lens.clone_from(lens);
+                read.source = Some(self.media.source_ref(photo, level));
+                read.stores = false;
+            }
+        }
+        self.load_reads(reads, level)
+    }
+
+    fn load_reads(&mut self, reads: Vec<FrameRead>, level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
+        use rayon::prelude::*;
         let loaded: Vec<Result<super::source::DecodedSource, String>> = reads.par_iter().map(FrameRead::load).collect();
         loaded
             .into_iter()

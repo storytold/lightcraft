@@ -266,6 +266,61 @@ fn an_old_heal_spot_stays_on_the_photo_when_a_profile_is_chosen() {
     assert!(s.spots_on_frame(PhotoId(1), &d)[0].points[0].dist(spot.points[0]) > 1e-4, "the profile moves it in the picture");
 }
 
+/// #7431: under an automatic Upright without its correction, choosing a profile stores the correction for the photo with
+/// that profile, and a heal spot from before `Spot::on_photo` stays where the old one showed it.
+#[test]
+fn choosing_a_profile_works_out_upright_for_the_new_lens() {
+    use lightcraft_geom::Point;
+    for corrected in [false, true] {
+        let mut s = Session::new();
+        s.media.file_loader = Some(Arc::new(|_: &str, _: usize, _: crate::media::RawDecode<'_>| {
+            // lines that lean more the further right they are
+            let lines = lightcraft_raster::Rgb32f::from_fn(600, 400, |x, y| {
+                let (x, y) = (x as f64 - 300.0, y as f64 - 200.0);
+                let near = (x + y * (0.05 + x * 4e-4)).rem_euclid(48.0) - 24.0;
+                [0.1 + near.abs().min(3.0) as f32 * 0.2; 3]
+            });
+            Ok((lines, lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+        }));
+        let mut p = raw(1, "");
+        p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..chosen_lens() }));
+        let mut d = (*p.develop).clone();
+        d.optics.lens_profile = corrected;
+        d.geometry.upright = lightcraft_develop::Upright::Full;
+        d.spots = vec![lightcraft_develop::Spot { points: vec![Point::new(0.1, 0.15)], on_photo: false, ..Default::default() }];
+        p.develop = Arc::new(d.clone());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let id = PhotoId(1);
+        let stored = |s: &mut Session, op: Op| {
+            s.commit("Edit", op).unwrap();
+            let d = s.develop_of(id).unwrap();
+            assert!(d.spots[0].on_photo, "corrected before: {corrected}");
+            (d.geometry.upright_transform.expect("worked out"), d.spots[0].points[0])
+        };
+        let set = |d: &lightcraft_develop::DevelopSettings| Op::SetDevelop { id, settings: Arc::new(d.clone()), label: "Edit".into(), edited: None };
+        // what the photo had before, from an edit that leaves the lens alone
+        let mut brighter = d.clone();
+        brighter.light.exposure = 0.5;
+        let before = stored(&mut s, set(&brighter));
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+
+        let ops = crate::cmd::lens_choice::ops_for(&s, id, &db(), "Testcam 18-55mm f/3.5-5.6", &file(Some(18.0))).unwrap();
+        let chosen = stored(&mut s, Op::Batch { ops });
+        // the same settings given to the photo once it has the profile
+        d.optics.lens_profile = true;
+        let after = stored(&mut s, set(&d));
+        let far = |a: &lightcraft_geom::Homography, b: &lightcraft_geom::Homography| {
+            [(-0.8, -0.5), (0.8, -0.5), (0.8, 0.5), (-0.8, 0.5)]
+                .map(|(x, y)| a.apply(Point::new(x, y)).dist(b.apply(Point::new(x, y))))
+                .into_iter()
+                .fold(0.0, f64::max)
+        };
+        assert!(far(&before.0, &after.0) > 1e-4, "the profile changes the correction ({corrected}): {before:?} {after:?}");
+        assert!(far(&chosen.0, &after.0) < 1e-9, "corrected for the lens it had ({corrected}): {chosen:?} {after:?}");
+        assert!(chosen.1.dist(before.1) < 1e-9, "the spot left its place on the photo ({corrected}): {chosen:?} {before:?}");
+    }
+}
+
 fn chosen_lens() -> EmbeddedLens {
     EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.02, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),

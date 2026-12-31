@@ -426,6 +426,9 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
     }
 }
 
+/// The lens correction an edit gives a photo (`None`: it takes the photo's away), as [`Op::SetEmbeddedLens`] has it.
+type GivenLens = Option<Box<lightcraft_develop::EmbeddedLens>>;
+
 /// [`Session::mask_frame`] of photo `p` as given.
 fn mask_frame_of(p: &Photo, d: &DevelopSettings) -> lightcraft_pipeline::geometry::Frame {
     lightcraft_pipeline::geometry::Frame::with_lens(
@@ -855,6 +858,22 @@ fn visit_set_develop(op: &Op, f: &mut impl FnMut(&Op)) {
         Op::SetDevelop { .. } => f(op),
         _ => {}
     }
+}
+
+/// The lens correction each photo has once `op` is applied, for the photos it gives one (or takes it from).
+fn given_lenses(op: &Op) -> HashMap<PhotoId, GivenLens> {
+    let mut lenses = HashMap::new();
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::Batch { ops } => pending.extend(ops.iter().rev()),
+            Op::SetEmbeddedLens { id, lens } => {
+                lenses.insert(*id, lens.clone());
+            }
+            _ => {}
+        }
+    }
+    lenses
 }
 
 /// Put `changed` (the settings of the `SetDevelop` ops by their order in [`visit_set_develop`]) into `op`. The History
@@ -3422,7 +3441,8 @@ impl Session {
     /// Work out the automatic Upright of the photos `op` gives one without its correction (Sync, a preset), when they have
     /// heal spots: else the render alone would know where the corrected picture shows those, not their outlines and the
     /// commands that edit them. The spots still on the corrected frame then go on the photo, as in [`Self::place_spots`],
-    /// which couldn't tell their place. A photo whose pixels don't load keeps the mode alone.
+    /// which couldn't tell their place. A photo `op` also gives another lens profile is corrected for that one. A photo whose
+    /// pixels don't load keeps the mode alone.
     fn solve_upright_in(&mut self, op: &mut Op) {
         let mut asked: Vec<(usize, PhotoId, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
@@ -3434,22 +3454,17 @@ impl Session {
                 at += 1;
             }
         });
+        if asked.is_empty() {
+            return;
+        }
+        let lenses = given_lenses(op);
         let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
         // (a few decoded photos at a time)
         for chunk in asked.chunks(rayon::current_num_threads().clamp(1, 16)) {
             let photos: Vec<_> = chunk.iter().map(|(_, id, d)| (*id, Some(d.clone()))).collect();
-            for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with(&photos, crate::media::SourceLevel::Preview)) {
-                match src {
-                    Ok((src, info)) => {
-                        let solved = |d: &DevelopSettings| lightcraft_pipeline::upright::resolve(&src, &info, d).into_owned();
-                        let mut new = solved(d);
-                        if new.spots.iter().any(|s| !s.on_photo)
-                            && let Some(frame) = self.mask_frame(*id, &new)
-                        {
-                            let now = self.develop_of(*id).filter(|now| now.orientation == new.orientation);
-                            let old = now.and_then(|now| Some((self.mask_frame(*id, &solved(&now))?, now)));
-                            attach_solved_spots(&mut new.spots, &frame, old.as_ref().map(|(frame, now)| (frame, &**now)));
-                        }
+            for ((at, id, d), (_, src)) in chunk.iter().zip(self.sources_with_lenses(&photos, &lenses, crate::media::SourceLevel::Preview)) {
+                match src.and_then(|(src, info)| self.with_upright(*id, d, (&src, &info), lenses.get(id))) {
+                    Ok(new) => {
                         changed.insert(*at, Arc::new(new));
                     }
                     Err(e) => log::warn!("Upright on photo {}: {e}", id.0),
@@ -3459,6 +3474,39 @@ impl Session {
         if !changed.is_empty() {
             write_refreshed(op, &mut 0, &changed);
         }
+    }
+
+    /// Settings `d`, about to go on photo `id`, with their automatic Upright worked out on `source` and their spots on the
+    /// photo. `given` is the lens correction the same edit gives the photo, which `source` was read with: the spots the
+    /// photo already has were shown with the one it still has.
+    fn with_upright(
+        &mut self,
+        id: PhotoId,
+        d: &DevelopSettings,
+        source: (&lightcraft_raster::Rgb32f, &lightcraft_pipeline::SourceInfo),
+        given: Option<&GivenLens>,
+    ) -> std::result::Result<DevelopSettings, String> {
+        use lightcraft_pipeline::upright::{needs_resolution, resolve};
+        let mut new = resolve(source.0, source.1, d).into_owned();
+        if new.spots.iter().all(|s| s.on_photo) {
+            return Ok(new);
+        }
+        let Some(photo) = self.catalog.photo(id).cloned() else { return Ok(new) };
+        let given = given.filter(|lens| **lens != photo.embedded_lens);
+        let old = match self.develop_of(id).filter(|now| now.orientation == new.orientation) {
+            Some(now) if given.is_some() && needs_resolution(&now) => {
+                let (src, info) = self.sources_with(&[(id, Some(now.clone()))], crate::media::SourceLevel::Preview).remove(0).1?;
+                Some((mask_frame_of(&photo, &resolve(&src, &info, &now)), now))
+            }
+            Some(now) => Some((mask_frame_of(&photo, &resolve(source.0, source.1, &now)), now)),
+            None => None,
+        };
+        let frame = match given {
+            Some(lens) => mask_frame_of(&Photo { embedded_lens: lens.clone(), ..(*photo).clone() }, &new),
+            None => mask_frame_of(&photo, &new),
+        };
+        attach_solved_spots(&mut new.spots, &frame, old.as_ref().map(|(frame, now)| (frame, &**now)));
+        Ok(new)
     }
 
     /// "Constrain Crop" keeps the stored crop inside the warped photo, as Lightroom does (issue
@@ -4657,7 +4705,7 @@ use tests::xmp as tests_xmp;
 
 /// Whether settings `d`, about to replace `now`, have heal spots whose place only a render would know: `d` names an automatic
 /// Upright without its correction, or `now` did and they are still on the frame it corrects.
-fn spots_need_upright(now: &DevelopSettings, d: &DevelopSettings) -> bool {
+pub(crate) fn spots_need_upright(now: &DevelopSettings, d: &DevelopSettings) -> bool {
     use lightcraft_pipeline::upright::needs_resolution;
     let left = || needs_resolution(now) && d.spots.iter().any(|s| !s.on_photo && now.spots.contains(s));
     !d.spots.is_empty() && (needs_resolution(d) || left())
