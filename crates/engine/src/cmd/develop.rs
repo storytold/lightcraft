@@ -744,6 +744,7 @@ pub fn specs() -> Vec<CommandSpec> {
             super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_partial_names_a_field(&partial);
+            s.names_center = crate::Supplied::of_partial(&partial).vignette_center;
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
             // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
             // Auto, worked out by the commit
@@ -1309,6 +1310,33 @@ pub fn specs() -> Vec<CommandSpec> {
                 })?;
                 let d = s.develop_of(active(s, "develop.mixerSwapRB")?).unwrap_or_default();
                 Ok(json!({"mixer": d.channel_mixer}))
+            }
+        ),
+        cmd!(
+            "develop.vignetteCenter",
+            "Vignette Center",
+            [],
+            None,
+            "{x, y} the point the vignette is centered on, as normalized photo coords (0..1, before crop and lens corrections, as develop.wbPick takes them); it stays there when the crop changes. {} (no parameters): centered on the crop again. Shows once vignette.amount is not 0",
+            has_active,
+            |s, p| {
+                const C: &str = "develop.vignetteCenter";
+                let center = if p.get("x").is_none() && p.get("y").is_none() {
+                    None
+                } else {
+                    let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+                    if ![x, y].iter().all(|v| (0.0..=1.0).contains(v)) {
+                        return Err(bad(C, "x and y are 0..1"));
+                    }
+                    Some(Point::new(x, y))
+                };
+                // (the point is in the frame as it is turned now, also when a drag shows the same numbers from before a turn)
+                s.names_center = true;
+                edit(s, C, "Vignette Center", |d| {
+                    d.vignette.center = center;
+                    Ok(())
+                })?;
+                Ok(json!({"center": center}))
             }
         ),
         cmd!(

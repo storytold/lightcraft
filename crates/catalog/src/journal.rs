@@ -73,7 +73,8 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
-//! mask effects (Grain, section eyes, Point Color) before v33 and mask Curves before v38.
+//! mask effects (Grain, section eyes, Point Color) before v33, mask Curves before v38 and a vignette's
+//! chosen center before v42.
 //! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
 //! and a tag it refused would lock it out of the log after one deletion. Nor does History control provenance and
 //! export boundaries (v40): it is left out of the entries appended meanwhile
@@ -256,6 +257,7 @@ pub const FORMATS: &[Format] = &[
     format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
     format(40, "History compression (#7307)", NEW_OP, "`HistoryStep.control`, `Photo.history_exports`, `Op::SetHistoryExports`"),
     format(41, "folders made in LightCraft keep their row while empty", FIELDS, "`FolderRecord.made`"),
+    format(42, "a chosen center for the vignette (#7294)", FIELDS, "`Vignette.center` (develop settings, left out while it is the crop's)"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -325,6 +327,8 @@ pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 pub(crate) const HISTORY_EXPORTS_FORMAT_VERSION: u32 = 40;
 /// The format that records that a folder was made through LightCraft (`FolderRecord.made`).
 pub(crate) const MADE_FOLDER_FORMAT_VERSION: u32 = 41;
+/// The format that preserves a vignette's chosen center (`Vignette.center`); an older reader silently drops it.
+pub(crate) const VIGNETTE_CENTER_FORMAT_VERSION: u32 = 42;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -672,6 +676,10 @@ fn has_mask_effects(op: &Op) -> bool {
 
 fn settings_have_mask_curve(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| !m.curve.is_empty())
+}
+
+fn settings_have_vignette_center(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.vignette.center.is_some()
 }
 
 fn has_sensor_promotion(op: &Op) -> bool {
@@ -1249,10 +1257,12 @@ impl Journal {
         let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
         let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
         let predates_mask_curve = snapshot_version.unwrap_or(0) < MASK_CURVE_FORMAT_VERSION;
+        let predates_vignette_center = snapshot_version.unwrap_or(0) < VIGNETTE_CENTER_FORMAT_VERSION;
         let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
             || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
             || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))))
-            || (predates_mask_curve && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_curve(s))));
+            || (predates_mask_curve && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_curve(s))))
+            || (predates_vignette_center && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_vignette_center(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1298,7 +1308,8 @@ impl Journal {
                         || (predates_infrared && has_infrared(&op))
                         || (predates_sensor_promotion && has_sensor_promotion(&op))
                         || (predates_mask_effects && has_mask_effects(&op))
-                        || (predates_mask_curve && any_settings(&op, settings_have_mask_curve));
+                        || (predates_mask_curve && any_settings(&op, settings_have_mask_curve))
+                        || (predates_vignette_center && any_settings(&op, settings_have_vignette_center));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1740,8 +1751,8 @@ impl Journal {
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33 and mask Curves
-    /// before v38. Check each change against its own minimum version. In this build's format, this
+    /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, mask Curves
+    /// before v38 and a vignette's chosen center before v42. Check each change against its own minimum version. In this build's format, this
     /// always returns false. Other format changes can still be written when an upgrade is deferred.
     /// History provenance (v40) does not wait: it is stripped from the pending entries
     /// ([`Journal::omit_deferred_history_provenance`]).
@@ -1757,6 +1768,7 @@ impl Journal {
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
         let mask_curve = behind < MASK_CURVE_FORMAT_VERSION;
+        let vignette_center = behind < VIGNETTE_CENTER_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1779,6 +1791,7 @@ impl Journal {
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
                 _ if (mask_effects && has_mask_effects(op)) || (mask_curve && any_settings(op, settings_have_mask_curve)) => return true,
+                _ if vignette_center && any_settings(op, settings_have_vignette_center) => return true,
                 _ => {}
             }
         }
@@ -1792,7 +1805,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects or mask Curves"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects, mask Curves or a vignette's chosen center"
             )));
         }
         let t0 = web_time::Instant::now();

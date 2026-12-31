@@ -161,6 +161,35 @@ fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d:
     lp
 }
 
+/// The vignette's center: a picker for a point on the photo, and the way back to the crop's center once one is chosen.
+fn vignette_center(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    let on = d.vignette.amount != 0.0;
+    // (an id of its own: one counted from the rows above changes as Tab leaves the slider before it, and loses the focus)
+    let own = egui::UiBuilder::new().scope_id(ui.scope_id().with("vignetteCenter"));
+    egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        ui.scope_builder(own, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let active = app.ui.tool == "vignetteCenter";
+                let tip = "Click the point on the photo the vignette is centered on";
+                if crate::widgets::icon_button(ui, "vignetteCenter", Icon::Picker, vec2(28.0, 28.0), active, on, tip).clicked() {
+                    if active {
+                        app.ui.tool.clear();
+                    } else if let Err(e) = app.run("tool.vignetteCenter", json!({})) {
+                        app.toast(ui.ctx(), e);
+                    }
+                }
+                if on
+                    && d.vignette.center.is_some()
+                    && crate::widgets::text_button(ui, "vignetteCenterReset", "Center on Crop", false).clicked()
+                    && let Err(e) = app.run("develop.vignetteCenter", json!({}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+            })
+        });
+    });
+}
+
 /// One real radio arena owns the complete localized style labels; the engine still owns every edit.
 fn vignette_style(
     app: &LightcraftApp,
@@ -623,6 +652,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
             control(app, ui, d, c, enabled);
         }
+        vignette_center(app, ui, d);
         sub_title(ui, crate::i18n::tr("Grain"));
         // Size and Roughness also shape the grain a mask adds
         let grainy = d.grain.amount != 0.0

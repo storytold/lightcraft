@@ -181,6 +181,7 @@
     "amount": 0.0,
     "midpoint": 50.0,
     "roundness": 0.0,
+    "center": null,
     "feather": 50.0,
     "highlights": 0.0,
     "style": "highlightPriority"

@@ -193,11 +193,13 @@ pub(crate) struct Supplied {
     pub(crate) shape: bool,
     pub(crate) focus_strokes: bool,
     pub(crate) blur_strokes: bool,
+    pub(crate) vignette_center: bool,
 }
 
 impl Supplied {
     /// Whole settings: nothing of the photo's own is left.
-    pub(crate) const ALL: Self = Self { masks: true, spots: true, red_eye: true, area: true, shape: true, focus_strokes: true, blur_strokes: true };
+    pub(crate) const ALL: Self =
+        Self { masks: true, spots: true, red_eye: true, area: true, shape: true, focus_strokes: true, blur_strokes: true, vignette_center: true };
 
     /// What the partial settings `partial` name, for an edit that puts them on the photo in place of its own.
     pub(crate) fn of_partial(partial: &Value) -> Self {
@@ -212,6 +214,7 @@ impl Supplied {
             shape: has("shape"),
             focus_strokes: has("focus_strokes"),
             blur_strokes: has("blur_strokes"),
+            vignette_center: partial.pointer("/vignette/center").is_some(),
         }
     }
 
@@ -221,13 +224,15 @@ impl Supplied {
     /// up and from the photo's import state below it, so they are supplied at every amount. So is a Lens Blur area
     /// below half amount when the preset clears it (the import state's is taken whole) or the import state has one
     /// (`import_has_area`, a custom area in the photo's import look: the numbers blend from it); when the import state
-    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it.
+    /// has none, a preset's area is not applied below half amount and the photo's own stays, to turn with it. The
+    /// photo's vignette center stays below half amount whatever the import state has.
     pub(crate) fn of_preset(preset: &lightcraft_develop::Preset, amount: f64, import_has_area: impl FnOnce() -> bool) -> Self {
         let named = Self::of_partial(&preset.settings);
         let applies = amount >= 0.5;
         let clears_area = preset.settings.pointer("/lens_blur/area").is_some_and(Value::is_null);
         let area = named.area && (applies || clears_area || import_has_area());
-        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, ..named }
+        let vignette_center = named.vignette_center && applies;
+        Self { masks: false, spots: named.spots && applies, red_eye: named.red_eye && applies, area, vignette_center, ..named }
     }
 }
 
@@ -639,6 +644,8 @@ pub struct Interaction {
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
     pub crop_edited: bool,
+    /// An edit of it named the vignette's center ([`Session::names_center`]) or changed it.
+    names_center: bool,
     /// What an edit committed to this photo during the interaction left (its settings and its
     /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
     /// untouched — the interaction is still told apart by it — so ending or cancelling the
@@ -928,6 +935,9 @@ pub struct Session {
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
+    /// Whether the next [`Session::set_develop`] names the vignette's center, so that a turn it also makes leaves the point
+    /// where it says ([`Supplied::vignette_center`]).
+    names_center: bool,
     /// Set by `mask.component` right before `set_develop` (and cleared after it): the mask and the place of the component
     /// that the edit inserted or removed, which an interaction cannot tell from its neighbours when they are the same.
     pub(crate) component_edit: Option<(u32, usize)>,
@@ -1365,6 +1375,7 @@ impl Session {
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
             names_wb: false,
+            names_center: false,
             component_edit: None,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -3196,9 +3207,37 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Numbers, None)
     }
 
+    /// A vignette center named earlier in the drag is in the frame of that step, so a later step from `now` to `next` that
+    /// turns the photo turns it here. One the photo had before the drag turns when the drag ends.
+    fn turn_center_named_in_drag(&self, now: &DevelopSettings, next: &mut DevelopSettings) {
+        if self.interaction.as_ref().is_some_and(|i| i.names_center)
+            && next.vignette.center == now.vignette.center
+            && let Some(turn) = orientation_change(now.orientation, next.orientation)
+        {
+            next.vignette.center = next.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(turn, c));
+        }
+    }
+
+    /// The vignette center that `settings`, about to go on photo `id`, keep turns with the photo: from the orientation
+    /// shown, or from that of the drag's start when previews turned the photo and left the center for the end
+    /// ([`Self::turn_center_named_in_drag`]), as when a rotation is committed during the drag. One that the edit named
+    /// (`supplied`) stays. The commit and the preset previews ([`Self::preset_applied`]) share this.
+    fn turn_kept_center(&self, id: PhotoId, settings: &mut DevelopSettings, supplied: Supplied) {
+        if supplied.vignette_center {
+            return;
+        }
+        let Some(now) = self.develop_of(id).filter(|now| now.vignette.center == settings.vignette.center) else { return };
+        let waiting = self.interaction.as_ref().filter(|i| i.photo == id && !i.names_center);
+        let from = waiting.map_or(now.orientation, |i| i.base().orientation);
+        if let Some(turn) = orientation_change(from, settings.orientation) {
+            settings.vignette.center = settings.vignette.center.map(|c| lightcraft_pipeline::mask_space::turned(turn, c));
+        }
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
+        let vignette_center = std::mem::take(&mut self.names_center);
         let component_edit = self.component_edit.take();
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
@@ -3229,6 +3268,9 @@ impl Session {
                 i.auto_failed_at = None;
             }
             let mut shown = settings;
+            if !vignette_center {
+                self.turn_center_named_in_drag(&shown_now, &mut shown);
+            }
             if let Some(photo) = self.catalog.photo(id)
                 && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
             {
@@ -3282,6 +3324,8 @@ impl Session {
                     *previous = None;
                 }
                 i.crop_edited |= crop_edited;
+                // (a step that changes the center names it too, whichever command it is)
+                i.names_center |= vignette_center || settings.vignette.center != shown_now.vignette.center;
                 // (a change of the masks' layout is the first of the drag when the one shown is still its start's)
                 let (shown, new) = (mask_layout(&shown_now), mask_layout(&settings));
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
@@ -3294,7 +3338,7 @@ impl Session {
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
-        let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
+        let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied { vignette_center, ..Supplied::default() } };
         let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         // Carrying a change to other photos makes it a boundary for the source as well as the recipients.
@@ -3486,6 +3530,13 @@ impl Session {
                 && c.contains_key("geometry")
             {
                 c.insert("geometry".into(), new_json["crop"]["geometry"].clone());
+            }
+            // So does the vignette's center, one point (null when it is the crop's again): half of it is no setting for a
+            // photo without one.
+            if let Some(vignette) = o.get_mut("vignette").and_then(Value::as_object_mut)
+                && vignette.contains_key("center")
+            {
+                vignette.insert("center".into(), new_json["vignette"]["center"].clone());
             }
             // A measurement is one scan's, and `merged` takes a partial one as the whole: send the active
             // photo's whole measurement (null when it was cleared), never the leaves that changed.
@@ -3682,6 +3733,7 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
+        self.turn_kept_center(id, &mut settings, supplied);
         let now = self.develop_of(id);
         self.turn_kept_geometry(id, target, now.as_deref(), supplied, &mut settings);
         // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
@@ -3830,6 +3882,7 @@ impl Session {
             original_edited,
             deferred_sidecar: false,
             crop_edited: false,
+            names_center: false,
             superseded: None,
             replaced_masks: Vec::new(),
             component_slots: Vec::new(),
@@ -3901,6 +3954,7 @@ impl Session {
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag; the step
         // edits masks in place when every edit of the drag did, whatever ended it
+        self.names_center = i.names_center;
         let committed = self.marking_masks(i.masks_in_place.then_some(i.photo), |s| {
             if i.numbers_wb && cmd::converts_alike(&start, &last) {
                 s.set_develop_with_wb_numbers(i.photo, last, &i.label)

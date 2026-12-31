@@ -79,6 +79,10 @@ impl DevelopSettings {
             optics.insert("ai_defringe".into(), Value::from(self.optics.ai_defringe));
             optics.insert("ai_defringe_on".into(), serde_json::json!(self.optics.ai_defringe_on));
         }
+        // a vignette centred on the crop leaves that out: copying it must bring another photo's back to its crop
+        if let Some(vignette) = v.get_mut("vignette").and_then(Value::as_object_mut) {
+            vignette.entry("center").or_insert(Value::Null);
+        }
         // Lens Blur leaves out its Boost, Transition, focus mask, brushes, fixed shape and focus area at their
         // defaults: copying Lens Blur must bring those back to the source's values too
         if let Some(lens_blur) = v.get_mut("lens_blur").and_then(Value::as_object_mut) {
@@ -324,6 +328,7 @@ impl DevelopSettings {
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
             Section::LensBlur => self.lens_blur.bokeh = Bokeh::default(),
+            Section::Vignette => self.vignette.center = None,
             _ => {}
         }
     }
@@ -377,8 +382,11 @@ impl DevelopSettings {
                 let active = |amount: f64| amount.is_finite() && amount > 0.0;
                 a.style != b.style && (active(a.amount) || active(b.amount))
             }
-            // the style only shows once the vignette has an amount
-            Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
+            // the style and the centre only show once the vignette has an amount
+            Section::Vignette => {
+                let (a, b) = (&self.vignette, &base.vignette);
+                (a.style != b.style || a.center != b.center) && (a.amount != 0.0 || b.amount != 0.0)
+            }
             Section::Detail => {
                 // the switch counts by what it does: an unset one follows the amount
                 self.enhance.denoise_enabled() != base.enhance.denoise_enabled()

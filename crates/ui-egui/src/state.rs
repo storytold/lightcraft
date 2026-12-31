@@ -804,7 +804,7 @@ pub struct UiState {
     /// The library, photo and wheel for the armed Color Grading eyedropper.
     #[serde(skip)]
     pub grading_pick_target: Option<(u64, lightcraft_catalog::PhotoId, &'static str)>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "gradingPicker", "negBase", "negGray", "straighten", "remove",
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "vignetteCenter", "gradingPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).

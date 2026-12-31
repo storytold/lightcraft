@@ -698,6 +698,16 @@
   people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
   milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
 
+### Center the vignette on a point you choose
+- The vignette was always centered on the crop. In **Edit ▸ Effects**, the eyedropper under the Vignette sliders now
+  centers it on the point you click, such as an off-center face. The point stays on the photo when you change the crop
+  later, and goes along when you copy, sync or make a preset. **Center on Crop** puts it back. For scripts:
+  `develop.vignetteCenter` (issue #7294).
+- **Older versions cannot open a library this one wrote** (catalog format 42), so they cannot drop a chosen center. The
+  desktop app keeps the old `catalog.snap` and `catalog.log` beside the library; the browser version keeps no copy.
+  Preferences (`prefs.json`) are not part of that copy, so back them up yourself before you upgrade.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
 ### Crop says when a photo's stored size is wrong
 - Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
   a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a

@@ -391,8 +391,10 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
 fn vig_frame(frame: &Frame, s: &DevelopSettings, (w, h): (usize, usize), vig: Option<&Vig>) -> ([f32; 6], [f32; 2]) {
     let f32s = |(a, (vw, vh)): (lightcraft_geom::Affine, (f64, f64))| (a.0.map(|v| v as f32), [vw as f32, vh as f32]);
     let (offset, full) = frame.output_vignette_frame(w, h);
-    let whole = f32s((offset, full));
-    let Some(v) = vig else { return whole };
+    let Some(v) = vig else { return f32s((offset, full)) };
+    // (a chosen centre moves the frame by up to half its size: well within the guard's headroom)
+    let centred = |f| f32s(frame.centred_vignette_frame(s, (w, h), f));
+    let whole = centred((offset, full));
     let Some((to_crop, size)) = frame.crop_vignette_frame(s, full) else { return whole };
     let (fw, fh) = (full.0 as usize, full.1 as usize);
     let (aff, size32) = f32s((to_crop, size));
@@ -403,7 +405,7 @@ fn vig_frame(frame: &Frame, s: &DevelopSettings, (w, h): (usize, usize), vig: Op
     if a.0.iter().any(|v| !v.is_finite()) {
         return whole;
     }
-    f32s((a, size))
+    centred((a, size))
 }
 
 /// Whether the vignette kernels (CPU and GPU, in f32) stay finite and place every pixel in the
