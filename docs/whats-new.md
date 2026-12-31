@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Your own fonts in the browser version
+- A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
+  for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in
+  fonts/manifest.txt (#7503). A font is downloaded when text needs its script. HOSTING.md in the web download has an
+  example. Watermarks and slideshow text keep using the fonts built into LightCraft.
+
+### Convert Negative and Edit point to each other
+- With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
+  Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
+  conversion again.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move
@@ -20,10 +31,19 @@
   instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
   names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
 
+### Set as Before uses the version you picked
+- With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
+  the older one on the Before side. It now uses the version you right-clicked.
+
 ### Import: a reloaded Duplicate isn't taken for the original
 - After Reload from Disk on a photo made with Photo ▸ Duplicate, importing another copy of the same file named the
   Duplicate as the photo you already have. It names the original again. A Duplicate reloaded before this version still
   counts as the original.
+
+### Colour pickers: a click beside the photo changes nothing
+- With the White Balance Selector, the Channel Mixer's or Point Color's picker, the Film Base or Gray Point selector or a
+  targeted adjustment armed, a click or drag on the empty canvas beside the photo no longer counts as one on the photo's
+  edge. The photo keeps its settings and the tool stays armed (#7530).
 
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
@@ -260,6 +280,15 @@
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 49)
+- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
+  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
+  This is rendering process 49: photos already in your library keep their look until you choose Photo ▸ Update to
+  Current Process. It needs the original file: while that is offline, anything newly rendered from the photo's Smart
+  Preview has the brightness it had before. DNG files don't get it, so Convert
+  to DNG and Copy as DNG keep the raw of such a photo and say why, and a DNG export warns. See
+  [The default base curve](default-tone.md).
 
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
@@ -533,6 +562,11 @@
 - **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
+
+### Reading a crop from a sidecar when memory is short
+- To place a crop from an XMP sidecar, LightCraft sets aside memory as large as the photo's file, up to 512 MB. When
+  the system couldn't give it, the app could end. Now the app goes on and tries the file's full reading. If that fails
+  too, the sidecar's other settings are read, with a warning that the crop was left out (issue #7188).
 
 ### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
 - If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
