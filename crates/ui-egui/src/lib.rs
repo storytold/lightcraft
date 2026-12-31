@@ -368,6 +368,8 @@ pub struct LightcraftApp {
     pub copied: Option<String>,
     /// Status of the last image sent to the host clipboard, without holding the pixels.
     pub(crate) clipboard_photo: Option<Value>,
+    /// The Export dialog's file size, worked out in the background.
+    pub(crate) export_size: dialogs::export::size_estimate::Sizing,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
     /// A library opened from a menu or the Open Library dialog, waiting for its message to show (#2718).

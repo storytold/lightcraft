@@ -180,18 +180,8 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
-/// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
-/// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
-pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
-    let _slot = Slot::enter(&spec.product);
-    if product::is_current(&spec.product, &spec.key) {
-        return Ok(false);
-    }
-    let began = web_time::Instant::now();
-    let cancelled = || progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed));
-    if cancelled() {
-        return Err(MakeError::Cancelled);
-    }
+/// The mosaic a product of `spec` is made from. [`MakeError::Unsupported`] for a file Denoise does not apply to.
+pub(super) fn sensor_mosaic(spec: &JobSpec) -> Result<(lightcraft_raw::Normalized, Layout), MakeError> {
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
         None => {
@@ -203,7 +193,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         }
     };
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
-    let (mosaic, layout) = {
+    {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
         if lightcraft_raw::probe(&bytes).is_none() {
             return Err(MakeError::Unsupported("not a raw file".into()));
@@ -227,8 +217,23 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         drop(raw);
         let layout =
             n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
-        (n, layout)
-    };
+        Ok((n, layout))
+    }
+}
+
+/// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
+/// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
+pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
+    let _slot = Slot::enter(&spec.product);
+    if product::is_current(&spec.product, &spec.key) {
+        return Ok(false);
+    }
+    let began = web_time::Instant::now();
+    let cancelled = || progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(MakeError::Cancelled);
+    }
+    let (mosaic, layout) = sensor_mosaic(spec)?;
     if cancelled() {
         return Err(MakeError::Cancelled);
     }

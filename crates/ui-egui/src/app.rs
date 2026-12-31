@@ -252,6 +252,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -633,6 +634,17 @@ impl LightcraftApp {
                 None => message,
             };
             let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.updateProcess"
+            && let Some(again) = r.as_ref().ok().and_then(|v| v.get("measureAgain")).and_then(Value::as_u64)
+        {
+            let message = i18n::tr_format!(
+                "{count} raw{} of a negative kept an earlier measurement. If its colors look off, choose Measure Again in Convert Negative.",
+                i18n::plural_s(again as usize),
+                count = again
+            );
+            let until = self.tick_now() + 8.0;
             self.ui.toast = Some((message, until, None));
         }
         if id == "develop.negativeRoll"

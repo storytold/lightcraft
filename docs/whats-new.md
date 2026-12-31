@@ -9,6 +9,8 @@
 - Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
 - A camera raw of a negative no longer gets the camera's tone curve on top of the conversion, and the orange of color
   film is no longer cut before it. Colors are closer to the scene's, and many of these photos start darker.
+  Update to Current Process keeps the measurement of a raw converted before. If its colors look off, choose Measure
+  Again.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
 - Auto Settings no longer darkens a converted photo, and Auto Fix sets the same light.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
@@ -203,6 +205,12 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
+  the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
+  the dialog says to open that photo.
 
 ### Export with Previous tells automation how it went
 - In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer

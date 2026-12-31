@@ -804,7 +804,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Update to Current Process",
                 ["Photo"],
                 None,
-                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process}",
+                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process, measureAgain?: how many of them are raws of a negative whose stored measurement was made in other channels than the new process converts in: develop.negative with measure: true reads the scan again}",
                 has_outdated_process,
                 |s, p| {
                     const C: &str = "develop.updateProcess";
@@ -814,17 +814,32 @@ pub fn specs() -> Vec<CommandSpec> {
                         Some(ids) => ids,
                         None => s.targets(p)?,
                     };
-                    let ops: Vec<Op> = targets
-                        .into_iter()
-                        .filter_map(|id| s.develop_of(id).map(|d| (id, d)))
-                        .filter(|(_, d)| d.process.is_outdated())
-                        .filter_map(|(id, d)| s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..(*d).clone() }, LABEL))
-                        .collect();
+                    let mut again = 0;
+                    let mut ops: Vec<Op> = Vec::new();
+                    for (id, d) in targets.into_iter().filter_map(|id| s.develop_of(id).map(|d| (id, d))) {
+                        if !d.process.is_outdated() {
+                            continue;
+                        }
+                        let new = DevelopSettings { process: ProcessVersion::LATEST, ..(*d).clone() };
+                        // (the measurement stays: it may be a roll's)
+                        let raw = s.source_info(id).raw;
+                        let stale = d.negative.measured.is_some()
+                            && lightcraft_pipeline::negative::enabled(&d)
+                            && lightcraft_pipeline::negative::Channels::of(&d, raw) != lightcraft_pipeline::negative::Channels::of(&new, raw);
+                        if let Some(op) = s.develop_op(id, new, LABEL) {
+                            again += usize::from(stale);
+                            ops.push(op);
+                        }
+                    }
                     let n = ops.len();
                     if n > 0 {
                         s.commit(LABEL, Op::Batch { ops })?;
                     }
-                    Ok(json!({"changed": n, "process": ProcessVersion::LATEST}))
+                    let mut out = json!({"changed": n, "process": ProcessVersion::LATEST});
+                    if again > 0 {
+                        out["measureAgain"] = json!(again);
+                    }
+                    Ok(out)
                 }
             )
         },
