@@ -267,7 +267,8 @@ fn paste_and_reset_leave_a_live_wheel_drag_intact() {
     let preview = grading(&s);
     assert_ne!(preview, before);
 
-    let commands = ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel", "grading.setWheelColor", "grading.pickWheelColor"];
+    let commands =
+        ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel", "grading.setWheelColor", "grading.pickWheelColor", "grading.setHueRule"];
     for command in commands {
         assert!(!enabled(&s, command), "{command}");
         assert!(matches!(s.execute(command, &json!({"wheel": "shadows"})), Err(EngineError::Disabled(..))), "{command}");
