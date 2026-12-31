@@ -3083,7 +3083,7 @@ fn copy_as_dng_keeps_the_raw_whose_a7cr_offset_would_be_lost() {
             .unwrap();
         let p = s.catalog.photo(lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
         assert_eq!(p.develop.profile.id, profile, "{name}");
-        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::V49 }, "{name}");
+        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::LATEST }, "{name}");
         assert_eq!(p.format, if kept { "ARW" } else { "DNG" }, "{name}: {r}");
         assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("exposure offset")), kept, "{name}: {r}");
     }
