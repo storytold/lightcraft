@@ -438,6 +438,9 @@ impl<'a> Placer<'a> {
                 if let Some(warning) = e.transparency_warning {
                     entry["transparencyWarning"] = json!(warning);
                 }
+                if let Some(warning) = e.exposure_warning {
+                    entry["exposureWarning"] = json!(warning);
+                }
                 self.out.push(entry);
                 self.published.push(position);
             }

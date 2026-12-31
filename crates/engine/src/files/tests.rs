@@ -2765,6 +2765,8 @@ fn sony_arw(model: &str) -> Vec<u8> {
     raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
     raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
     raw.set(0x7037, Value::SShort(vec![16, 0, 2, 7, 16, 28, 43, 61, 83, 109, 139, 175, 217, 267, 325, 395, 479]));
+    // the as-shot balance (WB_RGGBLevels)
+    raw.set(0x7313, Value::SShort(vec![1024; 4]));
     raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![2000u16.to_le_bytes().repeat((w * h) as usize)] });
     let mut ifd0 = IfdBuilder::new();
     ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
@@ -2789,6 +2791,325 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
         assert_eq!((p.format.as_str(), p.embedded_lens.is_some(), p.develop.optics.lens_profile), ("ARW", on, on), "{model}");
         assert!(!p.is_edited(), "{model}: as imported");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V49): a photo saved on an
+/// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
+/// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
+#[test]
+fn the_a7cr_offset_waits_for_process_v49() {
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    use lightcraft_pipeline::{RenderRequest, SourceInfo};
+    use lightcraft_raw::dcp::DcpProfile;
+    let render = |src: &lightcraft_raster::Rgb32f, info: &SourceInfo, exposure: f64, process: u32| {
+        let mut s = DevelopSettings { process: ProcessVersion(process), ..Default::default() };
+        s.light.exposure = exposure;
+        lightcraft_pipeline::render(src, info, &s, &RenderRequest::fit(48, 48)).image.data
+    };
+    let dcp = |raw: &lightcraft_raw::RawImage| DcpProfile {
+        name: "No curve".into(),
+        camera_model: "ILCE-7CR".into(),
+        color: lightcraft_raw::ColorData { profile: Default::default(), ..raw.color.clone() },
+        default_black_render: 0,
+    };
+    let arw = sony_arw("ILCE-7CR");
+    let raw = lightcraft_raw::decode(&arw).unwrap();
+    assert_eq!(raw.format, lightcraft_raw::RawFormat::Arw);
+    let (src, info) = super::load_bytes_with(&arw, 96, Some(&dcp(&raw))).unwrap();
+    assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.35));
+    let (stored_src, _, stored) = crate::smart::decode(&crate::smart::encode(&src, Some(&info)).unwrap()).unwrap();
+    let stored = stored.unwrap();
+    assert_eq!((stored.default_tone, stored.default_tone_later), (Some(0.0), 0.35));
+    for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
+        let before = SourceInfo { default_tone_later: 0.0, ..info.clone() };
+        for exposure in [0.0, 0.5] {
+            // 42 to 47 name no process and render as V41
+            for process in [18, 37, 41, 48] {
+                assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
+            }
+            let (old, new) = (render(src, info, exposure, 48), render(src, info, exposure, 49));
+            let mid = old.len() / 2;
+            assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
+        }
+    }
+    // LightCraft's own DNG of it, through the same profile
+    let dng = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    let info = super::load_bytes_with(&dng, 96, Some(&dcp(&raw))).unwrap().1;
+    assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.0));
+}
+
+/// A library in a fresh folder with one α7CR raw, `a.arw`, developed with an imported profile that has no tone curve.
+fn a7cr_library(name: &str) -> (std::path::PathBuf, crate::Session, lightcraft_catalog::PhotoId) {
+    use lightcraft_catalog::PhotoId;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("lc-a7cr-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.arw");
+    std::fs::write(&path, sony_arw("ILCE-7CR")).unwrap();
+    let xyz_to_cam = lightcraft_raw::Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]]);
+    let profile = lightcraft_raw::dcp::DcpProfile {
+        name: "No curve".into(),
+        camera_model: "Sony ILCE-7CR".into(),
+        color: lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_cam), None], ..Default::default() },
+        default_black_render: 0,
+    };
+    std::fs::write(dir.join("p.dcp"), lightcraft_raw::dcp::write_dcp(&profile).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let r = s.execute("profile.import", &json!({"paths": [dir.join("p.dcp").to_string_lossy()]})).unwrap();
+    let dcp = r["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": dcp})).unwrap();
+    (dir, s, id)
+}
+
+/// Saves an edit of the photo on `process`.
+fn edit_on(s: &mut crate::Session, id: lightcraft_catalog::PhotoId, process: lightcraft_develop::Process) {
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    (d.light.exposure, d.process) = (0.3, process.version());
+    s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "edit".into(), edited: None }).unwrap();
+}
+
+/// [`a7cr_library`] with a virtual copy (second), both as if they had always been on V41: nothing uses the offset.
+fn a7cr_pair(name: &str) -> (std::path::PathBuf, crate::Session, [lightcraft_catalog::PhotoId; 2]) {
+    use serde_json::json;
+    let (dir, mut s, id) = a7cr_library(name);
+    let copy = lightcraft_catalog::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    for id in [id, copy] {
+        edit_on(&mut s, id, lightcraft_develop::Process::V41);
+        change(&mut s, id, |p| (p.history, p.versions) = Default::default());
+    }
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    (dir, s, [id, copy])
+}
+
+/// Changes a photo's stored record directly.
+fn change(s: &mut crate::Session, id: lightcraft_catalog::PhotoId, f: impl FnOnce(&mut lightcraft_catalog::Photo)) {
+    use lightcraft_catalog::Op;
+    let mut p = (**s.catalog.photo(id).unwrap()).clone();
+    f(&mut p);
+    s.catalog.apply(Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(p) }] }).unwrap();
+}
+
+fn on_process(d: &lightcraft_develop::DevelopSettings, process: lightcraft_develop::Process) -> Arc<lightcraft_develop::DevelopSettings> {
+    Arc::new(lightcraft_develop::DevelopSettings { process: process.version(), ..d.clone() })
+}
+
+/// Convert to DNG relinks a photo and its virtual copies, and a DNG doesn't get the α7CR's exposure offset. When any look
+/// of one of them has it (the edit, Before, a version, a History step), the group is skipped with the reason and keeps its
+/// file and its pixels. Without one it converts, and renders as before.
+#[test]
+fn convert_to_dng_skips_a_photo_whose_a7cr_offset_would_be_lost() {
+    use lightcraft_catalog::{HistoryStep, Photo, Version};
+    use lightcraft_develop::{DevelopSettings, Process};
+    use serde_json::json;
+    let v49 = |p: &Photo| on_process(&p.develop, Process::V49);
+    let step = |p: &Photo| HistoryStep { settings: v49(p), ..serde_json::from_value(json!({"label": "x", "settings": {}})).unwrap() };
+    // (Before is the import look in the photo's own process, whatever profile the edit has now)
+    let import_look = |p: &mut Photo| {
+        p.import_look = Some(p.develop.clone());
+        p.develop = Arc::new(DevelopSettings { process: Process::V49.version(), ..Default::default() });
+    };
+    type Change<'a> = &'a dyn Fn(&mut Photo);
+    let changes: [(&str, Change); 4] = [
+        ("current edit", &|p| p.develop = v49(p)),
+        ("version “kept”", &|p| p.versions.push(Version { name: "kept".into(), created: String::new(), settings: v49(p), auto: false })),
+        ("History", &|p| p.history.push(step(p))),
+        ("Before image", &import_look),
+    ];
+    let render = |s: &mut crate::Session, id| s.render_job(id, 48, 48, false, true).unwrap().run().rendered.unwrap().image.data;
+    let refused = |s: &mut crate::Session, dir: &std::path::Path, ids: [lightcraft_catalog::PhotoId; 2], look: &str, named: usize| {
+        let before = ids.map(|p| render(s, p));
+        let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
+        assert_eq!(r["converted"], json!([]), "{look}: {r}");
+        let reason = r["skipped"][0][1].as_str().unwrap();
+        assert!(reason.contains("exposure offset") && reason.contains(&format!("the {look} of")), "{look}: {reason}");
+        assert!(reason.contains(&format!("(photo {})", ids[named].0)), "{look}: {reason}");
+        assert_eq!(ids.map(|p| s.catalog.photo(p).unwrap().format.clone()), ["ARW", "ARW"]);
+        assert!(ids.map(|p| render(s, p)) == before);
+        assert!(!dir.join("a.dng").exists(), "{look}: nothing is written");
+    };
+    for (look, make) in changes {
+        for changed in [0, 1] {
+            let (dir, mut s, ids) = a7cr_pair("dng");
+            change(&mut s, ids[changed], make);
+            refused(&mut s, &dir, ids, look, changed);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    let (dir, mut s, ids) = a7cr_pair("dng");
+    // a Before chosen by hand
+    let chosen = on_process(&s.catalog.photo(ids[0]).unwrap().develop, Process::V49);
+    s.before.insert(ids[0], chosen);
+    refused(&mut s, &dir, ids, "Before image", 0);
+    s.before.clear();
+    let before = ids.map(|p| render(&mut s, p));
+    let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
+    assert_eq!((r["converted"].as_array().unwrap().len(), &r["skipped"]), (1, &json!([])), "{r}");
+    assert_eq!(ids.map(|p| s.catalog.photo(p).unwrap().format.clone()), ["DNG", "DNG"]);
+    assert!(ids.map(|p| render(&mut s, p)) == before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The camera is judged by the very bytes that become the DNG: a read that fails once doesn't let the photo through.
+#[test]
+fn convert_to_dng_judges_the_a7cr_by_the_bytes_it_converts() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (dir, mut s, [id, _]) = a7cr_pair("read");
+    change(&mut s, id, |p| p.develop = on_process(&p.develop, lightcraft_develop::Process::V49));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    s.media.file_bytes =
+        Some(Arc::new(
+            move |path: &str| {
+                if count.fetch_add(1, SeqCst) == 0 { Err("try again".into()) } else { std::fs::read(path).map_err(|e| e.to_string()) }
+            },
+        ));
+    for why in ["try again", "exposure offset"] {
+        let r = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["converted"], json!([]), "{r}");
+        assert!(r["skipped"][0][1].as_str().unwrap().contains(why), "{r}");
+        assert!(!dir.join("a.dng").exists());
+    }
+    assert_eq!(reads.load(SeqCst), 2, "one read each");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file is read once to convert it, however many virtual copies could have the offset if its camera had one.
+#[test]
+fn convert_to_dng_reads_a_raw_once_for_all_its_copies() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let reads = [0, 3].map(|copies| {
+        let (dir, mut s, id) = a7cr_library(&format!("reads-{copies}"));
+        for _ in 0..copies {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("photo.virtualCopy", &json!({})).unwrap();
+        }
+        // another camera's file: every photo passes the checks before the decoded raw clears them
+        std::fs::write(dir.join("a.arw"), sony_arw("ILCE-7M4")).unwrap();
+        for p in s.catalog.photos() {
+            assert!(crate::cmd::convert::offset_look(&s, p).is_some());
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        s.media.file_bytes = Some(Arc::new(move |path: &str| {
+            count.fetch_add(path.ends_with("a.arw") as usize, SeqCst);
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
+        let r = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(s.catalog.photos().filter(|p| p.format == "DNG").count(), copies + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        reads.load(SeqCst)
+    });
+    assert_eq!(reads, [1, 1], "reads without and with virtual copies");
+}
+
+/// Redo doesn't put a photo on its DNG when it has the offset by now: its profile was missing when it was converted and is
+/// back since.
+#[test]
+fn redo_keeps_an_a7cr_original_whose_profile_came_back() {
+    use serde_json::json;
+    let (dir, mut s, ids) = a7cr_pair("redo");
+    change(&mut s, ids[0], |p| p.develop = on_process(&p.develop, lightcraft_develop::Process::V49));
+    let profile = s.catalog.photo(ids[0]).unwrap().develop.profile.id.clone();
+    let formats = |s: &crate::Session| ids.map(|p| s.catalog.photo(p).unwrap().format.clone());
+    s.execute("profile.deleteCamera", &json!({"id": profile})).unwrap();
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().develop.profile.id, profile, "the edit still names it");
+    let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
+    assert_eq!(r["converted"].as_array().unwrap().len(), 1, "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(formats(&s), ["DNG", "DNG"], "without the profile it is redone");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("profile.import", &json!({"paths": [dir.join("p.dcp").to_string_lossy()]})).unwrap();
+    assert!(s.media.camera_profile_named(&profile).is_some(), "the same id");
+    let err = s.execute("edit.redo", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("exposure offset"), "{err}");
+    assert_eq!(formats(&s), ["ARW", "ARW"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A DNG export of a photo that has the offset is written with a warning, on V41 without.
+#[test]
+fn a_dng_export_warns_when_the_a7cr_offset_is_lost() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, [id, _]) = a7cr_pair("export");
+    for (process, format, warned) in [(Process::V49, "dng", true), (Process::V49, "original", false), (Process::V41, "dng", false)] {
+        change(&mut s, id, |p| p.develop = on_process(&p.develop, process));
+        let opts = crate::export::ExportOptions::from_json(&json!({"format": format}));
+        let file = crate::export::export_photo(&mut s, id, &opts, 1).unwrap();
+        assert_eq!(file.exposure_warning.is_some(), warned, "{process:?} {format}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copy as DNG keeps the raw, with the reason, when the imported photo or its Before has the offset; a sidecar that puts
+/// it on V41, or another camera, is converted.
+#[test]
+fn copy_as_dng_keeps_the_raw_whose_a7cr_offset_would_be_lost() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, [id, _]) = a7cr_pair("copy");
+    let profile = s.catalog.photo(id).unwrap().develop.profile.id.clone();
+    let v41 = s.sidecar_packet_of(&s.catalog.photo(id).unwrap().clone());
+    s.presets.push(serde_json::from_value(json!({"id": "dcp", "name": "dcp", "group": "Mine", "settings": {"profile": {"id": profile}}})).unwrap());
+    s.import_defaults.raw_preset = Some("dcp".into());
+    for (name, model, sidecar, kept) in [("new", "ILCE-7CR", None, true), ("v41", "ILCE-7CR", Some(&v41), false), ("other", "ILCE-7M4", None, false)]
+    {
+        let card = dir.join(name);
+        std::fs::create_dir_all(&card).unwrap();
+        // (another size of file, so that it isn't a duplicate of the library's)
+        let mut bytes = sony_arw(model);
+        bytes.extend(name.bytes());
+        std::fs::write(card.join("b.arw"), bytes).unwrap();
+        if let Some(packet) = sidecar {
+            std::fs::write(card.join("b.xmp"), packet).unwrap();
+        }
+        let dest = dir.join(format!("{name}-dest"));
+        let r = s
+            .execute(
+                "library.import",
+                &json!({"paths": [card.join("b.arw").to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true}),
+            )
+            .unwrap();
+        let p = s.catalog.photo(lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+        assert_eq!(p.develop.profile.id, profile, "{name}");
+        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::V49 }, "{name}");
+        assert_eq!(p.format, if kept { "ARW" } else { "DNG" }, "{name}: {r}");
+        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("exposure offset")), kept, "{name}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Build Smart Previews leaves the imported profile out, so the α7CR's exposure offset shows only while the original is
+/// there: offline, from the smart preview, a photo on V49 looks as on V41.
+#[test]
+fn a_smart_preview_shows_no_a7cr_offset() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, id) = a7cr_library("smart");
+    let render = |s: &mut crate::Session, process: Process| {
+        edit_on(s, id, process);
+        let r = s.render_job(id, 48, 48, false, true).unwrap().run();
+        r.rendered.unwrap().image.data
+    };
+    assert!(render(&mut s, Process::V49) != render(&mut s, Process::V41), "the offset shows from the original");
+    let r = s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["built"], 1, "{r}");
+    std::fs::rename(dir.join("a.arw"), dir.join("offline.arw")).unwrap();
+    s.media.forget(id);
+    let state = s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap();
+    assert_eq!((&state["smartPreview"], &state["originalOnline"]), (&json!(true), &json!(false)), "{state}");
+    let offline = render(&mut s, Process::V49);
+    assert!(offline == render(&mut s, Process::V41), "the smart preview has no offset");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

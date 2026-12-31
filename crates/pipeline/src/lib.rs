@@ -152,6 +152,9 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
+    /// Stops added to `default_tone` from process V49 on: the camera's offset when it was measured after V18
+    /// ([`default_tone::camera_ev_later`]; 0 for other cameras and for a DNG).
+    pub default_tone_later: f32,
     /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks
     /// ([`looks::CameraRgb`]); `None`: the photo can't render one.
     pub camera_rgb: Option<Arc<looks::CameraRgb>>,
@@ -197,6 +200,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            default_tone_later: 0.0,
             camera_rgb: None,
             mattes: None,
             local_tone: None,
@@ -647,6 +651,7 @@ pub struct Plan<'a> {
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
+    /// The ProRAW tone chain needs this range only for Highlights in a mask.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -708,7 +713,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     let mut frame_context = None;
     let mut keep = None;
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let hs_range = hs_range::wanted(s).then(|| {
+    let hs_range = hs_range::wanted_for_source(s, lr_tone).then(|| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });
