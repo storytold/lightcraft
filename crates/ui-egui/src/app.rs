@@ -184,6 +184,7 @@ impl LightcraftApp {
             recording_shortcut: None,
             text_focus: false,
             headless_host: false,
+            in_browser: cfg!(target_arch = "wasm32"),
             #[cfg(not(target_arch = "wasm32"))]
             reclaimed_while_hidden: false,
             notices: vec![],
@@ -652,6 +653,11 @@ impl LightcraftApp {
                 docking::reveal_command(self, id)?;
             }
             return r.map_err(CommandError::from);
+        }
+        if id == "app.gpu"
+            && let Some(status) = self.browser_gpu_command(&params)
+        {
+            return Ok(status);
         }
         let params = if id == "crop.aspect"
             && params.get("aspect").and_then(Value::as_str) == Some("toggle")

@@ -1,3 +1,5 @@
+use crate::render::OffloadGpu;
+
 use super::{LightcraftApp, SCREEN_PROFILE, theme};
 
 impl LightcraftApp {
@@ -58,6 +60,37 @@ impl LightcraftApp {
             }
         }
         self.ui.was_focused = focused;
+    }
+
+    /// What draws in a browser, where the GPU is the render workers' (`settings.web_gpu`); `None` on the desktop.
+    pub(crate) fn browser_gpu(&self) -> Option<OffloadGpu> {
+        self.renderer.offload_gpu().or_else(|| {
+            // (`?workers=0`: the page draws, on the CPU)
+            self.in_browser.then(|| if self.ui.settings.web_gpu { OffloadGpu::Failed("no render worker is running".into()) } else { OffloadGpu::Off })
+        })
+    }
+
+    /// `app.gpu` in a browser: reads and sets what *Use the GPU for rendering* does there. It never waits for a
+    /// device: one still starting is answered like `wait: false`.
+    pub(super) fn browser_gpu_command(&mut self, params: &serde_json::Value) -> Option<serde_json::Value> {
+        self.browser_gpu()?;
+        if let Some(on) = params.get("enabled").and_then(serde_json::Value::as_bool) {
+            self.ui.settings.web_gpu = on;
+        }
+        self.renderer.set_offload_gpu(self.ui.settings.web_gpu);
+        let (available, adapter, reason) = match self.browser_gpu()? {
+            OffloadGpu::Off => (Some(false), None, Some("disabled by the GPU rendering preference (app.gpu)".to_string())),
+            OffloadGpu::Starting => (None, None, None),
+            OffloadGpu::On(name) => (Some(true), Some(name), None),
+            OffloadGpu::Failed(why) => (Some(false), None, Some(why)),
+        };
+        Some(serde_json::json!({
+            "enabled": self.ui.settings.web_gpu,
+            "available": available,
+            "adapter": adapter,
+            "reason": reason,
+            "lastFallback": null,
+        }))
     }
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.

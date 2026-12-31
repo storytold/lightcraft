@@ -205,6 +205,8 @@ pub struct LightcraftApp {
     pub text_focus: bool,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
     pub headless_host: bool,
+    /// The app runs in a browser: the GPU choice is `settings.web_gpu`, with or without render workers.
+    pub(crate) in_browser: bool,
     /// The last confirmed desktop visibility was hidden and its cold caches were released. A
     /// window known to be restored (not minimized, even where occlusion is never reported) rearms it.
     #[cfg(not(target_arch = "wasm32"))]

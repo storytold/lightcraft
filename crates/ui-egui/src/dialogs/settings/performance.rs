@@ -14,7 +14,7 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     heading(ui, t, "Rendering");
     #[cfg(target_os = "windows")]
     check(ui, "settings.composeWindow", &mut app.ui.settings.compose_window, "Prevent G-SYNC/FreeSync flicker (applies at next launch)");
-    let offload = app.renderer.offload_gpu();
+    let offload = app.browser_gpu();
     let on = if offload.is_some() { &mut app.ui.settings.web_gpu } else { &mut app.ui.settings.gpu };
     check(ui, "settings.gpu", on, "Use the GPU for rendering");
     // `available` would wait for a device still being created (issue #136)

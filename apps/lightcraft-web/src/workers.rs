@@ -119,17 +119,19 @@ fn report_gpu(scope: &web_sys::DedicatedWorkerGlobalScope, state: Result<String,
 /// Longest wait for a render on the GPU (they take a fraction of a second): then the CPU draws it, and what comes after.
 const GPU_LIMIT_MS: i32 = 20_000;
 
-/// Wait `ms`, from the first poll on. Dropped earlier, it leaves no timer behind.
+/// Wait `ms`, from the first poll on. Dropped earlier, it leaves no timer behind, and nothing else: a `JsFuture`
+/// (its callbacks and the waker) is only freed once its promise settles, so that is done here too.
 async fn sleep(scope: &web_sys::DedicatedWorkerGlobalScope, ms: i32) {
-    struct Timer<'a>(&'a web_sys::DedicatedWorkerGlobalScope, i32);
+    struct Timer<'a>(&'a web_sys::DedicatedWorkerGlobalScope, i32, js_sys::Function);
     impl Drop for Timer<'_> {
         fn drop(&mut self) {
             self.0.clear_timeout_with_handle(self.1);
+            let _ = self.2.call0(&JsValue::NULL);
         }
     }
     let mut timer = None;
     let done = js_sys::Promise::new(&mut |resolve, _| {
-        timer = scope.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).ok().map(|id| Timer(scope, id));
+        timer = scope.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms).ok().map(|id| Timer(scope, id, resolve));
     });
     let _ = wasm_bindgen_futures::JsFuture::from(done).await;
     drop(timer);

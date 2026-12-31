@@ -372,7 +372,7 @@ pub fn watch_gpu(ctx: &egui::Context, rows: &[(String, String)]) {
 /// The System Info rows (Help ▸ System Info…), also the system part of a bug report.
 pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
     let info = app.session.execute("library.info", &json!({})).unwrap_or_default();
-    let offload = app.renderer.offload_gpu();
+    let offload = app.browser_gpu();
     let gpu_on = if offload.is_some() { app.ui.settings.web_gpu } else { app.ui.settings.gpu };
     let gpu = if let Some(state) = offload {
         offload_gpu_text(state)
