@@ -429,7 +429,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
                         }
                     }
                     if !custom.is_empty() {
-                        ui.separator();
+                        crate::widgets::menu_divider(ui);
                     }
                     for (i, a) in custom.iter().enumerate() {
                         let item = MenuItem::new(a.name.replace('&', "&&"))
