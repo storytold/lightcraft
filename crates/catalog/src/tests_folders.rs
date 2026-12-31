@@ -8,6 +8,7 @@
 //! * Every folder is a row of its own, the ones above the imported photos included.
 //! * Photos only browsed in Local, deleted photos and demo scenes are not "imported from" anywhere.
 //! * However a folder is spelled, it is one folder.
+//! * Folders are listed as people read names: an accented first letter beside its plain one.
 //! * Choosing a folder shows what was imported from it and from the folders inside it — exactly
 //!   as many photos as the row says.
 
@@ -246,11 +247,11 @@ fn a_deleted_browsed_photo_shows_in_recently_deleted_and_comes_back() {
     assert!(!recently_deleted.matches(c.photo(browsed).unwrap(), &c));
     assert!(!library.matches(c.photo(browsed).unwrap(), &c), "browsed photos stay out of the library view");
 
-    c.apply(Op::SetDeleted { id: browsed, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: browsed, deleted: true, deleted_at: None }).unwrap();
     assert_eq!(c.query(&recently_deleted, &Sort::default()), vec![browsed], "#1430: it was invisible everywhere");
     assert!(c.query(&library, &Sort::default()).is_empty());
 
-    c.apply(Op::SetDeleted { id: browsed, deleted: false }).unwrap();
+    c.apply(Op::SetDeleted { id: browsed, deleted: false, deleted_at: None }).unwrap();
     assert!(c.query(&recently_deleted, &Sort::default()).is_empty());
 }
 
@@ -363,6 +364,50 @@ fn disk_roots_are_told_from_folders() {
 }
 
 #[test]
+fn a_startup_disk_folder_that_disks_mount_below_is_told_from_one_that_none_does() {
+    use crate::folders::holds_disks;
+    for p in [
+        "/Volumes",
+        "/Volumes/",
+        "/mnt",
+        "/media",
+        "/media/me",
+        "/run",
+        "/run/",
+        "/run/media",
+        "/run/media/me",
+        "/run/user",
+        "/run/user/1000",
+        "/run/user/1000/",
+        "/run/user/1000/gvfs",
+        "/net",
+        "/Network",
+        "/Network/Servers",
+    ] {
+        assert!(holds_disks(p), "{p}");
+    }
+    // a folder of the startup disk, a disk or a folder on one: no disk below it that it does not lie on
+    for p in [
+        "/Users",
+        "/Users/me/Pictures",
+        "/home/me",
+        "/tmp/x",
+        "/Volumes/nas",
+        "/Volumes/nas/p",
+        "/mnt/disk",
+        "/run/user/1000/other",
+        "/run/other",
+        "/Network/other",
+        "C:\\Photos",
+        r"\\srv\share",
+        "/",
+        ".",
+    ] {
+        assert!(!holds_disks(p), "{p}");
+    }
+}
+
+#[test]
 fn a_folder_name_with_spaces_at_its_edge_is_its_own_folder() {
     // legal on macOS and Linux: `/p/shoot ` is not `/p/shoot`
     let c = library(&["/p/shoot /a.jpg", "/p/shoot/b.jpg", "/p/other/c.jpg"]);
@@ -418,4 +463,20 @@ fn the_quick_check_agrees_with_the_careful_one() {
             assert_eq!(photo_in_root(photo, &root), slow, "{p:?} in {r:?}");
         }
     }
+}
+
+/// #6157: a name starting with `Č`, `Š`, `Ú` or `Ž` is listed among the names of its plain letter, not after `Z`.
+/// (In the root order the accent only breaks ties, so `Čechy` comes before `Cesta`; Czech puts `Č` after every `C`.
+/// Either way it is after `B` and before `D`.)
+#[test]
+fn accented_folder_names_sort_with_their_plain_letter() {
+    let names = ["Zima", "Dálnice", "Tábor", "Úvaly", "Šumava", "Brno", "Čechy", "Vltava", "Žatec", "Rokycany"];
+    let paths: Vec<String> = names.iter().map(|n| format!("/Photos/{n}/a.jpg")).collect();
+    let tree = library(&paths.iter().map(String::as_str).collect::<Vec<_>>()).folder_tree();
+    let shown: Vec<String> = outline(&tree).into_iter().map(|(name, ..)| name).collect();
+    let at = |name: &str| shown.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} is listed: {shown:?}"));
+    for (after, accented, before) in [("Brno", "Čechy", "Dálnice"), ("Rokycany", "Šumava", "Tábor"), ("Tábor", "Úvaly", "Vltava")] {
+        assert!(at(after) < at(accented) && at(accented) < at(before), "{accented} between {after} and {before}: {shown:?}");
+    }
+    assert!(at("Vltava") < at("Žatec"), "Žatec after Vltava: {shown:?}");
 }

@@ -60,15 +60,6 @@ pub fn srgb_decode(v: f32) -> f32 {
     if v <= SRGB_KNEE_ENCODED { v / 12.92 } else { libm::powf((v + 0.055) / 1.055, 2.4) }
 }
 
-/// `srgb_decode(v)^e` in one `powf`, for `v` in 0..1 and finite `e`.
-pub fn srgb_decode_pow(v: f32, e: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    let v = v.clamp(0.0, 1.0);
-    if v <= SRGB_KNEE_ENCODED { libm::powf(v / 12.92, e) } else { libm::powf((v + 0.055) / 1.055, 2.4 * e) }
-}
-
 /// Linear light 0..1 to sRGB-encoded (clamped; non-finite input reads as 0).
 pub fn srgb_encode(v: f32) -> f32 {
     if !v.is_finite() {
@@ -114,22 +105,14 @@ mod tests {
     }
 
     #[test]
-    fn fused_forms_match_the_chains() {
+    fn fused_encode_matches_the_chain() {
         for v in [0.0f32, 0.001, 0.02, 0.04045, 0.1, 0.5, 0.9, 1.0] {
-            for e in [0.5, 1.0, 1.7, -1.6] {
-                // Negative exponents blow up at 0; callers clamp first, as the test does.
-                let v = if e < 0.0 { v.max(0.001) } else { v };
-                let want = libm::powf(srgb_decode(v), e);
-                let got = srgb_decode_pow(v, e);
-                assert!((got - want).abs() / want.max(1.0) < 1e-4, "decode {v}^{e}: {got} vs {want}");
-            }
             for e in [0.5, 1.0, 2.0] {
                 let want = srgb_encode(libm::powf(v, e));
                 let got = srgb_encode_pow(v, e, encode_pow_knee(e));
                 assert!((got - want).abs() < 1e-5, "encode {v}^{e}: {got} vs {want}");
             }
         }
-        assert_eq!(srgb_decode_pow(f32::NAN, 2.0), 0.0);
         assert_eq!(srgb_encode_pow(f32::INFINITY, 1.0, encode_pow_knee(1.0)), 0.0);
         assert_eq!(encode_pow_knee(f32::NAN), SRGB_KNEE_LINEAR);
     }

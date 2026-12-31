@@ -10,7 +10,8 @@ default-run = "lightcraft"
 workspace = true
 
 [features]
-default = ["denoise"]
+# rawnind-model offers the RawNIND download (CC BY 4.0, terms shown first); nothing is bundled
+default = ["denoise", "rawnind-model"]
 denoise = ["lightcraft-engine/denoise"]
 rawnind-model = ["denoise", "lightcraft-engine/rawnind-model"]
 # Open HEIC/HEIF photos (the optional craft-heif crate). Not default so distributors choose
@@ -18,6 +19,9 @@ rawnind-model = ["denoise", "lightcraft-engine/rawnind-model"]
 heif = ["lightcraft-codecs/heif"]
 
 [dependencies]
+craft-nightly = { workspace = true }
+# Agents in the open window: the launcher's switch and the agent link (`agents` in main.rs).
+craft = { workspace = true, features = ["automation-agents"] }
 lightcraft-engine = { workspace = true, features = ["sam"] }
 lightcraft-sysmem = { workspace = true }
 lightcraft-ui-egui = { workspace = true }
@@ -29,6 +33,7 @@ eframe = { workspace = true, features = ["default_fonts", "clipboard", "wgpu", "
 egui = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+thiserror = { workspace = true }
 # probing the window's renderer before it opens (`window_gpu`)
 pollster = { workspace = true }
 log = { workspace = true }
@@ -39,25 +44,35 @@ winresource = "0.1"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
+# trying the X server before the window opens (`window_backend`)
+x11rb = { version = "0.14", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = { workspace = true }
+# the system's preferred languages for the "Auto" interface language (`main`)
+sys-locale = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+craft = { workspace = true, features = ["platform-apple-events"] }
+winit = { version = "0.30", default-features = false }
 muda = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-foundation = { workspace = true }
+block2 = { workspace = true }
 
 [dev-dependencies]
+craft = { workspace = true, features = ["platform"] }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
+# the explicit Nightly AppUserModelID, before any window exists (`process_identity`)
+winsafe = { version = "0.0.29", features = ["shell"] }
 # the colour profile of the monitor showing the window (`win_screen_profile`)
 lightcraft-wincolor = { workspace = true }
 raw-window-handle = "0.6"

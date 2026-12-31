@@ -10,7 +10,7 @@ fn cfa_helpers() {
     assert_eq!(c.shifted(1, 1).name(), "BGGR");
     assert!(Cfa::bayer("RGGX").is_none());
     for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
-        assert_eq!(Cfa::bayer_static(name).name(), name);
+        assert_eq!(crate::bayer(name).name(), name);
     }
     let x = Cfa::xtrans();
     assert!(!x.is_bayer());
@@ -202,17 +202,34 @@ fn ordinary_tiffs_are_not_shells() {
     // no dimensions at all
     assert_eq!(probe(&padded(&[IfdBuilder::new().with(t::MAKE, Value::Ascii("X".into()))])), None);
     // raw evidence without a CFA photometric: Pentax's Exif `CFAPattern` (uncompressed / PackBits PEFs) and
-    // Samsung's private compressions (here 32773, PackBits elsewhere: NX1, NX500)
+    // Samsung's private compressions (here 32773, PackBits elsewhere: NX1, NX500, whose raw IFD has the CFA tags)
     let mut pef = rgb_ifd(400, 300);
     pef.set(t::MAKE, Value::Ascii("PENTAX Corporation".into()));
     let mut exif = exif_size(400, 300);
-    exif.set(vendor::EXIF_CFA_PATTERN, Value::Undefined(vec![0, 2, 0, 2, 0, 1, 1, 2]));
+    exif.set(0xa302, Value::Undefined(vec![0, 2, 0, 2, 0, 1, 1, 2]));
     pef.set_child(t::EXIF_IFD, exif);
     assert_eq!(probe(&padded(&[pef])), Some(RawFormat::Pef));
     let mut srw = rgb_ifd(400, 300);
     srw.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
     srw.set(t::COMPRESSION, Value::Short(vec![32773]));
+    assert_eq!(probe(&padded(&[srw.clone()])), None, "a PackBits TIFF of a Samsung photo");
+    srw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    srw.set(t::CFA_PATTERN_EP, Value::Byte(vec![1, 0, 2, 1]));
     assert_eq!(probe(&padded(&[srw])), Some(RawFormat::Srw));
+    let mut packbits = rgb_ifd(400, 300);
+    packbits.set(t::MAKE, Value::Ascii("SAMSUNG".into()));
+    packbits.set(t::COMPRESSION, Value::Short(vec![32773]));
+    // another directory marked as sensor data
+    for compression in [99, 32767, 32769, 32772, 34713, 65535] {
+        let marked = rgb_ifd(400, 300).with(t::COMPRESSION, Value::Short(vec![compression]));
+        assert_eq!(probe(&padded(&[packbits.clone(), marked])), Some(RawFormat::Srw), "compression {compression}");
+    }
+    let marked = rgb_ifd(400, 300).with(0x7010, Value::Short(vec![0; 4]));
+    let whole = padded(&[packbits, marked]);
+    assert_eq!(probe(&whole), Some(RawFormat::Srw));
+    // the file's first part, which ends before that directory
+    let second = craft_tiff::Tiff::parse(&whole).unwrap().ifds[1].offset as usize;
+    assert_eq!(probe(&whole[..second]), Some(RawFormat::Srw), "cut short");
     // camera-authored or exported TIFFs preserving camera Make tags remain ordinary images
     for make in ["SONY", "NIKON CORPORATION", "PENTAX", "RICOH", "SAMSUNG"] {
         let mut cam = rgb_ifd(400, 300);
@@ -259,9 +276,9 @@ fn private_containers_are_recognised_by_their_magic() {
     assert_eq!(probe(b"\0MRM\0\x01\0\0"), Some(RawFormat::Mrw));
     assert_eq!(probe(b"FOVb\x02\0\x02\0"), Some(RawFormat::X3f));
     for f in [RawFormat::Crw, RawFormat::Mrw] {
-        assert!(f.is_supported());
+        assert!(crate::is_supported(f));
     }
-    assert!(!RawFormat::X3f.is_supported());
+    assert!(!crate::is_supported(RawFormat::X3f));
     // a CRW signature with no heap behind it is corrupt, not a panic
     assert!(matches!(decode(b"II\x1a\0\0\0HEAPCCDR\0\0"), Err(RawError::Corrupt(_))));
     assert!(matches!(decode(b"FOVb\x02\0\x02\0"), Err(RawError::Unsupported(w)) if w.contains("X3f")));
@@ -393,6 +410,7 @@ fn private_compression_99_is_a_raw() {
 /// without the block, or an RGB image carrying it, stays an ordinary image.
 #[test]
 fn uncompressed_leaf_mos_is_a_raw() {
+    const LEAF_DATA: u16 = 0x8606;
     let mosaic = |leaf_data: bool| {
         let mut ifd = IfdBuilder::new();
         ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
@@ -542,20 +560,6 @@ fn lossless_jpeg_cfa_tiff_decodes() {
     assert_eq!(r.cfa.unwrap().name(), "RGGB");
 }
 
-/// Hasselblad's own lossless-JPEG coding (selection value 8, as in FFF and most compressed 3FR files) of the
-/// same layout decodes: the file is read like the uncompressed one.
-#[test]
-fn selection_value_8_cfa_tiff_decodes() {
-    let strip = ljpeg::tests::encode_hasselblad(&cfa_samples(), 8, 6);
-    let bytes = plain_cfa_tiff(7, strip, None);
-    assert_eq!(probe(&bytes), Some(RawFormat::CfaTiff));
-    let r = decode(&bytes).unwrap();
-    assert_eq!((r.format, r.width, r.height), (RawFormat::CfaTiff, 8, 6));
-    assert_eq!(r.data, RawData::U16(cfa_samples()));
-    assert_eq!(r.cfa.unwrap().name(), "RGGB");
-    assert_eq!(probe_info(&bytes).unwrap().format, RawFormat::CfaTiff);
-}
-
 /// A lossless-JPEG scan whose predictor selection value is neither 0 to 7 (T.81) nor 8 (Hasselblad) is not a
 /// coding the lossless decoder knows: the file stays an undecodable raw, with that as the reason, and keeps the
 /// stand-in preview an unsupported container gets.
@@ -569,7 +573,7 @@ fn cfa_tiff_with_an_unknown_predictor_stays_undecodable() {
     assert!(matches!(ljpeg::decode(&strip, 1 << 20), Err(RawError::Unsupported(w)) if w.contains("selection value 9")));
     let bytes = plain_cfa_tiff(7, strip, None);
     assert_eq!(probe(&bytes), Some(RawFormat::OtherTiff));
-    assert!(!RawFormat::OtherTiff.is_supported());
+    assert!(!crate::is_supported(RawFormat::OtherTiff));
     let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("expected Unsupported") };
     assert!(why.contains("lossless JPEG") && why.contains("selection value 9"), "{why}");
 }

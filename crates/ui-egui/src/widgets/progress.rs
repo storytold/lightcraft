@@ -9,9 +9,11 @@
 //! ```
 //!
 //! A bar announces itself to screen readers as a progress indicator with its percentage. Motion
-//! asks for repaints only while it is on screen. There is no reduced-motion setting in the app,
-//! so the motion is kept slow and small: one gentle sweep, one slow turning arc.
+//! asks for repaints only while it is on screen. The motion is kept slow and small (one gentle
+//! sweep, one slow turning arc), and with Settings ▸ Interface ▸ Reduce motion on ([`crate::motion`])
+//! it stands still: the sweeping segment stays at the bar's left end and the arc becomes a dot.
 
+use craft::theme::TypeRole;
 use std::f32::consts::TAU;
 
 use egui::{Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
@@ -32,6 +34,8 @@ const SWEEP_SECONDS: f64 = 1.8;
 const TURN_SECONDS: f64 = 1.2;
 /// How often moving things redraw.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+/// Progress alone should wake an otherwise idle window at most four times a second.
+pub(crate) const BACKGROUND_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// `fraction` as a number from 0 to 1: NaN counts as nothing done, and out-of-range values stop at
 /// the ends.
@@ -102,6 +106,11 @@ impl Progress {
 
     /// Show it where the layout puts it.
     pub fn show(self, ui: &mut Ui) -> Response {
+        self.show_with_refresh(ui, FRAME)
+    }
+
+    /// Let a background progress display pace the sweep with its other updates.
+    pub(crate) fn show_with_refresh(self, ui: &mut Ui, refresh: std::time::Duration) -> Response {
         let t = Tokens::get(ui.ctx());
         let label = self.label.as_deref().filter(|s| !s.is_empty());
         let width = self.width.unwrap_or_else(|| ui.available_size_before_wrap().x.max(MIN_WIDTH));
@@ -129,13 +138,14 @@ impl Progress {
         let fill = match self.fraction {
             Some(f) => Rect::from_min_size(inner.min, vec2(inner.width() * f, inner.height())),
             None => {
-                // a short bar sweeping across and back, eased so it slows at the ends
-                let phase = (ui.input(|i| i.time) / SWEEP_SECONDS).fract() as f32;
-                let eased = 0.5 - 0.5 * (phase * TAU).cos();
-                let len = inner.width() * 0.3;
-                let x = inner.left() + (inner.width() - len) * eased;
-                ui.ctx().request_repaint_after(FRAME);
-                Rect::from_min_size(pos2(x, inner.top()), vec2(len, inner.height()))
+                // a short bar sweeping across and back, eased so it slows at the ends (still when
+                // motion is reduced)
+                let reduced = crate::motion::reduced(ui.ctx());
+                let (x, len) = sweep_span(inner.width(), ui.input(|i| i.time), reduced);
+                if !reduced {
+                    ui.ctx().request_repaint_after(refresh);
+                }
+                Rect::from_min_size(pos2(inner.left() + x, inner.top()), vec2(len, inner.height()))
             }
         };
         if fill.width() > 0.0 {
@@ -143,16 +153,28 @@ impl Progress {
         }
         if let Some(l) = label {
             // the text reads on the track in the theme's colour, and in white where the fill is
-            let font = t.font(11.5);
+            let font = Tokens::role(ui, TypeRole::Label);
             let on_track = p.layout_no_wrap(l.to_string(), font.clone(), t.text);
-            let on_fill = p.layout_no_wrap(l.to_string(), font, Color32::WHITE);
+            let on_fill = p.layout_no_wrap(l.to_string(), font, t.on_accent);
             let at = pos2(rect.center().x - on_track.size().x / 2.0, rect.center().y - on_track.size().y / 2.0);
             let clipped = ui.painter_at(rect);
             clipped.galley(at, on_track, t.text);
-            clipped.with_clip_rect(rect.intersect(fill)).galley(at, on_fill, Color32::WHITE);
+            clipped.with_clip_rect(rect.intersect(fill)).galley(at, on_fill, t.on_accent);
         }
         resp
     }
+}
+
+/// The sweeping segment of an indeterminate bar `width` wide at `time` seconds: its offset from the
+/// bar's left edge and its length. With reduced motion it stands at the left end.
+pub(crate) fn sweep_span(width: f32, time: f64, reduced: bool) -> (f32, f32) {
+    let len = width * 0.3;
+    if reduced {
+        return (0.0, len);
+    }
+    let phase = (time / SWEEP_SECONDS).fract() as f32;
+    let eased = 0.5 - 0.5 * (phase * TAU).cos();
+    ((width - len) * eased, len)
 }
 
 /// The arc a spinner draws at `time` seconds: points on a circle of `radius` around `center`,
@@ -168,10 +190,15 @@ fn arc_points(center: Pos2, radius: f32, time: f64) -> Vec<Pos2> {
         .collect()
 }
 
-/// Draw a spinner of `size` points centred in `rect`, in `color`, at `time` seconds. Callers that
-/// draw by hand (a busy button) use this; it asks for no repaint itself.
-pub fn paint_spinner(p: &egui::Painter, rect: Rect, color: Color32, time: f64) {
+/// Draw a spinner of `size` points centred in `rect`, in `color`, at `time` seconds; with `reduced`
+/// motion a still dot of the same room. Callers that draw by hand (a busy button) use this; it asks
+/// for no repaint itself.
+pub fn paint_spinner(p: &egui::Painter, rect: Rect, color: Color32, time: f64, reduced: bool) {
     let size = rect.width().min(rect.height());
+    if reduced {
+        p.circle_filled(rect.center(), size * 0.18, color);
+        return;
+    }
     let width = (size / 8.0).max(1.5);
     let radius = ((size - width) / 2.0).max(0.5);
     p.add(Shape::line(arc_points(rect.center(), radius, time), Stroke::new(width, color)));
@@ -184,8 +211,11 @@ pub fn spinner(ui: &mut Ui, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     resp.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
     if ui.is_rect_visible(rect) {
-        paint_spinner(ui.painter(), rect, t.text_dim, ui.input(|i| i.time));
-        ui.ctx().request_repaint_after(FRAME);
+        let reduced = crate::motion::reduced(ui.ctx());
+        paint_spinner(ui.painter(), rect, t.text_dim, ui.input(|i| i.time), reduced);
+        if !reduced {
+            ui.ctx().request_repaint_after(FRAME);
+        }
     }
     resp
 }
