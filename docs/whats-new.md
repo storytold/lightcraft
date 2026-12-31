@@ -30,6 +30,11 @@
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
 
+### File and folder names use the camera's plain name
+- `{camera}` in a file name, a subfolder or a slideshow caption now gives the name the Info panel shows: "Nikon Z 8"
+  instead of "NIKON CORPORATION NIKON Z 8", "Canon EOS R5" instead of "Canon Canon EOS R5". Existing files keep their
+  names. If your import folders contain `{camera}`, new imports go into a folder with the new name.
+
 ### Set as Before uses the version you picked
 - With two versions of the same name, for example made from two "Exposure" steps, Set as Before on the newer one showed
   the older one on the Before side. It now uses the version you right-clicked.
