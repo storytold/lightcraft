@@ -1358,3 +1358,313 @@ fn the_library_folder_is_protected_however_its_path_is_spelled() {
     assert!(err.contains("library's own folders"), "{err}");
     assert!(lib.is_dir() && !dir.0.join("elsewhere/alias").exists());
 }
+
+// ---- photo.moveRejects and photo.returnRejects (issue #7304)
+
+fn reject(s: &mut Session, id: lightcraft_catalog::PhotoId) {
+    s.catalog.apply(Op::SetFlag { id, flag: lightcraft_catalog::Flag::Reject }).unwrap();
+}
+
+#[test]
+fn rejects_move_beside_their_shoot_with_their_sidecars_and_back() {
+    let dir = Scratch::new("rejects");
+    for shoot in ["a", "b"] {
+        std::fs::create_dir_all(dir.0.join(shoot)).unwrap();
+    }
+    let mut s = Session::new();
+    let (x, y) = (add_file(&mut s, &dir.path("a/x.jpg"), "X"), add_file(&mut s, &dir.path("b/y.jpg"), "Y"));
+    let kept = add_file(&mut s, &dir.path("a/kept.jpg"), "K");
+    std::fs::write(dir.0.join("a/x.xmp"), "<x/>").unwrap();
+    for id in [x, y] {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"]), (&json!(2), &json!([])));
+    assert_eq!((file_of(&s, x), file_of(&s, y)), (dir.path("a/Rejects/x.jpg"), dir.path("b/Rejects/y.jpg")));
+    assert_eq!(file_of(&s, kept), dir.path("a/kept.jpg"));
+    assert!(dir.0.join("a/Rejects/x.jpg").is_file() && dir.0.join("a/Rejects/x.xmp").is_file() && !dir.0.join("a/x.jpg").exists());
+    // they are aside already: no folder inside the folder
+    assert_eq!(s.execute("photo.moveRejects", &json!({})).unwrap()["moved"], 0);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.0.join("a/x.jpg").is_file() && dir.0.join("b/y.jpg").is_file() && dir.0.join("a/x.xmp").is_file());
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    // back, whatever the flag is by then
+    s.catalog.apply(Op::SetFlag { id: x, flag: lightcraft_catalog::Flag::Pick }).unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [x.0, y.0, kept.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"]), (&json!(2), &json!([])));
+    assert_eq!((file_of(&s, x), file_of(&s, y)), (dir.path("a/x.jpg"), dir.path("b/y.jpg")));
+    assert!(dir.0.join("a/x.xmp").is_file());
+}
+
+#[test]
+fn a_reject_whose_sidecar_cannot_move_stays_without_keeping_the_others() {
+    let dir = Scratch::new("rejects-sidecar");
+    std::fs::create_dir_all(dir.0.join("a/Rejects")).unwrap();
+    let mut s = Session::new();
+    let ids = ["x", "y"].map(|n| add_file(&mut s, &dir.path(&format!("a/{n}.jpg")), n));
+    std::fs::write(dir.0.join("a/x.xmp"), "<x/>").unwrap();
+    std::fs::write(dir.0.join("a/Rejects/x.xmp"), "<another/>").unwrap();
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"], r["stayed"].as_array().unwrap().len()), (&json!(1), &json!(ids[0].0), 1), "{r}");
+    assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("a/x.jpg"), dir.path("a/Rejects/y.jpg")));
+    assert_eq!(std::fs::read_to_string(dir.0.join("a/x.xmp")).unwrap(), "<x/>");
+    assert_eq!(std::fs::read_to_string(dir.0.join("a/Rejects/x.xmp")).unwrap(), "<another/>");
+
+    // and on the way back
+    std::fs::write(dir.0.join("a/Rejects/y.xmp"), "<y/>").unwrap();
+    std::fs::write(dir.0.join("a/y.xmp"), "<another/>").unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(ids[1].0)), "{r}");
+    assert!(dir.0.join("a/Rejects/y.jpg").is_file());
+}
+
+/// `Rejects/Rejects/a.dng` goes to where `Rejects/a.heic` leaves in the same step, with the `a.xmp` that is in its way until
+/// then, also when that one is the HEIC's and a JPEG beside it stays. When the HEIC can't leave, both stay; when its sidecar
+/// is in the folder above already, the one in the way stays, so only the DNG does too.
+#[test]
+fn a_sidecar_that_leaves_in_the_same_step_is_in_nobodys_way() {
+    for (above, jpeg_stays, moved) in [(None, false, 2), (None, true, 2), (Some("<another/>"), false, 0), (Some("<heic/>"), false, 1)] {
+        let dir = Scratch::new("rejects-nested");
+        std::fs::create_dir_all(dir.0.join("Rejects/Rejects")).unwrap();
+        let mut s = Session::new();
+        let ids = ["Rejects/a.heic", "Rejects/Rejects/a.dng"].map(|path| add_file(&mut s, &dir.path(path), path));
+        if jpeg_stays {
+            add_file(&mut s, &dir.path("Rejects/a.jpg"), "Rejects/a.jpg");
+        }
+        std::fs::write(dir.0.join("Rejects/a.xmp"), "<heic/>").unwrap();
+        std::fs::write(dir.0.join("Rejects/Rejects/a.xmp"), "<dng/>").unwrap();
+        if let Some(above) = above {
+            std::fs::write(dir.0.join("a.xmp"), above).unwrap();
+        }
+        let r = s.execute("photo.returnRejects", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        assert_eq!((&r["moved"], r["stayed"].as_array().unwrap().len()), (&json!(moved), 2 - moved), "{above:?} {jpeg_stays}: {r}");
+        let read = |path: &str| std::fs::read_to_string(dir.0.join(path)).unwrap();
+        if moved == 2 {
+            assert_eq!((read("a.xmp"), read("Rejects/a.xmp")), ("<heic/>".into(), "<dng/>".into()));
+        } else {
+            assert_eq!((read("Rejects/a.xmp"), read("Rejects/Rejects/a.xmp")), ("<heic/>".into(), "<dng/>".into()));
+            assert_eq!(dir.0.join("a.heic").is_file(), moved == 1);
+        }
+    }
+}
+
+/// A photo and its virtual copy, both rejected, share a file that is gone: both are named.
+#[test]
+fn every_photo_of_a_file_that_stays_is_named() {
+    let dir = Scratch::new("rejects-copies");
+    std::fs::create_dir_all(dir.0.join("a")).unwrap();
+    let mut s = Session::new();
+    let id = add_file(&mut s, &dir.path("a/x.jpg"), "X");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    for id in &ids {
+        reject(&mut s, *id);
+    }
+    std::fs::remove_file(dir.0.join("a/x.jpg")).unwrap();
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.iter().chain(&ids).map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    let stayed: Vec<_> = r["stayed"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    assert_eq!(stayed, ids.iter().map(|id| id.0).collect::<Vec<_>>(), "{r}");
+}
+
+#[test]
+fn a_reject_that_cannot_move_stays_and_is_named() {
+    let dir = Scratch::new("rejects-stay");
+    std::fs::create_dir_all(dir.0.join("a/Rejects")).unwrap();
+    let mut s = Session::new();
+    let ids: Vec<_> = ["free", "taken", "gone", "copied"].iter().map(|n| add_file(&mut s, &dir.path(&format!("a/{n}.jpg")), n)).collect();
+    std::fs::write(dir.0.join("a/Rejects/taken.jpg"), "another picture").unwrap();
+    std::fs::remove_file(dir.0.join("a/gone.jpg")).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    s.execute("photo.virtualCopy", &json!({})).unwrap();
+    for id in &ids {
+        reject(&mut s, *id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    assert_eq!(r["moved"], 1);
+    let stayed: Vec<_> = r["stayed"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    assert_eq!(stayed, [ids[1].0, ids[2].0, ids[3].0]);
+    assert_eq!(std::fs::read(dir.0.join("a/Rejects/taken.jpg")).unwrap(), b"another picture");
+    assert!(dir.0.join("a/taken.jpg").is_file() && dir.0.join("a/copied.jpg").is_file());
+
+    // and on the way back
+    std::fs::write(dir.0.join("a/free.jpg"), "a new one").unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [ids[0].0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(ids[0].0)));
+    assert_eq!(std::fs::read(dir.0.join("a/free.jpg")).unwrap(), b"a new one");
+}
+
+/// One photo named by `id` never stands for all the rejects shown, also when the id is none (issue #1506).
+#[test]
+fn a_single_named_reject_moves_alone() {
+    let dir = Scratch::new("rejects-id");
+    let mut s = Session::new();
+    let ids = ["x", "y"].map(|n| add_file(&mut s, &dir.path(&format!("{n}.jpg")), n));
+    for id in ids {
+        reject(&mut s, id);
+    }
+    assert!(s.execute("photo.moveRejects", &json!({"id": "bad"})).is_err());
+    assert!(ids.iter().zip(["x.jpg", "y.jpg"]).all(|(id, name)| file_of(&s, *id) == dir.path(name)));
+    assert_eq!(s.execute("photo.moveRejects", &json!({"id": ids[0].0})).unwrap()["moved"], 1);
+    assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("Rejects/x.jpg"), dir.path("y.jpg")));
+    assert!(dir.0.join("y.jpg").is_file());
+}
+
+/// A sidecar in `Rejects` that no photo has: the reject it would pass for stays, and undoing the move of another leaves it.
+#[test]
+fn a_reject_does_not_take_on_a_sidecar_that_is_there() {
+    let dir = Scratch::new("rejects-stray");
+    std::fs::create_dir_all(dir.0.join("Rejects")).unwrap();
+    let mut s = Session::new();
+    let ids = ["x", "y"].map(|n| add_file(&mut s, &dir.path(&format!("{n}.jpg")), n));
+    std::fs::write(dir.0.join("Rejects/x.jpg.xmp"), "<stray/>").unwrap();
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(1), &json!(ids[0].0)), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.0.join("x.jpg").is_file() && dir.0.join("y.jpg").is_file());
+    assert_eq!(std::fs::read_to_string(dir.0.join("Rejects/x.jpg.xmp")).unwrap(), "<stray/>");
+}
+
+/// The place of a photo whose file is missing is not free, in either direction: the file that came there would be both.
+#[test]
+fn the_place_of_an_offline_photo_is_not_taken() {
+    let dir = Scratch::new("rejects-offline");
+    std::fs::create_dir_all(dir.0.join("Rejects")).unwrap();
+    let mut s = Session::new();
+    for (command, from, offline) in [("photo.moveRejects", "a.jpg", "Rejects/a.jpg"), ("photo.returnRejects", "Rejects/b.jpg", "b.jpg")] {
+        let gone = add_file(&mut s, &dir.path(offline), offline);
+        std::fs::remove_file(dir.0.join(offline)).unwrap();
+        let id = add_file(&mut s, &dir.path(from), from);
+        reject(&mut s, id);
+        let r = s.execute(command, &json!({"id": id.0})).unwrap();
+        assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(id.0)), "{command}: {r}");
+        assert!(dir.0.join(from).is_file() && !dir.0.join(offline).exists(), "{command}");
+        assert_eq!((file_of(&s, id), file_of(&s, gone)), (dir.path(from), dir.path(offline)));
+    }
+}
+
+/// `x.Xmp` is read as the sidecar of `x.jpg`, so the photo has it wherever the file is after a move and back.
+#[test]
+fn a_sidecar_in_mixed_case_stays_with_its_photo() {
+    let dir = Scratch::new("rejects-mixed-case");
+    let mut s = Session::new();
+    let id = add_file(&mut s, &dir.path("x.jpg"), "X");
+    std::fs::write(dir.0.join("x.Xmp"), "<x/>").unwrap();
+    reject(&mut s, id);
+    for command in ["photo.moveRejects", "photo.returnRejects"] {
+        let r = s.execute(command, &json!({"id": id.0})).unwrap();
+        let sidecar = s.sidecar_lookup(id).find(&file_of(&s, id)).unwrap_or_else(|| panic!("{command} left the sidecar: {r}"));
+        assert_eq!(std::fs::read_to_string(sidecar).unwrap(), "<x/>", "{command}: {r}");
+    }
+}
+
+/// A raw's `a.xmp` is a link that must stay where it is: its JPEG, with a sidecar of its own, goes without it.
+#[cfg(unix)]
+#[test]
+fn a_linked_sidecar_keeps_only_the_photo_it_belongs_to() {
+    let dir = Scratch::new("rejects-linked-sidecar");
+    std::fs::create_dir_all(dir.0.join("meta")).unwrap();
+    std::fs::write(dir.0.join("meta/a.xmp"), "<raw/>").unwrap();
+    std::os::unix::fs::symlink("meta/a.xmp", dir.0.join("a.xmp")).unwrap();
+    std::fs::write(dir.0.join("a.jpg.xmp"), "<jpeg/>").unwrap();
+    let mut s = Session::new();
+    let raw = add_file(&mut s, &dir.path("a.dng"), "RAW");
+    let jpeg = add_file(&mut s, &dir.path("a.jpg"), "JPEG");
+    for id in [raw, jpeg] {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": [raw.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(raw.0)), "{r}");
+    for (command, there) in [("photo.moveRejects", "Rejects/a.jpg"), ("photo.returnRejects", "a.jpg")] {
+        let r = s.execute(command, &json!({"ids": [jpeg.0]})).unwrap();
+        assert_eq!(file_of(&s, jpeg), dir.path(there), "{command}: {r}");
+        assert_eq!(std::fs::read_to_string(dir.0.join(format!("{there}.xmp"))).unwrap(), "<jpeg/>");
+        assert_eq!(std::fs::read_to_string(dir.0.join("a.xmp")).unwrap(), "<raw/>", "{command} took the link");
+    }
+}
+
+/// `Rejects` folders that are links can lead to one folder, where photos of several shoots would get mixed up: their photos
+/// stay. A link further up only gives the same folder a second name, and a file known by both names moves once.
+#[cfg(unix)]
+#[test]
+fn a_rejects_folder_that_is_a_link_takes_nothing() {
+    let dir = Scratch::new("rejects-is-a-link");
+    for folder in ["one", "two", "all"] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.0.join("all"), dir.0.join("one").join("Rejects")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("two"), dir.0.join("alias")).unwrap();
+    let mut s = Session::new();
+    let ids = ["one/a.jpg", "two/a.jpg", "alias/a.jpg"].map(|path| add_file(&mut s, &dir.path(path), "JPEG"));
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(r["moved"], 1, "{r}");
+    // (`alias/a.jpg` is the file of `two/a.jpg`, which moves once)
+    assert_eq!((file_of(&s, ids[0]), file_of(&s, ids[1])), (dir.path("one/a.jpg"), dir.path("two/Rejects/a.jpg")), "{r}");
+    assert!(dir.0.join("two/Rejects/a.jpg").is_file());
+    assert!(std::fs::read_dir(dir.0.join("all")).unwrap().next().is_none(), "nothing went through the link");
+
+    // nor back out of it
+    let archived = add_file(&mut s, &dir.path("one/Rejects/b.jpg"), "JPEG");
+    std::fs::write(dir.0.join("all/b.xmp"), "<x/>").unwrap();
+    let r = s.execute("photo.returnRejects", &json!({"ids": [archived.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(0), &json!(archived.0)), "{r}");
+    assert!(["all/b.jpg", "all/b.xmp"].iter().all(|file| dir.0.join(file).is_file()));
+}
+
+/// Else the missing photo would be found again, as the file of the one that moved.
+#[cfg(unix)]
+#[test]
+fn a_reject_does_not_take_the_place_a_missing_photo_has_through_a_link() {
+    let dir = Scratch::new("rejects-missing-through-a-link");
+    for folder in ["one/Rejects", "two", "three"] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.0.join("one").join("Rejects"), dir.0.join("two").join("Rejects")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("three"), dir.0.join("alias")).unwrap();
+    let mut s = Session::new();
+    let ids = ["one/a.jpg", "three/b.jpg", "one/c.jpg"].map(|path| add_file(&mut s, &dir.path(path), "JPEG"));
+    for path in ["two/Rejects/a.jpg", "alias/Rejects/b.jpg"] {
+        let missing = s.catalog.alloc_photo_id();
+        let photo = Photo::new(missing, Source::File { path: dir.path(path) }, &path[path.len() - 5..], "JPG", 1, 1, "2026-01-01T00:00:00");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    for id in ids {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(ids.map(|id| file_of(&s, id)), ["one/a.jpg", "three/b.jpg", "one/Rejects/c.jpg"].map(|path| dir.path(path)), "{r}");
+}
+
+/// A link to `originals/x.jpg` would lead to `Rejects/originals/x.jpg` from there.
+#[cfg(unix)]
+#[test]
+fn a_relative_link_stays_and_its_neighbor_moves() {
+    let dir = Scratch::new("rejects-link");
+    std::fs::create_dir_all(dir.0.join("originals")).unwrap();
+    let mut s = Session::new();
+    add_file(&mut s, &dir.path("originals/x.jpg"), "X");
+    std::os::unix::fs::symlink("originals/x.jpg", dir.0.join("x.jpg")).unwrap();
+    let link = s.catalog.alloc_photo_id();
+    let photo = Photo::new(link, Source::File { path: dir.path("x.jpg") }, "x.jpg", "JPG", 1, 1, "2026-01-01T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let neighbor = add_file(&mut s, &dir.path("y.jpg"), "Y");
+    for id in [link, neighbor] {
+        reject(&mut s, id);
+    }
+    let r = s.execute("photo.moveRejects", &json!({"ids": [link.0, neighbor.0]})).unwrap();
+    assert_eq!((&r["moved"], &r["stayed"][0]["id"]), (&json!(1), &json!(link.0)), "{r}");
+    assert_eq!((file_of(&s, link), file_of(&s, neighbor)), (dir.path("x.jpg"), dir.path("Rejects/y.jpg")));
+    assert!(dir.0.join("x.jpg").is_file());
+}

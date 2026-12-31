@@ -109,10 +109,12 @@ impl MoveFs for FakeFs {
         self.files.borrow().get(i).map(|(_, bytes)| PacketVersion::of(bytes)).ok_or_else(|| std::io::Error::other("packet disappeared"))
     }
     fn exists(&self, p: &Path) -> bool {
-        self.idx(p).is_some()
+        // (a folder is there when it holds something)
+        let folder = format!("{}/", folded_path(&Self::norm(p)));
+        self.idx(p).is_some() || self.files.borrow().iter().any(|(f, _)| folded_path(&f.replace('\\', "/")).starts_with(&folder))
     }
     fn is_file(&self, p: &Path) -> bool {
-        self.exists(p)
+        self.idx(p).is_some()
     }
     fn same_file(&self, a: &Path, b: &Path) -> bool {
         self.idx(a).is_some() && self.idx(a) == self.idx(b)
@@ -158,6 +160,131 @@ fn file_photo(id: u64, path: &str) -> Photo {
     // the host's separator, so `dir.join(name)` in the planner spells the same path the same way
     let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
     Photo::new(PhotoId(id), Source::File { path }, &name, "JPG", 1, 1, "2026-01-01T00:00:00")
+}
+
+/// `Rejects/Rejects/A.dng` goes to where `Rejects/a.jpg` leaves with its `a.xmp`: that one is in nobody's way, but another
+/// file `A.xmp` there, on a volume that tells the two apart, is. `A.nef`, one folder further down, follows the DNG or stays
+/// with it.
+#[test]
+fn only_the_sidecar_that_leaves_is_out_of_the_way() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let plans = [
+        plan(1, "/s/Rejects/a.jpg", "/s/a.jpg"),
+        plan(2, "/s/Rejects/Rejects/A.dng", "/s/Rejects/A.dng"),
+        plan(3, "/s/Rejects/Rejects/Rejects/A.nef", "/s/Rejects/Rejects/A.nef"),
+    ];
+    let photos = [
+        ("/s/Rejects/a.jpg", "j"),
+        ("/s/Rejects/a.xmp", "jx"),
+        ("/s/Rejects/Rejects/A.dng", "d"),
+        ("/s/Rejects/Rejects/A.xmp", "dx"),
+        ("/s/Rejects/Rejects/Rejects/A.nef", "n"),
+        ("/s/Rejects/Rejects/Rejects/A.xmp", "nx"),
+    ];
+    let mut s = Session::new();
+    for (id, plan) in (1..).zip(&plans) {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &plan.from)) }).unwrap();
+    }
+    for (ci, another) in [(true, false), (false, false), (false, true)] {
+        let fs = FakeFs::new(ci, &photos);
+        if another {
+            fs.files.borrow_mut().push(("/s/Rejects/A.xmp".into(), b"other".to_vec()));
+        }
+        let refused: Vec<String> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| from).collect();
+        let expected = if another { vec![host("/s/Rejects/Rejects/A.dng"), host("/s/Rejects/Rejects/Rejects/A.nef")] } else { Vec::new() };
+        assert_eq!(refused, expected, "folds case: {ci}, another: {another}");
+    }
+}
+
+/// A sidecar the photo reads under a spelling the move doesn't take along, or one at the new place that it would read as its
+/// own, keeps the photo. Where case doesn't count every spelling is the one that moves.
+#[test]
+fn a_photo_does_not_leave_its_sidecar_or_take_on_another() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        RenamePlan { id: 1, from: "a.jpg".into(), to: "a.jpg".into(), from_path: Some(host("/s/a.jpg")), to_path: Some(host("/s/Rejects/a.jpg")) };
+    // (the sidecars there are, whether the photo stays where case counts, and where it doesn't)
+    let cases: [(&[&str], bool, bool); 7] = [
+        (&["/s/a.xmp"], false, false),
+        (&["/s/a.Xmp"], true, false),
+        (&["/s/a.JPG.xmp"], true, false),
+        (&["/s/Rejects/a.jpg.xmp"], true, true),
+        (&["/s/a.xmp", "/s/Rejects/a.jpg.xmp"], true, true),
+        (&["/s/Rejects/a.Xmp"], true, true),
+        (&["/s/Rejects/b.xmp"], false, false),
+    ];
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        let mut s = Session::new();
+        s.xmp.naming = naming;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/s/a.jpg")) }).unwrap();
+        for (sidecars, cased, folded) in cases {
+            for (ci, stays) in [(false, cased), (true, folded)] {
+                let files: Vec<_> = std::iter::once(("/s/a.jpg", "j")).chain(sidecars.iter().map(|p| (*p, *p))).collect();
+                let refused = s.refused_file_plans(&FakeFs::new(ci, &files), std::slice::from_ref(&plan));
+                assert_eq!(!refused.is_empty(), stays, "{naming:?}, folds case: {ci}, {sidecars:?}: {refused:?}");
+            }
+        }
+        // the raw's stem sidecar at the new place is not the JPEG's
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(2, "/s/Rejects/a.dng")) }).unwrap();
+        let fs = FakeFs::new(false, &[("/s/a.jpg", "j"), ("/s/Rejects/a.dng", "d"), ("/s/Rejects/a.xmp", "dx")]);
+        assert!(s.refused_file_plans(&fs, std::slice::from_ref(&plan)).is_empty(), "{naming:?}");
+    }
+}
+
+/// `Rejects` and `rejects` lead to one folder. There `a.jpg.xmp` is where the sidecar of `a.jpg` goes, and that of
+/// `a.jpg.dng`, or where the DNG looks before it finds its `a.jpg.dng.xmp`: whichever photo is second stays when the two
+/// sidecars differ, and the first one can go.
+#[test]
+fn photos_whose_sidecars_need_one_name_do_not_go_together() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let jpeg = plan(1, "/s/Rejects/a.jpg", "/s/a.jpg");
+    let dng = plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng");
+    for sidecar in ["/s/rejects/a.jpg.xmp", "/s/rejects/a.jpg.dng.xmp"] {
+        for plans in [[jpeg.clone(), dng.clone()], [dng.clone(), jpeg.clone()]] {
+            for (edits, together) in [("jx", true), ("dx", false)] {
+                let mut s = Session::new();
+                for plan in &plans {
+                    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(plan.id, &plan.from)) }).unwrap();
+                }
+                let files = [("/s/Rejects/a.jpg", "j"), ("/s/Rejects/a.jpg.xmp", "jx"), ("/s/rejects/a.jpg.dng", "d"), (sidecar, edits)];
+                let fs = FakeFs::new(false, &files);
+                let refused: Vec<_> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| Some(from)).collect();
+                let going = if together { &plans[..] } else { &plans[..1] };
+                let expected: Vec<_> = plans[going.len()..].iter().map(|p| p.from_path.clone()).collect();
+                assert_eq!(refused, expected, "{sidecar} has {edits}, {} first", plans[0].from);
+                assert_eq!(s.apply_file_plans(&fs, going, &|_| "Move".into()).unwrap(), going.len());
+            }
+        }
+    }
+}
+
+/// As above, but the JPEG has no sidecar: it would read the DNG's `a.jpg.xmp` as its own, and none of `a.jpg.dng.xmp`.
+#[test]
+fn a_photo_without_a_sidecar_does_not_go_with_one_whose_sidecar_it_would_take() {
+    let host = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let plan =
+        |id: u64, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(host(from)), to_path: Some(host(to)) };
+    let jpeg = plan(1, "/s/Rejects/a.jpg", "/s/a.jpg");
+    let dng = plan(2, "/s/rejects/a.jpg.dng", "/s/a.jpg.dng");
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        for plans in [[jpeg.clone(), dng.clone()], [dng.clone(), jpeg.clone()]] {
+            for (sidecar, together) in [("/s/rejects/a.jpg.xmp", false), ("/s/rejects/a.jpg.dng.xmp", true)] {
+                let mut s = Session::new();
+                s.xmp.naming = naming;
+                for plan in &plans {
+                    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(plan.id, &plan.from)) }).unwrap();
+                }
+                let fs = FakeFs::new(false, &[("/s/Rejects/a.jpg", "j"), ("/s/rejects/a.jpg.dng", "d"), (sidecar, "dx")]);
+                let refused: Vec<_> = s.refused_file_plans(&fs, &plans).into_iter().map(|(from, _)| Some(from)).collect();
+                let expected = if together { Vec::new() } else { vec![plans[1].from_path.clone()] };
+                assert_eq!(refused, expected, "{naming:?}, {sidecar}, {} first", plans[0].from);
+            }
+        }
+    }
 }
 
 /// Compare the unfinished operation and every observed packet after partial progress.

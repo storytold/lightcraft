@@ -586,6 +586,32 @@ impl LightcraftApp {
         }
     }
 
+    /// What Move Rejects to a Folder or Move Back from Rejects Folder did, and what stayed where it was.
+    fn toast_rejects(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        let Ok(v) = r else { return };
+        let away = match id {
+            "photo.moveRejects" => true,
+            "photo.returnRejects" => false,
+            _ => return,
+        };
+        let moved = v["moved"].as_u64().unwrap_or(0);
+        let stayed = v["stayed"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut text = match (moved, stayed, away) {
+            (0, [], true) => i18n::tr("No rejected photos to move here.").to_owned(),
+            (0, [], false) => i18n::tr("None of the selected photos is in a Rejects folder.").to_owned(),
+            (0, ..) => i18n::tr("Nothing was moved.").to_owned(),
+            (_, _, true) => i18n::tr_format!("Moved to the Rejects folder: {n}.", n = moved),
+            (_, _, false) => i18n::tr_format!("Moved back from the Rejects folder: {n}.", n = moved),
+        };
+        if let [first, ..] = stayed {
+            let (name, why) = (first["name"].as_str().unwrap_or_default(), first["reason"].as_str().unwrap_or_default());
+            let stayed = i18n::tr_format!("Not moved: {n}, starting with {name} ({why}).", n = stayed.len(), name = name, why = why);
+            text = format!("{text} {stayed}");
+        }
+        let until = self.tick_now() + if stayed.is_empty() { TOAST_SECONDS } else { 6.0 };
+        self.ui.toast = Some((text, until, None));
+    }
+
     fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
         // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
         if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
@@ -894,6 +920,7 @@ impl LightcraftApp {
             self.ui.toast = Some((message, until, None));
         }
         self.toast_unmoved(id, r);
+        self.toast_rejects(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
