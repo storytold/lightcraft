@@ -25,6 +25,9 @@ pub(super) struct Photos {
 }
 
 impl Library for Photos {
+    fn takes_heic(&self) -> bool {
+        true
+    }
     fn access(&self, _: bool) -> Result<Access, PhotosError> {
         Ok(Access::Allowed)
     }

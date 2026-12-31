@@ -173,6 +173,18 @@ pub fn replace(items: &[Replacement]) -> Result<(), Error> {
     }
 }
 
+/// Whether [`replace`] takes a HEIC file: from macOS 14. JPEG works on every macOS, and [`add`] takes both.
+pub fn takes_heic() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        kit::takes_heic()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Move the pictures to Photos' Recently Deleted, as one change the user confirms. Ids that are
 /// already gone are skipped.
 pub fn delete(ids: &[String]) -> Result<(), Error> {

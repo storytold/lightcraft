@@ -13,7 +13,7 @@
   when a copy is still to be sent, an outline with an exclamation mark when the last try failed.
 - **Remove the Copy from Apple Photos** deletes a copy, which macOS asks you to confirm, and keeps the photo out of
   the sync. Details: [docs/apple-photos-sync.md](apple-photos-sync.md).
-- The copies can be JPEG or HEIC (**Format** in the same settings, in builds that open HEIC).
+- The copies can be JPEG, or HEIC on macOS 14 and later (**Format** in the same settings, in builds that open HEIC).
 
 ### Export to HEIC
 - Export has a **HEIC** format, in the builds that open HEIC: 8- or 10-bit, in any of the export color spaces, with the

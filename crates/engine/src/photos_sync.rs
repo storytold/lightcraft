@@ -90,6 +90,8 @@ pub trait Library: Send + Sync {
     fn replace(&self, items: &[Replacement]) -> Result<(), PhotosError>;
     /// Delete pictures (the user confirms in macOS).
     fn delete(&self, ids: &[String]) -> Result<(), PhotosError>;
+    /// Whether a picture's new content can be HEIC: macOS 14 and later. JPEG always can.
+    fn takes_heic(&self) -> bool;
 }
 
 /// The Mac's own Photos library (PhotoKit).
@@ -113,6 +115,9 @@ impl Library for System {
     }
     fn delete(&self, ids: &[String]) -> Result<(), PhotosError> {
         lightcraft_applephotos::delete(ids)
+    }
+    fn takes_heic(&self) -> bool {
+        lightcraft_applephotos::takes_heic()
     }
 }
 
@@ -157,10 +162,10 @@ impl Auto {
     }
 }
 
-/// The formats a copy can be rendered in: what Photos shows as an ordinary picture.
-pub fn formats() -> &'static [ExportFormat] {
-    // (JPEG first: the default)
-    if ExportFormat::Heic.available() { &[ExportFormat::Jpeg, ExportFormat::Heic] } else { &[ExportFormat::Jpeg] }
+/// The formats a copy can be rendered in: what Photos shows as an ordinary picture. `heic`: Photos takes HEIC
+/// ([`takes_heic`]).
+pub fn formats(heic: bool) -> &'static [ExportFormat] {
+    if heic && ExportFormat::Heic.available() { &[ExportFormat::Jpeg, ExportFormat::Heic] } else { &[ExportFormat::Jpeg] }
 }
 
 /// A library's Apple Photos sync settings (`prefs.json`).
@@ -189,15 +194,17 @@ impl Default for Settings {
             add: Auto::Chosen,
             min_rating: 1,
             album: "LightCraft".into(),
-            format: default_format(),
+            format: ExportFormat::Jpeg,
             quality: 90,
             long_edge: None,
         }
     }
 }
 
-fn default_format() -> ExportFormat {
-    formats().first().copied().unwrap_or(ExportFormat::Jpeg)
+/// Whether the session's Photos library takes HEIC for a picture it has ([`Library::takes_heic`]); without a library
+/// nothing is sent, so nothing stands in the way.
+fn takes_heic(s: &Session) -> bool {
+    s.photos_library.as_ref().is_none_or(|lib| lib.takes_heic())
 }
 
 impl Settings {
@@ -208,17 +215,22 @@ impl Settings {
         self.long_edge = self.long_edge.filter(|e| *e > 0).map(|e| e.clamp(256, 65_535));
         // (HEIC saved by a build that writes it is the user's choice, kept in one that can't: see `paused`)
         if !matches!(self.format, ExportFormat::Jpeg | ExportFormat::Heic) {
-            self.format = default_format();
+            self.format = ExportFormat::Jpeg;
         }
         self.album = self.album.trim().chars().filter(|c| !c.is_control()).take(200).collect();
         self
     }
 
-    /// Why nothing can be sent: the chosen format is one this build can't write. Sending another would replace every
-    /// copy, so the sync waits for the user to choose.
-    pub fn paused(&self) -> Option<&'static str> {
-        (!self.format.available())
-            .then_some("HEIC isn't available in this build. To sync again, choose another format in Settings → Integrations → Apple Photos")
+    /// Why nothing can be sent: the chosen format is one this build can't write, or one Photos doesn't take for a picture
+    /// it has (`heic`: [`takes_heic`]). Sending another would replace every copy, so the sync waits for the user to choose.
+    pub fn paused(&self, heic: bool) -> Option<&'static str> {
+        if !self.format.available() {
+            Some("HEIC isn't available in this build. To sync again, choose another format in Settings → Integrations → Apple Photos")
+        } else if self.format == ExportFormat::Heic && !heic {
+            Some("Updating HEIC copies needs macOS 14 or later. To sync again, choose JPEG in Settings → Integrations → Apple Photos")
+        } else {
+            None
+        }
     }
 
     pub fn is_default(&self) -> bool {
@@ -254,7 +266,8 @@ impl Settings {
         }
     }
 
-    pub fn json(&self) -> Value {
+    /// `heic`: as for [`formats`].
+    pub fn json(&self, heic: bool) -> Value {
         json!({
             "automatic": self.automatic,
             "add": self.add.name(),
@@ -263,7 +276,7 @@ impl Settings {
             "format": self.format.extension(),
             "quality": self.quality,
             "longEdge": self.long_edge,
-            "formats": formats().iter().map(|f| f.extension()).collect::<Vec<_>>(),
+            "formats": formats(heic).iter().map(|f| f.extension()).collect::<Vec<_>>(),
         })
     }
 }
@@ -1176,7 +1189,7 @@ fn start(s: &mut Session, mut photos: Vec<PhotoId>, remove: Vec<PhotoId>, mut ch
         return Err(why.clone());
     }
     // paused: copies can still be deleted, nothing is rendered or looked for
-    if let Some(why) = st.settings.paused() {
+    if let Some(why) = st.settings.paused(lib.takes_heic()) {
         if remove.is_empty() {
             return Err(why.to_string());
         }
@@ -1510,7 +1523,7 @@ fn automatic(s: &mut Session) {
         || st.broken.is_some()
         || st.unsaved
         || !st.in_use()
-        || st.settings.paused().is_some()
+        || st.settings.paused(takes_heic(s)).is_some()
     {
         return;
     }
@@ -1557,7 +1570,7 @@ fn status_json(s: &mut Session) -> Value {
         "running": running,
         "last": st.last.as_ref().map(Summary::json),
         "copies": st.record.copies.len(),
-        "error": st.broken.as_deref().or(st.save_error.as_deref()).or(st.settings.paused()),
+        "error": st.broken.as_deref().or(st.save_error.as_deref()).or(st.settings.paused(takes_heic(s))),
         "current": c.current,
         "outdated": c.outdated,
         "waiting": c.waiting,
@@ -1673,7 +1686,7 @@ pub(crate) fn keep(s: &mut Session, p: &Value) -> crate::Result<Value> {
         return Err(crate::cmd::bad(C, "no photo to keep in Apple Photos (videos and photos outside the library have no copy)"));
     }
     // (nothing is remembered of a request that is refused: it would be sent by itself later)
-    if let Some(why) = s.photos_sync.settings.paused() {
+    if let Some(why) = s.photos_sync.settings.paused(takes_heic(s)) {
         return Err(crate::cmd::bad(C, why));
     }
     let st = &mut s.photos_sync;
@@ -1763,7 +1776,7 @@ pub(crate) fn status_cmd(s: &mut Session, p: &Value) -> crate::Result<Value> {
         let copy = copy_of(s, id).map(|c| json!({"asset": c.asset, "at": c.at}));
         v["photo"] = json!({"id": id.0, "status": state.name(), "copy": copy, "error": failure(s, id)});
     }
-    v["settings"] = s.photos_sync.settings.json();
+    v["settings"] = s.photos_sync.settings.json(takes_heic(s));
     Ok(v)
 }
 
@@ -1792,8 +1805,9 @@ pub(crate) fn settings(s: &mut Session, p: &Value) -> crate::Result<Value> {
         next.album = album.to_string();
     }
     if let Some(name) = text("format")? {
-        next.format = ExportFormat::parse(name).filter(|f| formats().contains(f)).ok_or_else(|| {
-            crate::cmd::bad(C, format!("`format` must be one of: {}", formats().iter().map(|f| f.extension()).collect::<Vec<_>>().join(", ")))
+        let formats = formats(takes_heic(s));
+        next.format = ExportFormat::parse(name).filter(|f| formats.contains(f)).ok_or_else(|| {
+            crate::cmd::bad(C, format!("`format` must be one of: {}", formats.iter().map(|f| f.extension()).collect::<Vec<_>>().join(", ")))
         })?;
     }
     if let Some(v) = p.get("quality") {
@@ -1817,7 +1831,7 @@ pub(crate) fn settings(s: &mut Session, p: &Value) -> crate::Result<Value> {
         s.photos_sync.halted = false;
         s.save_prefs_or_undo(|s| s.photos_sync.settings = before)?;
     }
-    Ok(s.photos_sync.settings.json())
+    Ok(s.photos_sync.settings.json(takes_heic(s)))
 }
 
 /// Let the next pump look for photos an automatic run should send, without waiting for [`AUTO_EVERY`].

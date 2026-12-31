@@ -37,6 +37,8 @@ struct Photos {
     silent: bool,
     /// Adding a picture makes a folder here, in the way of the record's next save.
     block: Option<PathBuf>,
+    /// A macOS before 14: a picture's new content must be JPEG.
+    jpeg_only: bool,
 }
 
 struct Fake {
@@ -62,6 +64,9 @@ impl Fake {
 }
 
 impl Library for Fake {
+    fn takes_heic(&self) -> bool {
+        !self.look(|p| p.jpeg_only)
+    }
     fn access(&self, ask: bool) -> Result<Access, PhotosError> {
         self.look(|p| {
             p.asked += usize::from(ask);
@@ -364,6 +369,37 @@ fn the_copies_and_the_settings_are_remembered_with_the_library() {
         "{settings}"
     );
     photos.look(|p| assert_eq!((p.pictures.len(), p.albums[0].1.as_str()), (1, "Trip")));
+}
+
+/// Where Photos takes only JPEG for a picture it has (macOS before 14), HEIC is not offered, and a HEIC choice saved
+/// elsewhere sends nothing until another format is chosen.
+#[test]
+fn heic_waits_where_photos_cannot_update_heic_copies() {
+    if !crate::export::ExportFormat::Heic.available() {
+        return;
+    }
+    let mut f = fixture("jpeg-only", true);
+    let (a, b) = f.two();
+    f.run("applePhotos.settings", json!({"format": "heic"}));
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    // the same library on an older macOS
+    f.photos.look(|p| p.jpeg_only = true);
+    let settings = f.run("applePhotos.settings", json!({}));
+    assert_eq!((&settings["format"], &settings["formats"]), (&json!("heic"), &json!(["jpg"])));
+    f.edit(a, 1.0);
+    let before = f.photos.look(|p| (p.pictures.clone(), p.tried));
+    for command in ["applePhotos.sync", "applePhotos.keep"] {
+        let error = f.s.execute(command, &json!({"ids": [a.0, b.0], "wait": true})).unwrap_err().to_string();
+        assert!(error.contains("macOS 14"), "{command}: {error}");
+    }
+    f.later(SETTLE_SECS + 1);
+    look_now(&mut f.s);
+    f.settle();
+    assert_eq!(f.photos.look(|p| (p.pictures.clone(), p.tried)), before, "nothing written to Photos");
+    f.run("applePhotos.settings", json!({"format": "jpg"}));
+    f.s.execute("applePhotos.settings", &json!({"format": "heic"})).unwrap_err();
+    let r = f.run("applePhotos.sync", json!({"wait": true}));
+    assert_eq!((&r["last"]["updated"], f.status(a)), (&json!(1), Status::Current), "{r}");
 }
 
 /// A HEIC choice saved by a build that writes HEIC survives one that can't: nothing is sent, so no copy turns into a

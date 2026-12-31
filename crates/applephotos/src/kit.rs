@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
-use objc2::{AnyThread, sel};
+use objc2::{AnyThread, ClassType, sel};
 use objc2_foundation::{
     NSArray, NSBundle, NSData, NSDate, NSDictionary, NSError, NSFastEnumeration, NSObjectProtocol, NSRunLoop, NSString, NSThread, NSURL,
 };
@@ -323,6 +323,11 @@ fn edit_output(input: &PHContentEditingInput, file: &Path) -> Result<Retained<PH
         output.setAdjustmentData(Some(&record));
     }
     Ok(output)
+}
+
+/// Whether this macOS has the method that gives a HEIC picture its place ([`edit_output`]).
+pub(crate) fn takes_heic() -> bool {
+    PHContentEditingOutput::class().instance_method(sel!(renderedContentURLForType:error:)).is_some()
 }
 
 pub(crate) fn replace(items: &[Replacement]) -> Result<(), Error> {

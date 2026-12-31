@@ -167,9 +167,10 @@ On a Mac whose Photos library may take a few test pictures:
 ## Limitations
 
 - A copy's metadata in Photos is what the photo had when the copy was first added.
-- Copies are JPEG, or HEIC (chosen in the settings) in builds that open HEIC. HEIC copies are smaller. The same
+- Copies are JPEG, or HEIC (chosen in the settings) in builds that open HEIC, on macOS 14 or later: before it, Photos
+  takes only JPEG for a picture it already has. HEIC copies are smaller. The same
   quality number gives a little less fidelity than in JPEG.
-- A library set to HEIC and opened in a build that can't write it keeps the setting and sends nothing, and says so in
+- A library set to HEIC and opened in a build that can't write it, or on an older macOS, keeps the setting and sends nothing, and says so in
   Settings, until another format is chosen.
 - A change of format replaces each copy in place: same picture, same albums. Photos keeps the version first added, as it
   does for any edit, so existing copies don't get smaller. To replace a copy outright, remove it and keep it again.
