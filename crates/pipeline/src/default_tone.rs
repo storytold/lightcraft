@@ -31,7 +31,7 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
     let v18 = s.process.process() >= Process::V18;
-    curve(info.default_tone.filter(|_| v18 && info.raw)?)
+    curve(info.default_tone.filter(|_| v18 && crate::negative::raw_tone(s, info))?)
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.

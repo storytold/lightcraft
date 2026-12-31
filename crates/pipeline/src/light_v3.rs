@@ -6,6 +6,7 @@ use std::ops::Deref;
 use lightcraft_develop::{DevelopSettings, Process};
 
 use crate::SourceInfo;
+use crate::negative::raw_tone;
 
 pub use craft_develop::light_v3::{FITS, Fit, LUT_N, Mode, Operator, PRO_Y, Unpacked, law, prophoto_matrices};
 
@@ -26,14 +27,18 @@ impl Deref for LightOps {
 /// whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators exactly then.
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
-        && (even_blacks(s, info) || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
+        && (even_blacks(s, info) || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), raw_tone(s, info), camera_curve(s, info)))
 }
 
 /// Whether global Blacks on `info` is V31's even operator ([`linear_blacks`]): a raw from process V31 with Blacks
 /// set, on its own camera curve, on the fitted default curve ([`crate::default_tone`]) or on the generic curve,
 /// whose tone map then leaves Blacks out ([`crate::finish::base_tone`]). Never on the ProRAW chain.
 pub(crate) fn even_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    info.raw && s.process.process() >= Process::V31 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
+    raw_tone(s, info)
+        && s.process.process() >= Process::V31
+        && s.light.blacks.is_finite()
+        && s.light.blacks != 0.0
+        && crate::proraw::active(s, info).is_none()
 }
 
 /// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
@@ -59,7 +64,7 @@ impl LightOps {
             let (to_pro, from_pro) = prophoto_matrices();
             return Some(LightOps(craft_develop::light_v3::LightOps { ops, to_pro, from_pro }));
         }
-        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), info.raw, camera).map(LightOps)
+        craft_develop::light_v3::LightOps::new(&crate::bridge::to_craft_settings(s), raw_tone(s, info), camera).map(LightOps)
     }
 }
 

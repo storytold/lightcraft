@@ -66,7 +66,7 @@ pub const PRORAW_TONE_KNOTS: usize = 128;
 /// Whether `s` renders `info` in Lightroom's tone chain, and the source's curve if so: Apple ProRAW
 /// ([`SourceInfo::proraw`]), a raw, from process V17.
 pub fn active<'a>(s: &DevelopSettings, info: &'a SourceInfo) -> Option<&'a ProRawTone> {
-    if s.process.process() >= Process::V17 && info.raw { info.proraw.as_deref() } else { None }
+    if s.process.process() >= Process::V17 && crate::negative::raw_tone(s, info) { info.proraw.as_deref() } else { None }
 }
 
 // The existing camera HDR shoulder, applied only to the ProRAW chain's output. The shared

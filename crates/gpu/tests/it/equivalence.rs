@@ -2343,16 +2343,19 @@ fn converted_negatives_with_headroom_match_cpu() {
         let u = x as f32 / 319.0 * 1.4;
         [0.62, 0.33, 0.12].map(|base: f32| base * (-u * 3.6 * (1.0 + 0.1 * (y as f32 / 239.0 - 0.5))).exp2())
     }));
-    let info = SourceInfo::default();
+    // a raw's own tone curve stays off its positive
+    let raw = SourceInfo { raw: true, camera_tone: lightcraft_pipeline::tone::default_raw_camera_tone(), ..Default::default() };
     let req = RenderRequest::fit(320, 240);
     for (name, edit) in cases() {
-        for (exposure, whites) in [(0.0, 0.0), (-2.0, 0.0), (0.0, -100.0)] {
+        for (info, exposure, whites) in
+            [(&SourceInfo::default(), 0.0, 0.0), (&SourceInfo::default(), -2.0, 0.0), (&SourceInfo::default(), 0.0, -100.0), (&raw, 0.0, 0.0)]
+        {
             let mut s = DevelopSettings::default();
             edit(&mut s);
             s.negative.enabled = true;
             s.light.exposure += exposure;
             s.light.whites += whites;
-            check(&format!("converted negative, exposure {exposure}, whites {whites}, {name}"), &src, &info, &s, &req);
+            check(&format!("converted negative, raw {}, exposure {exposure}, whites {whites}, {name}", info.raw), &src, info, &s, &req);
         }
     }
 }

@@ -91,6 +91,13 @@ pub fn carried(s: &DevelopSettings) -> bool {
     enabled(s) && carries(s)
 }
 
+/// Whether a render of `s` takes `info` through a raw's rendering of a scene: its tone curve and the sliders fitted to
+/// it. The positive of a negative ([`carried`]) has the film's tone and its own white, so a raw scan of one is finished
+/// as any other scan is.
+pub(crate) fn raw_tone(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    info.raw && !carried(s)
+}
+
 fn carries(s: &DevelopSettings) -> bool {
     s.process.process() >= CARRIED_FROM
 }
@@ -711,6 +718,44 @@ mod tests {
         for (name, edit) in edits {
             assert!(gap(Process::V48, edit) <= 1, "{name}: V48 clips both to one tone");
             assert!(gap(CARRIED_FROM, edit) > 1, "{name}: {}", gap(CARRIED_FROM, edit));
+        }
+    }
+
+    /// A raw scan of a gray negative, on each kind of raw tone, renders as the same scan in a TIFF does: the positive has
+    /// the film's tone, and the sliders act on it.
+    #[test]
+    fn a_raw_scans_positive_takes_no_raw_tone_curve() {
+        let src = Rgb32f::from_fn(64, 16, |x, _| [0.6 * (-(x as f32) / 64.0 * 3.6).exp2(); 3]);
+        let edits: [(&str, &dyn Fn(&mut DevelopSettings)); 4] = [
+            ("no edit", &|_| ()),
+            ("Exposure", &|s| s.light.exposure = 1.0),
+            ("Light", &|s| (s.light.contrast, s.light.whites, s.light.blacks) = (40.0, 30.0, -30.0)),
+            ("HDR", &|s| s.hdr.enabled = true),
+        ];
+        let tone = crate::tone::default_raw_camera_tone();
+        let raws = [
+            SourceInfo { raw: true, ..Default::default() },
+            SourceInfo { raw: true, camera_tone: tone, ..Default::default() },
+            SourceInfo { raw: true, camera_tone: tone, camera_tone_rgb: true, ..Default::default() },
+            SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() },
+        ];
+        for (name, edit) in edits {
+            for (i, info) in raws.iter().enumerate() {
+                let furthest = |process: Process| {
+                    let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+                    let measured = Some(super::measure(&src, Channels::of(&s, true), 0.0, false).unwrap());
+                    s.negative = Negative { enabled: true, measured, ..Default::default() };
+                    edit(&mut s);
+                    let req = crate::RenderRequest { depth: crate::OutputDepth::F32Hdr, ..crate::RenderRequest::fit(64, 16) };
+                    let render = |info: &SourceInfo| match crate::render(&src, info, &s, &req).deep.unwrap().samples {
+                        crate::DeepSamples::F32(v) => v,
+                        _ => panic!("a float render"),
+                    };
+                    render(info).iter().zip(render(&SourceInfo::default())).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+                };
+                assert!(furthest(CARRIED_FROM) < 1e-3, "{name}, raw {i}: {}", furthest(CARRIED_FROM));
+                assert!(furthest(Process::V48) > 0.02, "{name}, raw {i}: earlier processes keep the curve");
+            }
         }
     }
 
