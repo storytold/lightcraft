@@ -368,10 +368,11 @@ impl LightcraftApp {
         self
     }
 
-    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) on demand.
+    /// Supply the browser fetcher used on WASM to load served craft-fonts faces (`fonts/ui/`) and the fonts the host
+    /// lists (`host`, from [`lightcraft_engine::host_fonts::read_manifest`]) on demand.
     #[cfg(target_arch = "wasm32")]
-    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>) -> Self {
-        self.font_fetcher = Some(fetcher);
+    pub fn with_font_fetcher(mut self, fetcher: std::sync::Arc<dyn craft::ui::fonts::FontFetcher>, host: Vec<lightcraft_engine::ServedFace>) -> Self {
+        self.font_fetcher = Some(std::sync::Arc::new(crate::host_fonts::HostFonts::new(host, fetcher)));
         self
     }
 
