@@ -48,6 +48,8 @@ pub struct QuickJob {
     /// for an offline Smart Preview). Applied to the picture shown, never to a copy kept in
     /// [`Self::embedded_cache`].
     pub tone_reference: Option<(Arc<PreviewCache>, Hash128, Option<Hash128>)>,
+    /// Keeps a camera JPEG that was read before the photo's file was read again out of [`Self::embedded_cache`].
+    pub(crate) shapes: super::ShapeWatch,
 }
 
 /// A [`QuickJob::tone_reference`] job's failure: the render to match the camera JPEG to is not
@@ -62,6 +64,7 @@ impl QuickJob {
         crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult {
             request_id,
             source_key: None,
+            last_read: 0,
             photo,
             level: SourceLevel::Thumb,
             key,
@@ -72,6 +75,8 @@ impl QuickJob {
             display: None,
             frame: None,
             slide_photo: None,
+            decoded: None,
+            solved_upright: None,
         })
     }
 
@@ -81,6 +86,7 @@ impl QuickJob {
         let done = |rendered: Result<Rendered, String>, quick| RenderResult {
             request_id,
             source_key: None,
+            last_read: 0,
             photo,
             level: SourceLevel::Thumb,
             key,
@@ -91,6 +97,8 @@ impl QuickJob {
             display: None,
             frame: None,
             slide_photo: None,
+            decoded: None,
+            solved_upright: None,
         };
         let rendered = |image: Rgba8| {
             let histogram = Histogram::of_srgb8(&image);
@@ -121,11 +129,13 @@ impl QuickJob {
                     let image = loader(path, *edge);
                     // written for the generation the job was made in: a cache cleared meanwhile stays clear
                     if let (Some(image), Some((cache, k, generation))) = (&image, &self.embedded_cache) {
-                        if self.embedded_on_disk {
-                            cache.put_deferred_at(*generation, *k, Arc::new(image.clone()));
-                        } else {
-                            cache.put_memory_at(*generation, *k, Arc::new(image.clone()));
-                        }
+                        self.shapes.keep_camera_preview(image, cache, *k, |since| {
+                            if self.embedded_on_disk {
+                                cache.put_deferred_since(since, *generation, *k, Arc::new(image.clone()));
+                            } else {
+                                cache.put_memory_since(since, *generation, *k, Arc::new(image.clone()));
+                            }
+                        });
                     }
                     image
                 }

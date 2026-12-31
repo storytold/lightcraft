@@ -9,11 +9,16 @@ use std::collections::BTreeMap;
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
 
+/// The namespace (prefix `lcKeep`) of what LightCraft writes beside `lc:settings` for its older versions to keep. They
+/// replace everything in `lc:` when they save a sidecar, and leave a namespace they don't know as it is.
+pub const LC_KEEP_NS: &str = "http://ns.lightcraft.app/lc-keep/1.0/";
+pub(crate) const LC_KEEP: XmpNamespace<'static> = XmpNamespace { prefix: "lcKeep", uri: LC_KEEP_NS };
+
 /// Camera Raw's defaults namespace: what a camera writes into its own raws as Camera Raw slider values (Nikon Z
 /// bodies, from their Picture Control and noise reduction). Named so its properties read as `crd:…` whatever prefix
 /// the file binds it to.
 pub const CRD_NS: &str = "http://ns.adobe.com/camera-raw-defaults/1.0/";
-const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, XmpNamespace { prefix: "crd", uri: CRD_NS }];
+const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, LC_KEEP, XmpNamespace { prefix: "crd", uri: CRD_NS }];
 
 /// Result of [`parse_xmp`].
 #[derive(Clone, Debug, Default, PartialEq)]

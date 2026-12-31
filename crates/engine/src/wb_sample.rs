@@ -224,10 +224,12 @@ impl Session {
 }
 
 /// What selects the decode of a photo's source: its file, decoder and lens profile, hot pixel setting, camera
-/// profile and denoised picture.
+/// profile, measured look and denoised picture.
 #[derive(Clone, PartialEq)]
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
+    /// As [`crate::media::RenderJob::last_read`].
+    pub(crate) last_read: u64,
     pub(crate) hot_pixels: bool,
     /// What the Hot Pixel Limit adds to the keys of the photo's renders ([`crate::files::hot_pixel_key`]): a load that
     /// began under another limit is not this decode.
@@ -237,6 +239,8 @@ pub struct WbSourceKey {
     pub(crate) camera_profile: Option<String>,
     /// The measured camera profiles there are, for a raw.
     pub(crate) profiles: u64,
+    /// Whether the photo is decoded for a measured look.
+    pub(crate) look: bool,
     pub(crate) denoise: Option<String>,
 }
 

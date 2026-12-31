@@ -299,3 +299,23 @@ fn several_folders_get_a_colour_label_as_one_step() {
     s.execute("folder.label", &json!({"paths": ["/pics/2025/alps", "/pics/2026/beach"], "label": "none"})).unwrap();
     assert!(label(&s, "/pics/2025/alps").is_none() && label(&s, "/pics/2026/beach").is_none());
 }
+
+/// Auto Import tags its undo steps with an invisible marker until it folds them into one: nothing the engine reports
+/// shows it (the state's undo and redo labels, the answer of an undo or a redo).
+#[test]
+fn the_mark_of_an_auto_import_step_is_not_reported() {
+    let mut s = Session::new();
+    let a = album(&mut s, json!({"name": "A"}));
+    s.execute("album.delete", &json!({"ids": [a]})).unwrap();
+    let plain = s.undo.last().unwrap().label.clone();
+    let tag = crate::auto_import_undo_tag(3);
+    s.undo.last_mut().unwrap().label.push_str(&tag);
+    let state = s.execute("library.state", &json!({})).unwrap();
+    assert_eq!(state["undo"], plain.as_str(), "{state}");
+    let undone = s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!undone.to_string().contains(&tag) && undone.to_string().contains(&plain), "{undone}");
+    let state = s.execute("library.state", &json!({})).unwrap();
+    assert_eq!(state["redo"], plain.as_str(), "{state}");
+    let redone = s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!redone.to_string().contains(&tag) && redone.to_string().contains(&plain), "{redone}");
+}

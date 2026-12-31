@@ -1,20 +1,38 @@
 use super::load::WbScaleOf;
-use super::preview::embedded_preview_size;
+use super::preview::embedded_preview_frame;
 use super::{MediaKind, Meta, Orientation, ProbeInfo};
 
 /// How a damaged file's preview-only reason starts: what [`lightcraft_raw::RawError::Corrupt`] displays, and what
 /// [`preview_reason`] puts before a truncated TIFF structure.
 const DAMAGED_PREFIX: &str = "corrupt raw data: ";
 
-/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
-/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
-/// bodies, and the error may be ours.
-pub fn preview_only_damaged(reason: &str) -> bool {
-    reason.starts_with(DAMAGED_PREFIX)
+/// Messages that pinned `craft-libs` reports via [`lightcraft_raw::RawError::Corrupt`] for our own size/budget
+/// limits or decoder layout assumptions rather than proof of damaged data. Leave them unclassified here until
+/// `craft-libs` emits `RawError::Limit` or distinct error variants and LightCraft repins.
+///
+/// Sources in pinned `craft-libs` (`ef61dfc`):
+/// - `crates/raw/src/tiffraw.rs:521`: lossy JPEG output-sample limit (also used for zero-sized frames)
+/// - `crates/raw/src/tiffraw.rs:166`: nominal tile-grid padding limit
+/// - `crates/raw/src/arw6.rs:85, :91`: ARW6 tile-layout assumptions
+fn is_non_damage_corrupt(detail: &str) -> bool {
+    let is_lossy_jpeg_limit = detail
+        .strip_prefix("a lossy JPEG of ")
+        .and_then(|rest| rest.strip_suffix(" output samples allowed"))
+        .is_some_and(|rest| rest.contains(" would exceed the "));
+    is_lossy_jpeg_limit
+        || matches!(detail, "the tile grid is much larger than the image" | "ARW6: tiles overlap" | "ARW6: tiles do not cover the image")
 }
 
-/// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
-/// isn't a damaged one (see [`preview_only_damaged`]).
+/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
+/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
+/// bodies, and the error may be ours. Some `RawError::Corrupt` messages are also excluded when they reflect our
+/// own limits or decoder layout assumptions instead of damaged data.
+pub fn preview_only_damaged(reason: &str) -> bool {
+    reason.strip_prefix(DAMAGED_PREFIX).is_some_and(|detail| !is_non_damage_corrupt(detail))
+}
+
+/// What a reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it doesn't start with
+/// one. That includes the `RawError::Corrupt` messages [`preview_only_damaged`] doesn't count as damage.
 pub fn preview_only_damage(reason: &str) -> &str {
     reason.strip_prefix(DAMAGED_PREFIX).unwrap_or(reason)
 }
@@ -24,7 +42,8 @@ pub(super) fn no_preview_error(why: &str) -> String {
     if preview_only_damaged(why) {
         format!("damaged or incomplete raw ({}) without an embedded preview", preview_only_damage(why))
     } else {
-        format!("unsupported raw ({why}) without an embedded preview")
+        // (a reason that merely isn't classed as damage, like an excluded limit message, still carries the prefix)
+        format!("unsupported raw ({}) without an embedded preview", preview_only_damage(why))
     }
 }
 
@@ -217,11 +236,23 @@ fn ext_upper(name: &str) -> String {
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
+    let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+    describe(name, bytes, raw_probe(bytes), Some(hash))
+}
+
+/// What [`lightcraft_raw::probe_info`] says about a raw file (`None`: not a raw).
+pub(super) type RawProbe = Option<(lightcraft_raw::RawFormat, lightcraft_raw::Result<lightcraft_raw::RawInfo>)>;
+
+pub(super) fn raw_probe(bytes: &[u8]) -> RawProbe {
+    lightcraft_raw::probe(bytes).map(|format| (format, lightcraft_raw::probe_info(bytes)))
+}
+
+/// Describe the bytes, with a hash only when the caller read the whole file.
+pub(super) fn describe(name: &str, bytes: &[u8], raw: RawProbe, content_hash: Option<String>) -> Result<ProbeInfo, String> {
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
-    if let Some(detected) = lightcraft_raw::probe(bytes) {
+    if let Some((detected, raw)) = raw {
         // ORF decoder and legacy-preview identities must follow the container even after a rename.
         let extension = ext_upper(name);
         let format = if detected == lightcraft_raw::RawFormat::Orf || extension == "ORF" || extension.is_empty() {
@@ -229,11 +260,11 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         } else {
             extension
         };
-        let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
+        let raw = match raw.map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
-                let (w, h) = embedded_preview_size(bytes).ok_or_else(|| no_preview_error(&why))?;
+                let (w, h, orientation) = embedded_preview_frame(bytes).ok_or_else(|| no_preview_error(&why))?;
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
@@ -249,6 +280,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     orientation: m.orientation,
                     stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
+                    frame_orientation: Some(orientation),
                     ..Default::default()
                 });
             }
@@ -281,6 +313,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             file_size: bytes.len() as u64,
             captured,
             file_modified: None,
+            file_modified_stamp: None,
+            sparse_header: false,
             meta,
             focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
@@ -289,6 +323,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
             preview_only: None,
+            frame_orientation: Some(raw.orientation),
             generated_dng,
         });
     }
@@ -335,6 +370,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         file_size: bytes.len() as u64,
         captured,
         file_modified: None,
+        file_modified_stamp: None,
+        sparse_header: false,
         meta,
         focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
@@ -346,8 +383,97 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        frame_orientation: Some(o),
         generated_dng: false,
     })
+}
+
+/// Why a raw shows its embedded preview, as far as a sample file of it could help a later version decode
+/// it (`Photo::preview_only` holds the reason [`preview_reason`] wrote; see [`preview_only_cause`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewOnlyCause {
+    /// A raw variant the decoder doesn't handle yet: a sample of it helps.
+    Variant,
+    /// A codec LightCraft has no licence to decode: a sample doesn't help.
+    Licensed,
+    /// The file's raw data is damaged ([`preview_only_damaged`]): a sample of it doesn't help.
+    Damaged,
+    /// The decoder failed on what is most likely damage it doesn't call so (an invalid structure, a CR3 file's
+    /// corrupt data) or on a size limit, as [`preview_reason`] decided: explained as a variant, but a sample of it
+    /// doesn't help.
+    Unreadable,
+}
+
+/// Where a sample of a raw variant LightCraft can't decode yet can be submitted.
+pub const RAW_SAMPLE_URL: &str = "https://raw.pixls.us/";
+
+/// What to know before submitting a sample at [`RAW_SAMPLE_URL`]: the English text the app's preview-only notice
+/// translates and automation results give.
+pub const RAW_SAMPLE_GUIDANCE: &str = "To help a later version decode raws from this camera, you can submit a sample file at raw.pixls.us. The site publishes every file, with its metadata, under CC0 for anyone to use, so only send your own test shots that you don't mind sharing.";
+
+/// How the decoder's reason starts for each codec it refuses for licensing, not for want of a sample (no
+/// structured flag records this).
+const LICENSED_CODECS: &[&str] = &["Nikon High Efficiency NEF ("];
+
+/// How [`preview_reason`] starts the reason of a raw whose decoder hit a size limit.
+const LIMIT_PREFIX: &str = "limit exceeded: ";
+
+/// How [`preview_reason`] starts the reason of a raw whose structure is invalid.
+const INVALID_PREFIX: &str = "invalid TIFF structure: ";
+
+/// How the reason of a raw that is most likely damaged or over a size limit starts, after a CR3 reason's "CR3 ":
+/// what [`preview_reason`] writes for those error kinds, then what earlier versions wrote for them.
+const UNREADABLE_PREFIXES: &[&str] = &[
+    DAMAGED_PREFIX,
+    LIMIT_PREFIX,
+    INVALID_PREFIX,
+    "data truncated at offset ",
+    "resource limit exceeded: ",
+    "missing required tag ",
+    "not a TIFF stream",
+    "not a recognised raw file",
+];
+
+/// Why a raw with this `Photo::preview_only` reason shows its embedded preview.
+pub fn preview_only_cause(reason: &str) -> PreviewOnlyCause {
+    if LICENSED_CODECS.iter().any(|c| reason.starts_with(c)) {
+        PreviewOnlyCause::Licensed
+    } else if preview_only_damaged(reason) {
+        PreviewOnlyCause::Damaged
+    } else if UNREADABLE_PREFIXES.iter().any(|p| reason.strip_prefix("CR3 ").unwrap_or(reason).starts_with(p)) {
+        PreviewOnlyCause::Unreadable
+    } else {
+        PreviewOnlyCause::Variant
+    }
+}
+
+/// Whether submitting a sample of a preview-only raw ([`RAW_SAMPLE_URL`]) could help a later version decode it:
+/// an unsupported variant. Never a damaged or unreadable file, nor a codec refused for licensing. Whether its
+/// original is there to send is a separate question ([`raw_sample_original_found`]).
+pub fn raw_sample_wanted(reason: &str) -> bool {
+    match preview_only_cause(reason) {
+        PreviewOnlyCause::Variant => true,
+        PreviewOnlyCause::Licensed | PreviewOnlyCause::Damaged | PreviewOnlyCause::Unreadable => false,
+    }
+}
+
+/// Is the original at `source` known to be there, asked without blocking ([`Availability::known`])? `None` while
+/// nobody knows: the first check of a sleeping share, or a session that checks no file where nothing may wait (a
+/// headless or CLI session during a query). A demo photo is always there.
+///
+/// [`Availability::known`]: crate::availability::Availability::known
+pub fn raw_sample_original_found(source: &lightcraft_catalog::Source, availability: &crate::availability::Availability) -> Option<bool> {
+    match source {
+        lightcraft_catalog::Source::File { path } => availability.known(path),
+        lightcraft_catalog::Source::Demo { .. } => Some(true),
+    }
+}
+
+/// Whether the preview-only notice offers submitting a sample of the raw at `source`, which shows its embedded
+/// preview for `reason`: [`raw_sample_wanted`], and its original found ([`raw_sample_original_found`] is
+/// `Some(true)`). Eligibility comes first, so an ineligible file is never asked about.
+pub fn raw_sample_offered(reason: &str, source: &lightcraft_catalog::Source, availability: &crate::availability::Availability) -> bool {
+    raw_sample_wanted(reason) && raw_sample_original_found(source, availability) == Some(true)
 }
 
 /// Why a raw that failed to decode should show its embedded preview instead (`Ok`), or the error
@@ -355,13 +481,22 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
 /// decoder is verified on few bodies, and every CR3 opened from its embedded JPEG before it existed.
 /// So does any other failure of a recognised raw (damaged or oversized raw data, unreadable TIFF
 /// structure): its preview may still be intact. Only a file that is not a raw reports an error.
+///
+/// Each error kind is classified here, while it is still typed: only an unsupported variant keeps the decoder's own
+/// words, which [`preview_only_cause`] reads as one a sample helps; anything else is most likely damage or a size
+/// limit, and its reason starts with one of [`UNREADABLE_PREFIXES`].
 pub(super) fn preview_reason(bytes: &[u8], e: lightcraft_raw::RawError) -> Result<String, String> {
     use lightcraft_raw::{RawError, TiffError};
-    match e {
-        RawError::Unsupported(why) => Ok(why),
-        e if lightcraft_raw::probe(bytes) == Some(lightcraft_raw::RawFormat::Cr3) => Ok(format!("CR3 {e}")),
-        RawError::NotRaw => Err(RawError::NotRaw.to_string()),
-        RawError::Tiff(e @ TiffError::Truncated(_)) => Ok(format!("{DAMAGED_PREFIX}{e}")),
-        e => Ok(e.to_string()),
-    }
+    let cr3 = lightcraft_raw::probe(bytes) == Some(lightcraft_raw::RawFormat::Cr3);
+    let reason = match e {
+        RawError::Unsupported(why) => return Ok(why),
+        RawError::NotRaw if !cr3 => return Err(RawError::NotRaw.to_string()),
+        // a file that probes as CR3 but that its decoder doesn't take for a raw contradicts itself
+        e @ (RawError::NotRaw | RawError::Tiff(TiffError::Truncated(_))) => format!("{DAMAGED_PREFIX}{e}"),
+        RawError::Corrupt(why) => format!("{DAMAGED_PREFIX}{why}"),
+        RawError::Limit(what) | RawError::Tiff(TiffError::Limit(what)) => format!("{LIMIT_PREFIX}{what}"),
+        RawError::Tiff(TiffError::Invalid(why)) => format!("{INVALID_PREFIX}{why}"),
+        RawError::Tiff(e @ (TiffError::MissingTag(_) | TiffError::NotTiff)) => format!("{INVALID_PREFIX}{e}"),
+    };
+    Ok(if cr3 { format!("CR3 {reason}") } else { reason })
 }

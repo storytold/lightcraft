@@ -1,4 +1,4 @@
-use super::geometry::CanvasMap;
+use super::geometry::{CanvasMap, swiped};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
 use super::{LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
@@ -15,9 +15,16 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// notch) and Shift+wheel feathers it (+5 a notch). Over a Remove spot it resizes and feathers that
 /// spot instead (selecting it), so a stroke just painted can still be adjusted; elsewhere it lets go
 /// of the selected spot, whose settings the brush otherwise follows.
-/// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
-/// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
+/// A smooth-scrolling mouse does the same (a line's worth of points a notch). A two-finger swipe (a trackpad's, or a
+/// Magic Mouse's) and the glide after it are not the wheel's: they pan the photo as with no brush open (issue #7215).
+/// Only macOS says which of them a scroll came from; elsewhere a swipe is taken for the wheel.
+/// Pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
+    // (the off-screen frame of a screenshot has no pointer: that is no release, and no pointer gone off the spot)
+    if app.drawing_offscreen {
+        return;
+    }
+    super::retouch::end_unseen_spot_drag(app, ui, resp, right);
     let id = egui::Id::unique("brush-wheel");
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
@@ -37,9 +44,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         .map(|(index, ..)| index);
     let in_use = brush_in_use(app, right) && crate::panels::wheel_hovered(ui.ctx(), resp);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
-    if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
+    if let Some(edit) = wheel_edit(ui.ctx()) {
         let pressed = ui.input(|i| i.pointer.any_down());
-        if !in_use || pressed || hovered != Some(spot) || now - last > WHEEL_EDIT_PAUSE {
+        if !in_use || pressed || hovered != Some(edit.spot) || now - edit.last > WHEEL_EDIT_PAUSE {
             end_wheel_edit(app, ui.ctx());
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
@@ -51,8 +58,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
     let ours = |e: &egui::Event| match e {
+        egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum, .. } => None,
         egui::Event::MouseWheel { unit, delta, modifiers, .. } if delta.is_finite() => {
-            // macOS reports most mice in points (Magic Mouse, smooth-scrolling wheels), a notched wheel in lines
+            // macOS reports a smooth-scrolling wheel in points, a notched one in lines
             let notches = if *unit == egui::MouseWheelUnit::Point { *delta / line } else { *delta };
             if *modifiers == egui::Modifiers::NONE {
                 Some((notches.y, 0.0))
@@ -70,7 +78,17 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
-        match hovered {
+        // the Remove tool's spot drag under way, if any: its spot, or `None` once it lost that or its undo step
+        let drag = match &app.gesture {
+            Some(super::Gesture::SpotMove { spot, held, .. }) if right == RightPanel::Remove => {
+                Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot))
+            }
+            _ => None,
+        };
+        // while a spot is dragged the wheel is that spot's, also over another one
+        match drag.flatten().or(hovered) {
+            // a drag something else has ended lasts until its release: each turn before that would be its own undo step
+            _ if drag == Some(None) => {}
             Some(index) => {
                 // the spot as it is now: the overlay saw it before this frame's edits
                 let current =
@@ -79,11 +97,16 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                 if app.session.active_spot != Some(index) {
                     let _ = app.run("spot.select", json!({"index": index}));
                 }
-                if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
-                    let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+                // while a spot is dragged, the turn is part of the drag's undo step
+                if drag.is_none() {
+                    if wheel_edit(ui.ctx()).is_none_or(|e| app.session.interaction_serial() != Some(e.interaction)) {
+                        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+                    }
+                    if let Some(interaction) = app.session.interaction_serial() {
+                        ui.data_mut(|d| d.insert_temp(egui::Id::unique(WHEEL_EDIT), WheelEdit { spot: index, last: now, interaction }));
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
                 }
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(WHEEL_EDIT), (index, now)));
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
                 let mut p = json!({"index": index});
                 if k != 1.0 {
                     p["size"] = json!((size * k as f64).clamp(0.001, 0.25));
@@ -101,21 +124,38 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     // egui glides a wheel's scroll over the next frames: none of it may pan or zoom the photo
     if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-        if ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
+        // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
+        let swipe = swiped(ui);
+        // (not while a swipe is present: it can cancel this frame's share exactly, with more of the glide still to come)
+        if swipe.is_none() && ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
-        ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        ui.input_mut(|i| i.smooth_scroll_delta = swipe.unwrap_or_default());
     }
 }
 
-/// The spot a wheel gesture is editing and when it last turned, as `(index, time)`; its edits are one undo step.
+/// The spot a wheel gesture is editing, when it last turned, and the undo step its edits are.
+#[derive(Clone, Copy)]
+struct WheelEdit {
+    spot: usize,
+    last: f64,
+    interaction: u64,
+}
+
+/// Where the [`WheelEdit`] is kept.
 const WHEEL_EDIT: &str = "brush-wheel-edit";
 /// Seconds without a turn that end a wheel gesture.
 const WHEEL_EDIT_PAUSE: f64 = 0.5;
 
-/// Commits a wheel gesture's spot edits as one undo step.
+fn wheel_edit(ctx: &egui::Context) -> Option<WheelEdit> {
+    ctx.data(|d| d.get_temp(egui::Id::unique(WHEEL_EDIT)))
+}
+
+/// Commits a wheel gesture's spot edits as one undo step (a drag that began since has a step of its own, which goes on).
 fn end_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
-    if ctx.data_mut(|d| d.remove_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_some() && app.session.interaction.is_some() {
+    let Some(edit) = wheel_edit(ctx) else { return };
+    ctx.data_mut(|d| d.remove::<WheelEdit>(egui::Id::unique(WHEEL_EDIT)));
+    if app.session.interaction_serial() == Some(edit.interaction) {
         let _ = app.run("develop.endInteraction", json!({}));
     }
 }
@@ -123,7 +163,7 @@ fn end_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// Every frame, whatever is drawn: ends a wheel gesture whose loupe is gone (another view, another
 /// tool), which `brush_wheel` no longer runs to end, or that has paused, so no later edit joins it.
 pub(crate) fn settle_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
-    let Some((_, last)) = ctx.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) else { return };
+    let Some(WheelEdit { last, .. }) = wheel_edit(ctx) else { return };
     let drawn = app.ui.view == ViewMode::Detail && app.ui.right == RightPanel::Remove && !app.ui.fullscreen;
     if !drawn || ctx.input(|i| i.time) - last > WHEEL_EDIT_PAUSE {
         end_wheel_edit(app, ctx);

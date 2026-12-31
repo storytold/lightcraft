@@ -141,6 +141,22 @@ fn the_switch_needs_a_model_and_the_correction_is_made_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn grading_picks_use_the_ready_defringe_correction() {
+    let mut x = setup("adf-grading-pick");
+    let id = photo(&x.s);
+    install(&mut x);
+    let args = json!({"wheel": "global", "x": 98.0 / 320.0, "y": 0.5});
+    let plain = x.s.execute("grading.pickWheelColor", &args).unwrap();
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    assert!(x.s.aidefringe_make_now(id).unwrap() > 0);
+    let corrected = x.s.execute("grading.pickWheelColor", &args).unwrap();
+    assert_ne!(corrected, plain);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": false})).unwrap();
+    assert_eq!(x.s.execute("grading.pickWheelColor", &args).unwrap(), plain);
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 /// The corrected picture is made per render and only weakly memoised: the view's stage cache has to keep it, or every
 /// render re-corrects into a new picture and misses the stages.
 #[test]
