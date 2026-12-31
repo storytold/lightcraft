@@ -541,6 +541,44 @@ fn the_toggles_work_on_a_panel_in_a_column_of_icons() {
     }
 }
 
+/// In a view without the filmstrip its toggle says whether the photo view shows it again, wherever its tab is there.
+#[test]
+fn a_view_without_the_strip_only_switches_it_on_and_off() {
+    let places: [(&str, fn(&mut Headless)); 6] = [
+        ("under the photo", |_| ()),
+        ("the front tab", |h| run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library"}))),
+        ("behind Library", |h| {
+            run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library"}));
+            run(h, "ui.dock", json!({"operation": "activate", "panel": "library"}));
+        }),
+        ("behind Tools", |h| {
+            run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "tools"}));
+            run(h, "ui.dock", json!({"operation": "activate", "panel": "tools"}));
+        }),
+        ("minimized", |h| {
+            run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "right"}));
+            run(h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_minimized(Panel::Filmstrip, true)}));
+        }),
+        ("in a column of icons", |h| {
+            run(h, "ui.dock", json!({"operation": "move", "panel": "filmstrip", "target": "library", "zone": "right"}));
+            run(h, "ui.dock", json!({"action": craft::behavior::dock::Action::set_iconic(Panel::Filmstrip, true)}));
+        }),
+    ];
+    for (place, put) in places {
+        for view in ["view.photoGrid", "view.squareGrid", "view.people"] {
+            let mut h = loupe();
+            put(&mut h);
+            run(&mut h, view, json!({}));
+            for open in [false, true, false] {
+                run(&mut h, "view.filmstrip", json!({}));
+                assert_eq!((h.app.ui.filmstrip, layout(&h).contains(&Panel::Filmstrip)), (open, open), "{place}, {view}");
+            }
+            run(&mut h, "view.detail", json!({}));
+            assert!(widget(&h, "filmstrip").is_none(), "{place}, {view}: hidden in the photo view too");
+        }
+    }
+}
+
 /// Where the tab of the Presets panel is drawn.
 fn presets_tab(h: &mut Headless) -> Rect {
     h.view.ctx.enable_accesskit();

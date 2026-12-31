@@ -1494,23 +1494,16 @@ pub(crate) fn exposed(app: &crate::LightcraftApp, panel: Panel) -> bool {
     app.ui.docking.as_ref().is_none_or(|workspace| exposed_in(workspace, panel))
 }
 
-/// The layout a toggle of `panel` goes by: the drawn one, as in a narrow window the panel can be a tab behind another
-/// though the saved layout gives it a place of its own. The saved one for the filmstrip in a view without it.
-fn toggled_in(app: &crate::LightcraftApp, panel: Panel) -> Option<std::borrow::Cow<'_, Workspace>> {
-    if panel == Panel::Filmstrip && !view_has_strip(app) {
-        return app.ui.docking.as_ref().map(std::borrow::Cow::Borrowed);
-    }
-    drawn_workspace(app)
-}
-
-/// Whether `panel` is in front where the window draws it, for a toggle that brings it forward otherwise.
+/// Whether `panel` is in front where the window draws it, for a toggle that brings it forward otherwise. In a narrow
+/// window it can be a tab behind another though the saved layout gives it a place of its own. A view without the
+/// filmstrip has nothing to bring forward: there its toggle only says whether the other views show it.
 pub(crate) fn in_front(app: &crate::LightcraftApp, panel: Panel) -> bool {
-    toggled_in(app, panel).is_none_or(|workspace| exposed_in(&workspace, panel))
+    panel == Panel::Filmstrip && !view_has_strip(app) || drawn_workspace(app).is_none_or(|workspace| exposed_in(&workspace, panel))
 }
 
 /// Whether `panel` is in a column collapsed to icons, where bringing it forward ([`reveal`]) shows nothing.
 pub(crate) fn in_icons(app: &crate::LightcraftApp, panel: Panel) -> bool {
-    toggled_in(app, panel).is_some_and(|workspace| workspace.layout().opens_in_flyout(&panel))
+    drawn_workspace(app).is_some_and(|workspace| workspace.layout().opens_in_flyout(&panel))
 }
 
 pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result<(), String> {
