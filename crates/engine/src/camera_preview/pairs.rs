@@ -4,7 +4,7 @@ use super::hue_sat::{fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturati
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{FitContext, ToneFit, highlights_hold, keeps, keeps_highlights};
+use super::tone::{ELASTICITY_BLACK, FitContext, ToneFit, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_codecs::NamedSpace;
 use lightcraft_pipeline::hue_sat::HueSat;
@@ -129,6 +129,81 @@ impl ToneSample {
         let error = |tone: &CameraTone| (f64::from(tone.apply(self.scene as f32)).powf(1.0 / 2.2) - target).abs();
         (error(original), error(filtered))
     }
+}
+
+/// Select a wider tone repair in display luminance, using the chosen matrix and hue/sat map.
+/// If only a brightness band fails, try smaller blends on the same material sample set.
+pub(super) fn select_wider_repair(look: &CameraLook, proposed: &CameraTone, pairs: impl IntoIterator<Item = Pair>) -> Option<CameraTone> {
+    const MIN_MATERIAL_PAIRS: usize = 32;
+    const HALF_CODE: f64 = 0.5 / 255.0;
+    const QUARTER_CODE: f64 = 0.25 / 255.0;
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let encode = |v: f64| v.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    let predict = |curve: &CameraTone, scene| encode(f64::from(curve.apply_rolloff(scene)));
+    let samples: Vec<_> = pairs
+        .into_iter()
+        .map(|(x, y)| {
+            let scene = look.matrix.apply(x);
+            let scene = table.as_ref().map_or(scene, |t| t.apply(scene.map(|v| v as f32)).map(f64::from));
+            let scene = luma(scene.map(|v| v.max(0.0))) as f32;
+            (scene, encode(luma(y)), predict(&look.tone, scene), predict(proposed, scene))
+        })
+        .collect();
+    let score = |strength, blend: Option<&CameraTone>| {
+        let mut bands = [(0.0, 0); 4];
+        let (mut material_gain, mut material_count) = (0.0, 0usize);
+        for &(scene, target, before, full) in &samples {
+            let after = blend.map_or(full, |curve| predict(curve, scene));
+            let gain = (before - target).abs() - (after - target).abs();
+            // Coverage belongs to the original proposal, even where a smaller blend barely moves a pixel.
+            if (before - full).abs() >= HALF_CODE {
+                material_gain += gain;
+                material_count += 1;
+            }
+            if before != after {
+                let band = ((target * bands.len() as f64) as usize).min(bands.len() - 1);
+                bands[band].0 += gain;
+                bands[band].1 += 1;
+            }
+        }
+        let (gain, count) = bands.into_iter().fold((0.0, 0), |(gain, count), (g, n)| (gain + g, count + n));
+        let means_pass =
+            material_count >= MIN_MATERIAL_PAIRS && material_gain >= -QUARTER_CODE * material_count as f64 && gain >= -QUARTER_CODE * count as f64;
+        let bands_pass = bands.into_iter().all(|(g, n)| g >= -HALF_CODE * n as f64);
+        if lightcraft_pipeline::profiling() {
+            let accepted = means_pass && bands_pass;
+            eprintln!(
+                "[profile] wider tone repair: strength {strength}, display luminance gain {:.3} codes ({count} affected pairs), {:.3} codes on {material_count} material pairs, accepted {accepted}",
+                255.0 * gain / count.max(1) as f64,
+                255.0 * material_gain / material_count.max(1) as f64
+            );
+        }
+        (means_pass, bands_pass)
+    };
+    let (means_pass, bands_pass) = score(1.0, None);
+    if !means_pass {
+        return None;
+    }
+    if bands_pass {
+        return Some(*proposed);
+    }
+
+    [0.5, 0.25].into_iter().find_map(|strength| {
+        // The full repair blends in log output. Back off in the same space, keeping the input grid.
+        let knots = std::array::from_fn(|i| {
+            let [x, y] = look.tone.knots()[i];
+            let full = proposed.knots()[i][1];
+            if y == full {
+                return [x, y];
+            }
+            let log_y = (f64::from(y) + ELASTICITY_BLACK).ln();
+            let log_full = (f64::from(full) + ELASTICITY_BLACK).ln();
+            [x, ((log_y + strength * (log_full - log_y)).exp() - ELASTICITY_BLACK) as f32]
+        });
+        let curve = CameraTone::new(knots)?.with_chroma(*look.tone.chroma())?;
+        let (means_pass, bands_pass) = score(strength, Some(&curve));
+        (means_pass && bands_pass).then_some(curve)
+    })
 }
 
 /// Extra inputs of a tone fit besides the colour pairs.

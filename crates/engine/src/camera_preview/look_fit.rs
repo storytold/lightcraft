@@ -1,6 +1,8 @@
-use super::colour::{PROXY, file_local_look};
+use super::colour::{PROXY, file_local_look, repair_look, repair_look_with};
 use super::mono::{fit_tone_only_with, monochrome};
-use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, search_ordered};
+use super::pairs::{
+    Attempt, EDGE_CONTRAST, FitPolicy, TONE_FITS, fit_attempt, fit_partial, jpeg_clipped, local_contrast, search_ordered, select_wider_repair,
+};
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
 use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
@@ -51,10 +53,11 @@ pub(super) fn fit_preview_with(
         let bright = FitContext { grey: true, ..context };
         fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
     };
-    let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
+    let Some((look, photo_tone)) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
     // the camera's own curve past what this photo's JPEG showed
     let look = with_pooled_tone(look, profile_matrix, pooled);
     let look = if dro { with_dro_off_tone(look) } else { look };
+    let look = if photo_tone && !dro { repair_against_preview(look, &sensor, &reference, &clipped, jpeg_space) } else { repair_look(look) };
     if lightcraft_pipeline::profiling() {
         eprintln!(
             "[profile] {:?} camera look: {:?}, {:?}, hue/sat table {}, camera profile available {}, DRO tone replaced {dro}",
@@ -106,19 +109,22 @@ pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, p
 /// (`monochrome_look` does it without a profile), else the profile's pooled tone curve, else the default raw one. Dropping the profile there for the
 /// neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back up, at 37% of its properly exposed twin's chroma
 /// (88-99% with the profile's colour). Without a profile, `fitted` may be a partial look in the measured colour.
+/// The flag records whether the photo's JPEG taught the tone curve.
 pub(super) fn with_profile_colour(
     fitted: Option<CameraLook>,
     colour: Option<(Mat3, Option<HsvTable>)>,
     pooled: Option<CameraTone>,
     tone_only: impl FnOnce((Mat3, Option<HsvTable>)) -> Option<CameraLook>,
-) -> Option<CameraLook> {
-    if fitted.is_some() {
-        return fitted;
+) -> Option<(CameraLook, bool)> {
+    if let Some(look) = fitted {
+        return Some((look, true));
     }
     let colour = colour?;
-    tone_only(colour.clone()).or_else(|| {
-        Some(CameraLook { matrix: colour.0, tone: pooled.or_else(lightcraft_pipeline::tone::default_raw_camera_tone)?, hue_sat: colour.1 })
-    })
+    if let Some(look) = tone_only(colour.clone()) {
+        return Some((look, true));
+    }
+    let tone = pooled.or_else(lightcraft_pipeline::tone::default_raw_camera_tone)?;
+    Some((CameraLook { matrix: colour.0, tone, hue_sat: colour.1 }, false))
 }
 
 /// Sensor level (normalised, white = 1) at or above which a raw channel counts as clipped, as in
@@ -178,6 +184,33 @@ pub(super) fn fit_look_with(
     } else {
         full(colour).or_else(partial)
     }
+}
+
+pub(super) fn repair_against_preview(
+    look: CameraLook,
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    clipped: &[bool],
+    jpeg_space: Option<lightcraft_codecs::NamedSpace>,
+) -> CameraLook {
+    repair_look_with(
+        look,
+        Some(|legacy: &CameraLook, proposed: &CameraTone| {
+            // Stable correspondences from across the photo include shadows and highlights left
+            // out of the full fit's colour pairs. Clipped pixels do not measure luminance.
+            let representative = sensor.data.iter().zip(&reference.data).enumerate().filter_map(|(i, (x, y))| {
+                let y = y.map(f64::from);
+                (!clipped.get(i).copied().unwrap_or(true)
+                    && x.iter().all(|v| v.is_finite())
+                    && y.iter().all(|v| v.is_finite() && *v >= 0.0)
+                    && !jpeg_clipped(y, jpeg_space)
+                    && local_contrast(sensor, i) <= EDGE_CONTRAST
+                    && local_contrast(reference, i) <= EDGE_CONTRAST)
+                    .then(|| (x.map(f64::from), y))
+            });
+            select_wider_repair(legacy, proposed, representative)
+        }),
+    )
 }
 
 /// `sensor` with its clipped pixels set to NaN (left out of every training pair), or `None` when
@@ -335,7 +368,7 @@ pub(super) fn fit_dng_tone(
     if std::env::var_os("LIGHTCRAFT_PROFILE").is_some() {
         eprintln!("DNGTONE accepted");
     }
-    Some(look)
+    Some(repair_against_preview(look, &sensor, &reference, &clipped, jpeg_space))
 }
 
 /// Whether the fitted tone map puts clearly more of the photo's proxy pixels at or near white than both the plain

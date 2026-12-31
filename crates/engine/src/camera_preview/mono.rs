@@ -1,5 +1,5 @@
-use super::colour::file_local_look;
-use super::look_fit::{look_proxies, with_dro_off_tone, without_clipped};
+use super::colour::{file_local_look, repair_look};
+use super::look_fit::{look_proxies, repair_against_preview, with_dro_off_tone, without_clipped};
 use super::pairs::{
     EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_tone_with_shadows, local_contrast,
     luma, rank_correlation_ties,
@@ -53,7 +53,7 @@ pub(super) fn monochrome_look(
     let unclipped = without_clipped(&sensor, &clipped);
     let bright = FitContext { grey: true, ..FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, FitPolicy::StandardPhoto) };
     let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright)?;
-    let look = if dro { with_dro_off_tone(look) } else { look };
+    let look = if dro { repair_look(with_dro_off_tone(look)) } else { repair_against_preview(look, &sensor, &reference, &clipped, jpeg_space) };
     if lightcraft_pipeline::profiling() {
         eprintln!(
             "[profile] {:?} camera look from a black-and-white JPEG: tone {:?}, {} colour, DRO tone replaced {dro}",
