@@ -1187,9 +1187,11 @@ impl Session {
         }))
     }
 
-    /// Bring the presets' profile references up to date with the imported profiles just loaded. Returns whether any
-    /// profile's digest differs from `saved`, the digests the library was saved with (in the order of `lut_profiles`).
-    fn refresh_profile_refs(&mut self, saved: Vec<Option<u128>>) -> Vec<(String, Option<u128>)> {
+    /// Bring the presets' profile references up to date with the imported profiles just loaded. `saved` holds the
+    /// digests the library was saved with, in the order of `lut_profiles` (`None`: the profile list couldn't be read, so
+    /// nothing can be resolved). Returns the profiles whose changed file presets followed, each with its saved digest.
+    fn refresh_profile_refs(&mut self, saved: Option<Vec<Option<u128>>>) -> Vec<(String, Option<u128>)> {
+        let Some(saved) = saved else { return Vec::new() };
         // a library copy changed outside LightCraft is a new version of its profile: presets follow it
         // (so is one that couldn't be read when the list was saved, for the presets that stayed with the profile. Each
         // one followed looks through all presets, so only those that a preset keeping a fingerprint applies: in a
@@ -1362,7 +1364,7 @@ impl Session {
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
-        let saved_digests: Vec<Option<u128>> = self.lut_profiles.iter().map(|p| p.digest).collect();
+        let saved_digests = profiles_known.then(|| self.lut_profiles.iter().map(|p| p.digest).collect());
         settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
@@ -1470,7 +1472,7 @@ impl Session {
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
         // (after `presets_saved`, so presets changed here count as unsaved)
-        let digests_followed = if profiles_known { self.refresh_profile_refs(saved_digests) } else { Vec::new() };
+        let digests_followed = self.refresh_profile_refs(saved_digests);
         let digests_changed = digests_followed.iter().any(|(_, old)| old.is_some());
         let presets_opened = Some(self.presets.generation());
         // photo ids are per library: drop decoded sources of the previous one
