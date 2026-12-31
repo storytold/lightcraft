@@ -36,9 +36,6 @@ fn accept_list() -> String {
 /// After a failed save, wait this long before trying again (ms).
 const SAVE_RETRY_MS: f64 = 2000.0;
 
-/// How long a notice stays on screen (s).
-const NOTICE_SECS: f64 = 8.0;
-
 /// How often view state, UI prefs and the thumbnail index are saved (ms).
 const SAVE_EVERY_MS: f64 = 1000.0;
 
@@ -109,10 +106,33 @@ impl Options {
     }
 }
 
-/// Store a picked/dropped file (bytes into browser storage, then queue its import).
-async fn store_file(originals: Originals, backend: Option<Backend>, name: String, blob: Option<&web_sys::Blob>, bytes: Vec<u8>, ctx: egui::Context) {
+fn report_refusal(bridge: &Bridge, failure: Outgoing) {
+    if !bridge.post(&failure) {
+        log::warn!("lightcraft: a refused open could not be reported to the page");
+    }
+}
+
+/// Say that a file was not added, also to the page when that is what sent it.
+fn refuse(host: Option<&Bridge>, error: String) {
+    if let Some(bridge) = host {
+        report_refusal(bridge, Outgoing::Failed(error.clone()));
+    }
+    notice(error);
+}
+
+/// Queue a picked, dropped or host-supplied file only once its original has a home. `blob`: the browser's own copy of
+/// `bytes`, stored without another pass through WASM memory.
+async fn store_file(
+    originals: Originals,
+    backend: Option<Backend>,
+    name: String,
+    blob: Option<&web_sys::Blob>,
+    bytes: Vec<u8>,
+    ctx: egui::Context,
+    host: Option<Bridge>,
+) {
     if let Err(e) = check_original_size(bytes.len() as f64) {
-        notice(format!("{name} was not added: {e}"));
+        refuse(host.as_ref(), format!("{name} was not added: {e}"));
         return;
     }
     let hash = content_hash(&bytes);
@@ -123,45 +143,49 @@ async fn store_file(originals: Originals, backend: Option<Backend>, name: String
         };
         if let Err(e) = stored {
             // a photo whose bytes aren't stored would be gone after a reload: don't add it
-            notice(format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos."));
+            refuse(host.as_ref(), lightcraft_ui_egui::i18n::original_storage_refused(&name, &e));
             return;
         }
     }
-    if let Err(e) = originals.added(&name, &hash, Arc::new(bytes)) {
-        notice(format!("{name} was not added: {e}"));
+    if originals.added(&name, &hash, bytes, backend.is_some()).is_none() {
+        safety::memory_refused(&name);
+        if let Some(bridge) = &host {
+            report_refusal(bridge, Outgoing::memory_refused(&name));
+        }
+        return;
     }
     ctx.request_repaint();
 }
 
 /// Read a browser `File` into storage.
-async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context) {
+async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context, host: Option<Bridge>) {
     // As natively: the compatible brands (HEIF, audio) follow the major one in `ftyp`.
     let head = match blob_range(&file, 0, file.size().min(4096.0) as u64).await {
         Ok(head) => head,
         Err(e) => {
-            notice(format!("{} was not added: {e}", file.name()));
+            refuse(host.as_ref(), format!("{} was not added: {e}", file.name()));
             return;
         }
     };
     let format = lightcraft_codecs::sniff(&head);
     if format.as_ref().is_some_and(|f| f.is_video()) || (format.is_none() && lightcraft_engine::files::looks_like_video_container(&head)) {
         if let Err(e) = store_video(&originals, backend.as_ref(), &file.name(), &file).await {
-            notice(format!("{} was not added: {e}", file.name()));
+            refuse(host.as_ref(), format!("{} was not added: {e}", file.name()));
         }
         ctx.request_repaint();
         return;
     }
     if let Err(e) = check_original_size(file.size()) {
-        notice(format!("{} was not added: {e}", file.name()));
+        refuse(host.as_ref(), format!("{} was not added: {e}", file.name()));
         return;
     }
     let read = async { wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await.map_err(|e| format!("can't read the file ({e:?})")) };
     match bounded(read, file.size()).await {
         Ok(buf) => match crate::store::copy_browser_bytes(&js_sys::Uint8Array::new(&buf)) {
-            Ok(bytes) => store_file(originals, backend, file.name(), Some(&file), bytes, ctx).await,
-            Err(e) => notice(format!("{} was not added: {e}", file.name())),
+            Ok(bytes) => store_file(originals, backend, file.name(), Some(&file), bytes, ctx, host).await,
+            Err(e) => refuse(host.as_ref(), format!("{} was not added: {e}", file.name())),
         },
-        Err(e) => notice(format!("{} was not added: {e}", file.name())),
+        Err(e) => refuse(host.as_ref(), format!("{} was not added: {e}", file.name())),
     }
 }
 
@@ -308,6 +332,8 @@ struct PendingImport {
     file: web_sys::File,
     ctx: egui::Context,
     guard: lightcraft_engine::activity::TaskGuard,
+    /// The page that sent the file, told when it is refused.
+    host: Option<Bridge>,
 }
 
 thread_local! {
@@ -315,23 +341,27 @@ thread_local! {
     static IMPORT_QUEUE: RefCell<VecDeque<PendingImport>> = const { RefCell::new(VecDeque::new()) };
     static READING_FILES: Cell<bool> = const { Cell::new(false) };
     static LOADING_ORIGINALS: Cell<bool> = const { Cell::new(false) };
+    /// Original videos a hosted export copied, not yet handed to the page: file name and bytes.
+    static HOST_CLIPS: RefCell<Vec<(String, web_sys::Blob)>> = const { RefCell::new(Vec::new()) };
+    /// Hand-overs of clips to the page still running.
+    static HANDING_OVER: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Read one original at a time, so a multi-file drop cannot allocate every clip concurrently.
-fn queue_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context) {
+fn queue_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context, host: Option<Bridge>) {
     let guard = originals.import_activity(&file.name());
-    IMPORT_QUEUE.with(|q| q.borrow_mut().push_back(PendingImport { originals, backend, file, ctx, guard }));
+    IMPORT_QUEUE.with(|q| q.borrow_mut().push_back(PendingImport { originals, backend, file, ctx, guard, host }));
     if READING_FILES.with(|reading| reading.replace(true)) {
         return;
     }
     wasm_bindgen_futures::spawn_local(async {
         loop {
             let next = IMPORT_QUEUE.with(|q| q.borrow_mut().pop_front());
-            let Some(PendingImport { originals, backend, file, ctx, guard }) = next else {
+            let Some(PendingImport { originals, backend, file, ctx, guard, host }) = next else {
                 READING_FILES.with(|reading| reading.set(false));
                 break;
             };
-            read_file(originals, backend, file, ctx).await;
+            read_file(originals, backend, file, ctx, host).await;
             drop(guard);
         }
     });
@@ -355,7 +385,7 @@ fn open_picker(originals: Originals, backend: Option<Backend>, ctx: egui::Contex
         if let Some(files) = inp.files() {
             for i in 0..files.length() {
                 if let Some(f) = files.get(i) {
-                    queue_file(originals.clone(), backend.clone(), f, ctx.clone());
+                    queue_file(originals.clone(), backend.clone(), f, ctx.clone(), None);
                 }
             }
         }
@@ -474,6 +504,7 @@ fn services(
     let (backup_backend, backup_files, backup_bridge) = (backend.clone(), files, bridge.clone());
     let restore_backend = backend.clone();
     // what would be downloaded goes to the page framing LightCraft instead, when there is one
+    let hosted = bridge.is_some();
     let write: WriteFn = match bridge {
         Some(bridge) => Box::new(move |path: &str, bytes: &[u8]| bridge.save(path, bytes)),
         None => Box::new(download),
@@ -552,7 +583,7 @@ fn services(
         pick_print_templates: None,
         save_print_template: None,
         write: Some(write),
-        original_copy: Some(Box::new(|source, destination, remove_location| {
+        original_copy: Some(Box::new(move |source, destination, remove_location| {
             let hash = crate::store::hash_of_path(source).ok_or("invalid browser original path")?;
             VIDEO_BLOBS.with(|b| {
                 let b = b.borrow();
@@ -560,7 +591,12 @@ fn services(
                 if remove_location {
                     original.location_check.clone()?;
                 }
-                download_blob(destination, &original.blob)?;
+                if hosted {
+                    // its bytes can only be read asynchronously: handed over, and the command answered, by `hand_over_clips`
+                    HOST_CLIPS.with(|c| c.borrow_mut().push((download_name(destination).to_string(), original.blob.clone())));
+                } else {
+                    download_blob(destination, &original.blob)?;
+                }
                 Ok(original.blob.size() as u64)
             })
         })),
@@ -781,6 +817,7 @@ struct WebApp {
     first_frame_logged: bool,
     /// The page title last set (`document.title`), so it is written only when it changes.
     title: String,
+    notices: crate::notices::VisibleNotices,
     last_save: f64,
     ui_prefs: PrefsWriter,
     bridge: Option<crate::host::Bridge>,
@@ -813,14 +850,34 @@ impl crate::drop_gate::QueuedDrops for WebApp {
     }
 }
 
+/// The browser's local time (`YYYY-MM-DDTHH:MM:SS`), for the session's clock. `Session::new`'s own is a fixed stand-in,
+/// which would be kept and shown as when a photo was imported, edited or deleted.
+fn browser_clock() -> String {
+    let now = js_sys::Date::new_0();
+    // (the offset is in minutes, positive west of UTC)
+    let secs = now.get_time() / 1000.0 - now.get_timezone_offset() * 60.0;
+    lightcraft_engine::import::civil(secs as i64)
+}
+
+fn new_session() -> Session {
+    let mut session = Session::new();
+    session.clock = Box::new(browser_clock);
+    session
+}
+
 impl WebApp {
     /// Construct the web app from the boot options: install originals and open the library from
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
     /// load the stored UI state, start render workers and the optional benchmark.
-    fn new(cc: &eframe::CreationContext<'_>, boot: Boot, chinese_font: Vec<u8>) -> Result<Self, String> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        boot: Boot,
+        chinese_font: Vec<u8>,
+        host_fonts: Vec<lightcraft_engine::ServedFace>,
+    ) -> Result<Self, String> {
         let Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup } = boot;
         let t = perf_now();
-        let mut session = Session::new();
+        let mut session = new_session();
         let mut originals = Originals::new(session.activity.clone());
         originals.install(&mut session);
         let stores = LibraryStores {
@@ -847,7 +904,7 @@ impl WebApp {
             Err(e) => {
                 // never a silent demo session (issue #100): an empty one, and the window says why
                 log::error!("opening the library failed: {e}");
-                session = Session::new();
+                session = new_session();
                 originals = Originals::new(session.activity.clone());
                 originals.install(&mut session);
                 problem = Some(lightcraft_ui_egui::panels::library_problem::LibraryProblem {
@@ -874,7 +931,9 @@ impl WebApp {
         // A failed read or a refused catalog must leave the stored library untouched.
         let frozen = Rc::new(Cell::new(problem.is_some()));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
-        let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font).with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher));
+        let mut app = LightcraftApp::new(session, services)
+            .with_chinese_font(chinese_font)
+            .with_font_fetcher(Arc::new(crate::fonts::BrowserFetcher), host_fonts);
         app.try_install_framework(&cc.egui_ctx)?;
         let recovery_allowed = backend.is_some() && safety::tab_lock_held();
         let ui_prefs = ui_prefs::load(&files, problem.is_none(), recovery_allowed, js_sys::Date::now() as u64, newest_backup);
@@ -926,6 +985,7 @@ impl WebApp {
             bench: opts.bench.then(|| Bench::new(origin)),
             first_frame_logged: false,
             title: String::new(),
+            notices: Default::default(),
             last_save: 0.0,
             ui_prefs: ui_prefs.writer,
             bridge,
@@ -939,7 +999,7 @@ impl WebApp {
         for m in bridge.take_incoming() {
             match m {
                 Incoming::Open { name, bytes } => {
-                    let (originals, backend, ctx) = (self.originals.clone(), self.backend.clone(), ctx.clone());
+                    let (originals, backend, ctx, host) = (self.originals.clone(), self.backend.clone(), ctx.clone(), Some(bridge.clone()));
                     wasm_bindgen_futures::spawn_local(async move {
                         match bytes {
                             // A clip already arrived as the page's Blob: its Original copier reads
@@ -950,19 +1010,17 @@ impl WebApp {
                                 let parts = js_sys::Array::new();
                                 parts.push(&blob);
                                 match web_sys::File::new_with_blob_sequence(&parts, &name) {
-                                    Ok(file) => queue_file(originals, backend, file, ctx.clone()),
-                                    Err(e) => notice(format!("{name} was not added: {e:?}")),
+                                    Ok(file) => queue_file(originals, backend, file, ctx.clone(), host),
+                                    Err(e) => refuse(host.as_ref(), format!("{name} was not added: {e:?}")),
                                 }
                             }
-                            OpenBytes::Bytes(bytes) => store_file(originals, backend, name, None, bytes, ctx.clone()).await,
+                            OpenBytes::Bytes(bytes) => store_file(originals, backend, name, None, bytes, ctx.clone(), host).await,
                         }
                         ctx.request_repaint();
                     });
                 }
                 Incoming::Refused(error) => {
-                    if !bridge.post(&Outgoing::Failed(error)) {
-                        log::warn!("lightcraft: a refused open could not be reported to the page");
-                    }
+                    report_refusal(&bridge, Outgoing::Failed(error));
                 }
                 Incoming::Cmd { id, params } => {
                     // Run it through the same queue as `lightcraft.command(...)`: an Original
@@ -983,7 +1041,7 @@ impl WebApp {
     /// queued or running, or changes storage refused (quota). The page framing LightCraft hears
     /// when this changes (`lightcraft:dirty`), so it can ask before closing a window with edits.
     fn dirty_for_host(&self) -> bool {
-        self.pending_writes() || self.flushing.get() || self.app.session.unsaved().is_some()
+        self.pending_writes() || self.flushing.get() || self.app.session.unsaved().is_some() || HANDING_OVER.with(Cell::get) > 0
     }
 
     /// Consume the drops the raw-input hook queued once (never re-read `raw.dropped_files` in a
@@ -1002,7 +1060,7 @@ impl WebApp {
         }
         for f in drained.dropped {
             if let Some(file) = egui::DroppedFile::web_file(f.as_ref()) {
-                queue_file(self.originals.clone(), self.backend.clone(), file.clone(), ctx.clone());
+                queue_file(self.originals.clone(), self.backend.clone(), file.clone(), ctx.clone(), None);
             } else {
                 let name = egui::DroppedFile::path(f.as_ref()).to_string_lossy().to_string();
                 notice(lightcraft_ui_egui::i18n::dropped_file_unreadable(&name, "can't inspect the file size; use Import Photos instead"));
@@ -1299,6 +1357,33 @@ impl WebApp {
             .unwrap_or_else(lightcraft_ui_egui::control::default_export_dir)
     }
 
+    /// Hand the page the Original videos the last export copied (as `lightcraft:save`, one at a time: each is read into
+    /// memory for it), then call `done` with why some did not arrive, if any. At once when there are none. A clip that
+    /// did not arrive is also a notice: an export from the window has no command to answer.
+    fn hand_over_clips(&self, done: impl FnOnce(Option<String>) + 'static) {
+        let clips = HOST_CLIPS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let Some(bridge) = self.bridge.clone().filter(|_| !clips.is_empty()) else { return done(None) };
+        let guard = self.app.session.activity.start("export", "Exporting", lightcraft_engine::activity::Cancel::No);
+        HANDING_OVER.with(|n| n.set(n.get() + 1));
+        wasm_bindgen_futures::spawn_local(async move {
+            let _guard = guard;
+            let mut failed = Vec::new();
+            for (name, blob) in clips {
+                let size = blob.size();
+                if let Err(e) = bounded(bridge.save_blob(name.clone(), blob), size).await {
+                    failed.push(format!("{name} could not be handed to the page: {e}"));
+                }
+            }
+            HANDING_OVER.with(|n| n.set(n.get().saturating_sub(1)));
+            let error = (!failed.is_empty()).then(|| failed.join("; "));
+            if let Some(error) = &error {
+                notice(error.clone());
+            }
+            done(error);
+            request_repaint();
+        });
+    }
+
     fn run_inbox(&mut self, ctx: &egui::Context) {
         use lightcraft_engine::export::{ExportFormat, ExportOptions};
         let mut queue = PENDING_COMMANDS.with(|q| std::mem::take(&mut *q.borrow_mut()));
@@ -1366,23 +1451,22 @@ impl WebApp {
                 EXPORT_WAITING_SINCE.with(|w| w.set(None));
             }
             let r = if id == "web.stats" { Ok(self.web_stats()) } else { self.app.run(&id, p) };
-            let _ = match r {
-                Ok(v) => resolve.call1(&JsValue::NULL, &v.to_string().into()),
-                Err(e) => reject.call1(&JsValue::NULL, &e.into()),
-            };
+            self.hand_over_clips(move |undelivered| {
+                let r = r.and_then(|v| undelivered.map_or(Ok(v), Err));
+                let _ = match r {
+                    Ok(v) => resolve.call1(&JsValue::NULL, &v.to_string().into()),
+                    Err(e) => reject.call1(&JsValue::NULL, &e.into()),
+                };
+            });
         }
         PENDING_COMMANDS.with(|q| *q.borrow_mut() = retry);
     }
 }
 
 impl eframe::App for WebApp {
-    /// eframe's non-drawing pass for the browser host: drain safety notices and queued inbox work,
+    /// eframe's non-drawing pass for the browser host: drain queued inbox work,
     /// load originals the UI requested, apply the cache budget, run the app's logic, then save.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for text in safety::take_notices() {
-            let now = self.app.tick_now();
-            self.app.ui.toast = Some((text, now + NOTICE_SECS, None));
-        }
         self.run_inbox(ctx);
         self.run_host(ctx);
         self.load_originals(ctx);
@@ -1392,6 +1476,7 @@ impl eframe::App for WebApp {
             w.set_budget(self.app.session.cache_bytes());
         }
         self.app.logic(ctx);
+        self.hand_over_clips(|_| {});
         self.save();
         if let Some(b) = &self.bridge {
             b.report_dirty(self.dirty_for_host());
@@ -1412,7 +1497,21 @@ impl eframe::App for WebApp {
         // blocking library window (over an already open library) keeps a stored drop queued.
         let ctx = ui.ctx().clone();
         self.import_dropped(&ctx);
+        // A successful import can set its own toast. Show refusals after that, before drawing.
+        let now = self.app.tick_now();
+        self.notices.show(safety::take_notices(), &mut self.app.ui, now);
         self.app.ui(ui);
+        self.hand_over_clips(|_| {});
+        if self.app.ui.toast.is_none() && self.notices.is_showing() {
+            // Process a dismissal or recompose the notices that outlasted the rendered toast.
+            ctx.request_repaint();
+        }
+        // The drain and library.import are synchronous in this pass. Never sweep
+        // between them, or while queued/background imports still need the bytes.
+        if self.backend.is_none() {
+            let busy = self.app.import.is_some() || self.app.scan.is_some() || !self.app.waiting_import.files.is_empty();
+            self.originals.reclaim(&self.app.session, busy);
+        }
         // eframe's web runner ignores `ViewportCommand::Title`: name the open photo in the page title
         let title = self.app.page_title(self.pending_writes() || self.flushing.get());
         if title != self.title
@@ -1488,6 +1587,8 @@ pub fn start(chinese_font: Vec<u8>) {
     if chinese_font.is_empty() {
         log::warn!("lightcraft: no Simplified Chinese font supplied; Chinese-only glyphs will show as boxes");
     }
+    // asked for now, so the answer is usually here by the time the library is open
+    let host_fonts = crate::fonts::request_host_manifest();
     let opts = Options::from_url();
     // `?host=parent`: a same-origin page framing LightCraft hands photos in, stores what would
     // be downloaded and hears about unsaved changes (see `host`). `data-host="page"` on the
@@ -1524,8 +1625,11 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
+        let host_fonts = crate::fonts::host_faces(host_fonts, !chinese_font.is_empty()).await;
         let runner = eframe::WebRunner::new();
-        let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font)?)))).await;
+        let r = runner
+            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font, host_fonts)?))))
+            .await;
         match r {
             Ok(()) => {
                 if let Some(el) = window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("lightcraft_loading")) {

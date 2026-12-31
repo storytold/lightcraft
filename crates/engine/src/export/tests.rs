@@ -141,6 +141,26 @@ fn opaque_eight_bit_exports_are_rgb() {
     }
 }
 
+/// A TIFF export of a Samsung photo comes back as an ordinary image at every compression (PackBits has the number of a
+/// Samsung raw coding), with the caption and copyright its ASCII fields can't hold.
+#[test]
+fn a_tiff_export_of_a_samsung_photo_is_not_a_raw() {
+    let img = test_image();
+    let metadata =
+        Metadata {
+            make: Some("SAMSUNG".into()), caption: Some("é".into()), copyright: Some("© Test".into()), iso: Some(400), ..Default::default()
+        };
+    for compression in [TiffCompression::None, TiffCompression::Lzw, TiffCompression::Deflate, TiffCompression::PackBits] {
+        let options = ExportOptions { format: ExportFormat::Tiff, tiff_compression: compression, ..Default::default() };
+        let bytes = encode_with_metadata(&img, &options, Some(&metadata)).unwrap();
+        let info = crate::files::probe_bytes("a.tif", &bytes).unwrap();
+        assert_eq!((info.kind, info.width, info.height), (lightcraft_catalog::MediaKind::Image, 96, 64), "{compression:?}");
+        assert_eq!(lightcraft_codecs::decode(&bytes, Default::default()).unwrap().to_srgb8().data, img.data, "{compression:?}");
+        let back = lightcraft_meta::extract(&bytes);
+        assert_eq!((&back.make, &back.caption, &back.copyright), (&metadata.make, &metadata.caption, &metadata.copyright), "{compression:?}");
+    }
+}
+
 #[test]
 fn eight_bit_exports_preserve_real_alpha() {
     let mut img = test_image();
@@ -2396,6 +2416,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2464,6 +2485,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2512,6 +2534,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             location_removed: None,
             limit_quality: None,
             transparency_warning: None,
+            exposure_warning: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
     }
@@ -2647,6 +2670,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 location_removed: None,
                 limit_quality: None,
                 transparency_warning: None,
+                exposure_warning: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
         }
@@ -2779,6 +2803,7 @@ fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
                 location_removed: None,
                 limit_quality: None,
                 transparency_warning: None,
+                exposure_warning: None,
             };
             placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(Ran::Exported(e))).unwrap();
             assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
@@ -2806,6 +2831,7 @@ fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
         location_removed: None,
         limit_quality: None,
         transparency_warning: None,
+        exposure_warning: None,
     }
 }
 

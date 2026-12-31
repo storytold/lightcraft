@@ -205,8 +205,34 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
 mod tests {
     use super::*;
 
+    /// How long a test waits for a search to end before it calls the search lost: other tests may keep the machine
+    /// busy meanwhile, so the bound only catches a search that never ends.
+    const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// Two small scans with dark specks. (The search reads its photo at full size: a demo photo has 24 megapixels, which
+    /// take about a minute to make on a small machine.)
     fn app() -> LightcraftApp {
-        LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default())
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        const SIZE: (usize, usize) = (320, 240);
+        let mut s = lightcraft_engine::Session::new();
+        s.media.file_loader = Some(Arc::new(|_, _, _| {
+            let mut scan = lightcraft_raster::Rgb32f::new(SIZE.0, SIZE.1);
+            for (i, px) in scan.data.iter_mut().enumerate() {
+                let (x, y) = ((i % SIZE.0) as f32, (i / SIZE.0) as f32);
+                let speck = [(75.0f32, 165.0f32), (160.0, 120.0), (240.0, 55.0)].iter().any(|(cx, cy)| (x - cx).hypot(y - cy) < 4.0);
+                *px = [if speck { 0.05 } else { 0.3 + 0.001 * y }; 3];
+            }
+            Ok((scan, Default::default()))
+        }));
+        s.media.reduced_loader = None;
+        for id in [1, 2] {
+            let name = format!("scan-{id}.tif");
+            let source = Source::File { path: name.clone() };
+            let photo = Photo::new(PhotoId(id), source, &name, "TIFF", SIZE.0 as u32, SIZE.1 as u32, "2026-01-01T00:00:00");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        s.selection = lightcraft_engine::Selection::single(PhotoId(1));
+        LightcraftApp::new(s, crate::Services::default())
     }
 
     /// The search runs on a worker: the command answers `pending`, nothing changes while it runs, and
@@ -223,7 +249,7 @@ mod tests {
         assert_eq!(app.session.activity.list().iter().filter(|t| t.kind == "filmDefects").count(), 1);
         app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.25})).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.ui.toast.is_some());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"), "the row ends with the job");
@@ -248,7 +274,7 @@ mod tests {
         };
         app.session.catalog.apply(reloaded).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         let refused = crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again");
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(refused));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
@@ -275,7 +301,7 @@ mod tests {
             let id = app.session.active().unwrap();
             let other = app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
             app.session.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
-            let search = json!({"interaction": app.session.interaction_serial(), "sensitivity": 100});
+            let search = json!({"interaction": app.session.interaction_serial(), "sensitivity": 100, "pxPerMm": 250});
             assert_eq!(app.run(ID, search.clone()).unwrap_err(), crate::i18n::tr(ADJUSTING));
             assert!(!app.tasks.is_running(LABEL));
 
@@ -287,7 +313,7 @@ mod tests {
             }
             let undo = app.session.undo.len();
             let ctx = egui::Context::default();
-            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
             let added = !app.session.develop_of(other).unwrap().spots.is_empty();
             assert_eq!((added, app.session.undo.len() > undo), (!cancel, !cancel), "{}", app.ui.status);
             if cancel {
@@ -301,12 +327,12 @@ mod tests {
     fn a_stop_after_the_result_is_ready_adds_nothing() {
         let mut app = app();
         let id = app.session.active().unwrap();
-        app.run(ID, json!({"area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "sensitivity": 100})).unwrap();
+        app.run(ID, json!({"area": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "sensitivity": 100, "pxPerMm": 250})).unwrap();
         crate::tasks::wait_until_ready(&mut app, LABEL);
         let row = app.session.activity.list().into_iter().find(|t| t.kind == "filmDefects").unwrap();
         app.session.activity.cancel(row.id).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(crate::i18n::tr("Find Film Defects stopped")));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"));
@@ -323,7 +349,7 @@ mod tests {
         d.light.exposure += 0.5;
         app.session.set_develop(b, d, "Edit").unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap();
         assert!(!toast.contains("not applied"), "{toast}");
     }
@@ -426,7 +452,7 @@ mod tests {
         assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
         assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
         assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
-        assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true }), "deleted");
+        assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true, deleted_at: None }), "deleted");
     }
 
     /// While the photo is being adjusted the spots are not added, and the message is for the user, not for a caller.
@@ -485,7 +511,7 @@ mod tests {
             assert_eq!(app.run(ID, p).unwrap_err(), RUNNING);
         }
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert!(app.run(ID, json!({"add": false})).is_ok());
     }
 

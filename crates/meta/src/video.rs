@@ -63,7 +63,8 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
-/// Convert Apple 1904-epoch seconds to ISO 8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Convert Apple 1904-epoch seconds to ISO 8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`). `None` for a time before 1970: no
+/// clip is that old, but writers that store Unix seconds here by mistake land there, and so does an unset time (0).
 fn mac_time_to_iso(secs: u64) -> Option<String> {
     if secs <= MAC_EPOCH_OFFSET_SECONDS {
         return None;
@@ -579,42 +580,12 @@ pub fn verify_video_location_absent(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// One well-formed XML document with a single root, within these limits: anything else could hold what the property
+/// inventory does not see.
 fn verify_xmp_structure(packet: &str) -> Result<(), String> {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(packet);
-    let (mut depth, mut roots) = (0usize, 0usize);
-    for _ in 0..200_000 {
-        let event = reader.read_event().map_err(|e| format!("can't verify video location: invalid XMP: {e}"))?;
-        match event {
-            Event::Start(_) | Event::Empty(_) => {
-                if depth == 0 {
-                    roots += 1;
-                    if roots > 1 {
-                        return Err("can't verify video location: multiple XMP roots".into());
-                    }
-                }
-                if matches!(event, Event::Start(_)) {
-                    depth += 1;
-                    if depth > 64 {
-                        return Err("can't verify video location: XMP nesting limit exceeded".into());
-                    }
-                }
-            }
-            Event::End(_) => {
-                depth = depth.checked_sub(1).ok_or("can't verify video location: unexpected XMP end tag")?;
-            }
-            Event::DocType(_) => return Err("can't verify video location: unsupported XMP document type".into()),
-            Event::Text(text) if depth == 0 && !text.as_ref().iter().all(u8::is_ascii_whitespace) => {
-                return Err("can't verify video location: text outside the XMP root".into());
-            }
-            Event::CData(_) if depth == 0 => return Err("can't verify video location: text outside the XMP root".into()),
-            Event::Eof => {
-                return if roots == 1 && depth == 0 { Ok(()) } else { Err("can't verify video location: incomplete XMP".into()) };
-            }
-            _ => {}
-        }
-    }
-    Err("can't verify video location: XMP event limit exceeded".into())
+    let limits = craft_xml::Limits { max_depth: 64, max_nodes: 200_000, ..craft_xml::Limits::DEFAULT };
+    let options = craft_xml::Options { strict: true, doctype: craft_xml::Doctype::Reject, ..craft_xml::Options::default() }.with_limits(limits);
+    options.parse(packet.as_bytes()).map(|_| ()).map_err(|e| format!("can't verify video location: invalid XMP: {e}"))
 }
 
 const UNVERIFIED_VIDEO_TRACK: &str = "can't verify video location: track samples may contain timed location metadata";

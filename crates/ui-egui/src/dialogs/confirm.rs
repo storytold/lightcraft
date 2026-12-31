@@ -80,7 +80,19 @@ fn confirm_text_prompt(
         .to_string());
     }
     p[key] = json!(value.trim());
-    app.run(command, p)
+    let r = app.run(command, p)?;
+    if command == "folder.create"
+        && let Some(path) = r.get("path").and_then(serde_json::Value::as_str)
+    {
+        // the new folder has its row in Folders at once: bring it into view. It is not
+        // chosen: that would empty the grid and drop the photos selected to move into it.
+        let tree = app.caches.folder_tree(&app.session.catalog);
+        if let Some(row) = crate::panels::left::folder_row_of(&tree, path) {
+            app.ui.left_panel = true;
+            app.ui.reveal_folder = Some(row.path.clone());
+        }
+    }
+    Ok(r)
 }
 
 /// Keep the saved conditions the editor still shows when replacing the editable rule group.
@@ -365,6 +377,9 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        // OK on the Immich dialog starts the import (the dialog stays open showing progress)
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Immich { opts } => crate::immich::start_import(app, opts),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {

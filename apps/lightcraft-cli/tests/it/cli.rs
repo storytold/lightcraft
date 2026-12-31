@@ -227,6 +227,20 @@ fn calibrate_reads_raf_inputs_and_reports_bad_files() {
     assert!(!out.join("X-T4.json").exists(), "bad input must not produce a profile");
 }
 
+/// Every raw whose colour is fitted to its own JPEG is read, whatever its maker; a `.raw` only when it is Panasonic's.
+#[test]
+fn calibrate_finds_the_raws_of_every_maker_it_can_fit() {
+    let shoot = tmp("calibrate-makers");
+    std::fs::create_dir_all(&shoot).unwrap();
+    for (name, bytes) in [("a.RW2", "IIU\0"), ("b.orf", "IIRO"), ("c.RAW", "IIU\0"), ("d.raw", "from another maker"), ("e.jpg", "")] {
+        std::fs::write(shoot.join(name), bytes).unwrap();
+    }
+    let result = Command::new(binary()).args(["calibrate", "--out"]).arg(tmp("maker-profiles")).arg(&shoot).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(["a.RW2", "b.orf", "c.RAW"].iter().all(|read| stderr.contains(read)), "{stderr}");
+    assert!(!stderr.contains("d.raw") && !stderr.contains("e.jpg"), "{stderr}");
+}
+
 fn mean(path: &std::path::Path) -> f64 {
     let d = lightcraft_codecs::decode(&std::fs::read(path).unwrap(), Default::default()).unwrap();
     let img = d.to_srgb8();
@@ -650,13 +664,18 @@ fn snapshot_subcommand_renders_the_ui_headlessly() {
 fn snapshot_script_failure_exits_non_zero() {
     let script = tmp("snap-fail.jsonl");
     let out = tmp("snap-fail.png");
+    let copies = tmp("snap-fail-copies");
+    let _ = std::fs::remove_dir_all(&copies);
+    std::fs::create_dir_all(&copies).unwrap();
     std::fs::write(
         &script,
         format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             json!({"id": 47, "command": "catalog.query"}),
             json!({"method": "ui.set", "params": {"view": "grid"}}), // not a view: `photoGrid`, `detail`, …
             json!({"method": "ui.set", "params": {"view": "photoGrid"}}),
+            // no editor can open from here, so no copy is made for one (#7572)
+            json!({"method": "engine.execute", "params": {"command": "photo.editInExternal", "params": {"dir": copies.to_string_lossy()}}}),
         ),
     )
     .unwrap();
@@ -667,15 +686,18 @@ fn snapshot_script_failure_exits_non_zero() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success(), "a failed scripted request must fail the run\n{stderr}");
-    assert!(stderr.contains("2 scripted request(s) failed"), "{stderr}");
+    assert!(stderr.contains("3 scripted request(s) failed"), "{stderr}");
     let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies.len(), 4, "{replies:?}");
     assert_eq!(replies[0]["id"], 47);
     assert!(replies[0]["error"].as_str().unwrap_or("").contains("engine.execute"));
     assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[0]["ok"], false, "{replies:?}");
     assert!(replies[1]["error"].as_str().unwrap_or("").contains("grid"), "{replies:?}");
     assert_eq!(replies[2]["ok"], true, "{replies:?}");
+    assert_eq!(replies[3]["ok"], false, "{replies:?}");
+    assert!(replies[3]["error"].as_str().unwrap_or("").contains("another application"), "{replies:?}");
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 0, "{replies:?}");
     // continue-and-report: the final screenshot is still written
     let d = lightcraft_codecs::decode(&std::fs::read(&out).unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (320, 200));
@@ -972,6 +994,64 @@ fn run_fails_on_a_result_that_tells_a_failure() {
     }
     let (ok, lines, err) = run_cli(&[&connect, "library.info"], None);
     assert!(ok, "{lines:?} {err}");
+}
+
+/// An export that leaves a photo out answers with the files it wrote and that photo's error (#6819): `run` stops there
+/// and `snapshot` goes on, and both exit non-zero. Without a missing original both succeed.
+#[test]
+fn an_export_that_left_a_photo_out_fails_run_and_snapshot() {
+    let base = tmp("partial-export");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (kept, gone) = (base.join("kept.png"), base.join("gone.png"));
+    gradient_png(&kept);
+    let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, 40, (y * 9) as u8, 255]);
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&gone, png).unwrap();
+    let library = base.join("library");
+    let library = library.to_str().unwrap();
+    let (ok, lines, err) =
+        run_cli(&["--library", library, "--import", kept.to_str().unwrap(), "--import", gone.to_str().unwrap(), "catalog.query"], None);
+    assert!(ok, "{lines:?} {err}");
+    let ids: Vec<Value> = lines[0]["result"]["photos"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(ids.len(), 2, "{lines:?}");
+
+    let script = base.join("export.jsonl");
+    let snapshot = |dir: &str| {
+        let export = json!({"ids": ids, "dir": base.join(dir), "longEdge": 16, "format": "png"});
+        let request = json!({"method": "engine.execute", "params": {"command": "app.export", "params": export}});
+        std::fs::write(&script, format!("{request}\n{}\n", json!({"method": "ui.inspect"}))).unwrap();
+        let o = Command::new(binary()).args(["snapshot", "--library", library, "--script", script.to_str().unwrap()]).output().unwrap();
+        let replies: Vec<Value> = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (o.status.success(), replies, String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let run = |dir: &str| {
+        let (ids, dir) = (format!("ids={}", json!(ids)), format!("dir={}", base.join(dir).display()));
+        run_cli(&["--library", library, "app.export", &ids, &dir, "longEdge=16", "format=png", "library.info"], None)
+    };
+    let left_out = |reply: &Value| {
+        assert_eq!(reply["ok"], true, "{reply}");
+        let files = reply["result"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), ids.len(), "one entry per photo: {reply}");
+        let written = files.iter().filter(|f| f["path"].is_string() && f.get("error").is_none()).count();
+        let left_out = files.iter().filter(|f| f["error"].is_string()).count();
+        assert_eq!(written + left_out, ids.len(), "every entry is a written file or an error: {reply}");
+        left_out
+    };
+
+    for (dir, missing) in [("all", 0), ("partial", 1)] {
+        if missing > 0 {
+            std::fs::remove_file(&gone).unwrap();
+        }
+        let (ok, replies, err) = snapshot(&format!("snapshot-{dir}"));
+        assert_eq!((ok, replies.len()), (missing == 0, 2), "{replies:?} {err}");
+        assert_eq!(left_out(&replies[0]), missing, "{replies:?}");
+        assert_eq!(replies[1]["ok"], true, "snapshot goes on after the export: {replies:?}");
+        let (ok, lines, err) = run(&format!("run-{dir}"));
+        assert_eq!((ok, lines.len()), (missing == 0, 2 - missing), "{lines:?} {err}");
+        assert_eq!(left_out(&lines[0]), missing, "{lines:?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.
@@ -1512,7 +1592,7 @@ fn snapshot_leaves_desktop_gpu_preferences_untouched() {
         assert_eq!(replies[0]["result"]["adapter"], Value::Null);
         assert_eq!(replies[1]["result"]["ui"]["settings"]["gpu"], false);
         assert_eq!(std::fs::read(&ui_path).unwrap(), saved, "snapshot changed the desktop preferences");
-        assert!(!app_config.join("ui.json.tmp").exists());
+        assert!(std::fs::read_dir(&app_config).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         assert!(image.exists());
     }
 }

@@ -753,6 +753,26 @@ fn export_preset_names_are_translated_in_every_catalog() {
     }
 }
 
+/// The About dialog fills the font credit's group name into its translated "Fonts: {} (OFL)" sentence, so a
+/// language that translates the sentence must translate the name too, or the line mixes two languages (#6208).
+#[test]
+fn the_font_group_name_is_translated_wherever_the_font_credit_is() {
+    let sentence = "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.";
+    let group = crate::theme::CRAFT_FONTS_GROUP;
+    let mut checked = 0;
+    for language in Locale::ALL.iter().filter(|language| **language != Locale::En) {
+        if !formats_catalog(language.code()).get(sentence).is_some_and(|text| !text.is_empty() && text != sentence) {
+            continue;
+        }
+        checked += 1;
+        let name = language.tr(group);
+        assert!(!name.is_empty() && name != group, "{}: the font credit names {name:?} in English", language.code());
+    }
+    // A sentence that no longer matches the dialog's (or an unreadable formats file) would skip every
+    // language and pass without checking anything.
+    assert!(checked > 0, "no language's formats catalog translates {sentence:?}: does it still match the About dialog's sentence?");
+}
+
 /// Smart-album choice values read as words in every language (English "Public Domain", German
 /// "Gemeinfrei"), never as rule ids like `publicDomain`; an id the field doesn't know shows as
 /// written. Unlike other labels these must be translated: an untranslated one would be English
@@ -1446,6 +1466,8 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     labels.extend(crate::menus::ui_commands().map(|command| command.1).filter(|label| !Locale::ALL.iter().any(|locale| locale.name() == *label)));
     // a menu row's label that follows the state, returned as a key by `live_label`
     labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
+    // the font credit's group name reaches `tr` through its constant
+    labels.push(crate::theme::CRAFT_FONTS_GROUP);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {
@@ -1461,6 +1483,7 @@ fn app_messages() -> std::collections::BTreeSet<String> {
     labels.extend(lightcraft_engine::rename::TOKENS.iter().map(|token| token.meaning));
     labels.extend(lightcraft_engine::rename::TEMPLATE_NOTES);
     labels.extend(lightcraft_engine::export::SUBFOLDER_ALBUM_WARNINGS);
+    labels.push(lightcraft_engine::files::RAW_SAMPLE_GUIDANCE);
     labels.extend(crate::date_picker::WEEKDAY_SHORT);
     labels.extend(["Pick a date", "Year", "Month", "Day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]);
     // the album pickers

@@ -201,7 +201,7 @@ fn a_check_over_changing_photos_answers_what_still_holds() {
     }
     let cat = &mut h.app.session.catalog;
     cat.apply(Op::RemovePhoto { id: PhotoId(1) }).unwrap();
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     let relinked = Op::Relink {
         id: PhotoId(3),
         file_name: "y.jpg".into(),
@@ -317,6 +317,36 @@ fn find_missing_in_a_folder_is_searched_off_the_ui_thread_and_answered_when_done
     let reply = answer(&mut h, &rx);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
+}
+
+/// A search whose share never answers ends with its ✕ although its worker doesn't: the caller hears of it, and the next
+/// search runs and finds the photo. What the first one may still bring changes nothing.
+#[test]
+fn a_search_for_missing_photos_that_is_stuck_can_be_stopped() {
+    let (mut h, _share) = app_on_a_slow_share(Duration::ZERO);
+    let dir = std::env::temp_dir().join(format!("lc-ui-find-stuck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("IMG_0003.jpg"), b"jpg").unwrap();
+    let folder = json!({"command": "library.findMissing", "params": {"folder": dir.to_string_lossy()}});
+    let drives = json!({"command": "library.findMissingOnOtherDrives", "params": {"hash": false}});
+    for stuck in [&folder, &drives] {
+        h.app.ui.find_missing_test_delay = Some(Duration::from_secs(3600));
+        let rx = h.send("engine.execute", stuck.clone()).unwrap();
+        h.step();
+        let refused = h.send("engine.execute", folder.clone()).unwrap();
+        assert_eq!(answer(&mut h, &refused)["ok"], false, "one search at a time");
+        let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "findMissing").unwrap();
+        assert!(row.cancellable, "{row:?}");
+        h.app.session.activity.cancel(row.id).unwrap();
+        let reply = answer(&mut h, &rx);
+        assert!(reply["ok"] == false && reply.to_string().contains("stopped"), "{reply}");
+        assert!(h.app.tasks.is_empty() && h.app.session.activity.list().iter().all(|t| t.kind != "findMissing"));
+    }
+    h.app.ui.find_missing_test_delay = None;
+    let rx = h.send("engine.execute", folder).unwrap();
+    let reply = answer(&mut h, &rx);
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(reply["result"]["found"][0]["id"], 4, "{reply}");
 }
 

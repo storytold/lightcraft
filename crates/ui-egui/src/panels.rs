@@ -185,6 +185,7 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     toast_live_region(ctx, ends, text, rect);
     if !under && toast_dismissed(ctx, rect) {
+        app.ui.toast_dismissed = true;
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
@@ -326,7 +327,12 @@ fn toast_paint(
 /// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a
 /// translation, an album named in it) is not cut off at its edges.
 pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
-    let t = Tokens::get(ui.ctx());
+    empty_message_in(ui, &Tokens::get(ui.ctx()), rect, title, body);
+}
+
+/// `empty_message` in the text colours of `t`, for a canvas whose colour is not the theme's (the
+/// Detail view's Loupe Background).
+pub fn empty_message_in(ui: &egui::Ui, t: &Tokens, rect: Rect, title: &str, body: &str) {
     let p = ui.painter();
     let wrap = (rect.width() - 32.0).max(120.0);
     let lay = |text: &str, font: egui::FontId, color: egui::Color32| {
@@ -355,6 +361,19 @@ pub struct EmptyAction {
 /// centred in `rect` as one. Returns the command of the button clicked this frame.
 pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actions: &[EmptyAction], hint: Option<&str>) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
+    empty_state_in(ui, &t, rect, [title, body], actions, hint)
+}
+
+/// `empty_state` with its text in the colours of `t`, for a canvas whose colour is not the theme's
+/// (the Detail view's Loupe Background). The buttons keep their own fills.
+pub fn empty_state_in(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    rect: Rect,
+    [title, body]: [&str; 2],
+    actions: &[EmptyAction],
+    hint: Option<&str>,
+) -> Option<&'static str> {
     let wrap = (rect.width() - 48.0).max(80.0);
     let centred = |ui: &egui::Ui, text: &str, font: egui::FontId, color: egui::Color32| {
         let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, wrap);

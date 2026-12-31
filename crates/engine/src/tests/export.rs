@@ -149,7 +149,7 @@ fn a_streamed_original_preflight_runs_before_its_sidecars() {
     let items = crate::export::prepare_batch(&mut s, &[id], &o).unwrap();
     let check = |_: &str, _: bool| Err("the original video is still loading".to_string());
     let check: &crate::export::OriginalCheck = &check;
-    let error = crate::export::run_batch_with_copy_and_check(
+    let error = crate::export::run_batch_with_host(
         items,
         &o,
         &to,
@@ -157,9 +157,9 @@ fn a_streamed_original_preflight_runs_before_its_sidecars() {
         crate::export::Disk::with_exists(&|_| false),
         true,
         &mut |_, _| true,
-        Some(&mut crate::export::copy_original),
-        Some(check),
+        crate::export::HostOriginals { copy: Some(&mut crate::export::copy_original), check: Some(check) },
     )
+    .files
     .unwrap_err();
     assert!(error.contains("still loading"), "{error}");
     assert!(!out.join("clip.xmp").exists(), "the sidecar is written only after the check");

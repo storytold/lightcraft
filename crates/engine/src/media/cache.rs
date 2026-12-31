@@ -69,6 +69,8 @@ impl Default for MediaCache {
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
+            shapes: HashMap::new(),
+            built_shapes: Default::default(),
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,
@@ -80,7 +82,10 @@ impl Default for MediaCache {
             budget,
             file_loader: None,
             reduced_loader: None,
+            look_loader: None,
             file_probe: None,
+            header_probe: None,
+            frame_probe: None,
             preview_loader: None,
             online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
@@ -165,8 +170,17 @@ impl MediaCache {
         }
     }
 
-    /// Forget every decoded source (photo ids changed meaning, e.g. another library was opened).
+    /// Forget every decoded source and what it told of its file (photo ids changed meaning, e.g. another library was
+    /// opened).
     pub fn clear_sources(&mut self) {
+        self.clear_pixels();
+        self.shapes.clear();
+        // (a build still running keeps the old one: its photo ids may be another library's)
+        self.built_shapes = Default::default();
+    }
+
+    /// Forget every decoded source, for the same photos: what the decodes told of their files still holds.
+    pub(crate) fn clear_pixels(&mut self) {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
@@ -392,6 +406,54 @@ impl MediaCache {
         }
     }
 
+    /// Whether the decoded source of photo `id` in memory is its smart preview, and what it says of itself (`header`:
+    /// the catalog's facts, for a proxy that has none); `None` with nothing decoded.
+    pub(super) fn decoded_facts(&self, id: PhotoId, header: SourceInfo) -> Option<(SourceInfo, bool)> {
+        let s = self
+            .full
+            .iter()
+            .find(|e| e.photo == id)
+            .map(|e| &e.source)
+            .or_else(|| self.previews.iter().find(|e| e.0 == id).map(|e| &e.1))
+            .or_else(|| self.thumbs.peek(&id))?;
+        Some((s.info_or(header), s.from_proxy))
+    }
+
+    /// Whether photo `p`'s original decoded to another shape than its stored size, until its file changes. (Of
+    /// a preview-only raw only the last decode counts: its embedded previews may be trimmed in different ways.)
+    pub(crate) fn decoded_shape_differs(&self, p: &Photo) -> bool {
+        let Some(known) = self.shapes.get(&p.id) else { return false };
+        let known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = if p.preview_only.is_some() { known.shapes.len().saturating_sub(1) } else { 0 };
+        known.shapes.iter().skip(first).any(|(shape, _)| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
+    }
+
+    /// Photo `id`'s original decoded to `shape`.
+    pub(super) fn learn_shape(&mut self, id: PhotoId, shape: super::DecodedShape) {
+        let mut known = self.shapes.entry(id).or_default().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.shapes.retain(|(k, _)| *k != shape);
+        known.shapes.push((shape, lightcraft_preview::next_tick()));
+    }
+
+    /// `copy` is a new virtual copy of photo `source`: what is known of their file goes for it too.
+    pub(crate) fn inherit_shapes(&mut self, copy: PhotoId, source: PhotoId) {
+        if let Some(known) = self.shapes.get(&source).cloned() {
+            self.shapes.insert(copy, known);
+        }
+    }
+
+    /// No other photo needs what is kept of photo `id`'s earlier file: its render jobs under way remove that too.
+    pub(super) fn drop_earlier(&self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).droppable = true;
+        }
+    }
+
+    /// What tells a render job of photo `p` that its file is another ([`super::ShapeWatch`]).
+    pub(super) fn shape_watch(&mut self, p: &Photo, read: crate::cmd::reload::ReadWatch) -> super::ShapeWatch {
+        super::ShapeWatch::new(p, self.shapes.entry(p.id).or_default().clone(), read)
+    }
+
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
@@ -457,6 +519,9 @@ impl MediaCache {
         if !img.fits_profiles(profiles) {
             return false;
         }
+        if let Some(shape) = img.shape() {
+            self.learn_shape(id, shape);
+        }
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -499,8 +564,30 @@ impl MediaCache {
         true
     }
 
-    /// Forget a photo's decoded sources (e.g. after its file changed).
+    /// Forget a photo's decoded sources and what they told of its file, after that changed.
     pub fn forget(&mut self, id: PhotoId) {
+        self.shapes.remove(&id);
+        self.forget_pixels(id);
+    }
+
+    /// [`Self::forget`] for a photo whose file was read again and is still the one the catalog has. A build planned before
+    /// goes on with that file ([`super::ShapeWatch::reads_now`]), so what is learnt of it from now on must reach its jobs:
+    /// they, and the virtual copies, keep what they share. (With none of them left it goes, as in [`Self::forget`].)
+    pub(crate) fn forget_read(&mut self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            if Arc::strong_count(known) > 1 {
+                *known.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+            } else {
+                self.shapes.remove(&id);
+            }
+        }
+        self.forget_pixels(id);
+    }
+
+    /// Forget a photo's decoded sources because the same file is decoded differently from now on, with another lens
+    /// profile say. Its shape stays known: a crop made before the next decode warns too
+    /// ([`crate::Session::stored_shape_is_wrong`]).
+    pub(crate) fn forget_pixels(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
@@ -566,8 +653,13 @@ impl MediaCache {
         let outliers = p.develop.removes_hot_pixels();
         let lens = chosen_lens(p);
         let wanted = self.camera_profile_of(p);
-        self.get_source(p.id, level)
-            .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+        let for_look = self.for_look(p);
+        self.get_source(p.id, level).filter(|a| {
+            a.fits_outliers(outliers)
+                && a.fits_lens(lens.as_deref())
+                && self.cached_source_stands_in(a, p, wanted.as_ref())
+                && Self::is_decoded_for(a, for_look)
+        })
     }
 
     /// Where the White Balance Selector reads photo `p` from, at preview level: the preview source in
@@ -595,21 +687,41 @@ impl MediaCache {
         self.source_ref_with(p, level, false)
     }
 
-    /// [`Self::source_ref`] without the photo's imported camera profile (keeping its denoised picture): a smart
-    /// preview keeps the file's own colour, and a cached source developed with the profile doesn't stand in for it.
+    /// [`Self::source_ref`] without the photo's imported camera profile or its measured look's decode (keeping its
+    /// denoised picture): a smart preview keeps the file's own colour, and a cached source developed with the profile,
+    /// or decoded for the look, doesn't stand in for it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn source_ref_without_profile(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {
-        self.source_ref_for(p, level, true, None)
+        self.source_ref_for(p, level, true, None, false)
+    }
+
+    /// [`Self::source_ref`] for a temporary render of photo `p` with the settings of `q` (a copy of `p` that holds
+    /// them: a hovered preset or profile, a browser tile, the Before side). The source is developed with `q`'s camera profile, but
+    /// decoded the way `p` itself needs, so rendering it neither decodes the raw again nor replaces `p`'s cached
+    /// decode with one for another profile.
+    pub fn source_ref_temporary(&mut self, p: &Photo, q: &Photo, level: SourceLevel) -> SourceRef {
+        let wanted = self.camera_profile_of(q);
+        let for_look = self.for_look(p);
+        self.source_ref_for(q, level, true, wanted, for_look)
     }
 
     fn source_ref_with(&mut self, p: &Photo, level: SourceLevel, cached: bool) -> SourceRef {
         let wanted = self.camera_profile_of(p);
-        self.source_ref_for(p, level, cached, wanted)
+        let for_look = self.for_look(p);
+        self.source_ref_for(p, level, cached, wanted, for_look)
     }
 
-    /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour).
-    fn source_ref_for(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
-        let mut r = self.source_ref_plain(p, level, cached, wanted);
+    /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour), and decoded for
+    /// the photo's measured look when `for_look` ([`Self::for_look`]).
+    fn source_ref_for(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
+        let mut r = self.source_ref_plain(p, level, cached, wanted, for_look);
         if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
             *denoise = Some((spec.clone(), loader.clone()));
         }
@@ -621,7 +733,47 @@ impl MediaCache {
         matches!(&p.source, Source::File { path } if self.availability.is_offline(path))
     }
 
-    fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
+    /// Whether photo `p` is decoded for a measured look: its profile is one, and there is a loader for it. A photo with a
+    /// denoised picture is not: its pair loader decodes plainly, and asking for the other decode would miss the cache on
+    /// every render (its look undoes the profile's table approximately instead).
+    pub(super) fn for_look(&self, p: &Photo) -> bool {
+        self.look_loader.is_some() && lightcraft_pipeline::looks::is_look_profile(&p.develop.profile.id) && self.denoise.get(p.id).is_none()
+    }
+
+    /// Whether the decoded source `s` of photo `p` was decoded the way the photo needs, for a measured look or not. A smart
+    /// preview is only ever decoded one way, and stands in for a look while the original is offline.
+    fn is_decoded_for(s: &DecodedSource, for_look: bool) -> bool {
+        s.from_proxy || s.info.as_ref().and_then(|i| i.camera_rgb.as_ref()).is_none_or(|c| c.deferred == for_look)
+    }
+
+    /// How to load photo `p` at `level` ([`Self::source_ref_for`] without the denoised picture), decoded for its measured
+    /// look when `for_look`.
+    fn source_ref_plain(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
+        let mut r = self.source_ref_decoded(p, level, cached, wanted, for_look);
+        // a photo whose profile is a measured look is decoded with its starting colour's matrix alone
+        if for_look && let SourceRef::File { loader, .. } = &mut r {
+            *loader = self.look_loader.clone().or(loader.take());
+        }
+        r
+    }
+
+    /// [`Self::source_ref_plain`] before the look decode is chosen: a decoded source from memory when it was decoded the
+    /// way the photo needs, else the original, its smart preview or the demo scene.
+    fn source_ref_decoded(
+        &mut self,
+        p: &Photo,
+        level: SourceLevel,
+        cached: bool,
+        wanted: Option<(String, Arc<DcpProfile>)>,
+        for_look: bool,
+    ) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
         let infrared = super::uses_infrared(p, &p.develop);
         let lens = chosen_lens(p);
@@ -629,9 +781,12 @@ impl MediaCache {
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
         // both profiles being none is not a match)
         if cached
-            && let Some(a) = self
-                .get_source(p.id, level)
-                .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+            && let Some(a) = self.get_source(p.id, level).filter(|a| {
+                a.fits_outliers(outliers)
+                    && a.fits_lens(lens.as_deref())
+                    && self.cached_source_stands_in(a, p, wanted.as_ref())
+                    && Self::is_decoded_for(a, for_look)
+            })
         {
             return SourceRef::Loaded(Box::new(a));
         }
@@ -641,8 +796,12 @@ impl MediaCache {
             && level == SourceLevel::Thumb
             && self.denoise.spec(p.id).is_none()
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
-                self.get_source(p.id, level)
-                    .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
+                self.get_source(p.id, level).filter(|b| {
+                    b.fits_outliers(outliers)
+                        && b.fits_lens(lens.as_deref())
+                        && self.cached_source_stands_in(b, p, wanted.as_ref())
+                        && Self::is_decoded_for(b, for_look)
+                })
             })
         {
             return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };

@@ -303,6 +303,10 @@ pub(super) struct Placer<'a> {
     /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
+    /// How many photos were placed so far (their results arrive in the order of the batch's items).
+    placed: usize,
+    /// The positions in the batch of the items whose looks were written.
+    pub(super) published: Vec<usize>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: Disk<'a>,
     stop_on_error: bool,
@@ -439,7 +443,7 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error, copy: None, check: None }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), placed: 0, published: Vec::new(), write, disk, stop_on_error, copy: None, check: None }
     }
 
     pub(super) fn streaming(&self) -> bool {
@@ -480,6 +484,8 @@ impl<'a> Placer<'a> {
         e: Result<Ran, String>,
     ) -> Result<(), String> {
         use serde_json::json;
+        let position = self.placed;
+        self.placed += 1;
         // a photo the batch leaves out (a video in a rendered format) still reports on its entry
         let mut original = None;
         let e = match e {
@@ -568,7 +574,11 @@ impl<'a> Placer<'a> {
                 if let Some(warning) = e.transparency_warning {
                     entry["transparencyWarning"] = json!(warning);
                 }
+                if let Some(warning) = e.exposure_warning {
+                    entry["exposureWarning"] = json!(warning);
+                }
                 self.out.push(entry);
+                self.published.push(position);
             }
             Err(err) if self.stop_on_error => return Err(err),
             Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),

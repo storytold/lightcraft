@@ -4,7 +4,8 @@
 //!
 //! - `lightcraft:ready` (to the parent): `{ version }`, the app is listening.
 //! - `lightcraft:failed` (to the parent): `{ error }`, the app couldn't start, or it refused a
-//!   `lightcraft:open` (a file larger than a library backup can hold, [`crate::backup::MAX_BYTES`]).
+//!   `lightcraft:open` (the backup size cap [`crate::backup::MAX_BYTES`], a storage write
+//!   failure, or a memory-only session's budget). A refused open names the file in `error`.
 //! - `lightcraft:open` (from the parent): `{ name, bytes }`, bytes an `ArrayBuffer` or
 //!   `Uint8Array`. The photo is added to the library, as one dropped on the window is; `name`
 //!   gives the format (its extension), `photo.jpg` when missing.
@@ -92,10 +93,10 @@ impl Incoming {
     pub fn parse(raw: Raw) -> Option<Incoming> {
         match raw.kind.as_deref() {
             Some("lightcraft:open") => {
-                if let Some(error) = raw.oversize.and_then(open_size_error) {
-                    return Some(Incoming::Refused(error));
-                }
                 let name = raw.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| DEFAULT_OPEN_NAME.to_string());
+                if let Some(error) = raw.oversize.and_then(open_size_error) {
+                    return Some(Incoming::Refused(format!("{name}: {error}")));
+                }
                 #[cfg(target_arch = "wasm32")]
                 let bytes = match (raw.blob, raw.bytes) {
                     (Some(blob), _) => OpenBytes::Blob(blob),
@@ -137,6 +138,11 @@ pub enum Outgoing {
 }
 
 impl Outgoing {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn memory_refused(name: &str) -> Self {
+        Self::Failed(format!("{name}: {}", crate::notices::memory_reason()))
+    }
+
     /// The message's fields, `type` first.
     pub fn fields(&self) -> Vec<(&'static str, Field)> {
         match self {
@@ -569,12 +575,20 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_open_identifies_the_original_and_the_reason() {
+        let failure = Outgoing::memory_refused("large.raw");
+        assert!(matches!(failure, Outgoing::Failed(error) if error.contains("large.raw") && error.contains(crate::notices::memory_reason())));
+    }
+
+    #[test]
     fn an_oversize_open_is_refused_not_copied() {
         let max = crate::backup::MAX_BYTES;
         assert!(open_size_error(max).is_none());
         assert!(open_size_error(max + 1).is_some_and(|e| e.contains("too large")));
-        let m = Raw { name: Some("big.tif".into()), oversize: Some(max + 1), ..raw("lightcraft:open") };
-        assert!(matches!(Incoming::parse(m), Some(Incoming::Refused(e)) if e.contains("too large")));
+        for (name, expected) in [(Some("big.tif"), "big.tif"), (None, DEFAULT_OPEN_NAME), (Some("  "), DEFAULT_OPEN_NAME)] {
+            let m = Raw { name: name.map(str::to_owned), oversize: Some(max + 1), ..raw("lightcraft:open") };
+            assert!(matches!(Incoming::parse(m), Some(Incoming::Refused(e)) if e.contains("too large") && e.contains(expected)));
+        }
     }
 
     #[test]

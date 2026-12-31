@@ -35,12 +35,42 @@ pub fn run_batch(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_with_copy(items, o, to, write, disk, stop_on_error, progress, None)
+    let lanes = export_parallelism(items.len());
+    run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }
 
-/// [`run_batch`] with a host capable of copying Original videos without buffering their bytes.
+pub struct PublishedBatch {
+    pub files: Result<Vec<serde_json::Value>, String>,
+    /// Looks that were actually published, even when a later file failed or the batch was cancelled.
+    pub history: Vec<super::HistoryExport>,
+}
+
+/// Run a catalog export and return the successful publications for the owning session to record.
+pub fn run_batch_with_history(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    disk: Disk<'_>,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+) -> PublishedBatch {
+    run_batch_with_host(items, o, to, write, disk, stop_on_error, progress, HostOriginals::default())
+}
+
+/// How a host publishes Original videos ([`run_batch_with_host`]). Without either, the native file system's copy is used.
+#[derive(Default)]
+pub struct HostOriginals<'a> {
+    /// Copies an Original video without buffering its bytes.
+    pub copy: Option<&'a mut OriginalCopier<'a>>,
+    /// Run before an Original's sidecars are written: the browser uses it to refuse a clip that is not loaded (or has a
+    /// location) before it starts a download.
+    pub check: Option<&'a OriginalCheck<'a>>,
+}
+
+/// [`run_batch_with_history`] with the host's own way of copying Original videos.
 #[allow(clippy::too_many_arguments)]
-pub fn run_batch_with_copy<'a>(
+pub fn run_batch_with_host<'a>(
     items: Vec<PreparedExport>,
     o: &'a ExportOptions,
     to: &'a Destination,
@@ -48,31 +78,17 @@ pub fn run_batch_with_copy<'a>(
     disk: Disk<'a>,
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
-    copy: Option<&'a mut OriginalCopier<'a>>,
-) -> Result<Vec<serde_json::Value>, String> {
-    run_batch_with_copy_and_check(items, o, to, write, disk, stop_on_error, progress, copy, None)
-}
-
-/// [`run_batch_with_copy`] with a host preflight run before an Original's sidecars are written:
-/// the browser uses it to refuse a clip that is not loaded (or has a location) before it starts a
-/// download.
-#[allow(clippy::too_many_arguments)]
-pub fn run_batch_with_copy_and_check<'a>(
-    items: Vec<PreparedExport>,
-    o: &'a ExportOptions,
-    to: &'a Destination,
-    write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    disk: Disk<'a>,
-    stop_on_error: bool,
-    progress: &mut dyn FnMut(usize, &str) -> bool,
-    copy: Option<&'a mut OriginalCopier<'a>>,
-    check: Option<&'a OriginalCheck<'a>>,
-) -> Result<Vec<serde_json::Value>, String> {
+    originals: HostOriginals<'a>,
+) -> PublishedBatch {
+    // by position, not photo: a batch may name a photo twice, each time as another look
+    let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
-    placer.copy = copy;
-    placer.check = check;
-    run_batch_with(items, &mut placer, progress, lanes)
+    placer.copy = originals.copy;
+    placer.check = originals.check;
+    let files = run_batch_with(items, &mut placer, progress, lanes);
+    let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
+    PublishedBatch { files, history }
 }
 
 /// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however
