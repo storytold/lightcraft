@@ -319,6 +319,8 @@
   "Added {n} photo{}": "Добавлено фото: {n}{:.0}",
   "Where should the Lightroom catalog “{catalog}” go?": "Куда импортировать каталог Lightroom «{catalog}»?",
   "Merge into the open library “{library}” ({count} photo{})": "Объединить с открытой библиотекой «{library}» (фото: {count}){:.0}",
+  "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).": "LightCraft может исправлять дисторсию и виньетирование для многих объективов с помощью открытой базы объективов (lensfun, около {size} МБ).",
+  "The lens database is not installed (about {size} MB).": "База объективов не установлена (около {size} МБ).",
   "Profile: {} (lens database)": "Профиль: {} (база объективов)",
   "No lens profile found for {}.": "Профиль объектива для {} не найден.",
   "{n} photos got their lens profile": "Профиль объектива получили фото: {n}",
@@ -352,7 +354,6 @@
   "Another library was opened while files were moving to the Trash: {note}": "Пока файлы перемещались в корзину, была открыта другая библиотека: {note}",
   "Files changed since the question, not erased: {n}": "Файлы, изменённые после вопроса и не стёртые: {n}",
   "Photos out of the library: {photos}": "Фото убраны из библиотеки: {photos}",
-  "The {event} tag needs a manual import.": "Для тега {event} нужен ручной импорт.",
   "{label}: {skipped} photo(s) could not be read": "{label}: не удалось прочитать фото: {skipped}",
   "{n} faces selected": "Выбрано лиц: {n}",
   "Name {n} faces": "Назвать лица ({n})",
@@ -381,8 +382,6 @@
   "Smart previews folder changed; moved {n}": "Папка смарт-просмотров изменена; перемещено: {n}",
   "Smart previews folder changed; deleted {n}": "Папка смарт-просмотров изменена; удалено: {n}",
   "{name} wasn't applied: {why}": "Не удалось применить {name}: {why}",
-  "All releases are listed at {url}": "Все выпуски перечислены по адресу {url}",
-  "Each / starts a folder level. Use tags such as {date:%Y-%m}, {camera} or {folder}.": "Каждый символ / начинает новый уровень папок. Используйте теги, например {date:%Y-%m}, {camera} или {folder}.",
   "left {}%, top {}%, right {}%, bottom {}%": "слева {}%, сверху {}%, справа {}%, снизу {}%",
   "; index warning: {w}": "; предупреждение индекса: {w}"
 }

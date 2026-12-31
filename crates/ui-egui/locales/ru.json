@@ -2653,12 +2653,10 @@
   "The lens database could not be downloaded. LightCraft tries again the next time it starts.": "Не удалось загрузить базу данных объективов. LightCraft попробует снова при следующем запуске.",
   "Lens Profiles": "Профили объективов",
   "Download lens profiles?": "Загрузить профили объективов?",
-  "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).": "LightCraft может исправлять дисторсию и виньетирование для многих объективов с помощью открытой базы объективов (lensfun, около {size} МБ).",
   "Nothing is downloaded until you choose Download. You can download it later from Settings.": "Ничего не загружается, пока вы не выберете «Загрузить». Загрузить её можно и позже в настройках.",
   "Lens profiles": "Профили объективов",
   "Lens profiles are read from the folder LIGHTCRAFT_LENSFUN_DIR names.": "Профили объективов читаются из папки, указанной в LIGHTCRAFT_LENSFUN_DIR.",
   "The lens database is installed.": "База объективов установлена.",
-  "The lens database is not installed (about {size} MB).": "База объективов не установлена (около {size} МБ).",
   "Lens database": "База объективов",
   "Download Lens Database": "Загрузить базу объективов",
   "Offer the lens database download when LightCraft starts": "Предлагать загрузку базы объективов при запуске LightCraft",
@@ -2788,7 +2786,7 @@
   "Stack each burst, best photo on top": "Объединить каждую серию в стопку, лучшее фото сверху",
   "A camera's photos are in a temporary folder that the system clears: copy or move them": "Фото с камеры лежат во временной папке, которую система очищает: скопируйте или переместите их",
   "Dates use the capture time, then the file date, then the import date. A sidecar can change the date at import.": "Даты берутся из времени съёмки, затем из даты файла, затем из даты импорта. Сопроводительный XMP-файл может изменить дату при импорте.",
-  "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.": "При импорте дата съёмки ищется и в сопроводительных XMP-файлах. Если её там нет, фото попадают в выбранную папку, а в именах используется дата файла или импорта.",
+  "Import also checks sidecars for a capture date. Without one, photos go in the chosen folder and names use the file or import date.": "При импорте дата съёмки ищется и в сопроводительных XMP-файлах. Если её нет ни в самом фото, ни в его XMP-файле, фото попадают в выбранную папку, а в именах используется дата файла или импорта.",
   "Saved as a preset": "Сохранено как пресет",
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the library already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Задаётся каждому фото, добавляемому этим импортом, после его XMP-файла и пресета выше; фото, уже имеющиеся в библиотеке, не меняются. Ползунок в положении по умолчанию ничего не меняет. Ничего не сохраняется, пока вы не сохраните это как пресет.",
   "name for a saved preset": "имя сохраняемого пресета",
@@ -3658,5 +3656,8 @@
   "h": "ч",
   "min": "мин",
   "no originals in the catalog match the selected file types": "в каталоге нет оригиналов выбранных типов файлов",
-  "Lightroom batch before the catalog was read": "Пакет Lightroom получен до чтения каталога"
+  "Lightroom batch before the catalog was read": "Пакет Lightroom получен до чтения каталога",
+  "The {event} tag needs a manual import.": "Для тега {event} нужен ручной импорт.",
+  "All releases are listed at {url}": "Все выпуски перечислены по адресу {url}",
+  "Each / starts a folder level. Use tags such as {date:%Y-%m}, {camera} or {folder}.": "Каждый символ / начинает новый уровень папок. Используйте теги, например {date:%Y-%m}, {camera} или {folder}."
 }
