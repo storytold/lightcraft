@@ -8,6 +8,11 @@
   fonts/manifest.txt (#7503). A font is downloaded when text needs its script. HOSTING.md in the web download has an
   example. Watermarks and slideshow text keep using the fonts built into LightCraft.
 
+### A script hears that Edit In can't open an editor
+- For agents and scripts: `lightcraft-cli snapshot` can't start another program, but `photo.editInExternal` and
+  `photo.editInPhotoCraft` made their copies there and reported success. They now fail and make no copy, so the run
+  exits non-zero. `photo.editExternal` still makes copies without opening them (#7572).
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the

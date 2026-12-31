@@ -252,6 +252,9 @@ fn photocraft(settings: &crate::state::AppSettings) -> String {
     if path.is_empty() { crate::state::PHOTOCRAFT.to_string() } else { path.to_string() }
 }
 
+/// Why nothing opens in a host without [`crate::Services::open_with`].
+const NO_OPENER: &str = "opening another application isn't available here";
+
 /// The editor an Edit In command starts: the one set in Settings ▸ External Editing
 /// (`configured`). `p`'s `app` may name it again, or PhotoCraft (by name or where Settings has it),
 /// which then is the PhotoCraft Settings names; never another program: a control or MCP client
@@ -287,6 +290,10 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     let (file, configured) =
         if photocraft { (settings.photocraft_file, self::photocraft(settings)) } else { (settings.external_file, settings.external_editor.clone()) };
     let editor = requested_editor(p, configured, settings)?;
+    // (a script or an agent can ask where the menu row is off, as in `lightcraft-cli snapshot`)
+    if app.services.open_with.is_none() {
+        return Err(NO_OPENER.into());
+    }
     if let Some(check) = app.services.check_editor.as_ref() {
         check(&editor)?;
     }
@@ -590,7 +597,7 @@ fn hand_over_originals(app: &mut LightcraftApp, checked: CheckedOriginals, edito
         let opened: Vec<Value> = files.iter().map(|(id, path)| json!({"id": id.0, "path": path})).collect();
         return Ok(json!({"opened": opened, "skipped": skipped, "app": editor, "failed": null}));
     }
-    let open = app.services.open_with.as_mut().ok_or("opening another application isn't available here")?;
+    let open = app.services.open_with.as_mut().ok_or(NO_OPENER)?;
     let mut opened = Vec::new();
     let mut failed = None;
     for (id, path) in files {
