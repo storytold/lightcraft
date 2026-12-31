@@ -1024,6 +1024,34 @@ fn deleting_a_raw_grouped_by_hand_leaves_the_unrelated_jpeg() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The JPEG's file comes back from the Trash when its raw left the library while the file moved, and the photo stays. A
+/// pair that is still whole goes, and its Redo asks for its own raw alone.
+#[test]
+fn a_raw_deleted_from_the_library_while_its_jpeg_moves_brings_the_jpeg_back() {
+    let dir = temp_dir("raw-record-gone");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    write_raw_n(&dir.join("DSC_0002.DNG"), 2);
+    write_jpeg(&dir.join("DSC_0002.JPG"), 61);
+    s.execute("library.import", &json!({"paths": [dir.join("DSC_0002.DNG"), dir.join("DSC_0002.JPG")], "pairRawJpeg": true})).unwrap();
+    let other = id_named(&s, &dir, "DSC_0002.JPG");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let jpegs = [jpg, other];
+    let reviewed = s.pair_jpegs_to_ask_about(&json!({"ids": [jpg.0, other.0]})).unwrap();
+    let plan = crate::trash_job::TrashPlan::new(&s, &jpegs, "photo.trashFiles").unwrap().keeping_raws(reviewed);
+    let survey = plan.survey(&cancel, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+    assert!(!dir.join("DSC_0001.JPG").exists());
+    s.execute("photo.delete", &json!({"ids": [raw.0]})).unwrap();
+    let r = s.finish_trash(work, "photo.trashFiles").unwrap();
+    assert_eq!((&r["removed"], &r["failed"][0]["id"]), (&json!(1), &json!(jpg.0)), "{r}");
+    assert!(r["failed"][0]["why"].as_str().is_some_and(|why| why.contains("raw")), "{r}");
+    assert!(dir.join("DSC_0001.JPG").exists() && s.catalog.photo(jpg).is_some_and(|p| !p.deleted), "{r}");
+    assert!(!dir.join("DSC_0002.JPG").exists() && s.catalog.photo(other).is_none(), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.redo_kept_raws().map(|raws| raws.iter().map(|k| k.jpeg).collect::<Vec<_>>()), Some(vec![other]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Checking many reviewed pairs looks through the library as often as checking one: at the question's answer, in the
 /// Trash job, and at Redo.
 #[test]

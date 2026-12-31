@@ -2207,13 +2207,19 @@ impl TrashWork {
             }
         }
         let mut groups: HashMap<PhotoId, Taken> = groups.into_iter().collect();
+        // the raw a JPEG leaves for must still be in the library as it was reviewed: one deleted while the files moved would
+        // leave nothing of the picture
+        let raws = KeptRaw::still_in_library(s, &self.kept_raws);
+        let raw_gone: HashSet<PhotoId> = self.kept_raws.iter().map(|k| k.jpeg).filter(|id| !raws.contains_key(id)).collect();
         // a photo whose file was changed in the library while the files moved (linked to another
         // file, or gone) does not leave: its file is not the one that was moved
         let changed: Vec<PhotoId> = removed
             .iter()
             .copied()
             .filter(|id| {
-                s.catalog.photo(*id).is_none_or(|p| p.local && !include_local) || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
+                raw_gone.contains(id)
+                    || s.catalog.photo(*id).is_none_or(|p| p.local && !include_local)
+                    || file_of(s, *id) != planned.get(id).and_then(|p| p.as_deref())
             })
             .collect();
         // (erased files can't come back: they are counted all the same)
@@ -2233,7 +2239,8 @@ impl TrashWork {
             shared.remove(id);
         }
         for id in &changed {
-            let mut why = "its file was changed in the library while the files were moving".to_string();
+            let what = if raw_gone.contains(id) { "its raw left the library or was changed there" } else { "its file was changed in the library" };
+            let mut why = format!("{what} while the files were moving");
             if let Some(taken) = groups.remove(id) {
                 // a photo that left with the file takes it over; else the files go back
                 match heirs.get(id).copied() {
@@ -2352,7 +2359,9 @@ impl TrashWork {
         }
         if let Some(entry) = s.undo.last_mut() {
             entry.trash = Some(TrashStep::PutBack(taken.into_iter().map(|(_, taken)| taken).collect()));
-            entry.kept_raws = self.kept_raws;
+            // (a JPEG that stayed is no part of the step: its raw is not asked for at Redo)
+            let left: HashSet<PhotoId> = removed.iter().copied().collect();
+            entry.kept_raws = self.kept_raws.into_iter().filter(|k| left.contains(&k.jpeg)).collect();
         }
         crate::cmd::library::select_after_deletion(s, &before);
         let mut result = json!({
