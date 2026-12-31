@@ -2797,6 +2797,37 @@ fn a_title_cleared_after_reading_both_sidecars_is_cleared_in_each() {
     }
 }
 
+/// `photo.XMP` and `photo.xmp` are two sidecars where letter case tells files apart: reading the second leaves the first one
+/// that this library saved, so a title cleared since is cleared there (review of #6787).
+#[test]
+fn reading_a_sidecar_leaves_the_saved_one_that_differs_in_letter_case_ours() {
+    let dir = super::TestDir::new("sidecars-by-letter-case");
+    #[cfg(windows)]
+    let _ = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(dir.join(".")).arg("enable").output();
+    let file = dir.join("photo.jpg");
+    super::xmp::write_jpeg_xmp(&file, &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+    let (lower, upper) = (dir.join("photo.xmp"), dir.join("photo.XMP"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"naming": "stem", "autoWrite": true})).unwrap();
+    let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": "Mine"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    std::fs::rename(&lower, &upper).unwrap();
+    if lower.is_file() {
+        lightcraft_testkit::skip!(System, "this disk takes photo.xmp and photo.XMP for one file");
+        return;
+    }
+    std::fs::write(&lower, titled("Theirs")).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": ids})).unwrap();
+    assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Theirs");
+    std::fs::remove_file(&lower).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    let text = std::fs::read_to_string(&upper).unwrap();
+    assert!(!text.contains("lc:unread"), "{text}");
+    assert_eq!(lightcraft_meta::parse_xmp(&text).unwrap().metadata.title, None);
+}
+
 /// A JPEG beside its raw never saved `photo.xmp`, which is the raw's: once another app's `photo.jpg.xmp` was read over the
 /// one that this library saved, its record doesn't say so either.
 #[test]

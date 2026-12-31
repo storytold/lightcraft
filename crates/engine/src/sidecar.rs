@@ -955,8 +955,11 @@ impl SidecarData {
     /// to go on saying so of that one. `lookup` leaves out a stem sidecar that is another photo's.
     pub(crate) fn note_other(&mut self, p: &Photo, original: &str, lookup: SidecarLookup) {
         let Some(read) = self.beside_file.as_ref().filter(|_| p.sidecar_read_profile.is_none() && self.is_recorded()) else { return };
-        let read = read.0.to_lowercase();
-        let other = |at: PathBuf| SidecarEnding::of(&at, original).filter(|ending| ending.0.to_lowercase() != read && at.is_file());
+        let read = read.beside(original);
+        let other = |at: PathBuf| {
+            let another = at.is_file() && !read.as_deref().is_some_and(|read| one_file(read, &at));
+            another.then(|| SidecarEnding::of(&at, original)).flatten()
+        };
         self.other_beside = lookup.candidates(original).find_map(other);
     }
 
