@@ -256,6 +256,16 @@ pub fn dynamic_range(s: &DevelopSettings, raw: bool) -> f64 {
     })
 }
 
+/// The stops of light by which the Dynamic Range `s` renders with puts the middle of the film's density range below
+/// where [`film::SCENE_STOPS`] puts it; 0 for a range no longer than that. White stays white over any range, so a
+/// longer one darkens everything under it.
+pub(crate) fn range_lift(s: &DevelopSettings, raw: bool) -> f64 {
+    // (half way up a range of `r` stops, `(2^(r/2) − 1) / (2^r − 1)` of white)
+    let middle = |r: f64| 1.0 / ((r / 2.0).exp2() + 1.0);
+    let [ordinary, longest] = [film::SCENE_STOPS, film::AUTOMATIC_STOPS[1]].map(f64::from);
+    (middle(ordinary) / middle(dynamic_range(s, raw).clamp(ordinary, longest))).log2()
+}
+
 /// The automatic Dynamic Range of `n` with the levels `a`, to a hundredth of a stop, so that the number a user reads
 /// off the slider and sets again renders the same.
 fn automatic_range(n: &Negative, a: &Analysis) -> f64 {

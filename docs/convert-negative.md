@@ -176,6 +176,11 @@ shows them brighter than SDR white instead. **Whites** in Edit acts after that r
 and only its own Exposure brings them back. **Update to Current Process** moves an older photo to the new conversion, which
 changes its look.
 
+**Auto Settings** keeps the lightness and contrast that the conversion gave the photo, from process V53 on. Its Exposure
+is above 0 only when Dynamic Range is above 5 stops: white stays white over any range, so a longer one darkens the
+mid-tones, and Exposure makes up for that. Up to V48 it applies the settings made for a camera raw, which darken most
+converted photos.
+
 A camera raw converts as any other scan does from process V53 on, with two differences from V48. The raw's own tone curve,
 its local tone mapping and the slider behavior fitted to raws stay off the positive, which has the film's tone. And a raw
 is measured and converted in linear Rec.2020: through a camera, the orange of color film lies outside sRGB, and up to V48

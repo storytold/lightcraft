@@ -10,6 +10,7 @@
 - A camera raw of a negative no longer gets the camera's tone curve on top of the conversion, and the orange of color
   film is no longer cut before it. Colors are closer to the scene's, and many of these photos start darker.
 - Backlit photos start darker than before. Exposure in Edit lifts them.
+- Auto Settings no longer darkens a converted photo, and Auto Fix sets the same light.
 - This is process V53. Photos converted before keep their look until you choose Update to Current Process.
 
 ### Convert Negative keeps the scene's color by default
