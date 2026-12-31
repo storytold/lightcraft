@@ -828,6 +828,24 @@ fn a_dot_or_dotdot_id_is_refused_without_a_request() {
 }
 
 #[test]
+fn only_http_beyond_localhost_sends_the_key_unencrypted() {
+    for (address, unencrypted) in [
+        ("http://photos.lan:2283", true),
+        ("HTTP://192.168.1.4/immich", true),
+        ("http://localhost.example", true),
+        ("https://photos.lan:2283", false),
+        ("http://localhost:2283", false),
+        ("http://localhost.:2283", false),
+        ("http://127.0.0.1:2283", false),
+        ("http://[::1]:2283", false),
+        ("http://", false),
+        ("photos.lan", false),
+    ] {
+        assert_eq!(crate::sends_key_unencrypted(address), unencrypted, "{address}");
+    }
+}
+
+#[test]
 fn a_real_server_round_trip_when_one_is_configured() {
     let (Ok(url), Ok(key)) = (std::env::var("IMMICH_TEST_URL"), std::env::var("IMMICH_TEST_KEY")) else {
         lightcraft_testkit::skip!(Input, "IMMICH_TEST_URL/IMMICH_TEST_KEY not set: the live round trip");

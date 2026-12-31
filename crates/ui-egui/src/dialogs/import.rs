@@ -39,7 +39,7 @@ pub(crate) use body::thumb_edge;
 #[cfg(test)]
 use body::{DEFAULT_BELOW_GRID, badge_rect, candidate_tip, dup_counts};
 pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summary};
-pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dialog_bottom, thumb_size};
+pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, thumb_size};
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
@@ -48,11 +48,11 @@ pub(crate) use scan::cards_seen;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, open_staged, poll_scan, running};
-pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing};
+pub(crate) use scan::{busy_importing, busy_photo_server, busy_synchronizing, importing};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
-pub(crate) use task::AutoRetries;
+pub(crate) use task::{AutoRetries, log_warnings, xmp_warnings_text};
 pub use task::{ImportTask, start, start_paths, tick};
 
 /// The review and the watched folder offer the same layouts and fallback choices.

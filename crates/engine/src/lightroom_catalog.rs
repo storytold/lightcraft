@@ -1785,7 +1785,8 @@ impl CatalogPacket {
             return true;
         }
         let props = lightcraft_meta::parse_xmp(xmp).map(|d| d.properties).unwrap_or_default();
-        crate::crs::has_saved_upright_transform(&props)
+        // (nothing in a packet whose settings are in the pixels already is an edit: `crs:AlreadyApplied`)
+        (crate::crs::has_adjustments(&props) && crate::crs::has_saved_upright_transform(&props))
             || (data.develop.is_some()
                 && data.warnings.iter().any(|w| match w.code {
                     ImportWarningCode::SkippedXmpMetadata => false,
@@ -2202,6 +2203,10 @@ impl LightroomApply {
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
                 p.copy_name = Some(text(&src.image, "copyName").to_string());
+                // the master's earlier edits and its versions are its own: the copy has the catalog's settings
+                p.history.clear();
+                p.history_cursor = None;
+                p.versions.clear();
                 // a new copy of a master in Recently Deleted is imported, not trashed with it
                 p.deleted = false;
                 p.deleted_at = None;

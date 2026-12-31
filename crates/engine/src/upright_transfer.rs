@@ -3,12 +3,17 @@
 //! previews and exports agree, in the frame the photo is shown in. When settings move or change
 //! (issue #205):
 //!
-//! - between entries of the same file (a photo and its virtual copies) the correction moves too,
-//!   turned by the difference in their Rotate Left / Right;
+//! - between entries of the same file the correction moves too, turned by the difference in their
+//!   Rotate Left / Right. Entries are the same file when they have the same path, or when they
+//!   belong to the same original (a photo and its virtual copies) and have the same stored content
+//!   hash; a virtual copy relinked to another file is not. Copied settings remember their file
+//!   through a rename, a move, a DNG conversion and the other steps that take a file along, and
+//!   their undo and redo, but not through `photo.relink`, which can point at another picture:
+//!   what was copied stays the old file's;
 //! - between different files the rest of the Geometry group moves (the Upright mode, the Transform
 //!   sliders, Guided guides, Constrain Crop), not the correction: the target keeps its own while
 //!   its mode stays the same, else solves its own (a correction found for one scene is wrong for
-//!   another);
+//!   another). A virtual copy that was relinked to another file is a photo of that file;
 //! - presets never carry a correction (they are for other photos);
 //! - a change that turns a photo turns the correction it keeps, and a change of mode drops it to
 //!   be solved again;
@@ -21,16 +26,22 @@
 //! [`settle`] applies this to a paste, sync or Auto Sync, [`settle_preset`] to a preset,
 //! [`settle_json`] to settings JSON and [`settle_edit`] to any other change.
 
-use lightcraft_catalog::{Photo, PhotoId, Source};
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::{Homography, Orientation};
 use serde_json::Value;
 
+use crate::cmd::missing::stored_hash;
+
 /// The photo settings were taken from, as far as its Upright correction is concerned.
 #[derive(Clone, Debug)]
 pub struct UprightSource {
+    /// The photo they were taken from.
+    photo: PhotoId,
     source: Source,
     master: PhotoId,
+    /// Its file's stored content hash, when it has one.
+    content: Option<String>,
     /// Its Rotate Left / Right when the settings were taken.
     user: Orientation,
     /// The library it was in (photo ids start again in each library).
@@ -44,18 +55,59 @@ impl UprightSource {
     pub fn taken_in(&self, identity: &std::sync::Arc<()>) -> bool {
         std::sync::Weak::ptr_eq(&self.library, &std::sync::Arc::downgrade(identity))
     }
+
+    /// The photo whose move by `op` takes this source's file along: the photo the settings were
+    /// taken from, or, when that one no longer shows the file (relinked, removed), its original or
+    /// another of its virtual copies that does. `None`: `op` leaves the file where it is. Ask
+    /// before `op` is applied, then give the photo as it is afterwards to [`Self::follow`]. Only for
+    /// a step that keeps each photo on its own file (never `photo.relink`).
+    pub(crate) fn moved_by(&self, catalog: &Catalog, op: &Op) -> Option<PhotoId> {
+        let shows = |id| catalog.photo(id).filter(|p| p.source == self.source);
+        let source_shows = shows(self.photo).is_some();
+        let mut pending = vec![op];
+        while let Some(op) = pending.pop() {
+            match op {
+                Op::Batch { ops } => pending.extend(ops),
+                Op::SetFile { id, .. } | Op::Relink { id, .. } => {
+                    let takes = |p: &&std::sync::Arc<Photo>| p.id == self.photo || !source_shows && p.copy_of.unwrap_or(p.id) == self.master;
+                    if let Some(p) = shows(*id).filter(takes) {
+                        return Some(p.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Take the path and content hash of `p` ([`Self::moved_by`]) if it is now at another path.
+    pub(crate) fn follow(&mut self, p: &Photo) {
+        if p.source != self.source {
+            self.source = p.source.clone();
+            self.content = stored_hash(p).map(str::to_owned);
+        }
+    }
 }
 
 /// Photo `p` with settings `s`, in the library whose identity is `library`, as the source of a
 /// transfer.
 pub fn source_of(p: &Photo, s: &DevelopSettings, library: &std::sync::Arc<()>) -> UprightSource {
-    UprightSource { source: p.source.clone(), master: p.copy_of.unwrap_or(p.id), user: s.orientation, library: std::sync::Arc::downgrade(library) }
+    UprightSource {
+        photo: p.id,
+        source: p.source.clone(),
+        master: p.copy_of.unwrap_or(p.id),
+        content: stored_hash(p).map(str::to_owned),
+        user: s.orientation,
+        library: std::sync::Arc::downgrade(library),
+    }
 }
 
-/// Whether photo `p` (in the library `from` was taken in) shows the same file as `from`: the photo
-/// itself, its original or another of its virtual copies, or another entry of the file.
+/// Whether photo `p` (in the library `from` was taken in) shows the same file as `from`: it has the
+/// same path, or it is the photo itself, its original or another of its virtual copies with the same
+/// content (the file was moved or renamed for one of them). Being a virtual copy isn't enough: one
+/// can be relinked to another file on its own (issue #7397).
 fn same_file(from: &UprightSource, p: &Photo) -> bool {
-    from.master == p.copy_of.unwrap_or(p.id) || from.source == p.source
+    from.source == p.source || (from.master == p.copy_of.unwrap_or(p.id) && from.content.is_some() && from.content.as_deref() == stored_hash(p))
 }
 
 /// The turn that takes a photo shown with `from` to `to` (both after the file's own orientation).

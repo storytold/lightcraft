@@ -17,13 +17,14 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             theme::install_fonts_with_os_fallback(ctx, self.chinese_font.as_ref(), self.os_font_candidates.clone());
             #[cfg(target_arch = "wasm32")]
-            if let Some(fetcher) = self.font_fetcher.clone() {
+            if let Some(fetcher) = &self.font_fetcher {
                 theme::install_fonts_with_served(
                     ctx,
                     self.chinese_font.as_ref(),
                     lightcraft_engine::CRAFT_FONTS,
+                    &fetcher.faces(),
                     lightcraft_engine::SERVED_FONTS,
-                    Some(fetcher),
+                    Some(fetcher.clone()),
                 );
             } else {
                 theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());
@@ -33,6 +34,11 @@ impl LightcraftApp {
 
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
+        // which characters a font of the web host has is known once its file is here
+        #[cfg(target_arch = "wasm32")]
+        let host_font_read = self.font_fetcher.as_ref().is_some_and(|fonts| fonts.take_changed());
+        #[cfg(not(target_arch = "wasm32"))]
+        let host_font_read = false;
         if !self.styled {
             self.install_ui_fonts(ctx);
             theme::apply(ctx);
@@ -55,7 +61,7 @@ impl LightcraftApp {
             self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
-        } else if self.font_language != self.ui.language {
+        } else if self.font_language != self.ui.language || host_font_read {
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             self.install_ui_fonts(ctx);
@@ -196,6 +202,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);
@@ -459,12 +466,16 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
+        // (a view set without a command, as `ui.set` does) before the keys and the panels, which act on the selection
+        // (a failed save is told once, by `save_status`)
+        let _ = panels::compare::deselect_hidden(self);
         if self.fonts_ready && !updates_ui::blocks_input(self) {
             shortcuts::handle(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
         self.side_button_presses.clear();
         panels::edit::color_frame_begin(self, ctx);
+        panels::edit::curve_frame_begin(self);
     }
 
     /// Lights Out: veil everything but the photo (the loupe's image, or the grid / Compare /
@@ -810,7 +821,9 @@ impl LightcraftApp {
             self.repaint_on_mask_hover_change(&ctx);
             self.update_fullscreen_cursor(&ctx, notice_blocks, pointer_active);
             (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
-            // the docking pass, which says so otherwise, doesn't run: no map is drawn, stop fetching its tiles
+            // the docking pass, which says so otherwise, doesn't run: no map is drawn, clear its
+            // state and stop fetching its tiles
+            self.mini_map = None;
             panels::map::tiles::end_frame(&self.session, &ctx);
             self.end_frame(&ctx, t0);
             return;

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, show_in_folders};
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
@@ -1051,6 +1053,9 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let active = app.session.active().map(|a| a.0);
             let reference = app.ui.reference.filter(|r| live(*r)).or_else(|| active.filter(|a| live(*a)));
             let Some(r) = reference else {
+                if let Some(Err(e)) = active.map(|a| crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(a))) {
+                    return Some(Err(e));
+                }
                 return Some(Err(match active {
                     Some(a) => format!("photo {a} is in Recently Deleted: restore it to use it as the reference"),
                     None => "select a photo to use as the reference".into(),
@@ -1081,8 +1086,10 @@ fn ui_commands_2(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 Some(p) if p.deleted => return Some(Err(format!("photo {id} is in Recently Deleted: restore it to use it as the reference"))),
                 Some(_) => {}
             }
-            app.ui.reference = Some(id);
-            Ok(json!({"reference": id}))
+            crate::panels::compare::refuse_hidden(app, lightcraft_catalog::PhotoId(id)).map(|()| {
+                app.ui.reference = Some(id);
+                json!({"reference": id})
+            })
         }
         "compare.swap" => crate::panels::compare::swap(app),
         "compare.topBottom" => bool_param(id, p, "on").map(|on| {
@@ -1490,8 +1497,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"zoom": zoom, "pan": pan}))
         }
         "view.clipping" => {
-            app.ui.show_clipping = !app.ui.show_clipping;
-            Ok(Value::Null)
+            // {which?: shadows|highlights}: the warnings of that end alone; else all off when any are shown, or both on
+            let shown = app.ui.show_clipping;
+            app.ui.show_clipping = match p.get("which") {
+                None | Some(Value::Null) => crate::state::ClippingWarnings::Both(!shown.any()),
+                Some(which) => match serde_json::from_value(which.clone()) {
+                    Ok(end) => shown.toggled(end),
+                    Err(_) => return Some(Err(format!("view.clipping: `which` must be shadows or highlights, not {which}"))),
+                },
+            };
+            Ok(json!({"showClipping": app.ui.show_clipping}))
         }
         "view.compositionGrid" => bool_param(id, p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.composition_grid);
@@ -1527,6 +1542,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.pixel_values = show;
             Ok(json!({"show": show, "format": app.ui.pixel_format}))
         }
+        "view.pixelPins" => crate::pixel_pins::command(app, p),
         "view.vectorscope" => vectorscope_command(app, p),
         "view.waveform" => waveform_command(app, p),
         "view.scopeFront" => scope_front_command(app, p),
@@ -2706,7 +2722,7 @@ fn finish_export_previous(
 fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let r = crate::control::export_active(app, p)?;
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
+    let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::loss_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
     let notes: Vec<String> = summary.into_iter().chain(warning).collect();
@@ -2800,50 +2816,55 @@ fn view_soft_proof_command(app: &mut LightcraftApp, _id: &str, p: &Value) -> Res
     // {on?, space?, profile?: ICC path | null, intent?: perceptual|relative, paperInk?,
     // destWarning?, displayWarning?}; no params toggles
     let has = |k: &str| p.get(k).is_some();
+    // (kept apart until nothing can fail any more: a refused call changes nothing)
+    let (mut proof, mut device) = (app.ui.proof, app.ui.proof_profile.clone());
+    let (mut intent, mut paper_ink) = (app.ui.proof_intent, app.ui.proof_paper_ink);
     if let Some(s) = p.get("space").and_then(Value::as_str) {
         match lightcraft_engine::pipeline::OutputSpace::parse(s) {
             Some(sp) => {
-                app.ui.proof.space = sp;
+                proof.space = sp;
                 // a standard space replaces a device profile (unless one is given too)
-                app.ui.proof_profile = None;
+                device = None;
             }
             None => return Err(format!("view.softProof: unknown space {s:?} (srgb|displayP3|adobeRgb|proPhoto|rec2020)")),
         }
     }
     if let Some(i) = p.get("intent") {
         match i.as_str().and_then(lightcraft_engine::proof::ProofIntent::parse) {
-            Some(i) => app.ui.proof_intent = i,
+            Some(i) => intent = i,
             None => return Err("view.softProof: intent must be perceptual or relative".into()),
         }
     }
     if let Some(b) = p.get("paperInk").and_then(Value::as_bool) {
-        app.ui.proof_paper_ink = b;
+        paper_ink = b;
     }
     let path = match p.get("profile") {
         Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Null) => {
-            app.ui.proof_profile = None;
-            None
-        }
+        Some(Value::Null) => None,
         Some(_) => return Err("view.softProof: profile must be an ICC file path or null".into()),
-        None => app.ui.proof_profile.as_ref().map(|(f, _)| f.clone()),
+        None => device.as_ref().map(|(f, _)| f.clone()),
     };
     match path {
-        Some(path) => match lightcraft_engine::proof::load(&path, app.ui.proof_intent, app.ui.proof_paper_ink) {
-            Ok(pp) => {
-                app.ui.proof.profile = pp.id;
-                app.ui.proof_profile = Some((path, pp.name));
-            }
-            Err(e) => return Err(format!("view.softProof: {e}")),
-        },
-        None => app.ui.proof.profile = 0,
+        // read again only for another profile or other options: its file can be gone by the time proofing is switched off
+        Some(path) if has("profile") || (intent, paper_ink) != (app.ui.proof_intent, app.ui.proof_paper_ink) => {
+            let pp = lightcraft_engine::proof::load(&path, intent, paper_ink).map_err(|e| format!("view.softProof: {e}"))?;
+            proof.profile = pp.id;
+            device = Some((path, pp.name));
+        }
+        Some(_) => {}
+        None => {
+            proof.profile = 0;
+            device = None;
+        }
     }
     if let Some(b) = p.get("destWarning").and_then(Value::as_bool) {
-        app.ui.proof.dest_warning = b;
+        proof.dest_warning = b;
     }
     if let Some(b) = p.get("displayWarning").and_then(Value::as_bool) {
-        app.ui.proof.display_warning = b;
+        proof.display_warning = b;
     }
+    (app.ui.proof, app.ui.proof_profile) = (proof, device);
+    (app.ui.proof_intent, app.ui.proof_paper_ink) = (intent, paper_ink);
     app.ui.soft_proof = match p.get("on").and_then(Value::as_bool) {
         Some(b) => b,
         None if ["space", "destWarning", "displayWarning", "profile", "intent", "paperInk"].iter().any(|k| has(k)) => app.ui.soft_proof,
@@ -2956,16 +2977,17 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
             } else {
                 crate::i18n::tr_format!(" ({unsure} not confirmed: check with Locate)", unsure = unsure)
             };
-            app.toast(
-                ctx,
-                crate::i18n::tr_format!(
-                    "Found {n} missing photo{}; {left} still missing{unsure}",
-                    if n == 1 { "" } else { "s" },
-                    left = left,
-                    n = n,
-                    unsure = unsure
-                ),
+            let mut message = crate::i18n::tr_format!(
+                "Found {n} missing photo{}; {left} still missing{unsure}",
+                if n == 1 { "" } else { "s" },
+                left = left,
+                n = n,
+                unsure = unsure
             );
+            if v["incomplete"] == true {
+                message = format!("{message}. {}", crate::i18n::tr("Part of the folder couldn't be searched."));
+            }
+            app.toast(ctx, message);
             app.ui.last_find_missing = Some(v.clone());
             app.ui.last_find_missing_result = Some(Ok(v));
         }
@@ -2988,12 +3010,12 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
     let library = app.session.library_generation();
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel)
     };
     let answer = reply.clone();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, plan| {
@@ -3009,7 +3031,7 @@ pub(crate) fn find_missing_for_control(app: &mut LightcraftApp, folder: String, 
             Err(e) => failure(e),
         });
     };
-    match crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done) {
+    match crate::tasks::spawn_stoppable(app, LABEL, "findMissing", work, Err(search_stopped()), done) {
         Ok(()) => Outcome::Later,
         Err(e) => Outcome::Done(failure(e)),
     }
@@ -3060,9 +3082,33 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
         None => ask_folder(app, id, p, "folder", title)?,
     };
     let Some(folder) = folder else { return Ok(Value::Null) };
-    // the search (checking every photo's file, walking the folder) runs on a worker thread;
-    // the relinking happens back here, as one undo step
-    const LABEL: &str = "Find Missing Photos";
+    spawn_folder_search(app, folder, within, None)?;
+    if !wait {
+        return Ok(json!({"background": true}));
+    }
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    if !crate::tasks::wait_for(app, &ctx, FIND_IN_FOLDER, timeout) {
+        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
+    }
+    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+}
+
+/// Find Missing Photos Here of a folder's menu: `file.findMissing {folder}`,
+/// with `gone` as the message when the folder is not on disk.
+pub(crate) fn find_missing_here(app: &mut LightcraftApp, folder: &str, gone: &str) -> Result<(), String> {
+    spawn_folder_search(app, folder.to_string(), None, Some(gone.to_string()))
+}
+
+/// The task label of the search in a folder.
+const FIND_IN_FOLDER: &str = "Find Missing Photos";
+
+/// Start the search of `folder` for the missing photos (with `within`, only
+/// those whose files were in that folder). All of it that touches the disk
+/// (checking the folder and every photo's file, walking the folder) runs on a
+/// worker thread, since a network share may take long to answer or never do;
+/// the relinking happens back on the UI thread, as one undo step. `gone`
+/// replaces the error for a folder that is not on disk.
+fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<String>, gone: Option<String>) -> Result<(), String> {
     if searching_for_missing(app) {
         return Err("Find Missing Photos is already searching".into());
     }
@@ -3072,25 +3118,39 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     }
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    // translated here: the worker thread doesn't know the UI's language
+    let unchecked = crate::i18n::tr("This folder couldn't be checked:").to_string();
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
+        let plan = lightcraft_engine::cmd::missing::plan_find_missing_until(&candidates, &folder, cancel);
+        // Only a search that failed looks again, to tell a folder that is gone from one that couldn't be
+        // checked: a search that has nothing to look for never opens the folder for listing.
+        let (Some(gone), Err(failed)) = (gone, &plan) else { return plan };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return plan;
+        }
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::read_dir(&folder) {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(gone),
+            // such as a share that timed out, or no permission to list the folder: it may well be there
+            Err(e) => Err(format!("{unchecked} {e}")),
+            Ok(_) => Err(failed.clone()),
+        }
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
     let generation = app.session.library_generation();
-    crate::tasks::spawn(app, LABEL, Some("findMissing"), work, move |app, ctx, plan| find_missing_done(app, ctx, plan, generation))?;
-    if !wait {
-        return Ok(json!({"background": true}));
-    }
-    let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
-        return Err("Find Missing Photos: search timed out (search continues in the background)".into());
-    }
-    app.ui.last_find_missing_result.take().unwrap_or_else(|| Err("Find Missing Photos: worker terminated unexpectedly".into()))
+    crate::tasks::spawn_stoppable(app, FIND_IN_FOLDER, "findMissing", work, Err(search_stopped()), move |app, ctx, plan| {
+        find_missing_done(app, ctx, plan, generation)
+    })
+}
+
+/// How a search for missing photos ends that was stopped with its ✕.
+fn search_stopped() -> String {
+    crate::i18n::tr("The search for missing photos was stopped: nothing was relinked").to_string()
 }
 
 /// The task label of the search on other drives.
@@ -3099,7 +3159,7 @@ const FIND_ON_OTHER_DRIVES: &str = "Find Missing Photos on Other Drives";
 /// Whether a search for missing photos runs, in a folder or on the other drives: one at a time, as both leave
 /// their result in the one place a caller that waits reads (`last_find_missing_result`).
 fn searching_for_missing(app: &LightcraftApp) -> bool {
-    app.tasks.is_running("Find Missing Photos") || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
+    app.tasks.is_running(FIND_IN_FOLDER) || app.tasks.is_running(FIND_ON_OTHER_DRIVES)
 }
 
 /// Start the search on other drives for `command`'s `{hash?, paths?}` on a worker thread (`hash` defaulting to
@@ -3121,17 +3181,17 @@ fn spawn_drive_search(
     let candidates = missing::find_candidates(&app.session);
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
-    let work = move || {
+    let work = move |cancel: &AtomicBool| {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        let roots = missing::drive_roots();
-        Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref()))
+        let roots = missing::drive_roots(cancel);
+        Ok(missing::plan_other_drives(&candidates, &roots, verify_hash, only.as_ref(), cancel))
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
-    crate::tasks::spawn(app, FIND_ON_OTHER_DRIVES, Some("findMissing"), work, done)
+    crate::tasks::spawn_stoppable(app, FIND_ON_OTHER_DRIVES, "findMissing", work, Err(search_stopped()), done)
 }
 
 /// The `file.findMissingOnOtherDrives {hash?, paths?, wait?, timeout?}` command: every missing photo (with `paths`,
@@ -3278,6 +3338,8 @@ struct ImportNews {
     profile_rows: Vec<Value>,
     /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
     profile_at: Option<usize>,
+    /// Why what was imported could not be written to disk (it stays in memory, and the next save writes it).
+    not_saved: Option<String>,
 }
 
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
@@ -3497,6 +3559,8 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
+            // (with only divider presets among the files there is nothing imported to say it of: the app's own notice does)
+            news.not_saved = v["notSaved"].as_str().map(str::to_string);
         }
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
         // said once, unless a later file of this half changed one; a profile file imported again on its own is
@@ -3541,7 +3605,7 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     let mut msg = news.parts.join(" · ");
     if news.problems.is_empty() {
         if !msg.is_empty() {
-            app.toast(ctx, msg);
+            toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), false);
         }
         return;
     }
@@ -3552,7 +3616,26 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     } else {
         msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
     }
-    app.toast_error(ctx, msg);
+    toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), true);
+}
+
+/// Show `msg` and, when what it tells of could not be written to disk, why. It is told here: the app's own notice of
+/// a failed save would replace this toast. Once the save works, a toast still up keeps `msg`.
+fn toast_with_unsaved(app: &mut LightcraftApp, ctx: &egui::Context, msg: String, not_saved: Option<&str>, error: bool) {
+    let shown = match not_saved {
+        Some(e) => {
+            let shown = msg.clone() + &crate::i18n::tr_format!(" · not written to disk yet: {error}", error = e);
+            app.ui.unsaved_seen = true;
+            app.ui.toast_once_saved = Some((shown.clone(), msg));
+            shown
+        }
+        None => msg,
+    };
+    if error || not_saved.is_some() {
+        app.toast_error(ctx, shown);
+    } else {
+        app.toast(ctx, shown);
+    }
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import

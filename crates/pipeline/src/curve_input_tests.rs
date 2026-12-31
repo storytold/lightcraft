@@ -264,18 +264,23 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer runs before the curve stage, so it changes both the sample and its key.
+/// From V22 the colour mixer runs before the curve stage, so it changes both the sample and its key. On V18 and V19 it is
+/// one of the colour tools after it, as in 0.23.0 (#7576).
 #[test]
-fn v18_key_keeps_the_mixer_before_the_curve_stage() {
+fn the_key_keeps_the_mixer_where_it_runs_before_the_curve_stage() {
     use lightcraft_develop::Process;
-    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
-        let base = DevelopSettings { process: Process::V18.version(), ..DevelopSettings::default() };
+    for (ch, process) in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red]
+        .into_iter()
+        .flat_map(|ch| [Process::V18, Process::V19, Process::V22].map(|process| (ch, process)))
+    {
+        let base = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
         let mut mixed = base.clone();
         mixed.mixer.orange.sat = 70.0;
         mixed.mixer.blue.lum = -60.0;
         let same_key = ch.settings_key(&base) == ch.settings_key(&mixed);
         let same_sample = sample(&base, ch).histogram == sample(&mixed, ch).histogram;
-        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+        let after = process < Process::V22;
+        assert_eq!((same_key, same_sample), (after, after), "{ch:?} {process:?}");
     }
 }
 
