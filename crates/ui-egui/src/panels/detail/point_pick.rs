@@ -174,7 +174,7 @@ fn retry_key() -> egui::Id {
     egui::Id::unique("lc-point-pick-retry")
 }
 
-/// Pick at the screen point `q` of the photo, as a click there does, and end the tool unless the
+/// Pick at the screen point `q`, which is on the photo, as a click there does, and end the tool unless the
 /// picker is to stay armed: for another try, or the White Balance Selector with Close after a pick off.
 pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q: Pos2) {
     match app.ui.tool.as_str() {
@@ -203,9 +203,6 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             app.ui.tool.clear();
         }
         "gradingPicker" => {
-            if !map.rect.contains(q) {
-                return;
-            }
             if let Some(wheel) = app.ui.grading_pick_wheel(&app.session) {
                 let n = map.norm(q);
                 match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y})) {

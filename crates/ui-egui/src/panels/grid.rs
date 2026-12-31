@@ -2132,7 +2132,7 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
             let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
             let n = files.len();
             let failed = files.iter().any(|f| f.get("error").is_some());
-            let needs_summary = failed || crate::export_task::transparency_note(files).is_some();
+            let needs_summary = failed || crate::export_task::loss_note(files).is_some();
             let mut m = if needs_summary {
                 // counts what was written, skipped and failed, and includes the export warnings
                 crate::export_task::export_summary(files, None, n, false, limit_from)
