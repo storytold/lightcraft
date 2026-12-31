@@ -337,6 +337,7 @@ impl GrainModel {
             | Process::V37
             | Process::V41
             | Process::V48
+            | Process::V49
             | Process::V50
                 if draft =>
             {
@@ -362,6 +363,7 @@ impl GrainModel {
             | Process::V37
             | Process::V41
             | Process::V48
+            | Process::V49
             | Process::V50 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
@@ -1030,6 +1032,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V37
         | Process::V41
         | Process::V48
+        | Process::V49
         | Process::V50 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),

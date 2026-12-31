@@ -7,7 +7,8 @@
 //! (`tools/lr_tone_charts.py base`, [`crate::default_tone_model`]): a monotone curve through 12 knots evenly spaced
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
-//! the offsets measured on photos, and other cameras get none.
+//! the offsets measured on photos, and other cameras get none. Offsets measured since then apply from a later process
+//! ([`camera_ev_later`]), so photos already edited keep their look.
 
 use crate::SourceInfo;
 use crate::default_tone_model as m;
@@ -25,13 +26,37 @@ const CAMERA_EV: [(&str, &str, f32); 4] =
 
 /// The measured exposure offset of a camera in stops, 0 for a camera not measured.
 pub fn camera_ev(make: &str, model: &str) -> f32 {
-    CAMERA_EV.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
+    offset(&CAMERA_EV, make, model)
+}
+
+/// Exposure offsets measured after V18's, which apply from process V49 ([`SourceInfo::default_tone_later`]).
+const CAMERA_EV_LATER: [(&str, &str, f32); 1] = [("Sony", "ILCE-7CR", 0.35)];
+
+/// The exposure offset in stops that a camera's raws get from process V49 on, on top of [`camera_ev`]. It was measured
+/// on the camera's own raw format. A DNG states its exposure itself (`BaselineExposure`), so the loader gives it none.
+pub fn camera_ev_later(make: &str, model: &str) -> f32 {
+    offset(&CAMERA_EV_LATER, make, model)
+}
+
+/// Does `s` add [`camera_ev_later`] to a raw on the default curve?
+pub fn uses_later_ev(s: &DevelopSettings) -> bool {
+    s.process.process() >= Process::V49
+}
+
+/// The offset of a camera in `table`, 0 for a camera not in it.
+fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
+    table.iter().find(|(m, n, _)| make.trim().eq_ignore_ascii_case(m) && model.trim().eq_ignore_ascii_case(n)).map_or(0.0, |c| c.2)
 }
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
-    let v18 = s.process.process() >= Process::V18;
-    curve(info.default_tone.filter(|_| v18 && info.raw)?)
+    curve(source_ev(s, info)?)
+}
+
+/// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
+pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
+    let ev = info.default_tone.filter(|_| s.process.process() >= Process::V18 && info.raw)?;
+    Some(if uses_later_ev(s) { ev + info.default_tone_later } else { ev })
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.
@@ -148,6 +173,28 @@ mod tests {
         // a camera that was not measured gets no offset
         assert_eq!(camera_ev("Panasonic", "DC-G9M2"), 0.0);
         assert_eq!(camera_ev("Sony", "ILCE-7M4"), 0.0);
+    }
+
+    /// An offset measured after V18 leaves every earlier process as it was, saved numbers without a process of their
+    /// own (42 to 47) included, and shifts the curve from V49.
+    #[test]
+    fn a_later_offset_applies_from_v49_only() {
+        let ev = camera_ev_later("SONY ", "ilce-7cr");
+        assert!(ev > 0.0);
+        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V48 have none");
+        assert_eq!(camera_ev_later("Panasonic", "DC-S9"), 0.0);
+        let info = SourceInfo { default_tone_later: ev, ..raw(Some(0.0)) };
+        let mid = |v: u32, info: &SourceInfo| {
+            let s = DevelopSettings { process: lightcraft_develop::ProcessVersion(v), ..Default::default() };
+            for_source(&s, info).map(|c| c.apply(0.1))
+        };
+        for v in 1..49 {
+            assert_eq!(mid(v, &info), mid(v, &raw(Some(0.0))), "process {v}");
+        }
+        assert_eq!(mid(49, &info), curve(ev).map(|c| c.apply(0.1)));
+        assert!(mid(49, &info) > mid(41, &info));
+        // it is only a shift of the default curve: a raw on another tone gets nothing from it
+        assert!(mid(49, &SourceInfo { default_tone: None, ..info }).is_none());
     }
 
     #[test]

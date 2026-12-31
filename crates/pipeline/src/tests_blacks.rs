@@ -109,7 +109,7 @@ fn v31_blacks_move_raw_shadows_evenly() {
     }
 }
 
-fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
+pub(super) fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
     lightcraft_develop::Mask {
         components: vec![lightcraft_develop::MaskComponent {
             name: None,
@@ -193,26 +193,25 @@ fn v50_blacks_keep_the_hue_of_dark_orange() {
 }
 
 /// V50 changes only Blacks below 0 on rendered images: Blacks above 0, Contrast, masked Blacks and every raw render as
-/// on V48, and a saved 49 renders as V48.
+/// on V49.
 #[test]
 fn v50_keeps_every_other_blacks_and_contrast() {
     let src = scene(1.0);
     let at = |info: &SourceInfo, v: ProcessVersion, s: &DevelopSettings| deep(&src, info, &DevelopSettings { process: v, ..s.clone() });
-    let same = |info: &SourceInfo, s: &DevelopSettings| at(info, Process::V48.version(), s) == at(info, Process::V50.version(), s);
+    let same = |info: &SourceInfo, s: &DevelopSettings| at(info, Process::V49.version(), s) == at(info, Process::V50.version(), s);
     let rendered = SourceInfo::default();
 
-    let darker = settings(Process::V48, &[("light.blacks", -50.0), ("light.contrast", 20.0)]);
+    let darker = settings(Process::V49, &[("light.blacks", -50.0), ("light.contrast", 20.0)]);
     assert!(!same(&rendered, &darker));
-    assert_eq!(at(&rendered, ProcessVersion(49), &darker), at(&rendered, Process::V48.version(), &darker), "a saved 49 renders as V48");
 
-    assert!(same(&rendered, &settings(Process::V48, &[("light.blacks", 50.0), ("light.contrast", 20.0)])), "Blacks +50");
-    assert!(same(&rendered, &settings(Process::V48, &[("light.contrast", 20.0)])), "Contrast alone");
-    let mut masked = settings(Process::V48, &[]);
+    assert!(same(&rendered, &settings(Process::V49, &[("light.blacks", 50.0), ("light.contrast", 20.0)])), "Blacks +50");
+    assert!(same(&rendered, &settings(Process::V49, &[("light.contrast", 20.0)])), "Contrast alone");
+    let mut masked = settings(Process::V49, &[]);
     masked.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: -50.0, ..Default::default() })];
     assert!(same(&rendered, &masked), "masked Blacks");
     for info in [raw(), camera_look(), default_curve(), crate::tests_proraw::proraw_info()] {
         for blacks in [-50.0, 50.0] {
-            assert!(same(&info, &settings(Process::V48, &[("light.blacks", blacks), ("light.contrast", 20.0)])), "raw Blacks {blacks}");
+            assert!(same(&info, &settings(Process::V49, &[("light.blacks", blacks), ("light.contrast", 20.0)])), "raw Blacks {blacks}");
         }
     }
 }
