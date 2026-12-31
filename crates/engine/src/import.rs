@@ -47,6 +47,7 @@ mod naming;
 mod negative_read;
 mod reads;
 mod scan;
+mod trash_files;
 mod types;
 mod watch;
 

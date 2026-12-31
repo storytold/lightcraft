@@ -3,6 +3,7 @@ use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_fami
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 #[cfg(not(target_arch = "wasm32"))]
 use super::leftovers::Leftover;
+use super::trash_files::{TrashCheck, TrashFiles};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -54,6 +55,9 @@ pub struct ImportJob {
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
     restore_index: Option<std::sync::Arc<RestorePaths>>,
+    /// A Move that imports as new: the paths of the deleted photos, until their files are looked up.
+    trash_paths: std::collections::HashSet<String>,
+    trash_files: Option<std::sync::Arc<TrashFiles>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     /// Header-only Add still uses the full probe when checking a known deleted path or changed Local file.
     header_probe: Option<crate::media::FileProbe>,
@@ -114,6 +118,8 @@ pub struct Prepared {
     pub(super) restore_checks: HashMap<PhotoId, RestoreCheck>,
     pub(super) replacements: HashMap<String, RestoreCheck>,
     pub(super) held_paths: Option<Box<RestorePaths>>,
+    /// A Move that imports as new: which of its files belong to deleted photos.
+    pub(super) trash: Option<TrashCheck>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
     /// Content read on demand for originals that had no recorded hash.
@@ -1211,6 +1217,8 @@ impl ImportJob {
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
             restore_index: None,
+            trash_paths: Default::default(),
+            trash_files: None,
             probe: s.media.file_probe.clone(),
             header_probe,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1304,10 +1312,13 @@ impl ImportJob {
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
-                if !self.cache.is_empty()
-                    && let Source::File { path } = &p.source
-                {
-                    trashed.insert(Path::new(path));
+                if let Source::File { path } = &p.source {
+                    if !self.cache.is_empty() {
+                        trashed.insert(Path::new(path));
+                    }
+                    if self.mode == ImportMode::Move {
+                        self.trash_paths.insert(path.clone());
+                    }
                 }
                 continue;
             }
@@ -1566,6 +1577,10 @@ impl ImportJob {
         if let Some(library) = self.look_up_library() {
             self.stem_rivals.add_library(&library);
             self.library_identity = self.library_identity.resolve();
+            if self.mode == ImportMode::Move && self.opts.on_deleted == OnDeleted::Fresh {
+                let newest = library.photos().map(|p| p.id).max();
+                self.trash_files = Some(std::sync::Arc::new(TrashFiles::find(std::mem::take(&mut self.trash_paths), newest, cancel)));
+            }
         }
         self.listed.new_batch();
         let opts = self.opts.clone();
@@ -1811,6 +1826,14 @@ impl ImportJob {
         Self::restore_intact_outputs(&mut out, originals, cancel);
         self.verify_promotion_owners(&mut out, cancel);
         self.prepare_restore_checks(&mut out, cancel);
+        out.trash = self.trash_files.clone().map(|files| {
+            let moved = out.items.iter().filter_map(|item| match item {
+                PreparedItem::Ready(ready) => ready.placed.as_ref(),
+                _ => None,
+            });
+            let at = moved.map(|p| p.src.to_string_lossy().into_owned()).filter_map(|source| files.of(&source).map(|paths| (source, paths)));
+            TrashCheck { at: at.collect(), files }
+        });
         out.claim_outputs();
         out
     }

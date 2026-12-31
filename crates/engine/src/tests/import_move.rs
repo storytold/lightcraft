@@ -1581,19 +1581,154 @@ fn move_with_fresh_keeps_a_source_that_undo_would_restore() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Make `link` a symlink to `file`, or note in the skip log that this machine can't.
+fn link_file(file: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(file, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(file, link);
+    if let Err(e) = &made {
+        lightcraft_testkit::skip!(System, "can't create a symlink here ({e}); Windows needs Developer Mode or an admin shell");
+    }
+    made.is_ok()
+}
+
+/// Which deleted photo has a moved file is found out while the files are prepared, not at the commit, for which the
+/// window waits: here the photo's path leads nowhere by then. A photo deleted in between was not looked at, so the file
+/// stays, and the photo too.
+#[test]
+fn move_with_fresh_asks_for_the_files_of_trashed_photos_before_the_commit() {
+    let base = temp_dir("fresh-before-commit");
+    for deleted_first in [true, false] {
+        let base = base.join(deleted_first.to_string());
+        let (card, link) = (base.join("card"), base.join("link"));
+        let src = card.join("a.png");
+        write_png(&src, 1);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&card, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &card]).output().unwrap().status.success());
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [link.join("a.png").to_string_lossy()]})).unwrap();
+        let old = lightcraft_catalog::PhotoId(added["imported"][0].as_u64().unwrap());
+        write_png(&src, 2);
+        let mut delete = Some(json!({"ids": [old.0]}));
+        if deleted_first && let Some(which) = delete.take() {
+            s.execute("photo.delete", &which).unwrap();
+        }
+
+        let opts = move_as_new(&base.join("out"));
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(&[src.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if let Some(which) = delete.take() {
+            s.execute("photo.delete", &which).unwrap();
+        }
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(report.imported.len(), 1, "{deleted_first}: {report:?}");
+        assert_eq!(s.catalog.photo(old).is_none(), deleted_first, "{deleted_first}: {report:?}");
+        assert!(src.is_file(), "{deleted_first}: {report:?}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn move_as_new(dest: &Path) -> crate::import::ImportOptions {
+    crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Move,
+        on_deleted: crate::import::OnDeleted::Fresh,
+        destination: Some(dest.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+}
+
+/// An import comes in batches, undone together: a file stays when the first batch replaced its trashed photo by content
+/// and the second one moves that file, under its own name or as the target of the photo's link.
+#[test]
+fn move_with_fresh_keeps_the_file_of_a_photo_that_an_earlier_batch_replaced() {
+    let base = temp_dir("fresh-earlier-batch");
+    for case in ["the file", "a link"] {
+        let base = base.join(case);
+        let (card, dest) = (base.join("card"), base.join("out"));
+        let (same, changed) = (card.join("a.png"), card.join("z.png"));
+        write_png(&changed, 1);
+        let mut original = changed.clone();
+        if case == "a link" {
+            original = card.join("picked").join("best.png");
+            std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+            if !link_file(&changed, &original) {
+                continue;
+            }
+        }
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+        std::fs::copy(&changed, &same).unwrap();
+        write_png(&changed, 2);
+
+        let opts = move_as_new(&dest);
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        for path in [&same, &changed] {
+            let batch = job.prepare(&[path.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+            let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+            assert_eq!(report.imported.len(), 1, "{case}: {report:?}");
+        }
+        assert_eq!(s.catalog.photos().filter(|p| p.deleted).count(), 0, "{case}: replaced");
+        assert!(changed.is_file() && original.is_file(), "{case}: Undo brings its photo back");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A trashed photo's file is a link that can't be followed, so it may lead to any file moved: they all stay in place.
+#[test]
+fn move_with_fresh_keeps_the_originals_while_a_trashed_link_cannot_be_checked() {
+    let base = temp_dir("fresh-unchecked-link");
+    let (card, dest, link) = (base.join("card"), base.join("out"), base.join("picked").join("best.png"));
+    let mut s = session();
+    write_png(&link, 1);
+    let added = s.execute("library.import", &json!({"paths": [link.to_string_lossy()]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    // a link to itself
+    if link_file(&link, &link) {
+        for (name, stays) in [("a.png", true), ("b.png", false)] {
+            let from = card.join(name);
+            write_png(&from, name.as_bytes()[0]);
+            if !stays {
+                std::fs::remove_file(&link).unwrap();
+            }
+            let r = import_move(&mut s, &[from.as_path()], &dest, json!({"organize": "flat", "onDeleted": "fresh"}));
+            assert_eq!(len(&r, "imported"), 1, "{name}: {r}");
+            assert!(dest.join(name).is_file(), "{name}: {r}");
+            assert_eq!((from.is_file(), len(&r, "kept") == 1), (stays, stays), "{name}: {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #7570: the file of a trashed photo has other content since, or its hash was never read. Moved in as new, it still
-/// replaces that photo, which would be left without a file, and stays in place for Undo. Another file of that name
-/// leaves the trashed photo alone.
+/// replaces that photo, which would be left without a file, and stays in place for Undo, also when the photo is a link of
+/// another name to it. Another file of that name leaves the trashed photo alone.
 #[test]
 fn move_with_fresh_replaces_the_trashed_photo_of_a_changed_file() {
     let base = temp_dir("fresh-replaces-changed-source");
-    for case in ["changed", "never hashed", "through a link", "another folder"] {
+    for case in ["changed", "never hashed", "through a link", "a link of another name", "another folder"] {
         let base = base.join(case);
         let (card, dest) = (base.join("card"), base.join("out"));
         let src = card.join("a.png");
         write_png(&src, 11);
+        let mut original = src.clone();
+        if case == "a link of another name" {
+            original = base.join("picked").join("best.png");
+            std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+            if !link_file(&src, &original) {
+                continue;
+            }
+        }
         let mut s = session();
-        let added = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
         let old = lightcraft_catalog::PhotoId(added["imported"][0].as_u64().unwrap());
         if case == "never hashed" {
             let p = s.catalog.photo(old).unwrap().clone();
@@ -1635,7 +1770,7 @@ fn move_with_fresh_replaces_the_trashed_photo_of_a_changed_file() {
 
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.catalog.photo(old).is_some_and(|p| p.deleted), "{case}: back in Recently Deleted");
-        assert!(src.is_file(), "{case}: with its file");
+        assert!(src.is_file() && original.is_file(), "{case}: with its file");
     }
     let _ = std::fs::remove_dir_all(&base);
 }
