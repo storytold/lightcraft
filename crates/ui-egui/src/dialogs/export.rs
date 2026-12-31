@@ -343,10 +343,7 @@ pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<Str
             let out = item().show(column);
             // The whole labelled row is the checkbox's hit (box and label): register that, not the box alone.
             crate::widgets::register_response(format!("{tag}:{key}"), out.response.interact_rect, &out.response);
-            if let Some(&on) = out.events.committed()
-                && enabled
-                && on != current
-            {
+            if let Some(on) = crate::widgets::checkbox_change(column, &out, current) {
                 if on {
                     groups.push(key);
                 } else {

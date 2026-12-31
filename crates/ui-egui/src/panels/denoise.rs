@@ -173,7 +173,7 @@ pub fn detail_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, on
         }
         let shown = ui.add_enabled_ui(applicable, |ui| checkbox().show(ui)).inner;
         crate::widgets::register_response("denoise:enabled", shown.response.interact_rect, &shown.response);
-        if let Some(enabled) = shown.events.committed().copied().filter(|enabled| applicable && ui.is_enabled() && *enabled != on) {
+        if applicable && let Some(enabled) = crate::widgets::checkbox_change(ui, &shown, on) {
             let _ = app.run("denoise.toggle", json!({"id":id.0,"enabled":enabled}));
         }
     });

@@ -2388,10 +2388,7 @@ fn keyword_tag_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, conf
         crate::widgets::register_response(alias, out.response.rect, &out.response);
         #[cfg(test)]
         keyword_tag_options_flow_tests::observe(ui, alias, &out.response);
-        if let Some(&next) = out.events.committed()
-            && enabled
-            && next != current
-        {
+        if enabled && let Some(next) = crate::widgets::checkbox_change(ui, &out, current) {
             *value = next;
         }
     }

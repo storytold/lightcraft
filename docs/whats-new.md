@@ -2057,6 +2057,15 @@
   you already edited keep their look until you choose Photo ▸ Update to Current Process. See
   [process versions](process-versions.md).
 
+### Remove Location checks all of an Original's embedded metadata
+- An Original copy with “Remove Location Info” on is now also refused when its embedded XMP names a place the
+  catalog doesn't show: an IPTC Extension Location Shown or Location Created (a city, coordinates…), IPTC-IIM
+  City/Sub-location/Province/Country, or GPS in any packet, compressed PNG XMP and all JPEG XMP
+  packets/Extended XMP included. PSD EXIF data 2 (resource 1059) is checked too. Photoshop files (PSD/PSB), WebP,
+  TIFF/TIFF raws, Fujifilm RAF, Canon CR3, JPEG XL containers and HEIF/AVIF get the same complete-inventory check.
+  Truncated or malformed metadata, unknown formats and an XMP packet too large to read in full are refused too,
+  because they can't be shown to be free of location. Empty place fields still export.
+
 ### Cleaner edges in raw exports
 - Exports of raw photos and the 1:1 view no longer draw thin yellow, green or cyan outlines along sharp white edges
   (a white boat against the sky, window frames), green and cyan rims around small bright reflections such as

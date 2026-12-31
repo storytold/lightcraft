@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::export::{Destination, ExportFormat, ExportOptions, export_photo};
-use crate::tests_xmp::{synthetic_dng_with, synthetic_psd_with_metadata, temp_dir};
+use crate::tests_xmp::{synthetic_dng_with, synthetic_psb_with_metadata, synthetic_psd_with_metadata, temp_dir};
 
 fn jpeg_with_xmp(metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
     let pixels = [96u8; 12];
@@ -1928,6 +1928,8 @@ fn remove_location_refuses_original_with_embedded_place_names() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A place only an IPTC Extension LocationShown holds, which the catalog doesn't model, still
+/// refuses an Original copy with Remove Location on, for JPEG and PSD alike.
 #[test]
 fn remove_location_refuses_original_with_iptc_extension_location_xmp() {
     let dir = temp_dir("export-noloc-iptc-extension");
@@ -1986,6 +1988,84 @@ fn remove_location_refuses_original_with_unreadable_non_psd_xmp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// JPEG Extended XMP is checked too: GPS in it, an announced extension that is missing, or one
+/// under another GUID each refuse an Original copy with Remove Location on.
+#[test]
+fn remove_location_checks_jpeg_extended_xmp_before_an_original_copy() {
+    let dir = temp_dir("export-noloc-extended-xmp");
+    let rdf = |body: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmpNote="http://ns.adobe.com/xmp/note/" xmlns:exif="http://ns.adobe.com/exif/1.0/">{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let main = rdf("<xmpNote:HasExtendedXMP>0123456789ABCDEF0123456789ABCDEF</xmpNote:HasExtendedXMP>");
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some(&main), ..Default::default() };
+    let announced_only = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap();
+    let prepend_app1 = |jpeg: &[u8], payload: &[u8]| {
+        let mut output = jpeg[..2].to_vec();
+        output.extend_from_slice(&[0xff, 0xe1]);
+        output.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        output.extend_from_slice(payload);
+        output.extend_from_slice(&jpeg[2..]);
+        output
+    };
+    let with_extension = |jpeg: &[u8], guid: &[u8], body: &str| {
+        let extended = rdf(body);
+        let mut payload = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
+        payload.extend_from_slice(guid);
+        payload.extend_from_slice(&u32::try_from(extended.len()).unwrap().to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(extended.as_bytes());
+        prepend_app1(jpeg, &payload)
+    };
+    let guid = b"0123456789ABCDEF0123456789ABCDEF";
+    let extra = b"FEDCBA9876543210FEDCBA9876543210";
+    let latitude = "<exif:GPSLatitude>37,46.494N</exif:GPSLatitude>";
+    let with_gps = with_extension(&announced_only, guid, latitude);
+    let clean = with_extension(&announced_only, guid, "");
+    let lower = main.replace("ABCDEF", "abcdef");
+    let lower = lightcraft_codecs::EncodeMeta { xmp: Some(&lower), ..Default::default() };
+    let lower = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &lower).unwrap();
+    let clean_lower = with_extension(&lower, guid, "");
+    let standard = |body: &str| [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), rdf(body).as_bytes()].concat();
+    let plain = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let second_packet = prepend_app1(&prepend_app1(&plain, &standard(latitude)), &standard(""));
+    assert!(lightcraft_meta::try_extract(&with_gps).unwrap().gps.is_none(), "the catalog doesn't read Extended XMP");
+
+    let cases = [
+        ("Extended.jpg", with_gps, Some("other XMP location metadata")),
+        ("OtherGuid.jpg", with_extension(&announced_only, extra, ""), Some("under the same GUID")),
+        ("Announced.jpg", announced_only, Some("announces Extended XMP")),
+        ("ExtraGuid.jpg", with_extension(&clean, extra, latitude), Some("under the same GUID")),
+        ("SecondPacket.jpg", second_packet, Some("other XMP location metadata")),
+        ("Lowercase.jpg", clean_lower, None),
+    ];
+    let mut paths = Vec::new();
+    for (name, bytes, _) in &cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().to_string());
+    }
+    let mut session = Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let options = ExportOptions { format: ExportFormat::Original, remove_location: true, ..Default::default() };
+    for (name, bytes, expected) in cases {
+        let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
+        let result = export_photo(&mut session, id, &options, 1);
+        if let Some(expected) = expected {
+            let error = result.err().expect("Original copy should be refused");
+            assert!(error.contains(expected), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An XMP packet whose flattened inventory hit the key budget can't prove GPS is absent, so an
+/// Original copy with Remove Location on is refused.
 #[test]
 fn remove_location_refuses_original_image_with_truncated_xmp_inventory() {
     let dir = temp_dir("export-noloc-truncated-xmp");
@@ -2473,6 +2553,635 @@ fn remove_location_refuses_a_psd_with_unreadable_resources() {
     std::fs::write(&path, bytes).unwrap();
     let err = export_photo(&mut session, id, &ExportOptions::from_json(&json!({"format": "original", "removeLocation": true})), 1).err().unwrap();
     assert!(err.contains("can't verify location metadata") && err.contains("malformed PSD/PSB"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn add_original_photo(session: &mut Session, path: &std::path::Path, name: &str, format: &str) -> lightcraft_catalog::PhotoId {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let id = session.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: path.to_string_lossy().into() }, name, format, 16, 16, "2026-12-26T00:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+fn psd_image_resource(id: u16, data: &[u8]) -> Vec<u8> {
+    let mut resource = b"8BIM".to_vec();
+    resource.extend_from_slice(&id.to_be_bytes());
+    resource.extend_from_slice(&[0, 0]);
+    resource.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+    resource.extend_from_slice(data);
+    if !data.len().is_multiple_of(2) {
+        resource.push(0);
+    }
+    resource
+}
+
+fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
+    let pixels = [40, 80, 120];
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let document = lightcraft_codecs::encode_psd(&image, &Default::default()).unwrap();
+    let resource = psd_image_resource(id, &lightcraft_meta::write_exif(metadata));
+    psd_with_added_resources(document, resource)
+}
+
+fn iptc_city_dataset(city: &str) -> Vec<u8> {
+    let code = u16::try_from(city.len()).unwrap().to_be_bytes();
+    let mut iim = vec![0x1c, 2, 90, code[0], code[1]];
+    iim.extend_from_slice(city.as_bytes());
+    iim
+}
+
+fn jpeg_with_iptc_city(city: &str) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let jpeg = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let iim = iptc_city_dataset(city);
+    let mut photoshop = b"Photoshop 3.0\0".to_vec();
+    photoshop.extend_from_slice(b"8BIM\x04\x04\x00\x00");
+    photoshop.extend_from_slice(&u32::try_from(iim.len()).unwrap().to_be_bytes());
+    photoshop.extend_from_slice(&iim);
+    if iim.len() % 2 == 1 {
+        photoshop.push(0);
+    }
+    let mut segment = vec![0xff, 0xed];
+    segment.extend_from_slice(&u16::try_from(photoshop.len() + 2).unwrap().to_be_bytes());
+    segment.extend_from_slice(&photoshop);
+    let mut out = vec![0xff, 0xd8];
+    out.extend(segment);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn original_remove_options() -> ExportOptions {
+    ExportOptions::from_json(&json!({"format": "original", "removeLocation": true}))
+}
+
+fn jpeg_with_packet(packet: &str) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let encoded = lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() };
+    lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &encoded).unwrap()
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    [u32::try_from(data.len()).unwrap().to_be_bytes().as_slice(), kind, data, &[0; 4]].concat()
+}
+
+fn png_with_itxt_packets(packets: &[(&str, bool)]) -> Vec<u8> {
+    let pixels = [96u8; 12];
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let mut png = lightcraft_codecs::encode_png(&image, &Default::default()).unwrap();
+    let mut chunks = Vec::new();
+    for (packet, compressed) in packets {
+        let mut data = b"XML:com.adobe.xmp\0".to_vec();
+        if *compressed {
+            data.extend_from_slice(&[1, 0, 0, 0]);
+            data.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(packet.as_bytes(), 6));
+        } else {
+            data.extend_from_slice(&[0, 0, 0, 0]);
+            data.extend_from_slice(packet.as_bytes());
+        }
+        chunks.extend(png_chunk(b"iTXt", &data));
+    }
+    let iend = png.windows(4).rposition(|window| window == b"IEND").unwrap() - 4;
+    png.splice(iend..iend, chunks);
+    png
+}
+
+fn raf_with_embedded_jpeg(jpeg: &[u8]) -> Vec<u8> {
+    let mut raf = b"FUJIFILMCCD-RAW 0201FF000000TEST".to_vec();
+    raf.resize(120, 0);
+    raf[84..88].copy_from_slice(&120u32.to_be_bytes());
+    raf[88..92].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+    raf.extend_from_slice(jpeg);
+    raf
+}
+
+fn cr3_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [u32::try_from(body.len() + 8).unwrap().to_be_bytes().as_slice(), kind, body].concat()
+}
+
+fn cr3_with_xmp(packet: &str) -> Vec<u8> {
+    let mut cr3 = cr3_box(b"ftyp", b"crx \0\0\0\0crx ");
+    let body = [lightcraft_meta::cr3::XMP_UUID.as_slice(), packet.as_bytes()].concat();
+    cr3.extend(cr3_box(b"uuid", &body));
+    cr3
+}
+
+/// Unsupported containers are refused rather than copied after a best-effort read found nothing.
+#[test]
+fn remove_location_refuses_unsupported_formats_before_copying() {
+    let dir = temp_dir("export-noloc-unsupported");
+    let mut bmp = [0u8; 26];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    assert_eq!(lightcraft_codecs::sniff(&bmp), Some(lightcraft_codecs::Format::Bmp));
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    assert_eq!(lightcraft_codecs::sniff(gif), Some(lightcraft_codecs::Format::Gif));
+    let mrw = b"\0MRM\0\0\0\x08";
+    assert_eq!(lightcraft_codecs::sniff(mrw), Some(lightcraft_codecs::Format::RawOther));
+
+    let mut session = Session::new().with_fs();
+    for (name, format, bytes) in [("Picture.bmp", "BMP", bmp.to_vec()), ("Picture.gif", "GIF", gif.to_vec()), ("Picture.mrw", "MRW", mrw.to_vec())] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let keep = ExportOptions::from_json(&json!({"format": "original", "removeLocation": false}));
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "location may stay: {name}");
+        let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("unsupported format must refuse Original export");
+        assert!(error.contains("can't verify location metadata") && error.contains("unsupported"), "{name}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Compressed PNG XMP is decoded and checked, every packet is checked, and damaged chunks refuse.
+#[test]
+fn remove_location_checks_compressed_png_and_incomplete_chunk_inventory() {
+    let dir = temp_dir("export-noloc-png-compressed");
+    let packet = |body: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let clean = packet("<photoshop:City></photoshop:City>");
+    let located = packet("<photoshop:City>Rome</photoshop:City>");
+    let clean_png = png_with_itxt_packets(&[("", false), (clean.as_str(), true)]);
+    let located_png = png_with_itxt_packets(&[("", false), (located.as_str(), true)]);
+
+    let mut bad_compression_png = png_with_itxt_packets(&[]);
+    let mut field = b"XML:com.adobe.xmp\0\x01\x00\0\0".to_vec();
+    field.extend_from_slice(b"not zlib");
+    let chunk = png_chunk(b"iTXt", &field);
+    let iend = bad_compression_png.windows(4).rposition(|window| window == b"IEND").unwrap() - 4;
+    bad_compression_png.splice(iend..iend, chunk);
+    let mut truncated_png = clean_png.clone();
+    truncated_png.pop();
+
+    let mut session = Session::new().with_fs();
+    let cases = [
+        ("Clean.png", clean_png.clone(), true, None),
+        ("Located.png", located_png, false, Some("other XMP location metadata")),
+        ("BadCompression.png", bad_compression_png, false, Some("invalid or oversized compressed PNG XMP")),
+        ("Truncated.png", truncated_png, false, Some("incomplete PNG chunk inventory")),
+    ];
+    for (name, bytes, allowed, expected) in &cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "PNG");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if *allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located PNG must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A foreign-namespace `HasExtendedXMP` is not a link, and JPEG/WebP/TIFF/PSD metadata is
+/// inventoried completely before a clean Original copy is allowed.
+#[test]
+fn remove_location_uses_namespace_aware_extended_xmp_and_validates_supported_formats() {
+    let dir = temp_dir("export-noloc-supported-formats");
+    let foreign = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:custom="urn:example:custom" xmlns:dc="http://purl.org/dc/elements/1.1/" custom:HasExtendedXMP="0123456789ABCDEF0123456789ABCDEF"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean_jpeg = jpeg_with_packet(foreign);
+    let located = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let located_jpeg = jpeg_with_packet(located);
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96u8; 12]));
+    let clean_meta = lightcraft_codecs::EncodeMeta { xmp: Some(foreign), ..Default::default() };
+    let located_meta = lightcraft_codecs::EncodeMeta { xmp: Some(located), ..Default::default() };
+    let clean_webp = lightcraft_codecs::encode_webp_lossless(&image, &clean_meta).unwrap();
+    let located_webp = lightcraft_codecs::encode_webp_lossless(&image, &located_meta).unwrap();
+    let clean_psd = lightcraft_codecs::encode_psd(&image, &clean_meta).unwrap();
+    let located_psd = lightcraft_codecs::encode_psd(&image, &located_meta).unwrap();
+    let clean_tiff = lightcraft_codecs::encode_tiff(&image, lightcraft_codecs::TiffCompression::None, &clean_meta).unwrap();
+    let located_tiff = lightcraft_codecs::encode_tiff(&image, lightcraft_codecs::TiffCompression::None, &located_meta).unwrap();
+
+    let mut damaged_jpeg = clean_jpeg.clone();
+    let signature = b"http://ns.adobe.com/xap/1.0/\0";
+    let at = damaged_jpeg.windows(signature.len()).position(|window| window == signature).unwrap();
+    damaged_jpeg[at - 2..at].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert_eq!(lightcraft_codecs::sniff(&damaged_jpeg), Some(lightcraft_codecs::Format::Jpeg));
+    let mut truncated_webp = clean_webp.clone();
+    truncated_webp.pop();
+    let mut damaged_psd = clean_psd.clone();
+    let colour_len = usize::try_from(u32::from_be_bytes(damaged_psd[26..30].try_into().unwrap())).unwrap();
+    let resource_len_at = 30 + colour_len;
+    damaged_psd[resource_len_at..resource_len_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+
+    let cases = [
+        ("Clean.jpg", clean_jpeg.clone(), Some("JPEG"), true, None),
+        ("Located.jpg", located_jpeg, Some("JPEG"), false, Some("other XMP location metadata")),
+        ("Damaged.jpg", damaged_jpeg, Some("JPEG"), false, Some("JPEG segment is truncated")),
+        ("Clean.webp", clean_webp.clone(), Some("WEBP"), true, None),
+        ("Located.webp", located_webp, Some("WEBP"), false, Some("other XMP location metadata")),
+        ("Truncated.webp", truncated_webp, Some("WEBP"), false, Some("incomplete WebP RIFF inventory")),
+        ("Clean.tif", clean_tiff, Some("TIF"), true, None),
+        ("Located.tif", located_tiff, Some("TIF"), false, Some("other XMP location metadata")),
+        ("Clean.psd", clean_psd.clone(), Some("PSD"), true, None),
+        ("Located.psd", located_psd, Some("PSD"), false, Some("other XMP location metadata")),
+        ("Damaged.psd", damaged_psd, Some("PSD"), false, Some("malformed PSD/PSB")),
+    ];
+    let mut session = Session::new().with_fs();
+    for (name, bytes, format, allowed, expected) in &cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format.unwrap_or(""));
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if *allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located container must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// RAF and CR3 originals use the shared JPEG/CR3 inventories, and damaged containers refuse.
+#[test]
+fn remove_location_checks_raf_and_cr3_metadata() {
+    let dir = temp_dir("export-noloc-raf-cr3");
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean_raf = raf_with_embedded_jpeg(&jpeg_with_packet(clean));
+    let located_raf = raf_with_embedded_jpeg(&jpeg_with_packet(packet));
+    let mut truncated_raf = clean_raf.clone();
+    let raf_len = u32::try_from(truncated_raf.len()).unwrap();
+    truncated_raf[88..92].copy_from_slice(&raf_len.to_be_bytes());
+    let clean_cr3 = cr3_with_xmp(clean);
+    let located_cr3 = cr3_with_xmp(packet);
+    let mut damaged_cr3 = clean_cr3.clone();
+    damaged_cr3.pop();
+
+    let mut session = Session::new().with_fs();
+    let cases = [
+        ("Clean.raf", &clean_raf, "RAF", true, None),
+        ("Located.raf", &located_raf, "RAF", false, Some("other XMP location metadata")),
+        ("Truncated.raf", &truncated_raf, "RAF", false, Some("RAF embedded JPEG is truncated")),
+        ("Clean.cr3", &clean_cr3, "CR3", true, None),
+        ("Located.cr3", &located_cr3, "CR3", false, Some("other XMP location metadata")),
+        ("Damaged.cr3", &damaged_cr3, "CR3", false, Some("malformed CR3 container")),
+    ];
+    for (name, bytes, format, allowed, expected) in cases {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if allowed {
+            assert_eq!(&result.unwrap().bytes, bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located raw must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_cr3_merged_exif_and_preview_iptc() {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags};
+
+    let dir = temp_dir("export-noloc-cr3-exif-iptc");
+    let cmt1 = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Canon".into()), ..Default::default() });
+    // A version-only CMT4 makes the merged Exif distinct even when the preview is the sole source of location.
+    let gps_version = IfdBuilder::new().with(tags::GPS_VERSION_ID, Value::Byte(vec![2, 3, 0, 0]));
+    let gps_position = gps_version
+        .clone()
+        .with(tags::GPS_LATITUDE_REF, Value::Ascii("N".into()))
+        .with(tags::GPS_LATITUDE, Value::Rational(vec![(45, 1), (0, 1), (0, 1)]))
+        .with(tags::GPS_LONGITUDE_REF, Value::Ascii("E".into()))
+        .with(tags::GPS_LONGITUDE, Value::Rational(vec![(7, 1), (0, 1), (0, 1)]));
+    let canon_uuid = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let mut session = Session::new().with_fs();
+    let keep = ExportOptions { remove_location: false, ..original_remove_options() };
+    for (name, gps, has_gps, city) in [
+        ("MergedGps.cr3", &gps_position, true, None),
+        ("PreviewCity.cr3", &gps_version, false, Some("Rome")),
+        ("Clean.cr3", &gps_version, false, None),
+    ] {
+        let cmt4 = TiffWriter::new(ByteOrder::Little, false).write(std::slice::from_ref(gps)).unwrap();
+        let canon = [canon_uuid.as_slice(), &cr3_box(b"CMT1", &cmt1), &cr3_box(b"CMT4", &cmt4)].concat();
+        let mut bytes = cr3_box(b"ftyp", b"crx \0\0\0\0crx ");
+        bytes.extend(cr3_box(b"moov", &cr3_box(b"uuid", &canon)));
+        if let Some(city) = city {
+            let jpeg = jpeg_with_iptc_city(city);
+            let mut preview = vec![0; 16];
+            preview[6..8].copy_from_slice(&2u16.to_be_bytes());
+            preview[8..10].copy_from_slice(&2u16.to_be_bytes());
+            preview[12..16].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+            preview.extend(jpeg);
+            bytes.extend(cr3_box(b"PRVW", &preview));
+        }
+
+        let inventory = lightcraft_meta::complete_inventory(&bytes).unwrap();
+        let merged = inventory.embedded.exif.as_ref().unwrap();
+        assert!(!inventory.exif.contains(merged), "{name}: merged Exif must be distinct");
+        assert!(inventory.exif.iter().all(|block| !lightcraft_meta::exif_has_location(block)), "{name}: the individual CMT blocks have no location");
+        assert_eq!(lightcraft_meta::try_read_exif(merged).unwrap().gps.is_some(), has_gps, "{name}");
+        assert_eq!(lightcraft_meta::exif_has_location(merged), has_gps, "{name}");
+        let expected_iptc: Vec<_> = city.map(iptc_city_dataset).into_iter().collect();
+        assert_eq!(inventory.iptc, expected_iptc, "{name}: the inventory must read the preview city dataset");
+
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "CR3");
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if has_gps || city.is_some() {
+            let error = result.err().expect("embedded location must refuse Original export");
+            assert!(error.contains("can't remove the location"), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes, "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_jpeg_lightcraft_location_by_namespace() {
+    let dir = temp_dir("export-noloc-jpeg-lc-location");
+    let ordinary = lightcraft_meta::write_xmp_lc(&Default::default(), &[("location", "Old Town")]);
+    let aliased = ordinary.replace("xmlns:lc=", "xmlns:place=").replace("lc:location", "place:location");
+    let foreign = ordinary.replace(lightcraft_meta::LC_NS, "urn:example:foreign");
+    let blank = lightcraft_meta::write_xmp_lc(&Default::default(), &[("location", "  ")]);
+    let cases = [
+        ("Ordinary.jpg", ordinary, Some("Old Town")),
+        ("Aliased.jpg", aliased, Some("Old Town")),
+        ("Foreign.jpg", foreign, None),
+        ("Blank.jpg", blank, Some("")),
+    ];
+
+    let mut session = Session::new().with_fs();
+    let keep = ExportOptions { remove_location: false, ..original_remove_options() };
+    for (name, packet, location) in cases {
+        let bytes = jpeg_with_packet(&packet);
+        let inventory = lightcraft_meta::complete_inventory(&bytes).unwrap();
+        let embedded = &inventory.xmp[0].packet;
+        assert_eq!(embedded, &packet, "{name}");
+        let xmp = lightcraft_meta::parse_xmp(embedded).unwrap();
+        assert!(xmp.metadata.sublocation.is_none(), "{name}: the standard place field is absent");
+        assert_eq!(xmp.values.get("lc:location").and_then(lightcraft_meta::XmpValue::text), location, "{name}");
+
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if location.is_some_and(|location| !location.is_empty()) {
+            let error = result.err().expect("LightCraft location must refuse Original export");
+            assert!(error.contains("can't remove the location"), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes, "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// JPEG XL containers are inventoried, damaged containers are refused, and a bare codestream
+/// (which has no container metadata this walker can prove absent) is refused as unsupported.
+#[test]
+fn remove_location_checks_jxl_container_inventory_and_refuses_bare_codestream() {
+    let dir = temp_dir("export-noloc-jxl");
+    let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"><photoshop:City>Rome</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let clean = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Clean</dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&[96u8; 12]));
+    let options = lightcraft_codecs::JxlOptions { lossless: true, effort: lightcraft_codecs::JxlEffort::Fast, ..Default::default() };
+    let clean_jxl =
+        lightcraft_codecs::encode_jxl(&image, &options, &lightcraft_codecs::EncodeMeta { xmp: Some(clean), ..Default::default() }).unwrap();
+    let located_jxl =
+        lightcraft_codecs::encode_jxl(&image, &options, &lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() }).unwrap();
+    assert_eq!(lightcraft_codecs::sniff(&clean_jxl), Some(lightcraft_codecs::Format::Jxl));
+    let mut damaged_jxl = clean_jxl.clone();
+    damaged_jxl.pop();
+
+    let mut session = Session::new().with_fs();
+    for (name, bytes, allowed, expected) in [
+        ("Clean.jxl", clean_jxl.clone(), true, None),
+        ("Located.jxl", located_jxl, false, Some("other XMP location metadata")),
+        ("Damaged.jxl", damaged_jxl, false, Some("malformed JPEG XL container")),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "JXL");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if allowed {
+            assert_eq!(&result.unwrap().bytes, &bytes, "{name}");
+        } else {
+            let error = result.err().expect("damaged or located JPEG XL must be refused");
+            assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
+            let expected = expected.unwrap();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    let bare = [0xff, 0x0a, 1, 2, 3, 4, 5, 6];
+    let path = dir.join("Bare.jxl");
+    std::fs::write(&path, bare).unwrap();
+    let id = add_original_photo(&mut session, &path, "Bare.jxl", "JXL");
+    let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("bare JPEG XL codestream must be refused");
+    assert!(error.contains("unsupported"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_psd_exif_data_2_and_iptc_iim_place() {
+    let dir = temp_dir("export-noloc-psd-1059-iptc");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let psd = psd_with_exif_resource(1059, &gps);
+    let jpeg = jpeg_with_iptc_city("Rome");
+    let mut session = Session::new().with_fs();
+    for (name, format, bytes, expected) in [("ExifData2.psd", "PSD", psd, "place names"), ("IptcCity.jpg", "JPEG", jpeg, "place names")] {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, format);
+        let error = export_photo(&mut session, id, &original_remove_options(), 1).err().expect("embedded location must refuse Original export");
+        assert!(error.contains("can't remove the location") && error.contains(expected), "{name}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn psd_image_resources(document: &[u8]) -> std::ops::Range<usize> {
+    let color_len = usize::try_from(u32::from_be_bytes(document[26..30].try_into().unwrap())).unwrap();
+    let resource_len_at = 30 + color_len;
+    let resource_start = resource_len_at + 4;
+    let resource_len = usize::try_from(u32::from_be_bytes(document[resource_len_at..resource_start].try_into().unwrap())).unwrap();
+    resource_start..resource_start + resource_len
+}
+
+fn psd_with_added_resources(mut document: Vec<u8>, added: Vec<u8>) -> Vec<u8> {
+    let resources = psd_image_resources(&document);
+    let new_len = u32::try_from(resources.len() + added.len()).unwrap();
+    document[resources.start - 4..resources.start].copy_from_slice(&new_len.to_be_bytes());
+    document.splice(resources.end..resources.end, added);
+    document
+}
+
+fn psd_with_jpeg_thumbnails(document: Vec<u8>, thumbnails: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut added = Vec::new();
+    for &(id, jpeg) in thumbnails {
+        // Generated 2×2 JPEGs use the thumbnail header from the November 2019 file format specification.
+        // https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
+        let compressed_size = u32::try_from(jpeg.len()).unwrap();
+        // JPEG format, dimensions, padded row size, raw size, compressed size.
+        let mut data: Vec<_> = [1u32, 2, 2, 8, 16, compressed_size].into_iter().flat_map(u32::to_be_bytes).collect();
+        data.extend_from_slice(&24u16.to_be_bytes());
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(jpeg);
+        added.extend(psd_image_resource(id, &data));
+    }
+    psd_with_added_resources(document, added)
+}
+
+#[test]
+fn remove_location_checks_jpeg_thumbnail_resources_in_psd_and_psb() {
+    let dir = temp_dir("export-noloc-psd-psb-thumbnails");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let gps_jpeg = jpeg_with_xmp(&gps);
+    let city_jpeg = jpeg_with_iptc_city("Rome");
+    let clean_jpeg = jpeg_with_xmp(&Default::default());
+    assert_eq!(lightcraft_meta::try_extract(&gps_jpeg).unwrap().gps, gps.gps);
+    assert_eq!(lightcraft_meta::complete_inventory(&city_jpeg).unwrap().iptc, [iptc_city_dataset("Rome")]);
+
+    let cases = [
+        ("Legacy", vec![(1033, gps_jpeg.as_slice())], true),
+        ("Current", vec![(1036, city_jpeg.as_slice())], true),
+        ("CleanFirst", vec![(1033, clean_jpeg.as_slice()), (1036, city_jpeg.as_slice())], true),
+        ("RepeatedId", vec![(1036, clean_jpeg.as_slice()), (1036, city_jpeg.as_slice())], true),
+        ("Clean", vec![(1033, clean_jpeg.as_slice()), (1036, clean_jpeg.as_slice())], false),
+    ];
+    let composite = lightcraft_meta::Metadata { make: Some("Synthetic".into()), ..Default::default() };
+    let options = original_remove_options();
+    for (ext, document) in [("psd", synthetic_psd_with_metadata(&composite)), ("psb", synthetic_psb_with_metadata(&composite))] {
+        for (name, thumbnails, located) in &cases {
+            let name = format!("{name}.{ext}");
+            let path = dir.join(&name);
+            let bytes = psd_with_jpeg_thumbnails(document.clone(), thumbnails);
+            let metadata = lightcraft_meta::try_extract(&bytes).unwrap();
+            assert_eq!(metadata.make, composite.make, "{name}: the original's top-level metadata is readable");
+            assert!(metadata.gps.is_none() && metadata.city.is_none(), "{name}: the composite has no location metadata");
+            std::fs::write(&path, &bytes).unwrap();
+
+            let mut session = Session::new().with_fs();
+            let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{name}: {imported}");
+            let id = session.catalog.photos().next().unwrap().id;
+            let result = export_photo(&mut session, id, &options, 1);
+            if *located {
+                let error = result.err().expect("location in a thumbnail must refuse Original export");
+                assert!(error.contains("can't remove the location"), "{name}: {error}");
+            } else {
+                assert_eq!(result.unwrap().bytes, bytes, "{name}: clean Original export preserves every byte");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn psd_with_embedded_smart_object(mut document: Vec<u8>, jpeg: &[u8]) -> Vec<u8> {
+    // Generated Linked Layer record following Adobe's November 2019 file format specification.
+    // https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
+    let mut item = b"liFD".to_vec();
+    item.extend_from_slice(&1u32.to_be_bytes());
+    item.extend_from_slice(b"\x07fixture"); // Pascal string ID
+    let filename: Vec<_> = "embedded.jpg\0".encode_utf16().collect();
+    item.extend_from_slice(&u32::try_from(filename.len()).unwrap().to_be_bytes());
+    item.extend(filename.into_iter().flat_map(u16::to_be_bytes));
+    item.extend_from_slice(b"JPEG\0\0\0\0"); // file type and creator
+    item.extend_from_slice(&u64::try_from(jpeg.len()).unwrap().to_be_bytes());
+    item.push(0); // no open descriptor
+    item.extend_from_slice(jpeg);
+    let mut linked = u64::try_from(item.len()).unwrap().to_be_bytes().to_vec();
+    linked.extend(item);
+    linked.resize(linked.len().next_multiple_of(4), 0);
+
+    let length_width = if document[4..6] == [0, 2] { 8 } else { 4 };
+    let mut layers = vec![0; length_width + 4]; // empty layer info and global mask
+    layers.extend_from_slice(b"8BIMlnk2");
+    let linked_len = u64::try_from(linked.len()).unwrap().to_be_bytes();
+    layers.extend_from_slice(&linked_len[8 - length_width..]);
+    layers.extend(linked);
+    let layer_len = u64::try_from(layers.len()).unwrap().to_be_bytes();
+    let layer_at = psd_image_resources(&document).end;
+    assert!(document[layer_at..layer_at + length_width].iter().all(|&byte| byte == 0), "the source fixture is flat");
+    document.splice(layer_at..layer_at + length_width, layer_len[8 - length_width..].iter().copied().chain(layers));
+    document
+}
+
+#[test]
+fn remove_location_refuses_psd_and_psb_with_gps_in_an_embedded_smart_object() {
+    let dir = temp_dir("export-noloc-psd-psb-smart-object");
+    let gps = lightcraft_meta::Metadata { gps: Some(lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None }), ..Default::default() };
+    let jpeg = jpeg_with_xmp(&gps);
+    assert_eq!(lightcraft_meta::try_extract(&jpeg).unwrap().gps, gps.gps);
+    let composite = lightcraft_meta::Metadata { make: Some("Synthetic".into()), ..Default::default() };
+    let remove = original_remove_options();
+    let keep = ExportOptions { remove_location: false, ..remove.clone() };
+
+    for (ext, clean) in [("psd", synthetic_psd_with_metadata(&composite)), ("psb", synthetic_psb_with_metadata(&composite))] {
+        let embedded = psd_with_embedded_smart_object(clean.clone(), &jpeg);
+        let metadata = lightcraft_meta::try_extract(&embedded).unwrap();
+        assert_eq!(metadata.make, composite.make, "{ext}: the document metadata remains readable");
+        assert!(metadata.gps.is_none(), "{ext}: GPS appears only in the embedded JPEG");
+        let mut session = Session::new().with_fs();
+        for (name, bytes, located) in [("Embedded", embedded, true), ("Clean", clean, false)] {
+            let name = format!("{name}.{ext}");
+            let path = dir.join(&name);
+            std::fs::write(&path, &bytes).unwrap();
+            let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+            assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{name}: {imported}");
+            let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
+            if located {
+                assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+                let error = export_photo(&mut session, id, &remove, 1).err().expect("the embedded smart object must prevent a location-free copy");
+                let unverifiable =
+                    error.contains("can't verify location metadata") && (error.contains("smart-object") || error.contains("smart object"));
+                assert!(error.contains("can't remove the location") || unverifiable, "{name}: {error}");
+            } else {
+                assert_eq!(export_photo(&mut session, id, &remove, 1).unwrap().bytes, bytes, "{name}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn private_location_refuses_original_psd_with_duplicate_secondary_exif() {
+    let dir = temp_dir("export-private-psd-duplicate-secondary-exif");
+    let path = dir.join("Private.psd");
+    let gps = lightcraft_meta::Gps { latitude: 45.0, longitude: 7.0, altitude: None };
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { gps: Some(gps), ..Default::default() });
+    let xmp = lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some("Synthetic title".into()), ..Default::default() }, None);
+    let pixels = [40, 80, 120];
+    let image = lightcraft_codecs::EncodeImage::new(1, 1, 3, lightcraft_codecs::Samples::U8(&pixels));
+    let metadata = lightcraft_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(&xmp), ..Default::default() };
+    let document = lightcraft_codecs::encode_psd(&image, &metadata).unwrap();
+    let secondary_exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Secondary".into()), ..Default::default() });
+    let secondary = psd_image_resource(1059, &secondary_exif);
+    let bytes = psd_with_added_resources(document, [secondary.as_slice(), secondary.as_slice()].concat());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut session = Session::new().with_fs();
+    let imported = session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    assert_eq!(imported["imported"].as_array().map(Vec::len), Some(1), "{imported}");
+    let photo = session.catalog.photos().next().unwrap();
+    assert_eq!(photo.meta.gps, Some((gps.latitude, gps.longitude)), "primary EXIF survives import");
+    assert_eq!(photo.meta.title, "Synthetic title", "standalone XMP survives import");
+    let id = photo.id;
+    let options = ExportOptions { remove_location: false, ..original_remove_options() };
+    assert_eq!(export_photo(&mut session, id, &options, 1).unwrap().bytes, bytes);
+
+    session.execute("map.location.add", &json!({"name": "Private", "lat": gps.latitude, "lon": gps.longitude, "private": true})).unwrap();
+    let error = export_photo(&mut session, id, &options, 1).err().expect("a private location must protect the original");
+    assert!(error.contains("can't remove the location") || error.contains("can't verify location metadata"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
