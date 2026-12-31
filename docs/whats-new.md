@@ -261,6 +261,15 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 49)
+- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
+  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
+  This is rendering process 49: photos already in your library keep their look until you choose Photo ▸ Update to
+  Current Process. It needs the original file: while that is offline, anything newly rendered from the photo's Smart
+  Preview has the brightness it had before. DNG files don't get it, so Convert
+  to DNG and Copy as DNG keep the raw of such a photo and say why, and a DNG export warns. See
+  [The default base curve](default-tone.md).
+
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
   takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera

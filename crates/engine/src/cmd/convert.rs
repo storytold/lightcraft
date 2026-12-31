@@ -65,35 +65,47 @@ pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
+    offset: bool,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
     let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
     if expected.is_some_and(|h| h != hash) {
         return Err(CopyDngError::Changed);
     }
-    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let raw = lightcraft_raw::decode(&bytes).map_err(|e| CopyDngError::Conversion(format!("{path}: {e}")))?;
+    if offset && camera_has_offset(&raw) {
+        return Err(CopyDngError::Conversion("DNG cannot preserve the exposure offset this camera gets with the imported camera profile".into()));
+    }
+    let (dng, _) = encode_verified_dng(raw, bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
-/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
+/// match for the caller to handle. `offset`: why the photo can't be on a DNG if its camera has an exposure offset, judged by
+/// the very bytes that would be written; the last result says whether it has one. Probe the actual bytes of a reused file, including its own hash.
 fn write_or_find_dng_for(
     s: &Session,
     path: &str,
     packet: String,
+    offset: Option<&str>,
     taken: &dyn Fn(&str) -> bool,
-) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
+) -> std::result::Result<(WrittenDng, bool, String, DngImage, bool), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let has_offset = camera_has_offset(&raw);
+    if let Some(why) = offset.filter(|_| has_offset) {
+        return Err(why.to_string());
+    }
+    let (dng, decoded) = encode_verified_dng(raw, bytes, path, packet)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
-        return Ok(((existing, info, file), true, input_hash, image));
+        return Ok(((existing, info, file), true, input_hash, image, has_offset));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
+    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image, has_offset))
 }
 
 fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
@@ -251,8 +263,13 @@ fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::
     Ok((bytes, input_hash))
 }
 
-fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
-    let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+/// The DNG of `raw`, decoded from `bytes`.
+fn encode_verified_dng(
+    mut raw: lightcraft_raw::RawImage,
+    bytes: Vec<u8>,
+    path: &str,
+    packet: String,
+) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
@@ -273,6 +290,7 @@ struct PlannedConversion {
     input_hash: String,
     input_stamp: Option<crate::import::RestoreStamp>,
     output_hash: String,
+    has_offset: bool,
     image: std::sync::Arc<DngImage>,
     output: crate::import::CopyOutput,
     ops: Vec<Op>,
@@ -293,20 +311,18 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
         let Source::File { path } = &ph.source else {
-            skipped.push(json!([id.0, "not a file"]));
+            skipped.push(json!([id.0, "not a file", "not a file"]));
             continue;
         };
         if ph.kind != MediaKind::Raw || ph.format.eq_ignore_ascii_case("DNG") || ph.copy_of.is_some() {
-            skipped.push(json!([
-                id.0,
-                if ph.kind != MediaKind::Raw {
-                    "not a raw photo"
-                } else if ph.copy_of.is_some() {
-                    "a virtual copy"
-                } else {
-                    "already a DNG"
-                }
-            ]));
+            let why = if ph.kind != MediaKind::Raw {
+                "not a raw photo"
+            } else if ph.copy_of.is_some() {
+                "a virtual copy"
+            } else {
+                "already a DNG"
+            };
+            skipped.push(json!([id.0, why, why]));
             continue;
         }
         let copies = copies_by_original.get_or_init(|| {
@@ -328,16 +344,30 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 format!(
                     "DNG cannot preserve the Infrared camera look on {name} (photo {}). Keep the original raw to retain the look, or turn off Infrared camera look before converting.",
                     p.id.0
-                )
+                ),
+                "infrared"
             ]));
             continue;
         }
         // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
         // it) would lose the look without a word
         if let Some(look) = group.clone().find_map(|p| crate::camera_looks::find(&p.develop.profile.id)) {
-            skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
+            skipped.push(json!([
+                id.0,
+                format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name),
+                "measured look"
+            ]));
             continue;
         }
+        // (refused below, once the decoded raw says whether its camera has an offset)
+        let offset = group.clone().find_map(|p| {
+            let look = offset_look(s, p)?;
+            let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+            Some(format!(
+                "DNG cannot preserve the exposure offset that the {look} of {name} (photo {}) gets with an imported camera profile, so it would get darker. Keep the original raw.",
+                p.id.0
+            ))
+        });
         if !prepared {
             s.prepare_dng_save()?;
             prepared = true;
@@ -355,21 +385,21 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, &|dng| {
+        match write_or_find_dng_for(s, path, packet, offset.as_deref(), &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok(((out, info, file), reused, input_hash, image)) => {
+            Ok(((out, info, file), reused, input_hash, image, has_offset)) => {
                 let mut ops = Vec::new();
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
                 if reused && held_in_library(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library"), "DNG in library"]));
                     continue;
                 }
                 if reused && held_in_batch(&out_ref) {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch")]));
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch"), "DNG in batch"]));
                     continue;
                 }
                 // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
@@ -386,14 +416,15 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     if !local.kept.is_empty() {
                         skipped.push(json!([
                             id.0,
-                            format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken")
+                            format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken"),
+                            "DNG in Local"
                         ]));
                         continue;
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
                 let Some(output_hash) = info.content_hash.clone() else {
-                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified")]));
+                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified"), "DNG not verified"]));
                     continue;
                 };
                 let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
@@ -411,11 +442,15 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     input_stamp,
                     output_hash,
                     image: std::sync::Arc::new(image),
+                    has_offset,
                     output,
                     ops,
                 });
             }
-            Err(e) => skipped.push(json!([id.0, e])),
+            Err(e) => {
+                let kind = if offset.is_some_and(|why| why == e) { "exposure offset".to_string() } else { e.replace(path.as_str(), "") };
+                skipped.push(json!([id.0, e, kind]));
+            }
         }
     }
     let mut ops = Vec::new();
@@ -432,7 +467,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     for (plan, stamp) in batch.iter_mut().zip(stamps) {
         let Some(output_stamp) = stamp.filter(|stamp| crate::import::copy_path_stamp(&plan.dng.path) == Some(*stamp)) else {
-            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path)]));
+            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path), "DNG changed"]));
             continue;
         };
         for op in &plan.ops {
@@ -450,6 +485,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         after: output_stamp,
                         hash: plan.output_hash.clone(),
                         image: plan.image.clone(),
+                        has_offset: plan.has_offset,
                     },
                 );
             }
@@ -502,6 +538,38 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
     warnings
 }
 
+/// Do the settings `d` develop a raw of a camera with [`camera_ev_later`](lightcraft_pipeline::default_tone::camera_ev_later)
+/// with that offset, which a DNG of the raw doesn't get? `profile` finds an imported camera profile by its id.
+pub(crate) fn uses_camera_offset(
+    d: &lightcraft_develop::DevelopSettings,
+    profile: impl Fn(&str) -> Option<Arc<lightcraft_raw::dcp::DcpProfile>>,
+) -> bool {
+    lightcraft_pipeline::default_tone::uses_later_ev(d) && profile(&d.profile.id).is_some_and(|dcp| dcp.color.profile.tone_curve.is_none())
+}
+
+/// Is `raw` of a camera whose own files get an exposure offset that a DNG doesn't?
+pub(crate) fn camera_has_offset(raw: &lightcraft_raw::RawImage) -> bool {
+    let name = |v: &Option<String>| v.clone().unwrap_or_default();
+    raw.format != lightcraft_raw::RawFormat::Dng
+        && lightcraft_pipeline::default_tone::camera_ev_later(&name(&raw.metadata.make), &name(&raw.metadata.model)) != 0.0
+}
+
+/// Which look of `p` would lose the camera's exposure offset on a DNG, if its camera has one ([`camera_has_offset`]): the
+/// current settings, the Before side, or a version or History step that can be brought back later.
+pub(crate) fn offset_look(s: &Session, p: &Photo) -> Option<String> {
+    let uses = |d: &lightcraft_develop::DevelopSettings| uses_camera_offset(d, |id| s.media.camera_profile_named(id).map(|(_, dcp)| dcp));
+    if uses(&p.develop) {
+        return Some("current edit".into());
+    }
+    if uses(&s.before_settings(p)) || uses(&p.import_defaults()) {
+        return Some("Before image".into());
+    }
+    if let Some(v) = p.versions.iter().find(|v| uses(&v.settings)) {
+        return Some(format!("version “{}”", v.name));
+    }
+    p.history.iter().any(|h| uses(&h.settings)).then(|| "History".into())
+}
+
 fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
     // Independently relinked copies keep their own source.
     copies.iter().map(Arc::as_ref).filter(move |copy| shares_reload_source(copy, photo)).chain(std::iter::once(photo))
@@ -540,7 +608,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look. → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed. Skip a photo if another photo (including a deleted one) already uses its DNG, or if the photo or a virtual copy sharing its source uses the Infrared camera look, a measured look or an exposure offset a DNG would lose. → {converted: [{id, path, original, reused}], skipped: [[id, reason, kind]] (`kind` is the same for every photo skipped for the same reason), warnings?: [[id, message]]}",
         has_selection,
         convert
     )]
