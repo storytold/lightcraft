@@ -357,7 +357,15 @@ impl Session {
     /// Quiet: the panel calls this for every visible row on every frame, so a preset that falls back
     /// is reported by the `preset.apply` command only ([`Session::preset_composed_reporting`]).
     pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
-        self.preset_composed_reporting(id, preset, amount).map(|(d, _, _)| d)
+        let mut d = self.preset_composed_reporting(id, preset, amount).map(|(d, _, _)| d)?;
+        let photo = self.catalog.photo(id)?;
+        let current = self.develop_of(id)?;
+        if crate::orientation_change(current.orientation, d.orientation).is_some() {
+            let import_has_area = || photo.import_look.as_ref().is_some_and(|l| l.lens_blur.area.is_some());
+            let supplied = crate::Supplied::of_preset(preset, amount, import_has_area);
+            self.turn_kept_geometry(id, photo, Some(&current), supplied, &mut d);
+        }
+        Some(d)
     }
 
     /// [`Self::preset_composed`], and whether the photo kept its own profile because the preset's is made for another
@@ -1494,5 +1502,63 @@ mod tests {
         s.execute("preset.apply", &json!({"id": added[0], "amount": 0})).unwrap();
         let dv = s.develop_of(id).unwrap();
         assert_eq!(dv.crop.aspect, None, "amount 0 gives the import look's free aspect back");
+    }
+
+    /// Issue #7489: preset previews (`preset_composed` / `preset_applied`) must turn kept masks
+    /// and heal spots with the photo when the preset changes orientation, matching `preset.apply`.
+    #[test]
+    fn preset_preview_turns_kept_masks_and_spots_with_orientation() {
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.orientation = lightcraft_geom::Orientation::Normal;
+        let spot = lightcraft_develop::Spot {
+            points: vec![lightcraft_geom::Point::new(0.2, 0.3)],
+            source_offset: Some(lightcraft_geom::Point::new(0.1, 0.0)),
+            ..Default::default()
+        };
+        let mask = lightcraft_develop::Mask {
+            id: 1,
+            name: "Radial".into(),
+            on_photo: true,
+            components: vec![lightcraft_develop::MaskComponent {
+                name: None,
+                op: lightcraft_develop::MaskOp::default(),
+                invert: false,
+                shape: lightcraft_develop::MaskShape::Radial {
+                    center: lightcraft_geom::Point::new(0.2, 0.3),
+                    rx: 0.1,
+                    ry: 0.1,
+                    angle: 0.0,
+                    feather: 0.5,
+                    invert: false,
+                },
+            }],
+            ..Default::default()
+        };
+        d.spots = vec![spot];
+        d.masks = vec![mask];
+        s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Setup".into(), edited: None }).unwrap();
+        let before = s.develop_of(id).unwrap();
+        let rotated = serde_json::to_value(lightcraft_geom::Orientation::Normal.rotated(true)).unwrap();
+        let preset = lightcraft_develop::Preset {
+            id: "user.turn-90".into(),
+            name: "Turn 90".into(),
+            group: "Test".into(),
+            settings: json!({"orientation": rotated}),
+            favorite: false,
+            builtin: false,
+        };
+        let preview = s.preset_composed(id, &preset, 1.0).unwrap();
+        let preview_applied = s.preset_applied(id, &preset, 1.0).unwrap();
+        assert_eq!(preview, preview_applied);
+        assert_ne!(preview.orientation, before.orientation);
+        assert_ne!(preview.masks, before.masks, "kept mask turns in preview");
+        assert_ne!(preview.spots, before.spots, "kept spot turns in preview");
+
+        s.presets.push(preset);
+        s.execute("preset.apply", &json!({"id": "user.turn-90", "ids": [id.0]})).unwrap();
+        let committed = s.develop_of(id).unwrap();
+        assert_eq!(&preview, committed.as_ref(), "preview matches what preset.apply commits");
     }
 }

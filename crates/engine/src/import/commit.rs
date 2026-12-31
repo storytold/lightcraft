@@ -41,7 +41,9 @@ pub(super) struct Transfer {
 pub(super) enum AsDng {
     /// Not asked for, or not a raw to convert.
     No,
-    Yes,
+    /// `offset`: its settings or import look use an exposure offset that only the camera's own files get. If the camera
+    /// has one, which the raw says when it is decoded, the raw is kept.
+    Yes { offset: bool },
     /// Asked for, but the photo's settings or its import look (Before) use the infrared look, which a DNG cannot hold:
     /// the raw is copied as it is.
     LosesInfrared,
@@ -49,13 +51,13 @@ pub(super) enum AsDng {
 
 impl AsDng {
     /// Whether the file of `info` becomes a DNG when that is `asked` for. `infrared`: the photo uses the infrared look.
-    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool) -> Self {
+    pub(super) fn of(asked: bool, info: &ProbeInfo, infrared: impl FnOnce() -> bool, offset: impl FnOnce() -> bool) -> Self {
         if !asked || info.kind != MediaKind::Raw || info.format.eq_ignore_ascii_case("DNG") {
             Self::No
         } else if infrared() {
             Self::LosesInfrared
         } else {
-            Self::Yes
+            Self::Yes { offset: offset() }
         }
     }
 }
@@ -184,7 +186,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut generated_dng = false;
     let mut raw_left = None;
     let mut not_converted = (dng == AsDng::LosesInfrared).then(|| "DNG cannot preserve the Infrared camera look".to_string());
-    let dng = dng == AsDng::Yes;
+    let (dng, offset) = match dng {
+        AsDng::Yes { offset } => (true, offset),
+        AsDng::No | AsDng::LosesInfrared => (false, false),
+    };
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -221,7 +226,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), offset) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -812,8 +817,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    let mut hashes =
-        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    let mut hashes = super::scan::library_hashes(
+        &s.catalog,
+        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)),
+        converted,
+    );
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -1225,8 +1233,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, preset_kept);
                     p.edited = Some(now.clone());
-                    let step =
-                        lightcraft_catalog::HistoryStep { label: format!("Preset: {}", preset.name), settings: p.develop.clone(), start: false };
+                    let step = lightcraft_catalog::HistoryStep {
+                        label: format!("Preset: {}", preset.name),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    };
                     p.history.push(step);
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
@@ -1242,7 +1254,12 @@ pub fn commit_batch(
                     });
                     kept_own_profile = crate::presets::still_kept(kept_own_profile, &before, &p.develop.profile, false);
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: p.develop.clone(), start: false });
+                    p.history.push(lightcraft_catalog::HistoryStep {
+                        label: "Import adjustments".into(),
+                        settings: p.develop.clone(),
+                        start: false,
+                        control: None,
+                    });
                 }
                 auto.warn_missed(id, "settings");
                 report.imported.push(id.0);
@@ -1263,6 +1280,20 @@ pub fn commit_batch(
             }
         }
     }
+    // Capture paths of purged deleted photos before committing so Move keeps any source that Undo
+    // would restore into Recently Deleted (#7205).
+    let purged_paths: Vec<String> = if purge.is_empty() {
+        Vec::new()
+    } else {
+        s.catalog
+            .photos()
+            .filter(|p| purged.contains(&p.id) || p.copy_of.is_some_and(|m| purged.contains(&m)))
+            .filter_map(|p| match &p.source {
+                Source::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));
@@ -1297,7 +1328,7 @@ pub fn commit_batch(
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        finish_moves(s, placed, log0, &mut report);
+        finish_moves(s, placed, log0, &purged_paths, &mut report);
     }
     Ok(report)
 }
@@ -1544,8 +1575,15 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
-/// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
+/// so the log is flushed first. Sources that a purged deleted photo still points to stay too,
+/// because undoing this import restores that record.
+fn finish_moves(
+    s: &mut Session,
+    placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
+    log0: usize,
+    purged_paths: &[String],
+    report: &mut ImportReport,
+) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -1556,6 +1594,8 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         }
         return;
     }
+    let purged_normalized: std::collections::HashSet<String> = purged_paths.iter().map(|old| normalize_import_path(old)).collect();
+    let purged_canonical: std::collections::HashSet<PathBuf> = purged_paths.iter().filter_map(|old| std::fs::canonicalize(old).ok()).collect();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
@@ -1567,6 +1607,23 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
             None => None,
         };
+        let is_purged_source = !purged_paths.is_empty()
+            && (purged_normalized.contains(&normalize_import_path(&from))
+                || (!purged_canonical.is_empty() && std::fs::canonicalize(&from).ok().is_some_and(|path| purged_canonical.contains(&path))));
+        if is_purged_source {
+            let mut reason = match crate::import_move::destination_intact(&p) {
+                Ok(()) => format!(
+                    "a deleted photo still points here if this import is undone: the original stays; the photo uses the copy at {}",
+                    p.dst.display()
+                ),
+                Err(why) => format!("a deleted photo still points here if this import is undone; {why}"),
+            };
+            if let Some(why) = no_backup {
+                reason.push_str(&format!("; it has no backup copy ({why})"));
+            }
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         if let Some(why) = no_backup {
             let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });

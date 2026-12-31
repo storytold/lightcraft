@@ -1,6 +1,6 @@
 //! Real Import-parent recipe input, not direct recipe/name setters. No app logic/import worker tick.
 use super::{ImportDialog, LightcraftApp, body};
-use crate::headless::HeadlessView;
+use crate::headless::{HeadlessView, typed_decimal};
 use crate::state::Dialog;
 use egui::{Event, Key, Modifiers, PointerButton, Rect};
 use lightcraft_engine::import::ImportCandidate;
@@ -249,7 +249,7 @@ fn recipe_review_change_reset_and_confirm_preserve_the_exact_queued_recipe() {
     let track = r.reveal("slider:light.exposure");
     r.click_at(egui::pos2(track.left() + track.width() * 0.8, track.center().y));
     assert!(r.draft().recipe.get("light.exposure").is_some_and(|v| *v > 0.0 && *v <= 5.0), "real SDK track changes the draft");
-    r.edit("sliderValue:light.exposure", "1.25");
+    r.edit("sliderValue:light.exposure", &typed_decimal("1.25"));
     r.edit("sliderValue:light.contrast", "17");
     assert_eq!(super::recipe_items(&r.draft().recipe), json!([{"id":"light.contrast","value":17.0},{"id":"light.exposure","value":1.25}]));
     // The SDK track's existing double-click reset, not an invented Reset control or setter.
@@ -271,7 +271,7 @@ fn recipe_review_return_to_default_omits_recipe_from_confirmed_import_payload() 
     let mut r = Review::new();
     let before = r.document();
     r.open();
-    r.edit("sliderValue:light.exposure", "0.75");
+    r.edit("sliderValue:light.exposure", &typed_decimal("0.75"));
     assert_eq!(r.draft().recipe.get("light.exposure"), Some(&0.75));
     r.edit("sliderValue:light.exposure", "0");
     assert!(r.draft().recipe.is_empty(), "default removes the entry, it must not become an explicit zero edit");
@@ -293,7 +293,7 @@ fn recipe_review_save_eligibility_and_trimmed_recipe_execute_once_without_import
     r.click("button:importRecipeSave");
     assert_eq!(r.app.session.presets.len(), count, "a typed name without recipe cannot save");
     assert_eq!(r.app.session.journal.len(), journal);
-    r.edit("sliderValue:light.exposure", "0.5");
+    r.edit("sliderValue:light.exposure", &typed_decimal("0.5"));
     r.edit("field:importRecipeName", "   ");
     assert_eq!(r.draft().recipe_name, "   ");
     assert_eq!(r.draft().recipe.get("light.exposure"), Some(&0.5));
@@ -330,7 +330,7 @@ fn recipe_review_cancel_after_real_edits_discards_unsaved_recipe_and_preserves_s
     let journal = r.app.session.journal.clone();
     let paths = r.draft().selected_paths();
     r.open();
-    r.edit("sliderValue:light.exposure", "0.5");
+    r.edit("sliderValue:light.exposure", &typed_decimal("0.5"));
     r.edit("sliderValue:color.vibrance", "20");
     r.edit("field:importRecipeName", "Never saved");
     let recipe = r.draft().recipe.clone();
@@ -356,7 +356,8 @@ fn recipe_review_cancel_after_real_edits_discards_unsaved_recipe_and_preserves_s
 fn recipe_expanded_body_measurement_keeps_draft_focus_and_registry_private() {
     let mut r = Review::new();
     r.open();
-    r.edit("sliderValue:light.exposure", "0.75");
+    r.edit("sliderValue:light.exposure", &typed_decimal("0.75"));
+    assert_eq!(r.draft().recipe.get("light.exposure"), Some(&0.75));
     r.edit("field:importRecipeName", "Untouched");
     let before = r.draft().clone();
     let document = r.document();

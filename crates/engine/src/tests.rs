@@ -19,6 +19,7 @@ mod constrain_crop;
 mod crop_angle;
 mod crop_aspect;
 mod crop_aspects;
+mod crop_wrong_size;
 mod cube_browser_bench;
 mod cube_profiles;
 mod custom_order;
@@ -973,16 +974,23 @@ fn mixer_neutral_pick_neutralizes_and_composes_as_one_undo_step() {
     assert_eq!(active_dev(&s).light.exposure, 0.0);
 }
 
-/// Issue #2158: when the pick's mixer has to scale down to fit the ±200 % sliders, the photo comes
-/// out darker by the stops the result reports (`darker`), Exposure is left alone (testers of the PR:
-/// a raise piled up with every pick), and raising Exposure by exactly that much, as the picker's
-/// message suggests, gives the spot its brightness back as a neutral grey.
-#[test]
-fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
+/// The setup of the scaled-down pick: the demo photo under `process`, its spot, and how that spot's render reads.
+struct ScaledPick {
+    s: Session,
+    id: lightcraft_catalog::PhotoId,
+    size: (usize, usize),
+    spot: (f64, f64),
+    /// The spot's rendered luminance on the 0..255 scale.
+    luma: Box<dyn Fn(&mut Session) -> f32>,
+}
+
+fn scaled_pick(process: lightcraft_develop::Process) -> ScaledPick {
     use crate::media::SourceLevel;
 
     let mut s = demo();
     let id = s.active().unwrap();
+    let d = lightcraft_develop::DevelopSettings { process: process.version(), ..active_dev(&s) };
+    s.set_develop(id, d, "Process").unwrap();
     // a warm white balance on the raw demo photo pushes its bright spots far enough apart in the
     // channels that a pick cannot stay inside ±200 % — the infrared situation
     s.execute("develop.wb", &json!({"mode": "custom", "temp": 2000.0, "tint": 0.0})).unwrap();
@@ -1021,7 +1029,7 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     // the render's 8-bit pixel, decoded back to linear and read as Rec.709 luminance on the 0..255
     // scale: the scale that "brightness kept" is true in (an sRGB-encoded colour of the same linear
     // luminance as a grey encodes to a lower encoded luma, so the encoded luma would misreport)
-    let render_luma = |s: &mut Session| {
+    let luma = Box::new(move |s: &mut Session| {
         let r = s.render_now(id, o.width, o.height).unwrap();
         let c = rendered_spot(&r.image, x, y);
         let lin = |v: u8| {
@@ -1029,7 +1037,18 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
             (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) * 255.0
         };
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
-    };
+    });
+    ScaledPick { s, id, size: (o.width, o.height), spot: (x, y), luma }
+}
+
+/// Issue #2158: when the pick's mixer has to scale down to fit the ±200 % sliders, the photo comes
+/// out darker by the stops the result reports (`darker`), Exposure is left alone (testers of the PR:
+/// a raise piled up with every pick), and raising Exposure by exactly that much, as the picker's
+/// message suggests, gives the spot its brightness back as a neutral grey.
+#[test]
+fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
+    // (V48 shows this spot at its luminance; from V52 it is past the display peak and shown darker, see below)
+    let ScaledPick { mut s, id, size, spot: (x, y), luma: render_luma } = scaled_pick(lightcraft_develop::Process::V48);
     let before = render_luma(&mut s);
 
     let r = s.execute("develop.mixerNeutralPick", &json!({"x": x, "y": y})).unwrap();
@@ -1042,7 +1061,7 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     // darker, and neutral
     let after = render_luma(&mut s);
     assert!(after < before - 2.0, "the scale-down shows: {before} -> {after}");
-    let r2 = s.render_now(id, o.width, o.height).unwrap();
+    let r2 = s.render_now(id, size.0, size.1).unwrap();
     let c = rendered_spot(&r2.image, x, y);
     assert!(c[0].abs_diff(c[1]).max(c[1].abs_diff(c[2])) <= 3, "and it is neutral: {c:?}");
 
@@ -1059,6 +1078,28 @@ fn mixer_neutral_pick_says_how_much_darker_when_it_scales_down() {
     assert_eq!(d.light.exposure, 0.0);
     let undone = render_luma(&mut s);
     assert!((undone - before).abs() <= 1.0, "the render is back to where it was: {before} -> {undone}");
+}
+
+/// #5368: on V52 the same saturated spot starts out darker than its luminance, so the pick's lost gain shows less, or
+/// not at all: `darker` is the mixer's gain reduction, not a promise about the look. The pick itself and where the spot
+/// ends up are V48's.
+#[test]
+fn mixer_neutral_pick_on_a_saturated_spot_reports_the_gain_not_the_look() {
+    let pick = |process| {
+        let ScaledPick { mut s, id, size, spot: (x, y), luma } = scaled_pick(process);
+        let before = luma(&mut s);
+        let r = s.execute("develop.mixerNeutralPick", &json!({"x": x, "y": y})).unwrap();
+        let after = luma(&mut s);
+        let c = rendered_spot(&s.render_now(id, size.0, size.1).unwrap().image, x, y);
+        assert!(c[0].abs_diff(c[1]).max(c[1].abs_diff(c[2])) <= 3, "{process:?}: neutral: {c:?}");
+        (before, after, r)
+    };
+    let (old_before, old_after, old) = pick(lightcraft_develop::Process::V48);
+    let (before, after, new) = pick(lightcraft_develop::Process::V52);
+    assert!(new["scaled"].as_f64().is_some_and(|f| f < 1.0), "{new}");
+    assert_eq!((&new["scaled"], &new["darker"]), (&old["scaled"], &old["darker"]));
+    assert!((after - old_after).abs() <= 2.0, "as bright as V48's: {old_after} vs {after}");
+    assert!(before - after < old_before - old_after - 2.0, "the drop shows less: V48 {old_before} -> {old_after}, V52 {before} -> {after}");
 }
 
 /// Issue #2158: a pick with the Channel Mixer section's eye off switches the section on in the same
@@ -1739,6 +1780,27 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     s.execute("beforeAfter.resetBefore", &json!({})).unwrap();
     let k2 = s.render_job(id, 64, 64, true, true).unwrap().key;
     assert_ne!(k1, k2);
+}
+
+/// Two versions can have one name (made from two steps called "Exposure"): `index` sets the one that was picked.
+#[test]
+fn before_can_be_set_from_a_version_whose_name_another_one_has() {
+    let mut s = demo();
+    for exposure in [1.0, 2.0] {
+        s.execute("develop.set", &json!({"values": {"light.exposure": exposure}})).unwrap();
+        s.execute("version.create", &json!({"name": "Exposure"})).unwrap();
+    }
+    let before = |s: &Session| s.before_settings(s.catalog.photo(s.active().unwrap()).unwrap()).light.exposure;
+    for (index, exposure) in [(json!(1), 2.0), (json!(0), 1.0), (json!(1.0), 2.0)] {
+        s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": index})).unwrap();
+        assert_eq!(before(&s), exposure);
+    }
+    // an index that names no version is refused, whatever name comes with it
+    for index in [json!(2), json!("1")] {
+        assert!(s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": index, "name": "Exposure"})).is_err());
+    }
+    s.execute("beforeAfter.setBefore", &json!({"source": "version", "name": "Exposure"})).unwrap();
+    assert_eq!(before(&s), 1.0, "by name alone: the first one called so");
 }
 
 /// Copy Before to After and Swap give the photo what the Before side shows: the before settings in
@@ -2785,6 +2847,91 @@ fn color_range_sampling_selects_the_clicked_colour() {
     assert!(s.execute("mask.sampleColor", &json!({"x": 1.5, "y": 0.5})).is_err());
 }
 
+#[test]
+fn color_range_sampling_selects_the_glowing_colour() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_pipeline::{MaskView, Overlay};
+    use lightcraft_raster::Rgb32f;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "gray.png".into() }, "gray.png", "PNG", 48, 48, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = Selection::single(id);
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::filled(48, 48, [0.25; 3])));
+
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    let mask_id = s.develop_of(id).unwrap().masks[0].id as u16;
+    let mask_centre = |s: &mut Session| {
+        let job = s.render_job(id, 48, 48, false, true).unwrap().with_overlay(Overlay::Mask {
+            id: mask_id,
+            view: MaskView::WhiteOnBlack,
+            color: [255, 0, 0],
+            opacity: 100,
+        });
+        let image = job.run().rendered.unwrap().image;
+        image.data[(image.height / 2) * image.width + image.width / 2][0]
+    };
+    let point = json!({"x": 0.5, "y": 0.5});
+    s.execute("mask.sampleColor", &point).unwrap();
+    s.execute("develop.set", &json!({"values": {"effects.glow.amount": 100, "effects.glow.range": 100}})).unwrap();
+
+    let area = json!({"x": 0.4, "y": 0.4, "x2": 0.6, "y2": 0.6});
+    for (kind, pick) in [("point", point), ("area", area)] {
+        let stale = mask_centre(&mut s);
+        assert!(stale < 100, "the pre-Glow sample falls out of range: {stale}");
+        s.execute("mask.sampleColor", &pick).unwrap();
+        let centre = mask_centre(&mut s);
+        assert!(centre > 200, "the {kind} pick selects the centre with Glow active: {centre}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn color_range_sampling_uses_the_lens_blur_guide() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use lightcraft_raster::Rgb32f;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "gray.png".into() }, "gray.png", "PNG", 48, 48, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.selection = Selection::single(id);
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(Rgb32f::filled(48, 48, [0.25; 3])));
+
+    let add_mask = |s: &mut Session| {
+        s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        s.active_mask.unwrap()
+    };
+    let (local, focus, ordinary) = (add_mask(&mut s), add_mask(&mut s), add_mask(&mut s));
+    s.execute("mask.adjust", &json!({"id": local, "values": {"lens_blur": 60}})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"lens_blur": {"enabled": true, "amount": 60, "focus_mask": focus}}})).unwrap();
+
+    let pick = |s: &mut Session, id, area| {
+        let mut params = json!({"id": id, "x": 0.5, "y": 0.5});
+        if area {
+            params["x2"] = json!(0.6);
+            params["y2"] = json!(0.6);
+        }
+        s.execute("mask.sampleColor", &params).unwrap()["samples"].clone()
+    };
+    for id in [local, focus, ordinary] {
+        s.execute("develop.set", &json!({"values": {"effects.glow.amount": 0, "effects.glow.range": 100}})).unwrap();
+        let before = [pick(&mut s, id, false), pick(&mut s, id, true)];
+        assert!(before.iter().all(|samples| samples.as_array().unwrap().len() == 1));
+
+        s.execute("develop.set", &json!({"values": {"effects.glow.amount": 100}})).unwrap();
+        let after = [pick(&mut s, id, false), pick(&mut s, id, true)];
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(before == after, id != ordinary, "Glow changes only the ordinary mask's picks");
+        }
+    }
+}
+
 /// Colour range: an area samples the colours under it, replacing the samples or (⇧) adding what
 /// they don't cover yet, in one undo step.
 #[test]
@@ -3165,6 +3312,73 @@ fn curve_reset_by_channel_and_whole() {
     s.execute("curve.reset", &json!({})).unwrap();
     assert_eq!(active_dev(&s).curve, lightcraft_develop::ToneCurve::default());
     assert!(s.execute("curve.reset", &json!({"channel": "alpha"})).is_err());
+}
+
+#[test]
+fn a_masks_local_curve_through_the_curve_commands() {
+    let mut s = demo();
+    let s_curve = json!([[0.0, 0.0], [0.25, 0.15], [0.75, 0.85], [1.0, 1.0]]);
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let ids: Vec<u32> = active_dev(&s).masks.iter().map(|m| m.id).collect();
+    let curve_of = |s: &crate::Session, k: usize| active_dev(s).masks[k].curve.clone();
+    // a channel of one mask's curve: the other mask and the photo's Tone Curve stay linear
+    s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": ids[0]})).unwrap();
+    s.execute("develop.curve", &json!({"channel": "master", "points": [[0.0, 0.1], [1.0, 1.0]], "mask": ids[0]})).unwrap();
+    assert_eq!(curve_of(&s, 0).red.len(), 4);
+    assert_eq!(curve_of(&s, 0).master.len(), 2);
+    assert!(curve_of(&s, 1).is_empty());
+    assert_eq!(active_dev(&s).curve, lightcraft_develop::ToneCurve::default());
+    // one undo step per change
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(curve_of(&s, 0).master.is_empty() && curve_of(&s, 0).red.len() == 4);
+    // a malformed point refuses the request: the mask's curve and the Tone Curve stay as they were
+    let before = active_dev(&s);
+    for bad in [json!([[0.5, "x"]]), json!([[0.0, 0.0], [0.5]]), json!([[0.0, 0.0], {"x": 1}]), json!([[0.0, 0.0, 1.0]])] {
+        assert!(s.execute("develop.curve", &json!({"channel": "red", "points": bad, "mask": ids[0]})).is_err(), "{bad}");
+        assert!(s.execute("develop.curve", &json!({"channel": "red", "points": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(active_dev(&s), before, "nothing changed");
+    // what isn't a mask's curve is refused, nothing changed
+    assert!(s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": 99})).is_err());
+    assert!(s.execute("develop.curve", &json!({"channel": "parametric", "points": s_curve, "mask": ids[0]})).is_err());
+    assert!(s.execute("develop.curve", &json!({"channel": "red", "points": s_curve, "mask": "first"})).is_err());
+    assert!(s.execute("curve.reset", &json!({"channel": "parametric", "mask": ids[0]})).is_err());
+    assert_eq!(active_dev(&s), before);
+    // presets: applied to, matched on and saved from a mask's curve
+    s.execute("curve.applyPreset", &json!({"name": "Strong Contrast", "mask": ids[1]})).unwrap();
+    assert_eq!(s.execute("curve.presets", &json!({"mask": ids[1]})).unwrap()["current"], "Strong Contrast");
+    assert_eq!(s.execute("curve.presets", &json!({})).unwrap()["current"], "Linear", "the photo's curve is untouched");
+    assert!(active_dev(&s).curve.master.is_empty());
+    let reply = s.execute("curve.savePreset", &json!({"name": "Red Lift", "mask": ids[0]})).unwrap();
+    assert_eq!(reply["current"], "Red Lift", "the mask's curve is the one matched, not the photo's");
+    let saved = s.curve_presets.iter().find(|p| p.name == "Red Lift").unwrap().clone();
+    assert_eq!((saved.red.len(), saved.master.len()), (4, 0));
+    s.execute("curve.applyPreset", &json!({"name": "Red Lift"})).unwrap();
+    assert_eq!(active_dev(&s).curve.red.len(), 4, "a mask's curve as a preset for the Tone Curve");
+    // points on the diagonal that stop short of a corner are a curve, not Linear: saved and applied as they are
+    let inset = json!([[0.25, 0.25], [1.0, 1.0]]);
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let third = active_dev(&s).masks[2].id;
+    s.execute("develop.curve", &json!({"channel": "master", "points": inset, "mask": third})).unwrap();
+    assert_ne!(s.execute("curve.presets", &json!({"mask": third})).unwrap()["current"], "Linear");
+    s.execute("curve.savePreset", &json!({"name": "Inset", "mask": third})).unwrap();
+    s.execute("curve.reset", &json!({"mask": third})).unwrap();
+    s.execute("curve.applyPreset", &json!({"name": "Inset", "mask": third})).unwrap();
+    assert_eq!(curve_of(&s, 2).master.first().map(|p| (p.x, p.y)), Some((0.25, 0.25)));
+    assert_eq!(s.execute("curve.presets", &json!({"mask": third})).unwrap()["current"], "Inset");
+    // reset: the RGB curve by each name the Tone Curve's reset takes, another channel, then all of it
+    for name in ["master", "rgb", "luma"] {
+        s.execute("develop.curve", &json!({"channel": "master", "points": s_curve, "mask": ids[0]})).unwrap();
+        assert_eq!(curve_of(&s, 0).master.len(), 4);
+        s.execute("curve.reset", &json!({"channel": name, "mask": ids[0]})).unwrap();
+        assert!(curve_of(&s, 0).master.is_empty() && curve_of(&s, 0).red.len() == 4, "{name} resets the RGB curve only");
+    }
+    s.execute("curve.reset", &json!({"channel": "red", "mask": ids[0]})).unwrap();
+    assert!(curve_of(&s, 0).is_empty());
+    s.execute("curve.reset", &json!({"mask": ids[1]})).unwrap();
+    assert!(curve_of(&s, 1).is_empty());
+    assert_eq!(active_dev(&s).curve.red.len(), 4, "the Tone Curve stays");
 }
 
 #[test]

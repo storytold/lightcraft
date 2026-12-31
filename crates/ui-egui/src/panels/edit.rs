@@ -60,7 +60,8 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
     value_keys::guard(app, ctx);
 }
 
-use curve::curve_editor;
+pub use curve::MaskCurveDrag;
+pub(crate) use curve::{CurveTarget, curve_editor, frame_begin as curve_frame_begin};
 use grading::grading;
 pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
@@ -245,6 +246,56 @@ fn vignette_style(
     if interactive && app.session.active() == Some(owner) { picked.and_then(|index| styles.get(index).map(|(style, _, _)| *style)) } else { None }
 }
 
+/// Effects > Glow: Amount, then the style and its sliders, disabled until Amount is above zero.
+fn glow(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, owner: PhotoId) {
+    use craft::ui::contract::Entry;
+    use lightcraft_develop::GlowStyle as G;
+
+    sub_title(ui, crate::i18n::tr("Glow"));
+    control(app, ui, d, "effects.glow.amount", true);
+    let on = d.effects.glow.amount > 0.0;
+    let style = d.effects.glow.style;
+    let styles = [
+        (G::Bloom, "bloom", "Bloom"),
+        (G::Diffusion, "diffusion", "Diffusion"),
+        (G::Halation, "halation", "Halation"),
+        (G::Motion, "motion", "Motion"),
+        (G::Streak, "streak", "Streak"),
+    ];
+    let entries: Vec<_> = styles.iter().map(|(_, key, label)| Entry::new((*key).to_owned(), crate::i18n::tr(label).to_owned())).collect();
+    let current = styles.iter().find(|(s, ..)| *s == style).map_or("bloom", |(_, key, _)| *key).to_owned();
+    let picked = egui::Frame::NONE
+        .inner_margin(panel_row(ui))
+        .show(ui, |ui| {
+            if !on || app.session.active() != Some(owner) {
+                ui.disable();
+            }
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tr("Style"));
+                let width = ui.available_width();
+                crate::widgets::select(ui, "dropdown:glowStyle", crate::i18n::tr("Style"), current, &entries, None, Some(width))
+            })
+            .inner
+        })
+        .inner;
+    if let Some(key) = picked
+        && app.session.active() == Some(owner)
+    {
+        // a refused command is reported by `run`; the next frame shows the style still in effect
+        let _ = app.run("develop.merge", json!({"settings": {"effects": {"glow": {"style": key}}}, "label": "Glow Style"}));
+    }
+    for c in ["effects.glow.range", "effects.glow.spread", "effects.glow.warmth"] {
+        control(app, ui, d, c, on);
+    }
+    for c in ["effects.glow.direction", "effects.glow.softness"] {
+        if matches!(style, G::Motion | G::Streak) {
+            control(app, ui, d, c, on);
+        } else {
+            end_hidden_drag(app, c);
+        }
+    }
+}
+
 /// How wide each of three radio choices in a row of `width` is: room for its own label, with the rest shared equally,
 /// so a longer word isn't broken while its neighbours have room to spare. Equal thirds when the labels don't all fit.
 fn choice_widths(ui: &egui::Ui, width: f32, labels: [&str; 3]) -> [f32; 3] {
@@ -348,6 +399,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if let Some(why) = &preview_only {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| preview_only_panel_notice(app, ui, "edit", id, why));
     }
+    super::negative::edit_link(app, ui, &d);
     let n = app.session.selection.ids.len();
     if n > 1 && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
         quick_develop(app, ui, n);
@@ -482,38 +534,39 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.toggle_flyout("curve");
         }
         if open {
-            curve_editor(app, ui, id, d);
+            curve_editor(app, ui, id, d, CurveTarget::Photo);
         }
         ui.add_space(gap.section);
     });
     let bw = crate::is_bw(&d);
     section(app, ui, &d, "color", if bw { "Black & White" } else { "Color" }, |app, ui, d| {
         // White balance row
-        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        // the eyedropper's glyph sits inside its button, so the button starts a little left to line up with the labels
+        let mut margin = panel_row(ui);
+        margin.left -= gap.inline as i8;
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-                color_controls::preset(app, ui, d.wb.mode);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let active = app.ui.tool == "wbPicker";
-                    if crate::widgets::icon_button(
-                        ui,
-                        "wbPicker",
-                        Icon::Picker,
-                        vec2(28.0, 28.0),
-                        active,
-                        true,
-                        crate::i18n::tr("White Balance Selector (W)"),
-                    )
-                    .clicked()
-                    {
-                        if active {
-                            app.ui.tool.clear();
-                        } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
-                            // the same as W: from Compare, Survey or the grid it opens the photo in Detail
-                            app.toast(ui.ctx(), e);
-                        }
+                ui.spacing_mut().item_spacing.x = gap.inline;
+                let active = app.ui.tool == "wbPicker";
+                if crate::widgets::icon_button(
+                    ui,
+                    "wbPicker",
+                    Icon::Picker,
+                    vec2(28.0, 28.0),
+                    active,
+                    true,
+                    crate::i18n::tr("White Balance Selector (W)"),
+                )
+                .clicked()
+                {
+                    if active {
+                        app.ui.tool.clear();
+                    } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
+                        // the same as W: from Compare, Survey or the grid it opens the photo in Detail
+                        app.toast(ui.ctx(), e);
                     }
-                });
+                }
+                color_controls::preset(app, ui, d.wb.mode);
             });
         });
         if app.ui.tool == "wbPicker" {
@@ -579,6 +632,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ["grain.amount", "grain.size", "grain.roughness"] {
             control(app, ui, d, c, c == "grain.amount" || grainy);
         }
+        glow(app, ui, d, id);
         ui.add_space(gap.section);
     });
     section(app, ui, &d, "detail", "Detail", |app, ui, d| {
@@ -728,17 +782,21 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         return;
     }
     let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
-    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    // the list changes with the photo, its camera, the lens database in use and its order, and is asked for only then
+    let order = match app.ui.settings.lens_order {
+        lightcraft_engine::lens_profiles::LensOrder::Name => "name",
+        lightcraft_engine::lens_profiles::LensOrder::MakerFocal => "maker",
+    };
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation(), order).hash(&mut h);
         h.finish()
     };
     let picked = ui
         .vertical(|ui| {
             lens_profile_picker::show(ui, key, chosen, || {
-                app.run("lens.profiles", json!({"id": id.0}))
+                app.run("lens.profiles", json!({"id": id.0, "order": order}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
                     .unwrap_or_default()

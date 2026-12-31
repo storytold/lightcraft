@@ -1,4 +1,4 @@
-//! Layout pieces of the Masking panel: the overlay row and the foldable groups of a mask's sliders.
+//! Layout pieces of the Masking panel: the overlay row and foldable groups of mask adjustments.
 
 use craft::theme::TypeRole;
 use egui::{Rect, Stroke, pos2, vec2};
@@ -23,7 +23,8 @@ pub(super) struct Group {
     pub sliders: &'static [&'static str],
 }
 
-/// The groups, in the order the panel shows them. Lens Blur has its own block.
+/// The groups of sliders, in the order the panel shows them ([`groups`] puts the Curve after Light). Lens Blur has its
+/// own block.
 pub(super) const GROUPS: &[Group] = &[
     Group { id: "maskLight", title: "Light", section: "tone", sliders: &["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] },
     Group { id: "maskColor", title: "Color", section: "color", sliders: &["temp", "tint", "hue", "saturation"] },
@@ -36,32 +37,52 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
     group.sliders.iter().filter_map(|id| LOCAL.iter().find(|s| s.id == *id))
 }
 
+/// The group of the mask's Curve, after Light; closed at first.
+pub(super) const CURVE_GROUP: &str = "maskCurve";
+
 /// The group of the mask's Point Color, after the sliders' groups; closed at first.
 pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
 
-/// The groups of sliders, each open one with its sliders, then the Point Color group.
+/// The groups of sliders, each open one with its sliders, with the Curve after Light, then the Point Color group.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let changed = group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON);
-        if group_header(app, ui, m, (group.id, group.title, group.section), changed, false) {
+        if group_header(app, ui, m, (group.id, group.title, group.section), changed, Some(false)) {
             for s in group_specs(group) {
                 mask_local_scalar(app, ui, (photo, m.id), s, local_get(&m.adjust, s.id));
             }
         }
+        if group.id == "maskLight" {
+            curve_group(app, ui, photo, m);
+        }
     }
     if app.session.active() == Some(photo) && app.session.active_mask == Some(m.id) {
+        let bw = app.session.develop_of(photo).is_some_and(|d| crate::is_bw(&d));
         ui.push_id((super::mixer::GROUP, app.session.library_generation(), photo, m.id), |ui| {
-            if group_header(app, ui, m, (super::mixer::GROUP, "Color Mixer", "mixer"), !m.mixer.is_neutral(), true) {
-                super::mixer::show(app, ui, photo, m.id);
+            if group_header(app, ui, m, (super::mixer::GROUP, "Color Mixer", "mixer"), !bw && !m.mixer.is_neutral(), (!bw).then_some(true)) {
+                if bw {
+                    ui.label(crate::i18n::tr("Color Mixer has no effect in black and white."));
+                }
+                ui.add_enabled_ui(!bw, |ui| super::mixer::show(app, ui, photo, m.id));
             }
         });
     }
-    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty(), false);
+    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty(), Some(false));
     if open {
         super::super::edit::mask_point_color(app, ui, m.id, &m.point_colors);
     } else if app.ui.tool == "maskPointColor" {
         // the eyedropper only lives while its block is shown
         app.ui.tool.clear();
+    }
+}
+
+/// The mask's own point curves: the Tone Curve's editor, for the mask.
+fn curve_group(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
+    use super::super::edit::{CurveTarget, curve_editor};
+    if group_header(app, ui, m, (CURVE_GROUP, "Curve", "curve"), !m.curve.is_identity(), Some(false))
+        && let Some(d) = app.session.develop_of(photo)
+    {
+        curve_editor(app, ui, photo, &d, CurveTarget::Mask(m.id));
     }
 }
 
@@ -74,14 +95,14 @@ fn group_header(
     m: &Mask,
     (id, title, section): (&str, &str, &str),
     changed: bool,
-    always_show_eye: bool,
+    always_show_eye: Option<bool>,
 ) -> bool {
     let open = app.ui.mask_group_open(id);
     let on = m.section_enabled(section);
-    let (head, toggled) = if always_show_eye {
+    let (head, toggled) = if always_show_eye == Some(true) {
         crate::widgets::section_header_with_eye(ui, id, title, open, on)
     } else {
-        crate::widgets::section_header(ui, id, title, open, Some(on), false)
+        crate::widgets::section_header(ui, id, title, open, always_show_eye.map(|_| on), false)
     };
     if !open && changed {
         changed_mark(ui, head.rect, id);

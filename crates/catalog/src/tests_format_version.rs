@@ -1,9 +1,13 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{FORMATS, LOG, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{
+    COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record,
+    has_history_provenance,
+};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
+use lightcraft_geom::Point;
 
 fn photo(c: &mut Catalog) -> Op {
     let id = c.alloc_photo_id();
@@ -96,6 +100,111 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(p.preview_checked, "");
     assert_eq!(r.upgraded_from, Some(6));
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
+}
+
+/// A local Curve with RGB and blue points.
+fn mask_curve() -> lightcraft_develop::PointCurves {
+    lightcraft_develop::PointCurves {
+        master: vec![Point::new(0.0, 0.0), Point::new(0.5, 0.62), Point::new(1.0, 1.0)],
+        blue: vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)],
+        ..Default::default()
+    }
+}
+
+/// A library from before `Mask.curve` (its masks have none) opens as it was and is rewritten in this build's format;
+/// a library with a mask curve keeps the curve across an unrelated op and the next snapshot.
+#[test]
+fn mask_curve_survives_open_op_and_snapshot() {
+    let mut c = Catalog::new();
+    let op = photo(&mut c);
+    c.apply(op).unwrap();
+    let id = c.photos().next().unwrap().id;
+    let mut plain = DevelopSettings::default();
+    plain.masks.push(Mask { id: 1, ..Mask::default() });
+    c.apply(Op::SetDevelop { id, settings: Arc::new(plain), label: "Mask".into(), edited: None }).unwrap();
+
+    // a mask without a curve is upgraded to the current format
+    assert!(!serde_json::to_string(&c.photo(id).unwrap().develop.masks[0]).unwrap().contains("curve"), "an empty curve isn't written");
+    let m = MemStore::new();
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    m.set(SNAPSHOT, snap_at(previous, &c, ""));
+    let (_, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(previous));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!(loaded.to_snapshot(), c.to_snapshot());
+
+    // the current format: a mask curve is kept across an unrelated op and a snapshot
+    let want = mask_curve();
+    let curved = DevelopSettings { masks: vec![Mask { id: 1, curve: want.clone(), ..Default::default() }], ..Default::default() };
+    c.apply(Op::SetDevelop { id, settings: Arc::new(curved), label: "Curve".into(), edited: None }).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(VERSION, &c, ""));
+    let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert_eq!(loaded.photo(id).unwrap().develop.masks[0].curve, want);
+    let mut loaded = loaded;
+    let op = Op::SetRating { id, rating: 5 };
+    j.append(std::slice::from_ref(&op)).unwrap();
+    loaded.apply(op).unwrap();
+    j.snapshot(&loaded).unwrap();
+    drop(j);
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    let (_, reread, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (0, None));
+    assert_eq!(reread.photo(id).unwrap().rating, 5);
+    assert_eq!(reread.photo(id).unwrap().develop.masks[0].curve, want);
+}
+
+/// A library of format `from` with a folder label (a record without `made`) opens as it was and is
+/// rewritten in the current format; a folder made afterwards is saved with it. A build of format
+/// `from` then refuses the library by the rule `newer_snapshot_is_refused_untouched` tests.
+fn folder_records_library_is_upgraded(from: u32) {
+    let (mut base, _, _) = legacy_parts();
+    let op = base.folder_label_op("/p", Some(ColorLabel::Red));
+    base.apply(op).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":{from},\"seq\":3,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes());
+    m.set(LOG, Vec::new());
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(from));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!(c.folder_color_label("/p"), Some(ColorLabel::Red));
+    assert!(!c.holds_made_folder("/p"), "no folder was made in a v{from} library");
+    let made = c.folder_made_op("/p/new");
+    c.apply(made.clone()).unwrap();
+    j.append(&[made]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let (_, reopened, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert!(reopened.holds_made_folder("/p/new"));
+    assert_eq!(reopened.folder_color_label("/p"), Some(ColorLabel::Red));
+    // a build of format `from` refuses a snapshot above it
+    assert!(snapshot_version(&m) > u64::from(from));
+}
+
+#[test]
+fn v12_library_with_folder_records_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(12);
+}
+
+#[test]
+fn v13_library_with_folder_records_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(13);
+}
+
+/// Format 38 introduced a mask's Curve. A format 38 library with a folder label still
+/// upgrades and keeps the label when a new folder is made.
+#[test]
+fn v38_library_written_without_made_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(38);
+}
+
+/// Format 40 is the last one written before `FolderRecord.made`: such a library has no `made`
+/// and is upgraded on open.
+#[test]
+fn v40_library_written_without_made_is_upgraded_and_the_new_format_is_refused_by_older_builds() {
+    folder_records_library_is_upgraded(40);
 }
 
 #[test]
@@ -474,7 +583,7 @@ fn v14_denoiser_is_pinned_during_upgrade_and_only_once() {
 
     let mut step = DevelopSettings::default();
     step.enhance.denoise_on = Some(true);
-    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false } };
+    let op = Op::PushHistory { id: id2, step: HistoryStep { label: "Denoise".into(), settings: Arc::new(step), start: false, control: None } };
     let m = MemStore::new();
     let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot()).into_bytes();
     m.set(SNAPSHOT, old.clone());
@@ -637,7 +746,12 @@ fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
     let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
     let mut tail = log.lines().rev();
     let (protected_batch, protected_ring) = (tail.next().unwrap(), tail.next().unwrap());
-    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &circle), "a circle stays readable");
+    // (a library left behind gets whole records)
+    let whole_circle = {
+        let _full = crate::stored::writing_full();
+        encode_record(seq + 1, &circle)
+    };
+    assert_eq!(tail.next().unwrap(), whole_circle, "a circle stays readable");
     for (line, op) in [(protected_ring, &ring), (protected_batch, &batch)] {
         assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
         let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
@@ -650,6 +764,42 @@ fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
     crashed.set(LOG, log.into_bytes());
     let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
     assert_eq!(reopened.photo(id).unwrap().develop.lens_blur.bokeh, Bokeh::CatEye);
+}
+
+#[test]
+fn a_made_folder_is_protected_while_the_library_is_in_its_old_format() {
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":40,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let labelled = catalog.folder_label_op("/p", Some(ColorLabel::Red));
+    catalog.apply(labelled.clone()).unwrap();
+    let made = catalog.folder_made_op("/p/new");
+    let batch = Op::Batch { ops: vec![catalog.folder_made_op("/p/other")] };
+    catalog.apply(made.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[labelled.clone(), made.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_made) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &labelled), "a label alone stays readable");
+    for (line, op) in [(protected_made, &made), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.holds_made_folder("/p/new") && reopened.holds_made_folder("/p/other"));
 }
 
 #[test]
@@ -669,7 +819,7 @@ fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     let shaped = Arc::new(settings.clone());
     settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
     let pinned = Arc::new(settings);
-    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start, control: None } };
     let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
     let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
     let ops = [
@@ -906,6 +1056,7 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetCountryCode { .. } => 32,
+            Op::SetHistoryExports { .. } => 40,
         }
     }
     // each op a later format added is named in the row of its format, and no other format says it adds one
@@ -924,6 +1075,7 @@ fn op_variants_are_versioned() {
         Op::SetAlbumPhotoOrder { id: album, order: Vec::new() },
         Op::SetDngOrigin { id, origin: None },
         Op::SetCountryCode { id, code: String::new() },
+        Op::SetHistoryExports { id, serials: Vec::new() },
     ];
     let mut versions = Vec::new();
     for op in &added {
@@ -1014,7 +1166,73 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
+        39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
+        40 => Some((include_str!("fixtures/v40-catalog.snap.json"), include_str!("fixtures/v40-catalog.log.jsonl"))),
+        41 => Some((include_str!("fixtures/v41-catalog.snap.json"), include_str!("fixtures/v41-catalog.log.jsonl"))),
+        42 => Some((include_str!("fixtures/v42-catalog.snap.json"), include_str!("fixtures/v42-catalog.log.jsonl"))),
         _ => None,
+    }
+}
+
+/// Given an older library whose upgrade can't be written, or a new one whose first snapshot can't, when photos, metadata
+/// and develop settings are changed, then each record states every field and every setting, as builds before compact
+/// records wrote them and as those builds read them, and the library reopens as it was. Once a snapshot is written the
+/// records are compact.
+#[test]
+fn a_library_left_behind_gets_whole_records_until_it_is_upgraded() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FULL: AtomicBool = AtomicBool::new(true);
+    for from in [Some(6), Some(COMPACT_RECORDS_FORMAT_VERSION - 1), None] {
+        FULL.store(true, Ordering::SeqCst);
+        let files = MemStore::new();
+        if let Some(version) = from {
+            let (snap, log) = fixture(version).unwrap();
+            files.set(SNAPSHOT, snap.as_bytes().to_vec());
+            files.set(LOG, log.as_bytes().to_vec());
+        }
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && FULL.load(Ordering::SeqCst) };
+        let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+        assert_eq!(report.upgraded_from, None, "{from:?}");
+
+        let add = photo(&mut catalog);
+        let Op::AddPhoto { photo: added } = &add else { panic!("an added photo") };
+        let (id, added) = (added.id, serde_json::to_string(added.as_ref()).unwrap());
+        let meta = Box::new(Meta { title: "Harbour".into(), ..Default::default() });
+        let mut settings = DevelopSettings::default();
+        settings.light.exposure = 0.3;
+        let settings = Arc::new(settings);
+        let whole = [added, serde_json::to_string(&meta).unwrap(), serde_json::to_string(settings.as_ref()).unwrap()];
+        let set = |settings| Op::SetDevelop { id, settings, label: "Exposure".into(), edited: None };
+        let ops = [add, Op::SetMeta { id, meta }, set(settings.clone())];
+        for op in &ops {
+            catalog.apply(op.clone()).unwrap();
+        }
+        journal.append(&ops).unwrap();
+        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        for (line, whole) in lines[lines.len() - ops.len()..].iter().zip(&whole) {
+            assert!(line.contains(whole.as_str()), "{from:?}: {line}");
+        }
+
+        // a crash before the upgrade replays them
+        let crashed = MemStore::new();
+        if let Some(snap) = files.get(SNAPSHOT) {
+            crashed.set(SNAPSHOT, snap);
+        }
+        crashed.set(LOG, log.clone().into_bytes());
+        let (_, mut reopened, report) = Journal::open(Box::new(crashed)).unwrap();
+        reopened.revision = catalog.revision;
+        assert_eq!(report.failed, 0, "{from:?}");
+        assert_eq!(reopened, catalog, "{from:?}");
+
+        FULL.store(false, Ordering::SeqCst);
+        journal.snapshot(&catalog).unwrap();
+        let again = set(settings);
+        catalog.apply(again.clone()).unwrap();
+        journal.append(&[again]).unwrap();
+        let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+        let line = log.lines().last().unwrap();
+        assert!(line.contains(r#""light":{"exposure":0.3}"#) && !line.contains(&whole[2]), "{from:?}: {line}");
     }
 }
 
@@ -1137,12 +1355,61 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     assert_eq!(photo.meta, meta);
 }
 
+/// History control IDs and export boundaries don't wait for the upgrade: while it is deferred they are left out
+/// of what is appended, so the edits around them are still saved, and the live catalog keeps them.
+#[test]
+fn history_provenance_is_left_out_while_the_upgrade_is_deferred() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(37, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let id = catalog.photos().next().unwrap().id;
+    let settings = Arc::new(DevelopSettings::default());
+    let control = Some(HistoryControl { id: "light.exposure".into(), serial: 7 });
+    let step = HistoryStep { label: "Exposure".into(), settings, start: false, control };
+    let new_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(new_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.history = vec![step.clone()];
+    added.history_exports = vec![7];
+    let mut ops = vec![
+        Op::PushHistory { id, step: step.clone() },
+        Op::SetHistory { id, history: vec![step.clone()] },
+        Op::SetHistoryExports { id, serials: vec![7] },
+        Op::Batch { ops: vec![Op::SetHistoryExports { id, serials: vec![7] }, Op::AddPhoto { photo: Box::new(added) }] },
+        Op::SetRating { id, rating: 5 },
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    assert!(!journal.needs_snapshot_for(&ops), "provenance doesn't ask for a snapshot");
+    journal.omit_deferred_history_provenance(&mut ops);
+    assert_eq!(ops.len(), 5, "the queue keeps its length");
+    assert!(!ops.iter().any(has_history_provenance));
+    journal.append(&ops).unwrap();
+    drop(journal);
+    assert_eq!(snapshot_version(&files), 37, "nothing was upgraded");
+    assert!(!String::from_utf8(files.get(LOG).unwrap()).unwrap().contains("light.exposure"));
+    assert!(catalog.photo(id).unwrap().history.iter().any(|step| step.control.is_some()), "the live catalog keeps its provenance");
+
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.rating, 5, "the edit after the provenance is saved");
+    assert!(photo.history.iter().all(|step| step.control.is_none()));
+    assert!(photo.history_exports.is_empty());
+    let added = reopened.photo(new_id).unwrap();
+    assert!(added.history_exports.is_empty() && added.history.iter().all(|step| step.control.is_none()));
+}
+
 #[test]
 fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     let settings = Arc::new(DevelopSettings { infrared: true, ..DevelopSettings::default() });
-    let step = HistoryStep { label: "Infrared".into(), settings, start: false };
+    let step = HistoryStep { label: "Infrared".into(), settings, start: false, control: None };
     let op = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
@@ -1190,7 +1457,7 @@ fn mask_effects_wait_for_a_durable_upgrade() {
     let id = base.photos().next().unwrap().id;
     let before = files.get(LOG);
     for settings in mask_effect_settings() {
-        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false };
+        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false, control: None };
         for op in [
             Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None },
             Op::PushHistory { id, step: step.clone() },
@@ -1211,7 +1478,7 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     let (base, _, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
     for settings in mask_effect_settings() {
-        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false } }] };
+        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false, control: None } }] };
         let mut edited = base.clone();
         edited.apply(op.clone()).unwrap();
         for version in [30, 32] {
@@ -1235,6 +1502,99 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
 }
 
 #[test]
+fn mask_curves_wait_for_the_snapshot_upgrade_and_replay() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let plain = DevelopSettings { masks: vec![Mask { id: 1, ..Default::default() }], ..Default::default() };
+    let mut curved = plain.clone();
+    curved.masks[0].curve = mask_curve();
+    let edit = |settings| Op::SetDevelop { id, settings: Arc::new(settings), label: "Curve".into(), edited: None };
+    let step = HistoryStep { label: "Curve".into(), settings: Arc::new(curved.clone()), start: false, control: None };
+    let change = Op::Batch { ops: vec![edit(curved), Op::PushHistory { id, step }] };
+
+    let before = files.get(LOG);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    assert_eq!(files.get(LOG), before);
+    journal.append(&[edit(plain)]).unwrap();
+    drop(journal);
+
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert!(catalog.photo(id).unwrap().develop.masks[0].curve.is_empty());
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    journal.append(&[change]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.develop.masks[0].curve, mask_curve());
+    assert_eq!(photo.history.last().unwrap().settings.masks[0].curve, mask_curve());
+}
+
+#[test]
+fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    let mask = Mask { id: 1, curve: mask_curve(), ..Default::default() };
+    let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let op = Op::PushHistory { id, step: HistoryStep { label: "Curve".into(), settings, start: false, control: None } };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+
+    for (snapshot, log) in
+        [(snap_at(previous, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(previous, &edited, ""), vec![])]
+    {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let error = Journal::open(Box::new(blocked)).err().expect("a mask curve requires the upgrade");
+        assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+        let (_, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(previous));
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].curve, mask_curve());
+    }
+}
+
+#[test]
+fn v38_mask_curve_survives_adding_a_mixer_and_compacting() {
+    let (snap, log) = fixture(MASK_CURVE_FORMAT_VERSION).unwrap();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap.as_bytes().to_vec());
+    files.set(LOG, log.as_bytes().to_vec());
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(MASK_CURVE_FORMAT_VERSION));
+    let id = PhotoId(10);
+    let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+    let curve = settings.masks[0].curve.clone();
+    assert!(!curve.is_identity());
+    settings.masks[0].mixer.orange.sat = 40.0;
+    let mixer = settings.masks[0].mixer;
+    let op = Op::SetDevelop { id, settings: Arc::new(settings), label: "Color Mixer".into(), edited: None };
+    catalog.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    journal.snapshot(&catalog).unwrap();
+    drop(journal);
+
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let mask = &reopened.photo(id).unwrap().develop.masks[0];
+    assert_eq!(mask.curve, curve);
+    assert_eq!(mask.mixer, mixer);
+}
+
+#[test]
 fn masked_mixer_waits_for_the_snapshot_upgrade_and_replays() {
     let (base, log, _) = legacy_parts();
     let id = base.photos().next().unwrap().id;
@@ -1251,7 +1611,7 @@ fn masked_mixer_waits_for_the_snapshot_upgrade_and_replays() {
     mixed.masks[0].mixer.orange.sat = 40.0;
     let mixer = mixed.masks[0].mixer;
     let edit = |settings| Op::SetDevelop { id, settings: Arc::new(settings), label: "Mask Color Mixer".into(), edited: None };
-    let step = HistoryStep { label: "Mask Color Mixer".into(), settings: Arc::new(mixed.clone()), start: false };
+    let step = HistoryStep { label: "Mask Color Mixer".into(), settings: Arc::new(mixed.clone()), start: false, control: None };
     let change = Op::Batch { ops: vec![edit(mixed), Op::PushHistory { id, step }] };
 
     let before = files.get(LOG);
@@ -1282,7 +1642,7 @@ fn older_catalogs_already_carrying_a_masked_mixer_require_an_upgrade() {
     mask.mixer.blue.hue = -30.0;
     let mixer = mask.mixer;
     let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
-    let op = Op::PushHistory { id, step: HistoryStep { label: "Mask Color Mixer".into(), settings, start: false } };
+    let op = Op::PushHistory { id, step: HistoryStep { label: "Mask Color Mixer".into(), settings, start: false, control: None } };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
 
@@ -1705,7 +2065,7 @@ fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
     let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
     let seq = journal.seq();
     let id = catalog.photos().next().unwrap().id;
-    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true };
+    let step = HistoryStep { label: IMPORT_STEP.into(), settings: std::sync::Arc::new(DevelopSettings::default()), start: true, control: None };
     let marked = Op::Batch { ops: vec![Op::PushHistory { id, step }] };
     catalog.apply(marked.clone()).unwrap();
     journal.append(std::slice::from_ref(&marked)).unwrap();
@@ -1725,9 +2085,9 @@ fn a_marked_history_step_is_logged_so_an_older_build_refuses_it() {
 }
 
 /// A store whose writes of some files fail.
-struct Refusing {
-    files: MemStore,
-    refuse: fn(&str) -> bool,
+pub(crate) struct Refusing {
+    pub(crate) files: MemStore,
+    pub(crate) refuse: fn(&str) -> bool,
 }
 
 impl Store for Refusing {

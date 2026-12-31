@@ -35,7 +35,7 @@ impl Target {
     }
 }
 
-fn cancel(app: &mut LightcraftApp, ctx: &Context) {
+pub(crate) fn cancel(app: &mut LightcraftApp, ctx: &Context) {
     let key = active_key();
     let active = ctx.data_mut(|data| {
         let active = data.get_temp::<SdkSliderDrag>(key);
@@ -76,10 +76,10 @@ pub(crate) fn frame_begin(app: &mut LightcraftApp, ctx: &Context) {
 pub(crate) fn before_command(app: &mut LightcraftApp, id: &str, params: &Value) {
     // The engine handles Undo and validates commands bearing a serial, including stale preview updates.
     let has_serial = params.get("interaction").is_some_and(|value| !value.is_null());
+    let mask_edit = id.starts_with("mask.") && !matches!(id, "mask.refineDetail" | "mask.effects");
+    let photo_edit = matches!(id, "develop.treatment" | "develop.profile") || (id == "develop.set" && params.get("ids").is_none_or(Value::is_null));
     if !has_serial
-        // These start background work or only read: they can't land inside the preview.
-        && !matches!(id, "mask.refineDetail" | "mask.effects")
-        && (id.starts_with("mask.") || (id != "edit.undo" && crate::app::brush_stroke_ends_before(id)))
+        && (mask_edit || photo_edit || (id != "edit.undo" && crate::app::brush_stroke_ends_before(id)))
         && let Some(ctx) = app.egui_ctx.clone()
     {
         cancel(app, &ctx);
@@ -89,7 +89,7 @@ pub(crate) fn before_command(app: &mut LightcraftApp, id: &str, params: &Value) 
 #[derive(Clone, Copy)]
 struct Visit {
     pass: u64,
-    revision: u64,
+    mixer: Mixer,
     epoch: u64,
     band: usize,
     enabled: bool,
@@ -100,12 +100,12 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, photo: PhotoId, mask: u
     // The enclosing group scopes the widgets to this library, photo and mask.
     let key = ui.scope_id().with("mixer-visit");
     let pass = ui.ctx().cumulative_pass_nr();
-    let revision = app.session.catalog.revision;
+    let Some(initial) = target.mixer(app) else { return };
     let enabled = ui.is_enabled();
     let real = !super::controls::measuring(ui);
-    let mut visit = ui.data(|data| data.get_temp::<Visit>(key)).unwrap_or(Visit { pass, revision, epoch: 0, band: 0, enabled });
+    let mut visit = ui.data(|data| data.get_temp::<Visit>(key)).unwrap_or(Visit { pass, mixer: initial, epoch: 0, band: 0, enabled });
     // A hidden row, another mask, or an external edit/Undo must retire the previous row's draft and gesture.
-    if (visit.pass != pass && visit.pass.checked_add(1) != Some(pass)) || visit.revision != revision || visit.enabled != enabled {
+    if (visit.pass != pass && visit.pass.checked_add(1) != Some(pass)) || visit.mixer != initial || visit.enabled != enabled {
         if real {
             cancel(app, ui.ctx());
         }
@@ -154,7 +154,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, photo: PhotoId, mask: u
         }
     }
     if real {
-        (visit.pass, visit.revision, visit.enabled) = (pass, app.session.catalog.revision, enabled);
+        (visit.pass, visit.mixer, visit.enabled) = (pass, target.mixer(app).unwrap_or(initial), enabled);
         ui.data_mut(|data| data.insert_temp(key, visit));
     }
 }

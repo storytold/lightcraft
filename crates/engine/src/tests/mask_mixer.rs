@@ -94,3 +94,33 @@ fn malformed_mixer_edits_do_not_change_the_mask_or_history() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.develop_of(photo).unwrap().masks[0].mixer.is_neutral());
 }
+
+#[test]
+fn effect_presets_round_trip_a_mixer_only_edit_in_all_and_changed_modes() {
+    for fields in ["all", "changed"] {
+        let mut s = Session::with_demo();
+        let photo = s.active().unwrap();
+        let source = s.execute("mask.add", &json!({"kind": "linear"})).unwrap()["activeMask"].clone();
+        let mut mixer = Mixer::default();
+        mixer.blue.hue = 24.0;
+        s.execute(SET, &json!({"id": source, "section": "mixer", "value": mixer})).unwrap();
+        s.execute("mask.saveEffect", &json!({"name": "Blue shift", "fields": fields})).unwrap();
+        // Native effect files and library preferences use the same serialized effect.
+        let saved = serde_json::to_string(&s.mask_effects).unwrap();
+        s.mask_effects = serde_json::from_str(&saved).unwrap();
+
+        let target = s.execute("mask.add", &json!({"kind": "radial"})).unwrap()["activeMask"].clone();
+        s.execute("mask.adjust", &json!({"id": target, "values": {"exposure": 1.0}})).unwrap();
+        s.execute("mask.applyEffect", &json!({"name": "Blue shift", "id": target})).unwrap();
+        let d = s.develop_of(photo).unwrap();
+        assert_eq!(d.masks[1].mixer, mixer, "{fields}");
+        assert_eq!(d.masks[1].adjust.exposure, if fields == "all" { 0.0 } else { 1.0 });
+
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+        assert_eq!(s.develop_of(photo).unwrap().masks[2].mixer, mixer, "the tool remembers the effect");
+        s.execute("mask.adjust", &json!({"id": target, "values": {"exposure": 0.0}, "resetMixer": true})).unwrap();
+        assert!(s.develop_of(photo).unwrap().masks[1].mixer.is_neutral());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.develop_of(photo).unwrap().masks[1].mixer, mixer);
+    }
+}

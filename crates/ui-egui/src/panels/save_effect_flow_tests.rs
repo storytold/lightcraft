@@ -597,6 +597,7 @@ impl Review {
             params["brush"] = json!({"size":self.app.ui.brush_size,"feather":self.app.ui.brush_feather,"flow":self.app.ui.brush_flow,"density":self.app.ui.brush_density,"auto_mask":self.app.ui.brush_auto_mask});
         } else {
             expected.adjust.amount = 100.0;
+            expected.mixer = Some(mask.mixer);
         }
         let mut effects = s.mask_effects.clone();
         effects.push(expected);

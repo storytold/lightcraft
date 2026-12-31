@@ -40,8 +40,14 @@ fn mask(h: &Headless) -> Mask {
 }
 
 /// The panel's foldable groups, with the engine section each one's eye switches.
-const GROUPS: [(&str, &str); 5] =
-    [("maskLight", "tone"), ("maskColor", "color"), ("maskEffectsGroup", "effects"), ("maskDetail", "detail"), ("maskPointColor", "pointColor")];
+const GROUPS: [(&str, &str); 6] = [
+    ("maskLight", "tone"),
+    ("maskColor", "color"),
+    ("maskEffectsGroup", "effects"),
+    ("maskDetail", "detail"),
+    ("maskPointColor", "pointColor"),
+    ("maskCurve", "curve"),
+];
 
 /// Opens the groups of sliders, as a user does by clicking their headers (Light is open at first).
 fn open_slider_groups(h: &mut Headless) {
@@ -219,6 +225,74 @@ fn cancelling_or_switching_masks_discards_the_live_mixer_edit() {
 }
 
 #[test]
+fn panel_switch_cancels_mixer_preview_before_it_can_commit() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let undo = h.app.session.undo.len();
+    let end = drag_saturation(&mut h);
+    assert!(!mask(&h).mixer.is_neutral());
+    exec(&mut h, "panel.crop", json!({}));
+    pointer(&mut h, end, false);
+    assert!(mask(&h).mixer.is_neutral());
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
+fn library_and_read_only_mask_changes_leave_a_mixer_preview_running() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let photo = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    let end = drag_saturation(&mut h);
+    let mixer = mask(&h).mixer;
+    assert!(!mixer.is_neutral());
+    let rev = h.app.session.catalog.revision;
+    exec(&mut h, "develop.set", json!({"ids": [other.0], "control": "light.exposure", "value": 1}));
+    assert_ne!(h.app.session.catalog.revision, rev);
+    exec(&mut h, "mask.effects", json!({}));
+    assert_eq!(mask(&h).mixer, mixer);
+    assert!(h.app.session.interaction.is_some());
+    pointer(&mut h, end, false);
+    assert_eq!(mask(&h).mixer, mixer);
+    assert!(h.app.session.interaction.is_none());
+}
+
+#[test]
+fn automation_develop_edit_survives_an_open_mask_mixer_drag() {
+    let mut h = mask_panel();
+    click(&mut h, "section:maskMixer");
+    let photo = h.app.session.active().unwrap();
+    let end = drag_saturation(&mut h);
+    assert!(!mask(&h).mixer.is_neutral());
+    exec(&mut h, "develop.set", json!({"values": {"light.exposure": 1}}));
+    pointer(&mut h, end, false);
+    assert!(mask(&h).mixer.is_neutral());
+    assert_eq!(h.app.session.develop_of(photo).unwrap().light.exposure, 1.0);
+}
+
+#[test]
+fn black_and_white_disables_the_mask_mixer_and_preserves_its_values() {
+    let mut h = mask_panel();
+    let id = mask(&h).id;
+    let mut mixer = lightcraft_develop::Mixer::default();
+    mixer.red.sat = 25.0;
+    exec(&mut h, "mask.setColorSection", json!({"id": id, "section": "mixer", "value": mixer}));
+    click(&mut h, "section:maskMixer");
+    for (command, values) in [("develop.treatment", json!({"bw": true})), ("develop.profile", json!({"id": "lc.mono"}))] {
+        exec(&mut h, command, values);
+        assert!(crate::panels::detail::overlay_shown(&h.app, &mask(&h)));
+        let undo = h.app.session.undo.len();
+        let end = drag_saturation(&mut h);
+        pointer(&mut h, end, false);
+        assert_eq!(mask(&h).mixer, mixer);
+        assert_eq!(h.app.session.undo.len(), undo);
+        exec(&mut h, "edit.undo", json!({}));
+    }
+    assert!(!crate::panels::detail::overlay_shown(&h.app, &mask(&h)));
+    assert_eq!(mask(&h).mixer, mixer);
+}
+
+#[test]
 fn switching_masks_retires_the_mask_mixer_number_draft() {
     let mut h = mask_panel();
     let other = mask(&h).id;
@@ -306,7 +380,7 @@ fn a_header_eye_toggles_that_masks_section_in_one_undo_step() {
     let mut h = mask_panel();
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
     h.step();
-    for section in ["tone", "color", "effects", "detail", "pointColor"] {
+    for section in ["tone", "curve", "color", "effects", "detail", "pointColor"] {
         let before = h.app.session.undo.len();
         click_eye(&mut h, section);
         assert!(!mask(&h).section_enabled(section), "{section} is off");
