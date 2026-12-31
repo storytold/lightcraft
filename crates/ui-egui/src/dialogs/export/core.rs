@@ -808,7 +808,7 @@ fn export_destination_rows(
 /// Shown on a single fixed-height line while a subfolder is entered so typing or completing tokens
 /// (including `{album}` expanding to empty) never shifts the rows below.
 fn export_subfolder_preview_row(
-    app: &LightcraftApp,
+    app: &mut LightcraftApp,
     ui: &mut egui::Ui,
     t: &Tokens,
     opts: &ExportOptions,
@@ -817,7 +817,9 @@ fn export_subfolder_preview_row(
     if opts.subfolder.trim().is_empty() {
         return;
     }
-    let preview = lightcraft_engine::export::preview_subfolder(&app.session, opts, held);
+    let first = if held.is_none() { first_export_photo(app, ui) } else { None };
+    let preview_ids = held.or_else(|| first.as_ref().map(std::slice::from_ref));
+    let preview = lightcraft_engine::export::preview_subfolder(&app.session, opts, preview_ids);
     let text = if preview.is_empty() { String::new() } else { crate::i18n::tr_format!("Example: {example}", example = preview) };
     let font = Tokens::role(ui, craft::theme::TypeRole::Caption);
     let row_height = ui.painter().layout_no_wrap("Xg".to_string(), font.clone(), t.text_dim).size().y;
@@ -826,6 +828,9 @@ fn export_subfolder_preview_row(
         ui.set_min_height(row_height);
         let label = egui::Label::new(egui::RichText::new(&text).font(font).color(t.text_dim)).truncate().selectable(!text.is_empty());
         let shown = ui.add(label);
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::announce_live(&shown);
+        }
         if !text.is_empty() {
             register("label:exportSubfolderPreview", &shown);
             shown.on_hover_text(text);

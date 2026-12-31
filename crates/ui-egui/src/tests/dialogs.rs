@@ -293,6 +293,47 @@ fn export_subfolder_capture_date_entry_and_preview() {
 }
 
 #[test]
+fn export_subfolder_preview_follows_grid_order_and_is_live() {
+    let mut h = demo([1400.0, 1000.0], json!({"view": "photoGrid"}));
+    let visible = h.app.session.visible_shared().1;
+    assert!(visible.len() >= 2, "demo catalog has at least two visible photos");
+    let (first_in_grid, second_in_grid) = (visible[0], visible[1]);
+    // Give both photos distinct ratings so the preview identifies which one it chose.
+    h.app.run("photo.rate", json!({"rating": 5, "ids": [first_in_grid.0]})).unwrap();
+    h.app.run("photo.rate", json!({"rating": 1, "ids": [second_in_grid.0]})).unwrap();
+    // Select in reverse grid order: second photo first, then first photo.
+    h.app.session.selection.ids = vec![second_in_grid, first_in_grid];
+    h.app.session.selection.active = Some(second_in_grid);
+
+    h.app.run("dialog.export", json!({})).unwrap();
+    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.subfolder = "rated-{rating}".into();
+    }
+    h.step();
+    h.step();
+
+    let painted = h.painted_text().join("\n");
+    assert!(painted.contains("Example: rated-5"), "preview must use first photo in grid/export order, got:\n{painted}");
+    assert!(!painted.contains("Example: rated-1"), "preview must not use selection-order photo");
+
+    // Verify the preview label is exposed as a polite live region.
+    let ctx = h.view.ctx.clone();
+    ctx.enable_accesskit();
+    let raw = crate::headless::HeadlessView::raw_input(h.size, h.pixels_per_point, h.time, Vec::new());
+    let app = &mut h.app;
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    let tree = out.platform_output.accesskit_update.take().expect("an accessibility tree");
+    let is_live_preview = tree
+        .nodes
+        .iter()
+        .any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite) && n.label().or(n.value()).is_some_and(|l| l.contains("Example: rated-5")));
+    assert!(is_live_preview, "subfolder preview must be announced via a polite live region");
+}
+
+#[test]
 fn modal_dialogs_close_background_menus() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
     let r = h.request("ui.clickWidget", json!({"id": "menu:Photo"}), T);
