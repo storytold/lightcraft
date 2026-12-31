@@ -756,6 +756,8 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         camera_rgb: f.camera_rgb.filter(|c| !c.deferred && c.is_usable()).map(Arc::new),
         camera_tone_rgb: f.camera_tone_rgb,
         default_tone: f.default_tone,
+        // (without an imported profile there is no other reason for a default tone)
+        fit_discarded: f.default_tone.is_some(),
         default_tone_later: f.default_tone_later,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),

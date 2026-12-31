@@ -479,14 +479,14 @@ pub fn finish_block(
         }
         aux.extend_from_slice(&l.v);
     }
-    // process V18's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    // process V22's mixer stage: its 9 chroma and 3 lightness keys, then its table
     let mstage_off = aux.len();
     if let Some(cs) = &fp.mixer_stage {
         aux.extend(cs.chroma.iter().flatten());
         aux.extend_from_slice(&cs.light);
         aux.extend_from_slice(&cs.table[..]);
     }
-    // process V18's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    // process V22's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {

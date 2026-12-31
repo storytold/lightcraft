@@ -46,7 +46,7 @@ fn camera_look() -> SourceInfo {
     SourceInfo { camera_tone: Some(curve), ..raw() }
 }
 
-/// A raw through a camera profile without a tone curve of its own: from V18 the fitted default curve
+/// A raw through a camera profile without a tone curve of its own: from V22 the fitted default curve
 /// ([`crate::default_tone`]).
 fn default_curve() -> SourceInfo {
     SourceInfo { default_tone: Some(0.0), ..raw() }
@@ -238,7 +238,7 @@ fn locked_samples() -> Vec<[u16; 3]> {
 
 /// V1 to V30 render global Blacks exactly as main did before the even Blacks (V1 to V24 samples captured at
 /// d40eeca51, V28's at 325a11d72, V30's at ef072e5f9; V26's, which bounds white balance only at extreme tint,
-/// match V24's here), a saved 25 renders as V24, a saved 27 as V26 and a saved 29 as V28, and V31 takes the even
+/// match V24's here; V18's on the default curve are the generic curve's again, as in 0.23.0, #7576), a saved 25 renders as V24, a saved 27 as V26 and a saved 29 as V28, and V31 takes the even
 /// Blacks.
 #[test]
 fn processes_before_v31_keep_their_blacks() {
@@ -298,8 +298,8 @@ const LOCKED: [[u16; 3]; 420] = [
     [7403, 7403, 7403], [10621, 6563, 3775], [0, 8542, 10770], [13144, 4527, 12836], [0, 18040, 22010], [34949, 34949, 34949],
     [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
     [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
-    [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
-    [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
+    [1, 1, 1], [4, 2, 1], [0, 7, 10], [32, 6, 31], [0, 10648, 13262], [33221, 33221, 33221],
+    [7403, 7403, 7403], [10625, 6561, 3768], [0, 8542, 10770], [13143, 4528, 12835], [0, 18040, 22010], [34949, 34949, 34949],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
     [25, 25, 25], [25, 25, 25], [25, 25, 25], [1843, 0, 1742], [0, 20507, 25221], [49022, 49022, 49022],
     [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 11726, 15769], [46609, 46609, 46609],
