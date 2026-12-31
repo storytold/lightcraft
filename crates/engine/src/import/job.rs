@@ -698,6 +698,13 @@ impl Prepared {
         job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
     }
 
+    /// The links to deleted photos' files don't answer at the commit, which waits `wait` for them, until the sender goes.
+    /// `None`: the batch asks for none.
+    #[cfg(test)]
+    pub(crate) fn stall_trash(&self, wait: std::time::Duration) -> Option<std::sync::mpsc::Sender<()>> {
+        self.trash.as_ref().map(|trash| trash.files.stall(wait))
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {

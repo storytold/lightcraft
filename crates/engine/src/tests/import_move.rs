@@ -1745,6 +1745,43 @@ fn move_with_fresh_keeps_the_file_a_replaced_photo_became_a_link_to() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The same for a photo that stays in Recently Deleted, as the moved file has other content: its path becomes a link to
+/// that file while the import runs.
+#[test]
+fn move_with_fresh_keeps_the_file_a_photo_left_in_the_trash_became_a_link_to() {
+    let base = temp_dir("fresh-trashed-became-link");
+    for folder in [true, false] {
+        let case = format!("folder {folder}");
+        let base = base.join(&case);
+        let (old, card) = (base.join("old"), base.join("card"));
+        let (original, moved) = (old.join("a.png"), card.join("a.png"));
+        write_png(&original, 1);
+        write_png(&moved, 2);
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+
+        let opts = move_as_new(&base.join("out"));
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(&[moved.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        std::fs::remove_file(&original).unwrap();
+        if folder {
+            std::fs::remove_dir(&old).unwrap();
+        }
+        if !point_link(if folder { &old } else { &original }, &card, folder) {
+            continue;
+        }
+        let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(report.imported.len(), 1, "{case}: {report:?}");
+        assert_eq!(s.catalog.photos().filter(|p| p.deleted).count(), 1, "{case}: not replaced");
+        assert!(moved.is_file(), "{case}: {report:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photos().filter(|p| p.deleted).count(), 1, "{case}: still there");
+        assert!(moved.is_file() && original.is_file(), "{case}: with its file");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// An import comes in batches, undone together: a file stays when the first batch replaced its trashed photo by content
 /// and the second one moves that file, under its own name or as the target of the photo's link.
 #[test]
@@ -1840,6 +1877,101 @@ fn move_with_fresh_keeps_the_originals_while_a_trashed_link_cannot_be_checked() 
             assert_eq!((from.is_file(), len(&r, "kept") == 1), (stays, stays), "{name}: {r}");
         }
     }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A trashed photo is a link of another name, or in a linked folder, and what the link leads to is gone: it can't be told
+/// which file was the photo's. A file of the old name in another folder stays in place, whatever its content, and the
+/// report says why.
+#[test]
+fn move_with_fresh_keeps_the_originals_while_a_trashed_link_leads_nowhere() {
+    let base = temp_dir("fresh-broken-link");
+    for (folder, same) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("folder {folder}, same {same}");
+        let base = base.join(&case);
+        let (one, link) = (base.join("one"), base.join(if folder { "picked" } else { "best.png" }));
+        write_png(&one.join("a.png"), 1);
+        if !point_link(&link, &one, folder) {
+            continue;
+        }
+        let original = if folder { link.join("a.png") } else { link };
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        let old = lightcraft_catalog::PhotoId(added["imported"][0].as_u64().unwrap());
+        s.execute("photo.delete", &json!({"ids": [old.0]})).unwrap();
+        std::fs::remove_dir_all(&one).unwrap();
+
+        let (from, dest) = (base.join("two").join("a.png"), base.join("out"));
+        write_png(&from, if same { 1 } else { 2 });
+        let r = import_move(&mut s, &[from.as_path()], &dest, json!({"organize": "flat", "onDeleted": "fresh"}));
+        assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{case}: {r}");
+        let why = if folder { "behind a link that leads nowhere" } else { "a link to a file that can't be found" };
+        assert!(r["kept"][0]["reason"].as_str().unwrap().contains(why), "{case}: {r}");
+        assert!(from.is_file() && dest.join("a.png").is_file(), "{case}: {r}");
+        assert_eq!(s.catalog.photo(old).is_none(), same, "{case}: {r}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(old).is_some_and(|p| p.deleted), "{case}: back in Recently Deleted");
+        assert!(from.is_file(), "{case}: Undo leaves the original");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A trashed photo whose plain file, or its folder, is gone doesn't hold up a Move, also when a link is beside it.
+#[test]
+fn move_with_fresh_moves_while_the_file_of_a_trashed_photo_is_missing() {
+    let base = temp_dir("fresh-missing-file");
+    for folder in [true, false] {
+        let base = base.join(folder.to_string());
+        let (old, card) = (base.join("old"), base.join("card"));
+        let (original, from) = (old.join("a.png"), card.join("a.png"));
+        write_png(&original, 1);
+        write_png(&from, 2);
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+        std::fs::remove_file(&original).unwrap();
+        if folder {
+            std::fs::remove_dir(&old).unwrap();
+        } else {
+            assert!(point_link(&old.join("beside"), &card, true));
+        }
+        let r = import_move(&mut s, &[from.as_path()], &base.join("out"), json!({"organize": "flat", "onDeleted": "fresh"}));
+        assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 1, 0), "folder {folder}: {r}");
+        assert!(!from.exists(), "folder {folder}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The drive of a trashed photo's link stops answering once the files are prepared. The commit doesn't wait for it: the
+/// photos are added, the originals stay and the report says why, also in the next batch.
+#[test]
+fn move_with_fresh_keeps_the_originals_when_a_trashed_link_stalls_at_the_commit() {
+    let base = temp_dir("fresh-stalled-commit");
+    let (one, card, link) = (base.join("one"), base.join("card"), base.join("link"));
+    write_png(&one.join("a.png"), 1);
+    assert!(point_link(&link, &one, true));
+    let mut s = session();
+    let added = s.execute("library.import", &json!({"paths": [link.join("a.png").to_string_lossy()]})).unwrap();
+    s.execute("photo.delete", &json!({"ids": added["imported"]})).unwrap();
+
+    let opts = move_as_new(&base.join("out"));
+    let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+    let mut answer = None;
+    for (name, seed) in [("b.png", 2), ("c.png", 3)] {
+        let from = card.join(name);
+        write_png(&from, seed);
+        let batch = job.prepare(&[from.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if answer.is_none() {
+            answer = batch.stall_trash(std::time::Duration::from_millis(20));
+            assert!(answer.is_some());
+        }
+        let report = crate::import::commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!((report.imported.len(), report.moved.len()), (1, 0), "{name}: {report:?}");
+        assert!(report.kept.iter().any(|k| k.reason.contains("does not answer")), "{name}: {report:?}");
+        assert!(from.is_file(), "{name}: {report:?}");
+    }
+    drop(answer);
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -1621,8 +1621,8 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first. Sources that a purged deleted photo still points to stay too,
-/// because undoing this import restores that record. `in_use` tells which sources such a photo uses through a link by
-/// now, or why any of them may be a deleted photo's file: then every source stays.
+/// because undoing this import restores that record. `in_use` tells which sources a deleted photo, purged or not, uses
+/// through a link by now, or why any of them may be a deleted photo's file: then every source stays.
 fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,

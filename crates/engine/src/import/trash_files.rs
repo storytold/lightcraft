@@ -1,7 +1,8 @@
 //! The files of the photos in Recently Deleted, for a Move that imports as new: it must not take one away, as Undo can
 //! bring its photo back. A photo may have reached its file through a link of another name, so the disk is asked. That
-//! happens on the thread that prepares the files, never at the commit: the window waits for the commit, and a deleted
-//! photo's drive may have stopped answering.
+//! happens on the thread that prepares the files. The commit, for which the window waits, has it checked again on another
+//! thread and doesn't wait long: a deleted photo's drive may have stopped answering. While it can't be told whether a
+//! file belongs to a deleted photo, the file stays.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -12,7 +13,7 @@ use web_time::Instant;
 
 use super::{HashMap, Path, PathBuf, PhotoId};
 
-/// How long a commit waits for the links and the replaced photos' folders to be looked at again, on another thread.
+/// How long a commit waits for the deleted photos' links and folders to be looked at again, on another thread.
 const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 
 /// Looked up once per import and kept for all of its batches: a photo that one of them replaced is no longer in the
@@ -28,6 +29,9 @@ pub(super) struct TrashFiles {
     found: Found,
     /// They did not answer in time at a commit, so they are not asked again.
     silent: AtomicBool,
+    /// A test's drive that doesn't answer at the next commit, and how long that waits.
+    #[cfg(test)]
+    stall: Mutex<Option<(Duration, mpsc::Receiver<()>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -127,11 +131,29 @@ impl TrashFiles {
         })
     }
 
-    /// Those of `sources` that a photo this import replaced uses by now, as its file or folder became a link since. An
-    /// error says why any of them may belong to a deleted photo: a link led elsewhere when the import began. Asked right
-    /// before the originals go, of the links and the folders of the replaced photos alone.
+    /// Those of `sources` that a deleted photo uses by now, as its file or folder became a link since, also when this
+    /// import replaced it. An error says why any of them may belong to one: a link led elsewhere when the import began, or
+    /// leads nowhere now. Asked right before the originals go.
     pub(super) fn relinked(&self, sources: Vec<String>) -> Result<HashSet<String>, String> {
+        #[cfg(test)]
+        {
+            let stall = self.stall.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some((wait, silence)) = stall {
+                return self.relinked_with(sources, wait, move |link| {
+                    let _ = silence.recv_timeout(Duration::from_secs(60));
+                    std::fs::canonicalize(link).ok()
+                });
+            }
+        }
         self.relinked_with(sources, ANSWER_WITHIN, |link| std::fs::canonicalize(link).ok())
+    }
+
+    /// The next commit's look at a link gets no answer until the sender goes, and is waited for only for `wait`.
+    #[cfg(test)]
+    pub(super) fn stall(&self, wait: Duration) -> mpsc::Sender<()> {
+        let (answer, silence) = mpsc::channel();
+        *self.stall.lock().unwrap_or_else(PoisonError::into_inner) = Some((wait, silence));
+        answer
     }
 
     fn relinked_with(
@@ -140,12 +162,12 @@ impl TrashFiles {
         wait: Duration,
         follow: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
     ) -> Result<HashSet<String>, String> {
-        let replaced = self.replaced.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if self.found.links.is_empty() && replaced.is_empty() {
+        let mut paths = self.replaced.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if self.paths.is_empty() && self.found.links.is_empty() && paths.is_empty() {
             return Ok(HashSet::new());
         }
         let (tx, rx) = mpsc::channel();
-        let links = self.found.links.clone();
+        let (links, known) = (self.found.links.clone(), self.paths.clone());
         let ask = move || {
             let _ = tx.send(match links.iter().find(|(link, file)| follow(link) != *file) {
                 Some((link, _)) => {
@@ -153,7 +175,8 @@ impl TrashFiles {
                     Err(format!("the link at {link} changed while this import ran, and a deleted photo may use this file through it"))
                 }
                 None => {
-                    let now = look_up(&replaced, &|| false);
+                    paths.extend(known.iter().cloned());
+                    let now = look_up(&paths, &|| false);
                     match &now.unchecked {
                         Some(why) => Err(why.clone()),
                         None => Ok(sources.into_iter().filter(|source| now.of(source).is_some()).collect()),
@@ -169,23 +192,33 @@ impl TrashFiles {
     }
 }
 
-/// Calls `step` before each folder, and ends early when it says so.
+/// Calls `step` before each folder, and ends early when it says so. A photo whose file, folder or drive simply isn't there
+/// uses none of the other files. Behind a link that leads nowhere, it may be any of them.
 fn look_up(paths: &HashSet<String>, step: &dyn Fn() -> bool) -> Found {
     let mut found = Found::default();
     let mut links = Vec::new();
     let mut followed = HashSet::new();
     for (path, (), file) in crate::originals::follow_symlinks(paths.iter().map(|p| (Path::new(p), ())), step) {
+        let gone = file.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // (said also of a plain name that isn't in a folder with links)
+        if gone && !crate::import_move::is_symlink(path) {
+            continue;
+        }
         links.push((path.to_path_buf(), file.as_ref().ok().cloned()));
         match file {
             Ok(file) => {
                 followed.insert(path);
                 found.add(file, path);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 followed.insert(path);
-                log::warn!("import: {}, a deleted photo's file, could not be checked: {e}", path.display());
-                found.unchecked = Some(format!("the deleted photo at {} may be a link to this file, which could not be checked", path.display()));
+                let path = path.display();
+                log::warn!("import: {path}, a deleted photo's file, could not be checked: {e}");
+                found.unchecked = Some(if gone {
+                    format!("the deleted photo at {path} is a link to a file that can't be found, which may be this one")
+                } else {
+                    format!("the deleted photo at {path} may be a link to this file, which could not be checked")
+                });
             }
         }
     }
@@ -195,6 +228,11 @@ fn look_up(paths: &HashSet<String>, step: &dyn Fn() -> bool) -> Found {
         let real = folders.entry(folder).or_insert_with(|| {
             step();
             let real = std::fs::canonicalize(folder).ok();
+            if real.is_none() && through_broken_link(folder) {
+                let path = path.display();
+                log::warn!("import: {path}, a deleted photo's file, is behind a link that leads nowhere");
+                found.unchecked = Some(format!("the deleted photo at {path} is behind a link that leads nowhere, and may use this file"));
+            }
             if real.as_ref().is_some_and(|real| through_link(folder, real)) {
                 links.push((folder.to_path_buf(), real.clone()));
             }
@@ -212,7 +250,24 @@ fn look_up(paths: &HashSet<String>, step: &dyn Fn() -> bool) -> Found {
 fn through_link(folder: &Path, real: &Path) -> bool {
     let root = folder.ancestors().last().unwrap_or(folder);
     let (Ok(drive), Ok(rest)) = (std::fs::canonicalize(root), folder.strip_prefix(root)) else { return true };
-    key(&drive.join(rest)) != key(real)
+    // (a short 8.3 name on Windows, as `RUNNER~1`, is no link)
+    let short = cfg!(windows) && rest.to_string_lossy().contains('~');
+    key(&drive.join(rest)) != key(real) && (!short || folder.ancestors().any(crate::import_move::is_symlink))
+}
+
+/// Whether a link on the way to `folder` can't be followed. Asked from the drive down, so that a drive that isn't there is
+/// asked only once.
+fn through_broken_link(folder: &Path) -> bool {
+    let way: Vec<&Path> = folder.ancestors().filter(|at| !at.as_os_str().is_empty()).collect();
+    for at in way.into_iter().rev() {
+        match std::fs::symlink_metadata(at) {
+            Ok(m) if m.file_type().is_symlink() && std::fs::metadata(at).is_err() => return true,
+            // (the root of a share may be closed, and a folder in it open)
+            Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 impl Found {
