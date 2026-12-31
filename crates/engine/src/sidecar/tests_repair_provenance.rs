@@ -209,6 +209,33 @@ fn failed_redo_and_discarded_or_pruned_history_keep_companion_provenance() {
     }
 }
 
+/// Redo ends a drag, then can't move the photo's sidecar along with the photo. The drag's edit goes into that sidecar, not
+/// into a new one at the photo's new name, which would keep the old one from ever following.
+#[test]
+fn a_drag_ended_by_a_partial_redo_is_written_to_the_sidecar_left_behind() {
+    let dir = crate::tests_xmp::temp_dir("sidecar-provenance-drag");
+    let (a, b) = (dir.join("a.jpg"), dir.join("Trip.jpg"));
+    std::fs::write(&a, b"tiny physical photo; rename does not decode").unwrap();
+    std::fs::write(a.with_extension("xmp"), packet("kept")).unwrap();
+    let mut s = session(&a);
+    let plans = s.plan_rename(&[PhotoId(1)], "Trip", 1);
+    s.apply_rename(&plans).unwrap();
+    s.undo_step().unwrap();
+    s.xmp.auto_write = true;
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+    assert!(s.redo_step_with(&Faults(vec![a.with_extension("xmp"), b.clone()])).is_err());
+    assert!(!a.exists() && b.is_file(), "the photo has its new name");
+    let text = std::fs::read_to_string(b.with_extension("xmp")).unwrap();
+    assert!(text.contains(r#"fixture:Marker="kept""#), "{text}");
+    let written = parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+    assert!(matches!(written.develop, Some(DevelopPatch::Full(d)) if d.light.exposure == 1.5));
+    assert!(!a.with_extension("xmp").exists() && queued(&s).is_empty());
+    s.redo_step().unwrap();
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn two_repairs() -> Option<Partial> {
     let mut f = partial(SidecarNaming::Stem, false, false, false);
     // Resolve the initial fixture, then create a new genuine partial rename with two packets.

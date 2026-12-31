@@ -2023,6 +2023,35 @@ fn undo_and_redo_can_leave_the_files_to_a_worker_that_reports_back() {
     assert!(has(&s, ia) && exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
 }
 
+/// Redo ends a drag on a photo that stays. Its edit reaches its sidecar also when a worker moves the redone step's files,
+/// and when the step is redone without the command.
+#[test]
+fn a_drag_ended_by_a_redo_that_takes_files_is_written_to_its_sidecar() {
+    for apart in [true, false] {
+        let dir = Scratch::new("apart-drag");
+        let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.jpg", "B"));
+        let mut s = session(&dir);
+        let (ia, ib) = (add(&mut s, &a), add(&mut s, &b));
+        s.xmp.auto_write = true;
+        trash(&mut s, &[ia]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        select(&mut s, &[ib]);
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+        if apart {
+            let (redone, files) = s.execute_trash_history_apart("edit.redo", &json!({}));
+            redone.unwrap();
+            assert_eq!(files.unwrap().run().finish(&mut s), None);
+        } else {
+            s.redo_step().unwrap();
+        }
+        assert!(!exists(&a) && has(&s, ib));
+        let text = std::fs::read_to_string(dir.at("b.xmp")).expect("the drag's edit is written");
+        let written = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+        assert!(matches!(written.develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 1.5));
+    }
+}
+
 #[test]
 fn a_file_that_can_t_come_back_after_its_undo_step_was_discarded_is_kept_for_a_retry() {
     let dir = Scratch::new("apart-discarded");

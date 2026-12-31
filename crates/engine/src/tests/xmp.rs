@@ -301,6 +301,30 @@ fn auto_write_keeps_a_committed_rating_when_a_drag_is_cancelled_or_returns_to_it
     }
 }
 
+/// Redo ends a drag first. The drag's edit reaches its sidecar also when the step can't be redone then.
+#[test]
+fn auto_write_keeps_a_drag_that_a_failed_redo_ended() {
+    let src = temp_dir("drag-failed-redo");
+    let lib = temp_dir("drag-failed-redo-library");
+    write_png(&src.join("drag.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("folder.create", &json!({"parent": src, "name": "picks"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::create_dir(src.join("picks")).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err(), "the folder is there already");
+    let text = std::fs::read_to_string(src.join("drag.xmp")).expect("the drag was committed");
+    let written = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+    assert!(matches!(written.develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 1.5));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 #[test]
 fn retry_waits_for_the_dragged_photo_but_writes_the_other_waiting_sidecars() {
     let src = temp_dir("drag-retry");

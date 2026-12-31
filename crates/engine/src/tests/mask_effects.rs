@@ -655,7 +655,7 @@ fn a_redo_over_a_preview_that_touches_no_mask_keeps_the_mark() {
     s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
-    // (the drag's preview is no step yet: the last one is the sample done again)
+    // (the redo ended the drag with a step of its own: the last one is the sample done again)
     assert!(s.undo.last().unwrap().edits_masks_in_place(a), "the redone sample edits its range in place");
     s.execute("develop.endInteraction", &json!({})).unwrap();
 }
@@ -780,11 +780,12 @@ fn an_edit_committed_in_the_drag_ends_what_a_replaced_range_says() {
     assert_eq!(run(1, &committed, 1), [false, false], "a Redo after bookkeeping in the drag, and the Undo of it after");
 }
 
-/// PR #7005: a Redo in a drag whose previews replaced a mask brings that preview back with its Undo, so the older steps
-/// no longer go back to the masks it holds: they lose their mark. A drag of other settings leaves them.
+/// PR #7005: a Redo ends a drag whose previews replaced a mask with a step of its own, and its Undo brings back the
+/// masks of that step: neither edits masks in place. The older steps go back to the masks they left, so they keep their
+/// mark, as they do under a drag of other settings.
 #[test]
-fn a_redo_over_a_replaced_mask_in_a_drag_ends_the_marks_of_older_steps() {
-    let older_marked = |replace: bool| {
+fn a_redo_over_a_replaced_mask_in_a_drag_leaves_the_marks_of_older_steps() {
+    let marks = |replace: bool| {
         let mut s = Session::with_demo();
         let a = s.active().unwrap();
         s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
@@ -799,12 +800,12 @@ fn a_redo_over_a_replaced_mask_in_a_drag_ends_the_marks_of_older_steps() {
             s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
         }
         s.execute("edit.redo", &json!({})).unwrap();
-        let older = s.undo[s.undo.len() - 2].edits_masks_in_place(a);
         s.execute("develop.endInteraction", &json!({})).unwrap();
-        older
+        // the older step, the drag's and the one done again
+        s.undo[s.undo.len() - 3..].iter().map(|e| e.edits_masks_in_place(a)).collect::<Vec<_>>()
     };
-    assert!(older_marked(false), "an Exposure drag");
-    assert!(!older_marked(true), "a mask made anew in the drag");
+    assert_eq!(marks(false), [true, false, true], "an Exposure drag");
+    assert_eq!(marks(true), [true, false, false], "a mask made anew in the drag");
 }
 
 /// PR #7005: an effect applied to the other selected photos commits in a drag, and takes the masks the drag's previews

@@ -3583,6 +3583,39 @@ fn undo_and_redo_show_the_photo_they_change() {
     assert_eq!(s.selection, before, "a step over several photos keeps the selection");
 }
 
+/// Redo ends a drag that is under way, as Undo does: the drag is a step of its own, on the photo it began on.
+#[test]
+fn redo_ends_a_drag_first() {
+    for other_photo in [true, false] {
+        let mut s = demo();
+        let vis = s.visible_cloned();
+        let a = vis[0];
+        let redone = if other_photo { vis[1] } else { a };
+        let light = |s: &Session, id| {
+            let d = s.develop_of(id).unwrap();
+            (d.light.exposure, d.light.contrast)
+        };
+        s.execute("library.select", &json!({"ids": [redone.0]})).unwrap();
+        let before = (light(&s, a), light(&s, redone));
+        s.execute("develop.set", &json!({"control": "light.contrast", "value": 40})).unwrap();
+        let step = light(&s, redone);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+        let dragged = light(&s, a);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!((s.active(), s.interaction_serial()), (Some(redone), None), "other photo: {other_photo}");
+        assert_eq!(light(&s, redone), step, "other photo: {other_photo}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(light(&s, a), dragged, "other photo: {other_photo}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((light(&s, a), light(&s, redone)), before, "other photo: {other_photo}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(light(&s, a), dragged, "the drag can be redone, other photo: {other_photo}");
+    }
+}
+
 #[test]
 fn hdr_edits_render_with_their_hdr_histogram() {
     let mut s = demo();
