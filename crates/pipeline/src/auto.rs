@@ -230,7 +230,7 @@ mod tests {
         let src = Rgb32f::from_fn(256, 32, |x, _| [0.6 * (-0.6 * stops * x as f32 / 255.0).exp2(); 3]);
         let mut s = DevelopSettings { process: process.version(), ..Default::default() };
         s.negative.enabled = true;
-        s.negative.measured = Some(crate::negative::measure(&src, crate::negative::Channels::of(&s, false), 0.0, false).unwrap());
+        s.negative.measured = Some(crate::negative::measure(&src, &s, false, 0.0, false).unwrap());
         (src, s)
     }
 

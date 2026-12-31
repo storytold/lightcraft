@@ -13,8 +13,9 @@ saved in a preset and undone, and previews and exports convert with the same num
    is, with the measurement it has. The app says how many frames could not be measured (they convert from the
    preset's levels). Switching it on measures the scan once: the film base (the unexposed film,
    orange on colour negative film) and each channel's black and white point, which come out neutral. With
-   **Measure** in Advanced set to Neutral, also a balance that makes the scene average grey. The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo), so the film holder
-   and the sprocket holes stay out of it.
+   **Measure** in Advanced set to Neutral, also a balance that makes the scene average grey. The measurement looks inside the crop, 8 % in from each edge (or the `border` last stated for the photo).
+   From process V53 on it also leaves out a film holder or mask that reaches further in, see
+   [What the measurement leaves out](#what-the-measurement-leaves-out).
 2. **Simple** shows the film preset (Standard, Portra 160 / 400, Ektar 100, Gold 200, ColorPlus 200,
    UltraMax 400, Superia 400, C200, Pro 400H, CineStill 800, Monochrome) and six sliders: Exposure,
    Brightness, Contrast, Temp, Tint and Saturation.
@@ -36,7 +37,8 @@ saved in a preset and undone, and previews and exports convert with the same num
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.
    - **Border** (0 … 45 %, next to Measure): how much of each edge the measurement leaves out. Releasing
      the slider measures the scan again with it, as one undo step, and the photo keeps it for its later
-     measurements (the same as `border` of `develop.negative`).
+     measurements (the same as `border` of `develop.negative`). At 0 the measurement reads the whole crop, a film holder
+     in it too.
    - **Tone** (Film, Lab, Linear and Cinematic profiles; Film is the film's own contrast raised by 15 % around middle
      gray, and is Standard's own profile from process V53, where it was Lab Standard) and **Color** (Neutral, Lab Warm, Lab Cool, Print,
      Clean); "From Preset" uses the film preset's own. **White Balance** (As Shot, Warm, Cool, Tungsten
@@ -45,8 +47,8 @@ saved in a preset and undone, and previews and exports convert with the same num
      between black and white; fewer render mid-tones brighter, as lab scans do). It is automatic until you
      move it: the slider shows the number worked out from the measurement, half way between 5 stops and the
      range the film recorded (the green channel's density range over the preset's film contrast), from 3.5
-     to 7. When the scan spans more density than film has (over 2.0, a hundred to one in light), the holder or a mask
-     was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V52 it is 3 until you move it.
+     to 7. When the measurement spans more density than film has (over 2.0, a hundred to one in light), something beside the
+     film was measured with the picture, and it is 3: crop to the frame and measure again. Resetting the slider makes it automatic again. Up to process V52 it is 3 until you move it.
    - **Color Separation**: the colour separation before the tone curve (the film model's pre-saturation, 1 … 5,
      3 for Standard). The slider is added to the film preset's own, as the Simple sliders are, so 0 keeps
      the preset: one step is 0.04 of the model's scale, so the range reaches 2 either way (4 in total). The model
@@ -80,7 +82,7 @@ saved in a preset and undone, and previews and exports convert with the same num
    frame) it says why and changes nothing. The holder method does not apply the 30 % limit: a half frame
    covers about 12 % of a scan, and it refuses only a frame left under 4 % of the scan.
    Crop by hand instead, or adjust the result with the crop tool, when the edges are faint.
-   **Measure Again** after cropping by hand (or when the first measurement took in the holder).
+   **Measure Again** after cropping by hand (or when the measurement took in the holder).
    **Done** (or Return) goes back to the panel the Convert Negative panel replaced when Photo ▸
    Convert Negative opened it (the Edit panel when none is known). Everything else in the Edit panel then
    edits the positive.
@@ -115,6 +117,27 @@ measurement on each frame that gave pixels, in one undo step. Each frame is read
 measurement border, and the black and white points and the balance come from all the samples together. A frame
 with no pixels to read (its crop is too small) is left as it was and listed. It does not switch conversions on or
 change their other settings.
+
+### What the measurement leaves out
+
+A film holder is opaque, so it would read as the brightest tone of the scene and set white, and the light beside the film or
+in its sprocket holes is brighter than the film base and would set black. From process V53 on, every measurement (one
+photo, several, a roll, an import, a paste, a preset) looks for them first, on the crop reduced to about 320 cells on its long
+side:
+
+- **The holder** is a connected area that covers at least 90 % of one side of the crop and lets through less light than film
+  does: under 3 % of the brightest light in the scan (a density of 1.5), with a part of it under 1 % (2.0). A lamp or the sun
+  in the picture does not cover a side, so it is measured.
+- When the holder reaches past the border, or the scan inside the border spans a density of more than 2.0, the measurement
+  reads the window that the holder leaves, 16 % in from each of its sides (or the border, when that is more), without the holder's cells. 16 % is
+  what the rebate and the sprocket holes take of the width of 35 mm film.
+- Otherwise the scan is measured inside the border as before. A scan cropped to the picture is one of these.
+
+The crop does not change. What it does not find: a holder that lets light through (white or gray plastic, paper), bare light or
+sprocket holes in a scan with no holder that stays within a density of 2.0, and a holder that covers less than 90 % of every side. A sky on
+very dense film can be taken for a holder when it covers a whole side of the crop at a density over 2.0. Crop to the
+frame in the first cases, and set **Border** to 0 in the last. Photos measured before keep their measurement until
+**Measure Again**.
 
 ### Importing converted scans
 

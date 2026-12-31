@@ -169,7 +169,7 @@ fn try_measure_scan(
     c: &str,
 ) -> Result<std::result::Result<lightcraft_develop::NegativeMeasurement, String>> {
     let framed = frame_scan(src, d, border, c)?;
-    Ok(lightcraft_pipeline::negative::measure(&framed, Channels::of(d, raw), border, neutral).map_err(|e| e.to_string()))
+    Ok(lightcraft_pipeline::negative::measure(&framed, d, raw, border, neutral).map_err(|e| e.to_string()))
 }
 
 /// The area of the scan `src` that photo settings `d` measure: the scan oriented and cropped as the render shows it,
@@ -955,7 +955,7 @@ impl RollPlan {
             },
             |i, got| {
                 let (id, d) = &before[i];
-                match got.and_then(|framed| framed).and_then(|f| roll.add(&f, d.negative.measure_border)) {
+                match got.and_then(|framed| framed).and_then(|f| roll.add_photo(&f, d, d.negative.measure_border)) {
                     Ok(()) => used.push(*id),
                     Err(why) => skipped.push((*id, why)),
                 }
