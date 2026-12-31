@@ -248,7 +248,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(ID, "id must be a photo id"));
     }
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
-    let ids = s.targets(p)?;
+    let ids = s.targets_in_shown_order(p)?;
     let settings = s.print.clone();
     // a printer profile that can't be used fails the print before anything renders
     crate::print_color::PrintColorJob::new(&settings.job.color).map_err(|e| bad(ID, e))?;
@@ -546,7 +546,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "print.layout.newPage", "New Print Page", [], None, "{} → {page, pages}", always, new_page),
         cmd!(query "print.layout.clear", "Clear Print Layout", [], None, "{} — removes every cell and extra page", always, clear),
         cmd!(query "print.exportPdf", "Print to PDF", [], None,
-            "{path, ids?: photo ids (default selection)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
+            "{path, ids?: photo ids, printed in this order (default: the selection, in the grid's order)} → {path, pages, photos, bytes}; prints the current print.get settings; replaces an existing output, never an original",
             always, export_pdf),
         cmd!(read "print.template.list", "Print Templates", [], None,
             "{} → {folders: [{name, default, templates: count}] (\"User Templates\" first, then the others by name), templates: [{name, folder, style, settings}]}",
