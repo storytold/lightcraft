@@ -83,11 +83,13 @@ const COLUMNS: [&str; 34] = [
 ];
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 fn baseline_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/raw/decode-baseline.tsv")
+    lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../docs/raw/decode-baseline.tsv")
 }
 
 fn env_is_1(name: &str) -> bool {
