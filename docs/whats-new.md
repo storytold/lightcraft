@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### A converted negative keeps its highlights for the Edit panel
+- Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
+  back. They roll off softly into white, and an HDR edit shows them as highlights.
+- Dynamic Range is worked out from each scan until you move it. It was 3 stops for every scan, which flattened most.
+- Standard has a new tone profile, Film, which keeps the film's own contrast. Lab Standard is still in the Tone menu.
+- Backlit photos start darker than before. Exposure in Edit lifts them.
+- This is process V53. Photos converted before keep their look until you choose Update to Current Process.
+
+### Convert Negative keeps the scene's color by default
+- A new conversion makes only the film's black and white points neutral (Measure: Scene Color in Advanced). Before, it
+  also made each picture average gray, which gave night, flash and one-color scenes a cast. Neutral is still there
+  under Measure.
+- Photos you already converted keep the look they have, and so do presets and sidecars that hold a conversion with its
+  measurement. To give such a photo the new default, choose Scene Color under Measure.
+- A preset that has Convert Negative but not Negative Measurement leaves the balance to the photo. On a photo you never
+  converted, the scan is now measured with Scene Color. A paste and an import measure at once. Applying such a preset
+  doesn't: the photo converts from the film preset's levels until you choose Measure Again.
+
 ### Fewer photos of plain sky open dark and grey
 - A raw that shows almost nothing but an even sky (or another nearly uniform surface) could open darker and greyer
   than the shots around it, because there was too little contrast to learn the camera's look from. LightCraft now

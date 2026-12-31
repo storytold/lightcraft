@@ -2401,6 +2401,32 @@ fn windows_of_a_big_photo_share_one_uploaded_source() {
     assert_eq!(lightcraft_gpu::source_uploads() - start, 2);
 }
 
+/// A negative converted with its tones above white kept (process V53) renders on the GPU as on the CPU.
+#[test]
+fn converted_negatives_with_headroom_match_cpu() {
+    if !gpu() {
+        return;
+    }
+    // From past the preset's black to well past its white, with a little colour.
+    let src = Arc::new(Rgb32f::from_fn(320, 240, |x, y| {
+        let u = x as f32 / 319.0 * 1.4;
+        [0.62, 0.33, 0.12].map(|base: f32| base * (-u * 3.6 * (1.0 + 0.1 * (y as f32 / 239.0 - 0.5))).exp2())
+    }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(320, 240);
+    for (name, edit) in cases() {
+        for (exposure, whites, blacks) in [(0.0, 0.0, 0.0), (-2.0, 0.0, 0.0), (0.0, -100.0, 0.0), (0.0, 0.0, -60.0)] {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            s.negative.enabled = true;
+            s.light.exposure += exposure;
+            s.light.whites += whites;
+            s.light.blacks += blacks;
+            check(&format!("converted negative, exposure {exposure}, whites {whites}, blacks {blacks}, {name}"), &src, &info, &s, &req);
+        }
+    }
+}
+
 /// Raw decoding keeps negative channels (near-black sensor noise through a saturating camera matrix, a NIKON D780
 /// profile's): pushed and edited, the GPU renders them as the CPU does.
 #[test]

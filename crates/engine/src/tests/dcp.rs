@@ -945,7 +945,7 @@ fn a_merge_changing_profile_and_balance_choice_measures_the_new_profile() {
     let (mut s, id, dcp_id) = library_with_profile(&dir);
     let measured = |s: &Session| s.develop_of(id).unwrap().negative.measured;
     s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
-    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "neutral"})).unwrap();
     let old = measured(&s);
     // the profile first, then the choice
     s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
