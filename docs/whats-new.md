@@ -65,6 +65,12 @@
   targeted adjustment armed, a click or drag on the empty canvas beside the photo no longer counts as one on the photo's
   edge. The photo keeps its settings and the tool stays armed (#7530).
 
+### Bright reds and oranges keep their colour (process V52)
+- A saturated colour too bright for the screen, such as a red LED or stage light, went salmon or pink. It now keeps
+  its hue and more of its colour, and gets somewhat darker instead. Very bright lights still go to white (#5368).
+- Photos you have already edited keep their look. Update to Current Process gives them the new one. See
+  [process versions](process-versions.md).
+
 ### Import review: photos beside the options
 - The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
   scroll, so importing from a camera shows several rows of photos in an ordinary window instead of one (#7203).

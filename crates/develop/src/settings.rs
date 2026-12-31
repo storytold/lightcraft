@@ -183,14 +183,20 @@ pub enum Process {
     /// the tone map, so it moves the black point, keeping hue (`lightcraft_pipeline::light_v3`, `docs/light-v3.md`,
     /// issue #7268); V1 to V49 keep their Blacks.
     V50,
+    /// V50, with a saturated colour whose brightest channel passes the display peak keeping its hue and more of its
+    /// saturation, giving up at most 30% of its luminance in each of the tone step and the output map, instead of
+    /// only being desaturated towards its luminance (#5368). Blues keep V48's hue; pale colours and Apple ProRAW's
+    /// tone chain keep V48's maps.
+    /// Process 51 names no process and renders as V50 in this build.
+    V52,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37; 42 to 47 name none and render as V41).
-    pub const ALL: [Process; 28] = [
+    /// name none and render as V37; 42 to 47 name none and render as V41; 51 names none and renders as V50).
+    pub const ALL: [Process; 29] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -219,8 +225,9 @@ impl Process {
         Process::V48,
         Process::V49,
         Process::V50,
+        Process::V52,
     ];
-    pub const LATEST: Process = Process::V50;
+    pub const LATEST: Process = Process::V52;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -252,6 +259,7 @@ impl Process {
             Process::V48 => ProcessVersion(48),
             Process::V49 => ProcessVersion(49),
             Process::V50 => ProcessVersion(50),
+            Process::V52 => ProcessVersion(52),
         }
     }
 }
