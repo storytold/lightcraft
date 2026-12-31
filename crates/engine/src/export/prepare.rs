@@ -629,6 +629,7 @@ impl PreparedExport {
                 _ => None,
             }),
             Work::File { path, .. } => Some(path),
+            Work::Skip(_) => None,
         }
     }
 
