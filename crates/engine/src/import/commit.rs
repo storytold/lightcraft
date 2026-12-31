@@ -848,19 +848,41 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
 }
 
 /// Deleted records that Fresh can replace, indexed by their last known hash and path.
-fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
-    let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
-    if on_deleted == OnDeleted::Fresh {
-        for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
-            if let Source::File { path } = &photo.source {
-                paths.insert(path.clone(), photo.id);
+#[derive(Default)]
+struct FreshTargets {
+    by_hash: HashMap<String, PhotoId>,
+    by_path: HashMap<String, PhotoId>,
+    /// All of them by the file name, folded, for [`Self::at_source`].
+    by_name: HashMap<String, Vec<(String, PhotoId)>>,
+}
+
+impl FreshTargets {
+    fn new(s: &Session, on_deleted: OnDeleted) -> Self {
+        let mut targets = Self::default();
+        if on_deleted == OnDeleted::Fresh {
+            for photo in s.catalog.photos().filter(|p| p.deleted) {
+                if let Some(hash) = &photo.content_hash {
+                    targets.by_hash.insert(hash.clone(), photo.id);
+                }
+                if let Source::File { path } = &photo.source {
+                    targets.by_path.insert(path.clone(), photo.id);
+                    targets.by_name.entry(folded_name(path)).or_default().push((path.clone(), photo.id));
+                }
             }
         }
+        targets
     }
-    (hashes, paths)
+
+    /// The records whose file is `source`, however its path is spelled. A Move takes that file away, so they are replaced
+    /// also when their hash is unknown or the file has other content by now: they would be left without a file.
+    fn at_source(&self, source: &str) -> Vec<PhotoId> {
+        let named = self.by_name.get(&folded_name(source)).into_iter().flatten();
+        named.filter(|(path, _)| same_import_file(path, source)).map(|(_, id)| *id).collect()
+    }
+}
+
+fn folded_name(path: &str) -> String {
+    Path::new(path).file_name().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
 /// A missing legacy DNG can be replaced only by the verified conversion of its known raw.
@@ -1090,7 +1112,7 @@ pub fn commit_batch(
         regenerate: &prepared.regenerate,
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
+    let trashed_targets = FreshTargets::new(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
@@ -1108,7 +1130,7 @@ pub fn commit_batch(
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 let content = promotion_hash(s, id, fresh.as_deref());
-                if let Some(old) = content.and_then(|h| trash_hash.get(h))
+                if let Some(old) = content.and_then(|h| trashed_targets.by_hash.get(h))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
@@ -1172,14 +1194,17 @@ pub fn commit_batch(
                 s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
+                let moved = pl.is_some();
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 for h in info.content_hash.iter().chain(&input_hash) {
                     batch.owners.insert(h.clone(), id);
                 }
-                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
-                    if purged.insert(*old) {
-                        purge.push(*old);
+                let known = info.content_hash.iter().chain(&input_hash).filter_map(|h| trashed_targets.by_hash.get(h));
+                let left_behind = if moved { trashed_targets.at_source(&path) } else { Vec::new() };
+                for old in known.chain(trashed_targets.by_path.get(&stored)).copied().chain(left_behind) {
+                    if purged.insert(old) {
+                        purge.push(old);
                     }
                 }
                 // a copy is catalogued under its new name

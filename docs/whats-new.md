@@ -13,6 +13,11 @@
   `photo.editInPhotoCraft` made their copies there and reported success. They now fail and make no copy, so the run
   exits non-zero. `photo.editExternal` still makes copies without opening them (#7572).
 
+### Import as new with Move replaces the deleted photo of a changed file
+- When a photo in Recently Deleted has a file that was changed since, importing that file with Move and Import as new left
+  the deleted photo behind without its file. The new photo now replaces it, and the original stays in its folder, so
+  Undo brings back the deleted photo with its file (#7570).
+
 ### Convert Negative and Edit point to each other
 - With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
   Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the

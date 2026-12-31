@@ -1580,3 +1580,62 @@ fn move_with_fresh_keeps_a_source_that_undo_would_restore() {
     assert!(s.catalog.photo(lightcraft_catalog::PhotoId(new)).is_none());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Issue #7570: the file of a trashed photo has other content since, or its hash was never read. Moved in as new, it still
+/// replaces that photo, which would be left without a file, and stays in place for Undo. Another file of that name
+/// leaves the trashed photo alone.
+#[test]
+fn move_with_fresh_replaces_the_trashed_photo_of_a_changed_file() {
+    let base = temp_dir("fresh-replaces-changed-source");
+    for case in ["changed", "never hashed", "through a link", "another folder"] {
+        let base = base.join(case);
+        let (card, dest) = (base.join("card"), base.join("out"));
+        let src = card.join("a.png");
+        write_png(&src, 11);
+        let mut s = session();
+        let added = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let old = lightcraft_catalog::PhotoId(added["imported"][0].as_u64().unwrap());
+        if case == "never hashed" {
+            let p = s.catalog.photo(old).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id: old,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: None,
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.apply_system(op).unwrap();
+        }
+        s.execute("photo.delete", &json!({"ids": [old.0]})).unwrap();
+        let from = match case {
+            "through a link" => {
+                let link = base.join("link");
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&card, &link).unwrap();
+                #[cfg(windows)]
+                assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &card]).output().unwrap().status.success());
+                link.join("a.png")
+            }
+            "another folder" => base.join("other").join("a.png"),
+            _ => src.clone(),
+        };
+        if case != "never hashed" {
+            write_png(&from, 12);
+        }
+
+        let r = import_move(&mut s, &[from.as_path()], &dest, json!({"organize": "flat", "onDeleted": "fresh"}));
+        assert_eq!(len(&r, "imported"), 1, "{case}: {r}");
+        assert!(dest.join("a.png").is_file(), "{case}: {r}");
+        let replaced = case != "another folder";
+        assert_eq!(s.catalog.photo(old).is_none(), replaced, "{case}: {r}");
+        assert_eq!((len(&r, "kept"), len(&r, "moved")), if replaced { (1, 0) } else { (0, 1) }, "{case}: {r}");
+        assert_eq!(from.is_file(), replaced, "{case}: {r}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(old).is_some_and(|p| p.deleted), "{case}: back in Recently Deleted");
+        assert!(src.is_file(), "{case}: with its file");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
