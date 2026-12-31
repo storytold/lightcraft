@@ -41,6 +41,8 @@ mod detector;
 pub mod fetch;
 pub mod mask;
 #[cfg(not(target_arch = "wasm32"))]
+mod meta_names;
+#[cfg(not(target_arch = "wasm32"))]
 mod neck;
 #[cfg(not(target_arch = "wasm32"))]
 mod nn;
@@ -104,7 +106,7 @@ pub fn is_model_dir(dir: &Path) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Whether the checkpoint in `dir` has the click decoder, told by its header: `Some(false)` for the text detector alone,
-/// `None` for one that can't be read, stores its numbers as LightCraft doesn't read them (F16) or isn't SAM 3 (loading it
+/// `None` for one that can't be read, stores its numbers as LightCraft doesn't read them (I8) or isn't SAM 3 (loading it
 /// says why).
 pub fn has_click_decoder(dir: &Path) -> Option<bool> {
     let w = weights::Weights::open(&dir.join(WEIGHTS_FILE)).ok()?;
@@ -112,7 +114,7 @@ pub fn has_click_decoder(dir: &Path) -> Option<bool> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The first tensor loading a model reads: every checkpoint in the Hugging Face format has it.
+/// The first tensor loading a model reads, by its Hugging Face name: every checkpoint that can be used has it.
 const FIRST_TENSOR: &str = "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -354,7 +356,8 @@ pub struct Prediction {
 #[cfg(not(target_arch = "wasm32"))]
 impl Sam3 {
     /// Load from a directory holding `model.safetensors` (the `facebook/sam3` checkpoint in Hugging Face format, or
-    /// the text detector alone as in `unsloth/sam3.1`: see [`Sam3::has_clicks`]), `vocab.json` and `merges.txt`.
+    /// the text detector alone as in `unsloth/sam3.1`: see [`Sam3::has_clicks`]; or Meta's own SAM 3.1 checkpoint as
+    /// safetensors), `vocab.json` and `merges.txt`.
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, best_device())
     }
@@ -742,7 +745,7 @@ pub fn device_name(device: &Device) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Meta's original checkpoint (`sam3.pt`, or a `sam3.safetensors` conversion of it as on community
+/// Meta's original SAM 3 checkpoint (`sam3.pt`, or a `sam3.safetensors` conversion of it as on community
 /// mirrors) names its tensors differently: say so, rather than name the first tensor it lacks (#3378).
 fn hugging_face_format(weights: &weights::Weights) -> Result<()> {
     if !weights.contains(FIRST_TENSOR) && (weights.has_prefix("detector.backbone.") || weights.has_prefix("tracker.")) {
@@ -991,10 +994,10 @@ mod tests {
         }
     }
 
-    /// What the loader refuses is not said to be usable before: the backbone in F16, unlike in F32 or BF16.
+    /// What the loader refuses is not said to be usable before: the backbone in I8, unlike in F32, BF16 or F16.
     #[test]
     fn a_checkpoint_in_an_unsupported_dtype_is_not_readable() {
-        for (dtype, size, clicks) in [("F32", 4, Some(true)), ("BF16", 2, Some(true)), ("F16", 2, None)] {
+        for (dtype, size, clicks) in [("F32", 4, Some(true)), ("BF16", 2, Some(true)), ("F16", 2, Some(true)), ("I8", 1, None)] {
             let dir = empty_model(&format!("dtype-{dtype}"));
             let entry = format!(r#"{{"dtype":"{dtype}","shape":[1],"data_offsets":[0,{size}]}}"#);
             let header = format!(r#"{{"{FIRST_TENSOR}":{entry},"tracker_model.a":{entry}}}"#);
@@ -1004,6 +1007,97 @@ mod tests {
             assert_eq!(read.is_ok(), clicks.is_some(), "{dtype}: the loader's own answer");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// SAM 3.1's click decoder under Meta's names selects what the same numbers under the Hugging Face names do.
+    #[test]
+    fn metas_click_decoder_answers_as_the_hugging_face_one() {
+        let (meta, hf) = ("tracker.model.interactive_sam_mask_decoder", "tracker_model.mask_decoder");
+        let prompt = ("tracker.model.interactive_sam_prompt_encoder", "tracker_model.prompt_encoder");
+        let mut names: Vec<(String, String, Vec<usize>)> = Vec::new();
+        let mut add = |m: String, h: String, shape: &[usize]| names.push((m, h, shape.to_vec()));
+        let layer = |add: &mut dyn FnMut(String, String, &[usize]), m: String, h: String, o: usize, i: &[usize]| {
+            add(format!("{m}.weight"), format!("{h}.weight"), &[&[o], i].concat());
+            add(format!("{m}.bias"), format!("{h}.bias"), &[o]);
+        };
+        for (n, k) in [("obj_score_token", 1), ("iou_token", 1), ("mask_tokens", 4)] {
+            add(format!("{meta}.{n}.weight"), format!("{hf}.{n}.weight"), &[k, 256]);
+        }
+        for (n, out) in [("conv_s0", 32), ("conv_s1", 64)] {
+            layer(&mut add, format!("{meta}.{n}"), format!("{hf}.{n}"), out, &[256, 1, 1]);
+        }
+        layer(&mut add, format!("{meta}.output_upscaling.1"), format!("{hf}.upscale_layer_norm"), 64, &[]);
+        for (m, h, i, o) in [("0", "upscale_conv1", 256, 64), ("3", "upscale_conv2", 64, 32)] {
+            add(format!("{meta}.output_upscaling.{m}.weight"), format!("{hf}.{h}.weight"), &[i, o, 2, 2]);
+            add(format!("{meta}.output_upscaling.{m}.bias"), format!("{hf}.{h}.bias"), &[o]);
+        }
+        let heads = (0..4).map(|i| (format!("output_hypernetworks_mlps.{i}"), 32));
+        for (n, out) in heads.chain([("iou_prediction_head".into(), 4), ("pred_obj_score_head".into(), 1)]) {
+            for (m, h, o) in [("layers.0", "proj_in", 256), ("layers.1", "layers.0", 256), ("layers.2", "proj_out", out)] {
+                layer(&mut add, format!("{meta}.{n}.{m}"), format!("{hf}.{n}.{h}"), o, &[256]);
+            }
+        }
+        let attention = |add: &mut dyn FnMut(String, String, &[usize]), n: String, inner: usize| {
+            for p in ["q_proj", "k_proj", "v_proj"] {
+                layer(add, format!("{meta}.transformer.{n}.{p}"), format!("{hf}.transformer.{n}.{p}"), inner, &[256]);
+            }
+            layer(add, format!("{meta}.transformer.{n}.out_proj"), format!("{hf}.transformer.{n}.o_proj"), 256, &[inner]);
+        };
+        for l in 0..2 {
+            attention(&mut add, format!("layers.{l}.self_attn"), 256);
+            attention(&mut add, format!("layers.{l}.cross_attn_token_to_image"), 128);
+            attention(&mut add, format!("layers.{l}.cross_attn_image_to_token"), 128);
+            for k in 1..=4 {
+                layer(&mut add, format!("{meta}.transformer.layers.{l}.norm{k}"), format!("{hf}.transformer.layers.{l}.layer_norm{k}"), 256, &[]);
+            }
+            for (m, h, i, o) in [("lin1", "proj_in", 256, 2048), ("lin2", "proj_out", 2048, 256)] {
+                layer(&mut add, format!("{meta}.transformer.layers.{l}.mlp.{m}"), format!("{hf}.transformer.layers.{l}.mlp.{h}"), o, &[i]);
+            }
+        }
+        attention(&mut add, "final_attn_token_to_image".into(), 128);
+        layer(&mut add, format!("{meta}.transformer.norm_final_attn"), format!("{hf}.transformer.layer_norm_final_attn"), 256, &[]);
+        for n in ["not_a_point_embed", "no_mask_embed"] {
+            add(format!("{}.{n}.weight", prompt.0), format!("{}.{n}.weight", prompt.1), &[1, 256]);
+        }
+
+        // numbers that differ from tensor to tensor, the same under both names
+        let numbers = |seed: usize, n: usize| -> Vec<f32> { (0..n).map(|i| ((i * 37 + seed * 101) % 211) as f32 / 1055.0 - 0.1).collect() };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (seed, (m, h, shape)) in names.into_iter().enumerate() {
+            let v = numbers(seed, shape.iter().product());
+            a.push((m, shape.clone(), v.clone()));
+            b.push((h, shape, v));
+        }
+        a.push(("detector.backbone.vision_backbone.trunk.patch_embed.proj.weight".into(), vec![1], vec![0.0]));
+        b.push((FIRST_TENSOR.into(), vec![1], vec![0.0]));
+        // the clicks' positions are the image's too, not those of the video tracker (`image_pe_layer`)
+        let gauss = "positional_encoding_gaussian_matrix";
+        a.push((format!("tracker.model.image_pe_layer.{gauss}"), vec![2, 128], numbers(997, 256)));
+        a.push((format!("{}.pe_layer.{gauss}", prompt.0), vec![2, 128], numbers(998, 256)));
+        for h in ["prompt_encoder.shared_embedding", "shared_image_embedding"] {
+            b.push((format!("tracker_model.{h}.positional_embedding"), vec![2, 128], numbers(998, 256)));
+        }
+        let points = numbers(999, 4 * 256);
+        for (i, row) in points.chunks(256).enumerate() {
+            a.push((format!("{}.point_embeddings.{i}.weight", prompt.0), vec![1, 256], row.to_vec()));
+        }
+        b.push((format!("{}.point_embed.weight", prompt.1), vec![4, 256], points));
+
+        let answers = [("meta", a), ("hf", b)].map(|(name, tensors)| {
+            let dir = empty_model(&format!("clicks-{name}"));
+            std::fs::rename(weights::tests::checkpoint(&format!("clicks-{name}"), &tensors), dir.join(WEIGHTS_FILE)).unwrap();
+            assert_eq!(has_click_decoder(&dir), Some(true), "{name}");
+            let fake = NeckFake { calls: Default::default(), short: false };
+            let mut m = Sam3::load_accelerated(&dir, Device::Cpu, move |_| Ok(Box::new(fake))).unwrap();
+            let mut enc = m.encode(&[128; 4 * 3 * 3], 4, 3).unwrap();
+            let clicks = [Click { x: 0.3, y: 0.6, positive: true }, Click { x: 0.8, y: 0.2, positive: false }];
+            let p = m.segment_clicks(&mut enc, &clicks).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            p
+        });
+        let [a, b] = answers;
+        assert!(a.logits.iter().any(|v| *v != a.logits[0]) && a.logits.iter().all(|v| v.is_finite()), "a mask that depends on the weights");
+        assert_eq!((a.logits, a.score), (b.logits, b.score));
     }
 
     #[test]

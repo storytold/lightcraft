@@ -296,7 +296,7 @@ moved into the model folder only when complete and verified against its pinned s
 match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
 
 **Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
-If a file is empty, or the weights are cut off, damaged or stored as F16 (LightCraft reads F32 and BF16), the tab says the model can't be read and offers to download
+If a file is empty, or the weights are cut off, damaged or stored in a type LightCraft doesn't read (it reads F32, BF16 and F16), the tab says the model can't be read and offers to download
 it again or remove it. If only `vocab.json` or `merges.txt` is missing, empty or damaged, the download fetches those
 two files (1.4 MB) and leaves the weights in place.
 
@@ -347,7 +347,9 @@ Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in t
 `models/sam3/` in the settings folder above, or the folder `LIGHTCRAFT_SAM3_DIR` names. It must be
 the Hugging Face format (3,439,938,512 bytes for the whole model; the text detector alone, as in
 `unsloth/sam3.1`, is read too): `sam3.safetensors` from community mirrors, renamed, is
-Meta's original checkpoint, and LightCraft says so instead of loading it. Developers
+Meta's original checkpoint, and LightCraft says so instead of loading it. SAM 3.1 is the exception:
+its original checkpoint (`sam3.1_multiplex`) saved as safetensors, also in F16, is read under Meta's names and
+has both Describe and Object. Developers
 can use the installer scripts, which download from Hugging Face with your token and verify the
 weights:
 
@@ -428,7 +430,9 @@ wait and return the result (when built with the `sam` feature; the default CLI h
   with 2-D RoPE and windowed attention, the feature pyramids, the SAM 2-style prompt encoder and
   two-way mask decoder for clicks, and the CLIP text encoder, DETR encoder/decoder (box
   relative-position bias, presence token), pixel decoder and semantic head for text. The CLIP tokenizer is a
-  small BPE in `tokenizer.rs`. The downloader (original code) is the `lightcraft-fetch` crate, shared by any model that is downloaded; `fetch/` here says what SAM 3 needs.
+  small BPE in `tokenizer.rs`. `meta_names.rs` maps the names of Meta's SAM 3.1 checkpoint to the Hugging Face ones.
+  SAM 3.1 has three feature pyramids and two mask decoders: clicks use `interactive_convs` and
+  `interactive_sam_mask_decoder`, and the video tracker's parts are not read. The downloader (original code) is the `lightcraft-fetch` crate, shared by any model that is downloaded; `fetch/` here says what SAM 3 needs.
 - candle is pinned at 0.11.1. Releases 0.10.0 to 0.11.0 make `candle-core` depend on `tokenizers`
   with the Oniguruma C library; 0.11.1 builds it with the pure-Rust `fancy-regex` backend, and the
   product is pure Rust. Weights are read with positional reads (no
