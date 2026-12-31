@@ -2500,6 +2500,8 @@ fn setting_up_an_export_does_not_read_a_file_noted_before() {
         BEFORE_HASH.set(Some(Box::new(|| ())));
         let waiting = if copy { prepare_copy(s, id, &unnamed).unwrap() } else { prepare_background(s, &[id], &unnamed).unwrap().pop().unwrap() };
         assert!(BEFORE_HASH.take().is_some(), "the file was read while the export was set up");
+        // (a drive's change time can move in steps of some milliseconds)
+        std::thread::sleep(Duration::from_millis(50));
         change();
         if copy { waiting.clipboard_image(Default::default()).map(|_| ()) } else { waiting.run().map(|_| ()) }
     };

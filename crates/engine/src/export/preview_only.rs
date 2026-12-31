@@ -220,7 +220,7 @@ fn fingerprint(p: &Photo, allowed: Option<&str>) -> Option<Hash128> {
         return None;
     }
     let hash = hash_of(&file, p.file_size)?;
-    let is_allowed = || allowed.is_none_or(|then| hash == then || stamp(&file).is_some_and(|now| now == then));
+    let is_allowed = || allowed.is_none_or(|then| hash == then || stamp(&file).is_some_and(|(now, _)| now == then));
     // (asked again: the file can be written in place while it is read)
     if is_imported() && is_allowed() { Hash128::parse(&hash) } else { None }
 }
@@ -244,7 +244,7 @@ pub fn prepare_background(session: &mut crate::Session, ids: &[PhotoId], o: &Exp
 const UNKNOWN: &str = "";
 
 /// `o` with the [`stamp`] of the file of each photo that [`PreviewUse::of`] would read whole to tell its file, or
-/// [`UNKNOWN`].
+/// [`UNKNOWN`], also for a file changed a moment ago ([`settled`]).
 fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions) -> ExportOptions {
     let mut o = o.clone();
     if !o.format.is_rendered() {
@@ -258,8 +258,8 @@ fn noting_files(cat: &Catalog, ids: &[PhotoId], o: &ExportOptions) -> ExportOpti
             && crate::cmd::missing::stored_hash(p).is_none()
             && let Source::File { path } = &p.source
         {
-            let file = crate::read_file::open_regular(path).ok().and_then(|file| stamp(&file));
-            Arc::make_mut(&mut o.preview_only_files).insert(*id, file.unwrap_or_else(|| UNKNOWN.to_owned()));
+            let file = crate::read_file::open_regular(path).ok().and_then(|file| stamp(&file)).filter(|(_, changed)| settled(*changed));
+            Arc::make_mut(&mut o.preview_only_files).insert(*id, file.map_or_else(|| UNKNOWN.to_owned(), |(stamp, _)| stamp));
         }
     }
     o
@@ -287,12 +287,11 @@ fn hash_of(file: &std::fs::File, size: u64) -> Option<String> {
     crate::cmd::missing::hash_reader(std::io::Read::take(file, size))
 }
 
-/// Which file of the disk `file` is, and when it last changed in any way, for the time until a worker has read it. Another
-/// file at its place, or written into it, has another stamp also with the same size and modification time: a copy that keeps
-/// the dates can't set this one. `None` where it can't be told whether the drive records it: FAT and exFAT have no such time
-/// or give the modification time again, which a file last changed by a write to its content has too. `None` also for a file
-/// changed a moment ago ([`settled`]).
-fn stamp(file: &std::fs::File) -> Option<String> {
+/// Which file of the disk `file` is, and when it last changed in any way, for the time until a worker has read it, and that
+/// time alone, in seconds since 1970. Another file at its place, or written into it, has another stamp also with the same
+/// size and modification time: a copy that keeps the dates can't set this one. `None` where it can't be told whether the drive records it: FAT and exFAT have no such time
+/// or give the modification time again, which a file last changed by a write to its content has too.
+fn stamp(file: &std::fs::File) -> Option<(String, i64)> {
     #[cfg(test)]
     if NO_STAMPS.get() {
         return None;
@@ -303,8 +302,8 @@ fn stamp(file: &std::fs::File) -> Option<String> {
         let now = file.metadata().ok()?;
         let changed = (now.ctime(), now.ctime_nsec());
         // (0: a network or phone drive that has no such time to give)
-        let tells = changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0 && settled(changed.0);
-        tells.then(|| format!("{} {} {changed:?}", now.dev(), now.ino()))
+        let tells = changed != (now.mtime(), now.mtime_nsec()) && changed.0 != 0;
+        tells.then(|| (format!("{} {} {changed:?}", now.dev(), now.ino()), changed.0))
     }
     #[cfg(windows)]
     {
@@ -314,7 +313,7 @@ fn stamp(file: &std::fs::File) -> Option<String> {
         let changed = open_file_change_time(file).and_then(|at| u64::try_from(at).ok()).filter(|at| *at != modified)?;
         // (counted in 100 ns since 1601)
         let seconds = i64::try_from(changed / 10_000_000).ok()? - 11_644_473_600;
-        settled(seconds).then(|| format!("{:?} {changed}", open_file_id(file)))
+        Some((format!("{:?} {changed}", open_file_id(file)), seconds))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -326,7 +325,6 @@ fn stamp(file: &std::fs::File) -> Option<String> {
 /// Whether a file last changed `at` these seconds since 1970 gets another time when it is changed from now on. A drive can
 /// count in whole seconds, or two: a change right after the last one can then leave the time as it was. Not when the time is
 /// to come, by a clock that is off.
-#[cfg(any(unix, windows))]
 fn settled(at: i64) -> bool {
     const COARSEST: i64 = 2;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|now| i64::try_from(now.as_secs()).ok());
