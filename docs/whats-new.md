@@ -63,6 +63,15 @@
   The catalog format is now version 41 (`FolderRecord.made`). Once this version has opened a library, older versions
   refuse it, as with every format change.
 
+### Photos edited in 0.23 look as they did there
+- 0.24.0 rendered photos edited in 0.23.0 with a newer Color Mixer, Color Grading, Highlights and Shadows, so their
+  colours changed without an edit (a green cast in one report). They now look as they did in 0.23.0 (#7576).
+- This covers every photo whose saved settings use process 18 or 19. A photo imported in 0.23.0 has them, so one that you
+  adjusted in 0.24.0, also for the first time, changes too; **Photo ▸ Update to Current Process** gives it the newer tools.
+  Photos on 0.24.0's own process 28 are not affected.
+- One exception: a DNG with another raw converter's edits saved inside it can look different in its base contrast. Both
+  versions took that from a preview which already showed the edits, so they counted twice (#6762).
+
 ### Print and contact sheets follow the grid's order
 - Print… and Contact Sheet PDF… placed the selected photos in the order you had clicked them, so a Shift+click upwards
   or a new sort left them mixed up on the page. They now come in the order the grid shows them, as exports do.
@@ -658,6 +667,20 @@
 - With Auto Sync on, choosing the **Original** crop aspect on an uncropped 6048 × 4024 photo no longer resets the crops
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
+
+### Hide photos until you restart
+- **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
+  filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
+  chip above the grid and the label on the photo in Detail say how many the current view would show. Click the chip's × or
+  the label, or choose **View ▸ Show Hidden Photos**, to have all hidden photos back. With filters on, a click
+  on the label in Detail clears those too. If it named only filters, because they leave the hidden photos out as well,
+  click it again once it counts them. Nothing is saved: hidden photos also return when LightCraft restarts or opens
+  another library (issue #7338).
+- Automation: `photo.hide`, `library.showHidden` and `library.hidden`; `library.state` says `hiddenInView`. In Compare
+  and Survey `library.select` refuses a hidden photo.
+- Hiding or deleting the photo whose mask or retouching spot is chosen no longer leaves that choice on the next photo,
+  where Delete could take away a mask of its own.
+- **Remove GPS Coordinates** moved to **Photo ▸ Metadata**, beside Copy and Paste Coordinates.
 
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the

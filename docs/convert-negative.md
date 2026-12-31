@@ -30,7 +30,7 @@ saved in a preset and undone, and previews and exports convert with the same num
      green, a sunset, a night scene). Changing it measures the scan again. Photos converted before Scene Color
      became the default keep Neutral and their measurement, also when they are measured again. A preset without
      a measurement leaves the choice to the photo: when the scan of one that was never converted is measured, that is
-     Scene Color. Applying the preset does not measure. The choice is made in Advanced, but the measurement belongs to the scan
+     Scene Color. Applying the preset does not take that first measurement. The choice is made in Advanced, but the measurement belongs to the scan
      (like the crop and border it is measured inside), so it applies in Simple too. While a Gray Point
      is active in Advanced, the measured balance does not affect the conversion (the gray point states
      what is neutral), whichever Measure is chosen; clearing the Gray Point brings it back.

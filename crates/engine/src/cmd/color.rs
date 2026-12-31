@@ -233,9 +233,9 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
             // (a B&W profile, as the Color Mixer panel shows it: its B&W mix)
             let bw = d.treatment == Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.");
             let [_, _, h] = color_sample(s, c, x, y, if bw { ColorInput::Bw } else { ColorInput::Mixer })?;
-            // V18's mixer stage has bands of its own shape (Orange centred near OkLCh hue 52, not 82): share the
+            // V22's mixer stage has bands of its own shape (Orange centred near OkLCh hue 52, not 82): share the
             // drag out by the bands that render this colour. The B&W mix keeps the earlier bands.
-            let w = if !bw && d.process.process() >= lightcraft_develop::Process::V18 {
+            let w = if !bw && d.process.process() >= lightcraft_develop::Process::V22 {
                 lightcraft_pipeline::mixer_stage::band_weights(h)
             } else {
                 lightcraft_pipeline::colorops::band_weights(h)
