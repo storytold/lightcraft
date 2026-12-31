@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Importing a card again leaves out the photos you deleted
+- The import review no longer checks the files of photos in Recently Deleted when it lists a card or folder, or when
+  there are other files to import. It says how many it leaves out; check one, or press Restore All, to bring them back
+  with their edits. Importing only the files of deleted photos, picked themselves, still restores them.
+- A folder dropped on the window with "Import dropped files without review" on leaves its deleted photos out too; a dropped
+  file still restores its photo.
+
 ### A converted negative keeps its highlights for the Edit panel
 - Tones that Convert Negative puts above white are no longer lost: lowering Exposure or Highlights in Edit brings them
   back. They roll off softly into white, and an HDR edit shows them as highlights.

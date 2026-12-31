@@ -5954,7 +5954,7 @@ fn a_waiting_reviews_listing_does_not_replace_the_open_ones() {
 }
 
 /// The import review offers what to do with files that are in Recently Deleted (issues #298,
-/// #706): they are checked, to be restored, by default; Leave them unchecks them; confirming
+/// #706): beside new files in a folder they are left out by default, and Restore All checks them; confirming
 /// restores the photo (with its edits) or, with Import as new, imports the file afresh.
 #[test]
 fn import_review_offers_recently_deleted_files() {
@@ -5980,8 +5980,13 @@ fn import_review_offers_recently_deleted_files() {
         h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [dir.to_string_lossy()]}}), t);
         h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
         let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog else { panic!("no import review") };
-        assert_eq!(opts.on_deleted, "restore", "the default brings a deleted photo back");
-        assert_eq!(opts.selected_paths().len(), 2, "the trashed file is checked from the start: it will be restored");
+        assert_eq!(opts.selected_paths().len(), 1, "the folder still has the deleted photo's file: left out");
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "button:importRestoreDeleted"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog else { panic!("no import review") };
+        assert_eq!(opts.selected_paths().len(), 2, "Restore All checks it");
         opts.set_on_deleted("");
         assert_eq!(opts.selected_paths().len(), 1, "Leave them: only the new file");
         opts.set_on_deleted(choice);
