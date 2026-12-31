@@ -315,8 +315,16 @@ fn keywords_typed_for_the_import_name_its_folder() {
     edit(&mut r.h, "field:importFolderTemplate", "[{keywords}] {event}");
     edit(&mut r.h, "field:importEvent", "Evening");
     assert!(super::example_destination(&r.h.app, draft(&r.h)).is_none(), "no example without the keywords");
-    click(&mut r.h, "button:dialogOk");
-    assert!(r.h.app.import.is_none() && r.h.app.ui.dialog.is_some(), "the import asks for keywords first");
+    // (the catalog keeps nothing of a keyword that is only a separator)
+    for none in ["", " | "] {
+        edit(&mut r.h, "field:importKeywords", none);
+        click(&mut r.h, "button:dialogOk");
+        assert!(r.h.app.import.is_none() && r.h.app.ui.dialog.is_some(), "{none:?}: the import asks for keywords first");
+        let params =
+            json!({"paths": [draft(&r.h).candidates[0].path], "mode": "copy", "destination": dest, "rename": "{keywords}", "keywords": [none]});
+        let refused = r.h.app.session.execute("library.import", &params).unwrap_err().to_string();
+        assert!(refused.contains("{keywords}"), "{none:?}: {refused}");
+    }
 
     edit(&mut r.h, "field:importKeywords", "Fair, 4/5");
     let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();

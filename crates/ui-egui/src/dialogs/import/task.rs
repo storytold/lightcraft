@@ -429,7 +429,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             }
             params["event"] = json!(d.event.trim());
         }
-        if d.needs_keywords(app) && d.keywords().is_empty() {
+        if d.needs_keywords(app) && lightcraft_engine::import::entered_keywords(&d.keywords()).is_empty() {
             return Err(crate::i18n::tr("Enter keywords for this import: the folder or name uses {keywords}.").to_owned());
         }
         if d.dng && !d.move_files {

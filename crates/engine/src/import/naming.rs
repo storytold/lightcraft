@@ -30,9 +30,10 @@ impl<'a> From<&'a str> for Entered<'a> {
     }
 }
 
-/// The text `{keywords}` stands for: the keywords in the order typed.
+/// The text `{keywords}` stands for: the keywords in the order typed, as the catalog cleans them, without
+/// those it leaves nothing of (`|`). Empty when an import has none to name anything with.
 pub fn entered_keywords(keywords: &[String]) -> String {
-    keywords.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).collect::<Vec<_>>().join(", ")
+    keywords.iter().map(|k| lightcraft_catalog::keywords::clean(k)).filter(|k| !k.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 fn tag_name(tag: &str) -> &str {
