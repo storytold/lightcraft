@@ -278,7 +278,7 @@ impl<P> AlphaCache<P> {
 /// Whether the alpha of mask `m` reads the image (`.0`) and the global exposure (`.1`), beyond
 /// its own definition and the frame. Errs towards yes: a mask said to read something it doesn't
 /// is only evaluated more often than it needs to be.
-fn reads(m: &Mask) -> (bool, bool) {
+pub(crate) fn reads(m: &Mask) -> (bool, bool) {
     let (mut image, mut exposure) = (m.refine > 0.0, false);
     for c in &m.components {
         let (i, e) = match &c.shape {

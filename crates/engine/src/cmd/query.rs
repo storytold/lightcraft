@@ -417,7 +417,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 (LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
-            let n = s.visible().len();
+            let (n, hidden) = (s.visible().len(), s.hidden_in_view());
             Ok(json!({
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
@@ -426,6 +426,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
+                "hiddenInView": hidden,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
                 "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
@@ -564,7 +565,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter(|c| sec.is_none_or(|x| x == c.section))
                     .map(|c| {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(controls::get(&d, c.id));
+                        v["value"] = json!(super::develop::shown_value(&d, c.id));
                         v
                     })
                     // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)
@@ -614,7 +615,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented), and the catalog's photo records beside them", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
         }),
-        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number|null} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing or null: report only. 0: automatic, a quarter of RAM or of the cgroup memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB. Any other value is refused", always, |s, p| {
+        cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number|null} — the process's memory budget shared by the caches, in MB; returns the memory report. Missing or null: report only. 0: automatic, which is LIGHTCRAFT_MEMORY_MB when that is set to 64 or more, else a quarter of the lower of RAM and the cgroup or Windows job memory limit, at most 1536 MB (under a small limit it can be below 64 MB). 64..1048576: that many MB. Any other value is refused", always, |s, p| {
             // missing or null: the report only; anything else must be 0 or a number in range (issue #3706)
             if let Some(v) = p.get("mb").filter(|v| !v.is_null()) {
                 let refused = || bad("app.memoryBudget", "`mb` must be 0 for the automatic budget (which can be below 64 MB), a number of megabytes from 64 to 1048576, or null");
@@ -639,7 +640,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let share = if (percent / 100.0 / default - 1.0).abs() < 1e-6 { default } else { percent / 100.0 };
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
-                    s.media.clear_sources();
+                    s.media.clear_pixels();
                     // and so do the names of the denoised pictures of photos that remove hot pixels (#5650)
                     s.denoise_hot_pixel_limit_changed();
                     // (and the preset previews' Auto white balance worked out on those pixels)

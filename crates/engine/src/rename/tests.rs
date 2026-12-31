@@ -1444,6 +1444,10 @@ fn photo_fields_reach_their_tokens() {
     assert_eq!(expand("{camera} {title}", &p, 1), "Model X-2 Sunset- beach.NEF");
     assert_eq!(expand("{rating}star-{iso}-{lens}-{creator}", &p, 1), "4star-400-24-70mm F2.8-A. Person.NEF");
     assert_eq!(expand_folder("{date:%Y}/{camera}", &p, 1), vec!["2026", "Model X-2"]);
+    // the camera as Info names it, not the file's company name with the maker said twice
+    (p.meta.make, p.meta.camera) = ("NIKON CORPORATION".into(), "NIKON CORPORATION NIKON Z 8".into());
+    assert_eq!(expand("{camera}_{num}", &p, 1), "Nikon Z 8_0815.NEF");
+    assert_eq!(expand_folder("{camera}", &p, 1), vec!["Nikon Z 8"]);
     // no capture time: the import time; a demo photo has no folder
     p.captured = None;
     p.source = Source::Demo { scene: 0 };

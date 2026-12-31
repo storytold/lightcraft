@@ -211,8 +211,8 @@ fn kelvin_ops() -> Vec<Op> {
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
 /// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
-/// format 37 on a photo described by a header probe, from format 38 on a mask's Curve and from format 40 on History
-/// export boundaries.
+/// format 37 on a photo described by a header probe, from format 38 on a mask's Curve, from format 40 on History
+/// export boundaries and from format 41 on a folder made through LightCraft.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -238,6 +238,8 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     if version >= crate::journal::HEADER_PROBE_FORMAT_VERSION {
         let path = "/pictures/2019/trip/IMG_0010.dng".to_owned();
         let mut photo = Photo::new(PhotoId(10), Source::File { path: path.clone() }, "IMG_0010.dng", "DNG", 4032, 3024, "2026-10-11T10:00:00");
+        // The stored AddPhoto records V41, even when new photos default to a newer process.
+        Arc::make_mut(&mut photo.develop).process = lightcraft_develop::Process::V41.version();
         photo.kind = MediaKind::Raw;
         photo.file_size = 24_000_000;
         photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
@@ -262,6 +264,11 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         let control = Some(HistoryControl { id: "wb.temp".into(), serial: 7 });
         ops.push(Op::SetHistoryExports { id, serials: vec![7] });
         ops.push(Op::PushHistory { id, step: HistoryStep { label: "Temp".into(), settings, start: false, control } });
+    }
+    if version >= crate::journal::MADE_FOLDER_FORMAT_VERSION {
+        let folder = "/pictures/2019/new".to_owned();
+        let record = crate::FolderRecord { made: Some(folder.clone()), ..Default::default() };
+        ops.push(Op::SetFolderRecord { folder, record: Some(record) });
     }
     ops
 }
@@ -356,8 +363,12 @@ fn a_library_states_what_missing_settings_read_as() {
     assert_eq!(stated_defaults(&m), pinned, "a new library");
     j.snapshot(&catalog_of([plain(1)])).unwrap();
     assert_eq!(stated_defaults(&m), pinned, "a saved one");
-    // and they are what a record with nothing stated reads as
-    assert_eq!(serde_json::from_value::<DevelopSettings>(pinned).unwrap(), base());
+    // and they are what a record with nothing stated reads as, but for the balance choice of a negative's
+    // measurement: the library states what a stored conversion that leaves it out has
+    let mut read = serde_json::from_value::<DevelopSettings>(pinned).unwrap();
+    assert!(read.negative.measure_neutral && !base().negative.measure_neutral);
+    read.negative.measure_neutral = base().negative.measure_neutral;
+    assert_eq!(read, base());
 }
 
 /// Given a library in the last format that states no defaults, when this build opens it, then it
@@ -752,6 +763,33 @@ fn a_default_inside_a_left_out_section_is_stated_all_the_same() {
     assert_eq!(again, c);
 }
 
+/// Given a library read over its own defaults, when a photo in it was never converted, then it has this build's
+/// balance choice and still counts as unedited, and a stored conversion that leaves the choice out keeps Neutral: the
+/// only choice there was when it was stored.
+#[test]
+fn a_stored_conversion_keeps_neutral_and_an_unconverted_photo_stays_unedited() {
+    let mut theirs = stored::base().1.clone();
+    theirs["negative"]["measure_border"] = 0.2.into();
+    for defaults in [stored::base().1.clone(), theirs] {
+        let m = MemStore::new();
+        let photos = serde_json::json!({
+            "1": stored_record(1, serde_json::json!({})),
+            "2": stored_record(2, serde_json::json!({"negative": {"enabled": true}})),
+            "3": stored_record(3, serde_json::json!({"negative": {"enabled": true, "measure_neutral": false}})),
+        });
+        m.set(SNAPSHOT, snapshot_stating(&defaults, photos));
+        let (_, c, _) = Journal::open(Box::new(m.clone())).unwrap();
+        let neutral = |c: &Catalog, id| c.photo(PhotoId(id)).unwrap().develop.negative.measure_neutral;
+        assert_eq!([1, 2, 3].map(|id| neutral(&c, id)), [false, true, false]);
+        if defaults == stored::base().1 {
+            assert!(c.photo(PhotoId(1)).unwrap().develop.is_unedited());
+        }
+        // and the choices survive a rewrite
+        let (_, again, _) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!([1, 2, 3].map(|id| neutral(&again, id)), [false, true, false]);
+    }
+}
+
 /// The settings whose JSON is left out at their default are exactly the ones the library
 /// states by hand (`stored::UNWRITTEN`), and the rendering process, which has no default to
 /// state. A setting given `skip_serializing_if` later fails here until it is stated too.
@@ -761,7 +799,9 @@ fn every_setting_left_out_of_its_json_is_stated() {
     let settings = base();
     settings.serialize(&mut skipped).unwrap();
     // a section that is itself left out isn't walked into above: walk each on its own
-    skipped.section("negative", &settings.negative);
+    // (a conversion leaves its balance choice out at the value that means "not stated", not at the default)
+    let unstated = lightcraft_develop::Negative { measure_neutral: lightcraft_develop::MEASURE_NEUTRAL_UNSTATED, ..settings.negative.clone() };
+    skipped.section("negative", &unstated);
     skipped.section("hdr", &settings.hdr);
     skipped.section("channel_mixer", &settings.channel_mixer);
     let mut expected: Vec<String> = stored::UNWRITTEN.iter().map(|(path, _)| path.join(".")).collect();

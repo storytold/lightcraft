@@ -327,10 +327,10 @@ impl<'a> Cx<'a> {
     }
 
     /// Submit what is recorded and read back `len` 32-bit words of `b` as `T` values.
-    pub fn read<T: bytemuck::Pod>(&mut self, b: &Buf, len: usize) -> Vec<T> {
+    pub async fn read<T: bytemuck::Pod>(&mut self, b: &Buf, len: usize) -> Vec<T> {
         self.pending = 0;
         let enc = self.enc.take().unwrap_or_else(|| self.gpu.encoder());
-        let out = self.gpu.finish_and_read(enc, b, len);
+        let out = self.gpu.finish_and_read(enc, b, len).await;
         self.held.clear();
         out
     }
@@ -403,7 +403,7 @@ impl<'a> Cx<'a> {
 
     /// The rectangle `r` ([x0, y0, x1, y1), in pixels) of `b`, an interleaved RGB image `img_w` pixels
     /// wide, read back (one row copy recorded per row, into a buffer of just the rectangle).
-    pub fn read_rect(&mut self, b: &Buf, img_w: usize, r: [usize; 4]) -> Rgb32f {
+    pub async fn read_rect(&mut self, b: &Buf, img_w: usize, r: [usize; 4]) -> Rgb32f {
         let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
         let out = self.gpu.buffer(cw * ch * 3);
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
@@ -411,7 +411,7 @@ impl<'a> Cx<'a> {
             let from = (((r[1] + y) * img_w + r[0]) * 3 * 4) as u64;
             enc.copy_buffer_to_buffer(b.raw(), from, out.raw(), (y * cw * 3 * 4) as u64, (cw * 3 * 4) as u64);
         }
-        self.read_rgb(&out, cw, ch)
+        self.read_rgb(&out, cw, ch).await
     }
 
     /// `src`, a compact image of the rectangle `r`, written into `dst`, an interleaved RGB image
@@ -425,12 +425,12 @@ impl<'a> Cx<'a> {
         }
     }
 
-    pub fn read_rgb(&mut self, b: &Buf, w: usize, h: usize) -> Rgb32f {
-        Rgb32f { width: w, height: h, data: self.read(b, w * h * 3) }
+    pub async fn read_rgb(&mut self, b: &Buf, w: usize, h: usize) -> Rgb32f {
+        Rgb32f { width: w, height: h, data: self.read(b, w * h * 3).await }
     }
 
-    pub fn read_plane(&mut self, b: &Buf, w: usize, h: usize) -> Plane {
-        Plane { width: w, height: h, data: self.read(b, w * h) }
+    pub async fn read_plane(&mut self, b: &Buf, w: usize, h: usize) -> Plane {
+        Plane { width: w, height: h, data: self.read(b, w * h).await }
     }
 }
 
@@ -885,10 +885,24 @@ struct Host {
 }
 
 impl Host {
-    fn mask_guide(&mut self, cx: &mut Cx<'_>, lin: &Buf, log_l: &Buf, w: usize, h: usize) -> (&Rgb32f, &Plane) {
-        let img = self.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h)));
-        let l = self.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(log_l, w, h)));
-        (img, l)
+    async fn lin(&mut self, cx: &mut Cx<'_>, lin: &Buf, w: usize, h: usize) -> Arc<Rgb32f> {
+        if let Some(img) = &self.lin {
+            return img.clone();
+        }
+        let img = Arc::new(cx.read_rgb(lin, w, h).await);
+        self.lin.insert(img).clone()
+    }
+
+    async fn log_l(&mut self, cx: &mut Cx<'_>, log_l: &Buf, w: usize, h: usize) -> Arc<Plane> {
+        if let Some(l) = &self.log_l {
+            return l.clone();
+        }
+        let l = Arc::new(cx.read_plane(log_l, w, h).await);
+        self.log_l.insert(l).clone()
+    }
+
+    async fn mask_guide(&mut self, cx: &mut Cx<'_>, lin: &Buf, log_l: &Buf, w: usize, h: usize) -> (Arc<Rgb32f>, Arc<Plane>) {
+        (self.lin(cx, lin, w, h).await, self.log_l(cx, log_l, w, h).await)
     }
 }
 
@@ -965,7 +979,7 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
 /// recorded with [`crate::ctx::fail`]. `None` with `declined` set: a render only the CPU does (more
 /// mask Point Color samples than the kernel's table holds), given up before any device work.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render(
+pub(crate) async fn render(
     gpu: &Gpu,
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
@@ -996,7 +1010,7 @@ pub(crate) fn render(
         fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
         return None;
     }
-    let plan = lightcraft_pipeline::plan(src, info, s, req);
+    let plan = lightcraft_pipeline::plan_shared(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     // only the masks this output evaluates go into the kernel's Point Color table
     if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
@@ -1032,7 +1046,7 @@ pub(crate) fn render(
             fail(FailKind::Limit, format!("{w}×{h} render exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
             return None;
         }
-        return banded(gpu, src, info, &plan, req, rows.min((BAND_PIXELS / w).max(1)), fault).map(Output::Image);
+        return banded(gpu, src, info, &plan, req, rows.min((BAND_PIXELS / w).max(1)), fault).await.map(Output::Image);
     }
     let s = &*plan.settings;
     let cached = stages.and_then(|c| c.get(src, plan.geo));
@@ -1044,28 +1058,11 @@ pub(crate) fn render(
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
     let sampled = match &cached {
         Some(e) => e.sampled.clone(),
-        // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
-        None if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) => {
-            let upload = || gpu.upload(rgb_words(src));
-            // (a source too big for a view's stages to keep is the one shared copy: a window is
-            // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
-            let src_buf = match stages {
-                Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => c.source(src, upload),
-                Some(_) => shared_source(src, upload),
-                None => Arc::new(upload()),
-            };
-            sample(&mut cx, src, src_buf, &plan)
-        }
-        None => {
-            let img = plan.frame.sample(src, w, h);
-            let b = Arc::new(gpu.upload(rgb_words(&img)));
-            host.sampled = Some(img);
-            b
-        }
+        None => sample_source(&mut cx, src, &plan, stages, &mut host),
     };
     lap("sample", &mut t, &mut cx);
 
-    // 2. white balance, defringe, spots, noise reduction
+    // 2. white balance, defringe, spots, noise reduction, lens blur, Glow
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
     let mut black_noise = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
@@ -1075,8 +1072,8 @@ pub(crate) fn render(
                 colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
             }
             let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
-            let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black);
-            Arc::new(lens_blurred(&mut cx, img, src, &plan))
+            let img = linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black).await;
+            Arc::new(linear_effects(&mut cx, img, src, info, &plan).await)
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -1087,7 +1084,7 @@ pub(crate) fn render(
         Some(p) if p.key == plan.lin_key => p,
         _ => Planes { key: plan.lin_key, ..Default::default() },
     };
-    let mut prep = prepare(&mut cx, &lin, &plan, req, &mut planes);
+    let mut prep = prepare(&mut cx, &lin, &plan, req, &mut planes).await;
     // a window dehazes with the whole frame's airlight
     if let Some(a) = plan.fixed_air {
         prep.air = a;
@@ -1095,7 +1092,7 @@ pub(crate) fn render(
     lap("planes", &mut t, &mut cx);
 
     // 4. masks
-    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host, mask_stages.as_mut());
+    let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host, mask_stages.as_mut()).await;
     lap("masks", &mut t, &mut cx);
     // A concurrent view must not reuse these stages before finish verifies their workgroup count.
     let verified = |output| {
@@ -1131,16 +1128,7 @@ pub(crate) fn render(
     });
     // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
     // for both keeps the kernel within the storage-buffer count every supported device has)
-    let tex_buf: Option<Arc<Buf>> = match (&prep.texture, &prep.sharpen) {
-        (Some(t), Some(sh)) => {
-            let both = gpu.buffer(2 * n);
-            cx.copy_into(t, &both, 0);
-            cx.copy_into(sh, &both, n);
-            Some(Arc::new(both))
-        }
-        (Some(b), None) | (None, Some(b)) => Some(b.clone()),
-        (None, None) => None,
-    };
+    let tex_buf = detail_planes(&mut cx, &prep, n);
 
     let inputs = FinishInputs {
         lin: &lin,
@@ -1153,18 +1141,13 @@ pub(crate) fn render(
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
     if finish.deep {
-        let samples = if req.depth == OutputDepth::U16 {
-            DeepSamples::U16(read_u16_samples(&mut cx, &out, n, None)?)
-        } else {
-            let words = read_sample_words(&mut cx, &out, n, None)?;
-            DeepSamples::F32(words.map(f32::from_bits).collect())
-        };
+        let samples = read_deep(&mut cx, &out, n, req.depth).await?;
         let rendered = deep_output(samples, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
         return rendered.map(Output::Image).map(verified);
     }
     if let Some(correction) = display.for_texture(gpu, &plan, req) {
-        return to_texture(&mut cx, &out, w, h, correction).map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
+        return to_texture(&mut cx, &out, w, h, correction).await.map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
@@ -1178,43 +1161,20 @@ pub(crate) fn render(
     // The masks buffer holds each visible mask's alpha back-to-back in the same `list` order the
     // single-mask overlay uses, so read the whole buffer back in ONE GPU->CPU transfer and split it
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
-    let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lightcraft_pipeline::Overlay::AllMasks { .. }) {
-        masks.as_ref().map(|all| {
-            let list: Vec<_> = lightcraft_pipeline::masks::evaluated(&s.masks, &plan.frame, w, h).collect();
-            if list.is_empty() {
-                return Vec::new();
-            }
-            let raw: Vec<f32> = cx.read(all, n * list.len());
-            let mut alphas = Vec::with_capacity(list.len());
-            for mi in 0..list.len() {
-                let s = mi * n;
-                alphas.push(Plane { width: w, height: h, data: raw[s..s + n].to_vec() });
-            }
-            alphas
-        })
-    } else {
-        None
-    };
-    let image = Rgba8 { width: w, height: h, data: read_pixels(&mut cx, &out, n, None)? };
+    let all_overlay_alphas = all_mask_alphas(&mut cx, masks.as_ref(), &plan, req).await;
+    let image = Rgba8 { width: w, height: h, data: read_pixels(&mut cx, &out, n, None).await? };
     lap("finish + readback", &mut t, &mut cx);
     let region = plan.keep.map_or((0, 0, w, h), |k| (k.x, k.y, k.w, k.h));
-    let histogram = histogram(&mut cx, &out, w, region);
+    let histogram = histogram(&mut cx, &out, w, region).await;
     lap("histogram", &mut t, &mut cx);
     nonblank(&histogram, n)?;
     let mut image = image;
-    let overlay_mask = overlay_mask.map(|r| match r {
-        Ok(b) => cx.read_plane(&b, w, h),
-        Err(m) => cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, m),
-    });
-    // a sharpening view: the detail planes this render sharpened with
-    let overlay_mask = overlay_mask.or_else(|| {
-        req.overlay.reads_detail().then(|| {
-            let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-            let band = if local::pixel_sharpen(&plan.settings) { &prep.sharpen } else { &prep.texture };
-            let blur = band.as_deref().map(|b| cx.read_plane(b, w, h));
-            lightcraft_pipeline::visualize::sharpen_plane(req.overlay, &plan.settings, &l, blur.as_ref(), plan.px_per_long, plan.native_long as f64)
-        })?
-    });
+    let overlay_mask = match overlay_mask {
+        Some(mask) => Some(overlay_alpha(&mut cx, &lin, &prep, &plan, &mut host, mask).await),
+        // a sharpening view: the detail planes this render sharpened with
+        None if req.overlay.reads_detail() => sharpen_view(&mut cx, &prep, &plan, &mut host, req).await,
+        None => None,
+    };
     lightcraft_pipeline::visualize::apply(&mut image, req.overlay, &plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // spots grew the window the render worked on: cut it back to the request
     if let Some(k) = plan.keep {
@@ -1223,22 +1183,66 @@ pub(crate) fn render(
     Some(verified(Output::Image(Rendered { image, histogram, deep: None, alpha: None })))
 }
 
+/// The geometry stage of a view with nothing cached: on the GPU, or on the CPU when the source
+/// exceeds the device's buffer limit.
+fn sample_source(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, plan: &Plan<'_>, stages: Option<&GpuStages>, host: &mut Host) -> Arc<Buf> {
+    let gpu = cx.gpu;
+    // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
+    if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) {
+        let upload = || gpu.upload(rgb_words(src));
+        // (a source too big for a view's stages to keep is the one shared copy: a window is
+        // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
+        let src_buf = match stages {
+            Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => c.source(src, upload),
+            Some(_) => shared_source(src, upload),
+            None => Arc::new(upload()),
+        };
+        return sample(cx, src, src_buf, plan);
+    }
+    let img = plan.frame.sample(src, plan.w, plan.h);
+    let b = Arc::new(gpu.upload(rgb_words(&img)));
+    host.sampled = Some(img);
+    b
+}
+
+/// The texture plane, then the sharpening plane (`n` pixels each), or the one there is.
+fn detail_planes(cx: &mut Cx<'_>, prep: &Prep, n: usize) -> Option<Arc<Buf>> {
+    match (&prep.texture, &prep.sharpen) {
+        (Some(t), Some(sh)) => {
+            let both = cx.gpu.buffer(2 * n);
+            cx.copy_into(t, &both, 0);
+            cx.copy_into(sh, &both, n);
+            Some(Arc::new(both))
+        }
+        (Some(b), None) | (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
+async fn read_deep(cx: &mut Cx<'_>, out: &Buf, n: usize, depth: OutputDepth) -> Option<DeepSamples> {
+    if depth == OutputDepth::U16 {
+        return read_u16_samples(cx, out, n, None).await.map(DeepSamples::U16);
+    }
+    let words = read_sample_words(cx, out, n, None).await?;
+    Some(DeepSamples::F32(words.map(f32::from_bits).collect()))
+}
+
 // The output was cleared. A missing marker means a driver silently dropped
 // work (#78). Reject the whole render as soon as one band fails.
-fn read_pixels(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<Vec<[u8; 4]>> {
-    let pixels = cx.read(out, n);
+async fn read_pixels(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<Vec<[u8; 4]>> {
+    let pixels = cx.read(out, n).await;
     written(unwritten(&pixels), n, band)?;
     Some(pixels)
 }
 
-fn read_sample_words(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<impl Iterator<Item = u32> + use<>> {
-    let words = cx.read::<u32>(out, n * 3);
+async fn read_sample_words(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<impl Iterator<Item = u32> + use<>> {
+    let words = cx.read::<u32>(out, n * 3).await;
     let missing = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     written(missing, n, band)?;
     Some(words.into_iter().map(|v| v & !DEEP_WRITTEN))
 }
 
-fn read_u16_samples(cx: &mut Cx<'_>, marked: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
+async fn read_u16_samples(cx: &mut Cx<'_>, marked: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
     let n_groups = n.div_ceil(U16_PACK_PIXELS);
     let sample_words = (3 * n).div_ceil(2);
     // Payload plus the completion tail fits wherever the three marked words per pixel fit.
@@ -1248,15 +1252,15 @@ fn read_u16_samples(cx: &mut Cx<'_>, marked: &Buf, n: usize, band: Option<Band>)
         let groups = (n_groups - first).min(groups_per_dispatch);
         cx.run("pack_u16", &[n as u32, first as u32], &[Some(marked), Some(&packed)], [groups as u32, 1, 1]);
     }
-    read_packed_u16(cx, &packed, n, band)
+    read_packed_u16(cx, &packed, n, band).await
 }
 
-fn read_packed_u16(cx: &mut Cx<'_>, packed: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
+async fn read_packed_u16(cx: &mut Cx<'_>, packed: &Buf, n: usize, band: Option<Band>) -> Option<Vec<u16>> {
     if crate::ctx::failed() {
         return None;
     }
     let sample_words = (3 * n).div_ceil(2);
-    let mut samples = cx.read::<u16>(packed, sample_words + n.div_ceil(U16_PACK_PIXELS));
+    let mut samples = cx.read::<u16>(packed, sample_words + n.div_ceil(U16_PACK_PIXELS)).await;
     if crate::ctx::failed() {
         return None;
     }
@@ -1457,7 +1461,7 @@ impl<'a> BandUploads<'a> {
 
     /// Stage `data` and record a copy into `dst` at `offset` (in f32 words).
     /// Each readback completes before these bindings are refilled.
-    fn write(&mut self, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
+    async fn write(&mut self, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
         let bytes = bytemuck::cast_slice(data);
         let size = wgpu::BufferSize::new(bytes.len() as u64)?;
         #[cfg(test)]
@@ -1474,7 +1478,7 @@ impl<'a> BandUploads<'a> {
             usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
-        if pollster::block_on(oom.pop()).is_some() {
+        if oom.pop().await.is_some() {
             fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
             return None;
         }
@@ -1536,7 +1540,7 @@ thread_local! {
 /// Keep filters, global statistics and mask evaluation on the whole photo.
 /// Only the pointwise finish is independent of neighbouring rows. Read each
 /// band before allocating the next so device storage stays bounded.
-fn banded(
+async fn banded(
     gpu: &Gpu,
     src: &Rgb32f,
     info: &SourceInfo,
@@ -1602,32 +1606,23 @@ fn banded(
         let height = rows.min(h - y);
         let range = y * w..(y + height) * w;
         let n = range.len();
-        let mut uploads = BandUploads::new(gpu);
-        uploads.write(&lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
-        uploads.write(&log_l, 0, &p.log_l.data[range.clone()])?;
-        if let Some(b) = &base {
-            uploads.write(b, 0, &p.base.data[range.clone()])?;
-        }
-        if let Some((b, plane)) = clarity.as_ref().zip(p.clarity_blur.as_ref()) {
-            uploads.write(b, 0, &plane.data[range.clone()])?;
-        }
-        if let Some((b, plane)) = dark.as_ref().zip(p.dark.as_ref()) {
-            uploads.write(b, 0, &plane.data[range.clone()])?;
-        }
+        let mut planes: Vec<(&Buf, usize, &[f32])> =
+            vec![(&lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()])), (&log_l, 0, &p.log_l.data[range.clone()])];
+        planes.extend(base.as_ref().map(|b| (b, 0, &p.base.data[range.clone()])));
+        planes.extend(clarity.as_ref().zip(p.clarity_blur.as_ref()).map(|(b, plane)| (b, 0, &plane.data[range.clone()])));
+        planes.extend(dark.as_ref().zip(p.dark.as_ref()).map(|(b, plane)| (b, 0, &plane.data[range.clone()])));
         // The last band can be shorter. The shader uses its actual pixel
         // count as the stride of every packed plane.
         if let Some(b) = &tex {
-            for (i, plane) in p.texture_blur.iter().chain(&p.sharpen_blur).enumerate() {
-                uploads.write(b, i * n, &plane.data[range.clone()])?;
-            }
+            planes.extend(p.texture_blur.iter().chain(&p.sharpen_blur).enumerate().map(|(i, plane)| (b, i * n, &plane.data[range.clone()])));
         }
         if let Some(b) = &masks {
-            for (i, m) in p.masks.iter().enumerate() {
-                uploads.write(b, i * n, &m.alpha.data[range.clone()])?;
-            }
-            if let Some(c) = &p.chroma_blur {
-                uploads.write(b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
-            }
+            planes.extend(p.masks.iter().enumerate().map(|(i, m)| (b, i * n, &m.alpha.data[range.clone()])));
+            planes.extend(p.chroma_blur.iter().map(|c| (b, terms.len() * n, bytemuck::cast_slice(&c.data[range.clone()]))));
+        }
+        let mut uploads = BandUploads::new(gpu);
+        for (b, offset, plane) in planes {
+            uploads.write(b, offset, plane).await?;
         }
         uploads.submit();
         // Exercise the partial-result case on injected failures, after earlier bands succeeded.
@@ -1635,9 +1630,9 @@ fn banded(
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
         let band = Some(Band { y, rows: height, width: w, height: h });
         match &mut samples {
-            Some(DeepSamples::U16(samples)) => samples.extend(read_u16_samples(&mut cx, &out, n, band)?),
-            Some(DeepSamples::F32(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band)?.map(f32::from_bits)),
-            None => pixels.extend(read_pixels(&mut cx, &out, n, band)?),
+            Some(DeepSamples::U16(samples)) => samples.extend(read_u16_samples(&mut cx, &out, n, band).await?),
+            Some(DeepSamples::F32(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band).await?.map(f32::from_bits)),
+            None => pixels.extend(read_pixels(&mut cx, &out, n, band).await?),
         }
     }
     drop(p);
@@ -1674,7 +1669,7 @@ fn deep_output(samples: DeepSamples, plan: &Plan<'_>, req: &RenderRequest) -> Op
 /// The finished output `out` (`w × h` packed RGBA8) as a texture on the device, with its
 /// histogram; the same checks as a readback (every pixel written, not entirely black), done on
 /// the device: only the histogram and a pixel count come back.
-fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize, correction: Option<&DisplayCorrection<'_>>) -> Option<(DisplayFrame, Histogram)> {
+async fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize, correction: Option<&DisplayCorrection<'_>>) -> Option<(DisplayFrame, Histogram)> {
     let n = w * h;
     let unwritten = cx.zeroed(1);
     cx.run("unwritten", &[n as u32], &[Some(out), None, Some(&unwritten)], groups1(n));
@@ -1683,7 +1678,7 @@ fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize, correction: Option
     let bins = cx.zeroed(read_words);
     count_histogram(cx, out, w, (0, 0, w, h), &bins, correction);
     cx.copy_into(&unwritten, &bins, HISTOGRAM_WORDS);
-    let words: Vec<u32> = cx.read(&bins, read_words);
+    let words: Vec<u32> = cx.read(&bins, read_words).await;
     let &left = words.get(HISTOGRAM_WORDS)?;
     written(left as usize, n, None)?;
     let histogram = decode_histogram(&words);
@@ -1734,7 +1729,7 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
 
 /// The white-balanced, retouched, denoised image, before any lens blur (`colour_noise`: see `denoise`; `black`: see
 /// `lightcraft_pipeline::black_noise`).
-fn linear(
+async fn linear(
     cx: &mut Cx<'_>,
     sampled: &Buf,
     info: &SourceInfo,
@@ -1751,7 +1746,7 @@ fn linear(
         // the whole scene-linear stage on the CPU
         let mut img = match host.sampled.take() {
             Some(i) => i,
-            None => cx.read_rgb(sampled, w, h),
+            None => cx.read_rgb(sampled, w, h).await,
         };
         lightcraft_pipeline::lin_cpu(&mut img, info, plan, black);
         cx.gpu.upload(rgb_words(&img))
@@ -1761,7 +1756,7 @@ fn linear(
         let out = cx.gpu.buffer(n * 3);
         cx.white_balance(n, m, plan.signed_nr, sampled, &out);
         let out = defringe(cx, out, plan);
-        let out = spots(cx, out, plan, black);
+        let out = spots(cx, out, plan, black).await;
         if plan.eyes.is_empty() {
             out
         } else {
@@ -1772,7 +1767,7 @@ fn linear(
             eyed
         }
     };
-    let img = denoise(cx, img, plan, colour_noise);
+    let img = denoise(cx, img, plan, colour_noise).await;
     if plan.signed_nr {
         let out = cx.gpu.buffer(n * 3);
         map(cx, "clamp_rgb_k", n, &[], [Some(&img), None, None], &out);
@@ -1782,14 +1777,29 @@ fn linear(
     }
 }
 
-/// `img` ([`linear`]) with the plan's lens blurs.
-fn lens_blurred(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, plan: &Plan<'_>) -> Buf {
-    use lightcraft_pipeline::lens_blur;
-    if !lens_blur::renders(&plan.settings, lightcraft_pipeline::masks::max_masks(&plan.frame, plan.w, plan.h)) {
+/// Apply Lens Blur, then run Glow on the CPU before computing the spatial planes.
+async fn linear_effects(cx: &mut Cx<'_>, img: Buf, src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>) -> Buf {
+    use lightcraft_pipeline::{glow, lens_blur, masks};
+    let s = &plan.settings;
+    let (w, h) = (plan.w, plan.h);
+    let (img, host_blur) = if lens_blur::renders(s, masks::max_masks(&plan.frame, w, h)) {
+        let subject = lens_blur::subject_estimate(src, s, plan.mattes.as_deref());
+        match device_lens_blur(cx, img, plan, subject.as_ref()) {
+            Ok(blurred) => (blurred, None),
+            Err(original) => (original, Some(subject)),
+        }
+    } else {
+        (img, None)
+    };
+    if host_blur.is_none() && !glow::active(s) {
         return img;
     }
-    let subject = lens_blur::subject_estimate(src, &plan.settings, plan.mattes.as_deref());
-    device_lens_blur(cx, img, plan, subject.as_ref()).unwrap_or_else(|original| host_lens_blur(cx, &original, plan, subject.as_ref()))
+    let mut host_img = cx.read_rgb(&img, w, h).await;
+    if let Some(subject) = host_blur {
+        lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject.as_ref());
+    }
+    lightcraft_pipeline::apply_glow(&mut host_img, src, info, plan);
+    cx.gpu.upload(rgb_words(&host_img))
 }
 
 /// The linear image is private until it enters the cache. A single pass can overwrite it
@@ -1808,14 +1818,6 @@ fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>, subject: Opt
         lens_blur::blur(cx, &mut img, (plan.w, plan.h, retained), coc, radius, boost, origin)
     });
     if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
-}
-
-fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>, subject: Option<&SubjectEstimate>) -> Buf {
-    let (w, h) = (plan.w, plan.h);
-    let s = &*plan.settings;
-    let mut host_img = cx.read_rgb(img, w, h);
-    lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), subject);
-    cx.gpu.upload(rgb_words(&host_img))
 }
 
 /// Defringe (`optics::defringe`) of the white-balanced image.
@@ -1850,7 +1852,7 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
 /// source, target tone and automatic source from a copy of the image as it was before any spot,
 /// and blends against the pixel as the earlier spots left it. Fill and spots using the pinned
 /// method (V14 on) run on the CPU, reading their patches and writing back their boxes.
-fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf {
+async fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf {
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
     let method = spots::HealMethod::of(&plan.settings);
@@ -1869,15 +1871,15 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {
             Some(o) => o,
-            None => auto_source(cx, orig, w, h, first, l.r),
+            None => auto_source(cx, orig, w, h, first, l.r).await,
         };
         if method == spots::HealMethod::Pinned || l.fill {
             let bx = [l.bx, l.by, l.bx + l.bw, l.by + l.bh];
             let r = if l.fill { bx } else { spots::spot_reads(&l, offset, method, w, h) };
-            let crop = cx.read_rect(orig, w, r);
+            let crop = cx.read_rect(orig, w, r).await;
             let patches = spots::read_patches(&crop, (r[0], r[1]), &l, offset, method);
             // only the spot's box changes: it is blended against the box as the earlier spots left it
-            let mut cur = if single_fill { crop } else { cx.read_rect(&img, w, bx) };
+            let mut cur = if single_fill { crop } else { cx.read_rect(&img, w, bx).await };
             spots::write_spot(&mut cur, (bx[0], bx[1]), l, patches, method, black);
             let up = cx.gpu.upload(rgb_words(&cur));
             cx.write_rect(&up, &img, w, bx);
@@ -1903,7 +1905,7 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
 }
 
 /// `spots::auto_source` on the device, on `orig` (the image before any spot): every candidate scored at once, the 48 scores read back.
-fn auto_source(cx: &mut Cx<'_>, orig: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
+async fn auto_source(cx: &mut Cx<'_>, orig: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
     use lightcraft_pipeline::spots;
     let cands = spots::candidates(r);
     let mut data: Vec<f32> = cands.iter().flat_map(|d| [d.0, d.1]).collect();
@@ -1914,16 +1916,16 @@ fn auto_source(cx: &mut Cx<'_>, orig: &Buf, w: usize, h: usize, target: (f32, f3
     p.extend([target.0, target.1].iter().chain(&around).chain(&within).map(|v| v.to_bits()));
     let scores = cx.gpu.buffer(cands.len());
     cx.run("spot_score", &p, &[None, Some(&pts), Some(&scores), None, None, None, Some(orig)], [cands.len().div_ceil(64) as u32, 1, 1]);
-    let scores: Vec<f32> = cx.read(&scores, cands.len());
+    let scores: Vec<f32> = cx.read(&scores, cands.len()).await;
     spots::rank(&cands, &scores).first().copied().unwrap_or_else(|| spots::fallback_source(r))
 }
 
 const HISTOGRAM_WORDS: usize = 4 * Histogram::BINS + 1;
 
-fn histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize, usize)) -> Histogram {
+async fn histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize, usize)) -> Histogram {
     let bins = cx.zeroed(HISTOGRAM_WORDS);
     count_histogram(cx, out, w, region, &bins, None);
-    decode_histogram(&cx.read(&bins, HISTOGRAM_WORDS))
+    decode_histogram(&cx.read(&bins, HISTOGRAM_WORDS).await)
 }
 
 /// Count the packed RGBA8 region on the same sampling grid as `Histogram::of_srgb8`.
@@ -1969,7 +1971,7 @@ fn decode_histogram(v: &[u32]) -> Histogram {
 
 /// Noise reduction (`local::denoise`). `colour_noise`: the whole frame's noise model for the joint colour
 /// NR (`lightcraft_pipeline::colour_noise`); `None`: measured on `img`.
-fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&JointNoise>) -> Buf {
+async fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&JointNoise>) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let (lum, col) = local::nr_params(&plan.settings, plan.detail_scale);
@@ -1988,11 +1990,11 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&Joi
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let s = &plan.settings.detail;
         let (detail, amount) = ((s.nr_color_detail / 100.0) as f32, (s.nr_color / 100.0) as f32);
-        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise) {
+        if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise).await {
             return out;
         }
         // too small for the noise samples, or not even one band fits the device: this step on the CPU
-        let mut host = cx.read_rgb(&img, w, h);
+        let mut host = cx.read_rgb(&img, w, h).await;
         let mut d = (*plan.settings).clone();
         d.detail.nr_luminance = 0.0;
         local::denoise(&mut host, &d, plan.detail_scale, colour_noise);
@@ -2055,7 +2057,7 @@ fn band_budget_from(free: u64, pooled: u64, renders: usize) -> usize {
 /// gets the whole-image result; the noise model is the whole image's, or `frame_noise` (the whole frame's,
 /// for a window). `None` when the image is too small for the noise samples (the caller falls back to the CPU).
 #[allow(clippy::too_many_arguments)]
-fn color_nr_joint(
+async fn color_nr_joint(
     cx: &mut Cx<'_>,
     img: &Buf,
     w: usize,
@@ -2084,7 +2086,7 @@ fn color_nr_joint(
             let count = n.div_ceil(stride);
             let smp = cx.gpu.buffer(11 * count);
             nrcj(cx, "nrcj_samples", count, &[count as u32, w as u32, h as u32, stride as u32], img, None, &smp);
-            let raw: Vec<f32> = cx.read(&smp, 11 * count);
+            let raw: Vec<f32> = cx.read(&smp, 11 * count).await;
             drop(smp);
             if let Some(t) = started {
                 eprintln!("  gpu joint samples + read: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -2243,7 +2245,7 @@ struct Prep {
 }
 
 /// The spatial planes (`local::prepare`), reusing those in `planes`.
-fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
+async fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.native_long as f64, req.quality, plan.lr_tone);
@@ -2282,7 +2284,7 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
                 let m = n.div_ceil(local::AIRLIGHT_STEP);
                 let sub = cx.gpu.buffer(m);
                 map(cx, "subsample", m, &[local::AIRLIGHT_STEP as u32], [Some(&d), None, None], &sub);
-                let air = local::airlight_of(cx.read(&sub, m));
+                let air = local::airlight_of(cx.read(&sub, m).await);
                 cx.flush();
                 let b = Arc::new(d);
                 planes.dark = Some((sg.to_bits(), b.clone(), air));
@@ -2583,7 +2585,7 @@ fn guided_cross(cx: &mut Cx<'_>, guide: &Buf, p: &Buf, w: usize, h: usize, sigma
 /// followed by the blurred chromaticity when local Moiré / Noise need it) and their adjustment
 /// terms. Shapes without a kernel (Sky, Subject, …) run on the CPU. A mask whose alpha `kept`
 /// holds (same [`alpha_key`]) is copied from there; `kept` keeps this render's.
-fn masks(
+async fn masks(
     cx: &mut Cx<'_>,
     lin: &Buf,
     prep: &Prep,
@@ -2756,10 +2758,13 @@ fn masks(
                 None => {
                     // no kernel: evaluate on the CPU
                     let mattes = plan.mattes.as_deref();
-                    let mut v = cpu_masks::shape_alpha_without_guide(&comp.shape, frame, w, h, ev, mattes).unwrap_or_else(|| {
-                        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
-                        cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
-                    });
+                    let mut v = match cpu_masks::shape_alpha_without_guide(&comp.shape, frame, w, h, ev, mattes) {
+                        Some(v) => v,
+                        None => {
+                            let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h).await;
+                            cpu_masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, mattes)
+                        }
+                    };
                     if comp.invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }
@@ -2804,20 +2809,60 @@ fn masks(
     (Some(alpha), terms)
 }
 
+/// Every visible mask's alpha, for [`lightcraft_pipeline::Overlay::AllMasks`]: `masks` holds them back to back.
+async fn all_mask_alphas(cx: &mut Cx<'_>, masks: Option<&Buf>, plan: &Plan<'_>, req: &RenderRequest) -> Option<Vec<Plane>> {
+    let all = masks.filter(|_| matches!(req.overlay, lightcraft_pipeline::Overlay::AllMasks { .. }))?;
+    let (w, h, n) = (plan.w, plan.h, plan.w * plan.h);
+    let count = lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h).count();
+    let raw: Vec<f32> = if count == 0 { Vec::new() } else { cx.read(all, n * count).await };
+    Some(raw.chunks_exact(n.max(1)).take(count).map(|a| Plane { width: w, height: h, data: a.to_vec() }).collect())
+}
+
+/// What a sharpening view shows, from the detail planes the render sharpened with.
+async fn sharpen_view(cx: &mut Cx<'_>, prep: &Prep, plan: &Plan<'_>, host: &mut Host, req: &RenderRequest) -> Option<Plane> {
+    let (w, h) = (plan.w, plan.h);
+    let l = host.log_l(cx, &prep.log_l, w, h).await;
+    let band = if local::pixel_sharpen(&plan.settings) { &prep.sharpen } else { &prep.texture };
+    let blur = match band.as_deref() {
+        Some(b) => Some(cx.read_plane(b, w, h).await),
+        None => None,
+    };
+    lightcraft_pipeline::visualize::sharpen_plane(req.overlay, &plan.settings, &l, blur.as_ref(), plan.px_per_long, plan.native_long as f64)
+}
+
+/// The alpha a mask overlay shows: read back, or evaluated when `mask` has none on the device.
+async fn overlay_alpha(
+    cx: &mut Cx<'_>,
+    lin: &Buf,
+    prep: &Prep,
+    plan: &Plan<'_>,
+    host: &mut Host,
+    mask: Result<Buf, &lightcraft_develop::Mask>,
+) -> Plane {
+    match mask {
+        Ok(b) => cx.read_plane(&b, plan.w, plan.h).await,
+        Err(m) => cpu_overlay_mask(cx, lin, prep, plan, host, m).await,
+    }
+}
+
 /// Evaluate an overlay whose mask has no alpha in the visible mask buffer.
-fn cpu_overlay_mask(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host, m: &lightcraft_develop::Mask) -> Plane {
+async fn cpu_overlay_mask(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host, m: &lightcraft_develop::Mask) -> Plane {
     let (w, h) = (plan.w, plan.h);
     let ev = plan.settings.light.exposure as f32;
     let mattes = plan.mattes.as_deref();
-    cpu_masks::evaluate_one_without_guide(m, &plan.frame, w, h, ev, mattes).unwrap_or_else(|| {
-        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
-        cpu_masks::evaluate_one(m, &plan.frame, w, h, img, l, ev, mattes)
-    })
+    match cpu_masks::evaluate_one_without_guide(m, &plan.frame, w, h, ev, mattes) {
+        Some(plane) => plane,
+        None => {
+            let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h).await;
+            cpu_masks::evaluate_one(m, &plan.frame, w, h, &img, &l, ev, mattes)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pollster::block_on;
 
     #[test]
     fn pressure_brush_alpha_matches_cpu() {
@@ -2877,11 +2922,11 @@ mod tests {
             };
             let plan = lightcraft_pipeline::plan(&img, &SourceInfo::default(), &s, &req);
             let mut cx = Cx::new(gpu);
-            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+            let prep = block_on(prepare(&mut cx, &lin, &plan, &req, &mut Planes::default()));
             let mut host = Host::default();
-            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host, None);
+            let (alpha, _) = block_on(masks(&mut cx, &lin, &prep, &plan, &mut host, None));
             assert!(host.lin.is_none() && host.log_l.is_none(), "{process:?} read back inputs for CPU mask evaluation");
-            let got: Vec<f32> = cx.read(&alpha.expect("brush alpha buffer"), w * h * s.masks.len());
+            let got: Vec<f32> = block_on(cx.read(&alpha.expect("brush alpha buffer"), w * h * s.masks.len()));
             let planes = got.chunks_exact(w * h);
             assert_eq!(planes.len(), s.masks.len());
             for (m, plane) in s.masks.iter().zip(planes) {
@@ -2945,15 +2990,15 @@ mod tests {
             let log_l = img.map(local::log_lum);
             let lin = gpu.upload(rgb_words(&img));
             let mut cx = Cx::new(gpu);
-            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+            let prep = block_on(prepare(&mut cx, &lin, &plan, &req, &mut Planes::default()));
 
             let mut host = Host::default();
-            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host, None);
+            let (alpha, _) = block_on(masks(&mut cx, &lin, &prep, &plan, &mut host, None));
             assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, visible");
-            let visible_alpha: Vec<f32> = cx.read(&alpha.expect("visible alpha buffer"), w * h);
+            let visible_alpha: Vec<f32> = block_on(cx.read(&alpha.expect("visible alpha buffer"), w * h));
             let mut host = Host::default();
             let hidden = req.overlay.mask(&plan.settings).expect("hidden overlay mask");
-            let hidden_alpha = cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, hidden);
+            let hidden_alpha = block_on(cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, hidden));
             let needs_guide = needs_guide || refine > 0.0;
             assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, overlay");
             for (m, got) in [(&plan.settings.masks[0], &visible_alpha), (hidden, &hidden_alpha.data)] {
@@ -3044,7 +3089,7 @@ mod tests {
             let expected: Vec<_> = (0..3 * n).map(|i| (i as u16).wrapping_mul(40503)).collect();
             let marked: Vec<_> = expected.iter().map(|&value| u32::from(value) | DEEP_WRITTEN).collect();
             let marked = gpu.upload(&marked);
-            let actual = read_u16_samples(&mut cx, &marked, n, None).expect("packed U16 readback");
+            let actual = block_on(read_u16_samples(&mut cx, &marked, n, None)).expect("packed U16 readback");
             assert_eq!(actual, expected, "{n} pixels");
         }
 
@@ -3054,7 +3099,7 @@ mod tests {
             marked[sample] = 0;
         }
         let marked = gpu.upload(&marked);
-        assert!(read_u16_samples(&mut cx, &marked, n, None).is_none());
+        assert!(block_on(read_u16_samples(&mut cx, &marked, n, None)).is_none());
         let failure = crate::ctx::take_failure().expect("missing finish markers");
         assert_eq!(failure.kind, FailKind::Incomplete);
         assert!(failure.reason.contains(&format!("3 of {n} pixels unwritten")), "{}", failure.reason);
@@ -3065,7 +3110,7 @@ mod tests {
             // Dispatch one group of valid black. Only the completion words distinguish its
             // payload from the cleared samples of the skipped group.
             cx.run("pack_u16", &[n as u32, first], &[Some(&marked), Some(&packed)], [1, 1, 1]);
-            assert!(read_packed_u16(&mut cx, &packed, n, None).is_none());
+            assert!(block_on(read_packed_u16(&mut cx, &packed, n, None)).is_none());
             let failure = crate::ctx::take_failure().expect("missing pack group");
             assert_eq!(failure.kind, FailKind::Incomplete);
             assert!(failure.reason.contains(&format!("{missing} of {n} pixels unwritten")), "{}", failure.reason);
@@ -3127,7 +3172,7 @@ mod tests {
             device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan, None)
         };
         let blurred = run(&mut cx, &s).ok().expect("fixed focus runs on the GPU");
-        let actual = cx.read_rgb(&blurred, w, h);
+        let actual = block_on(cx.read_rgb(&blurred, w, h));
         let mut expected = src.clone();
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
         lightcraft_pipeline::lens_blur::apply(&mut expected, &s, &plan.frame, plan.px_per_long, None);
@@ -3143,7 +3188,7 @@ mod tests {
             let _limit = crate::ctx::LimitOverride::new((w * h * 12) as u64);
             let original = run(&mut cx, &s).err().expect("the grid exceeds the device limit");
             assert!(!crate::ctx::failed(), "preflight should leave the device usable");
-            assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
+            assert_eq!(block_on(cx.read_rgb(&original, w, h)).data, src.data);
         }
 
         let shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 };
@@ -3155,7 +3200,7 @@ mod tests {
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
         assert!(lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a luminance range needs the image before any pass runs");
         let original = run(&mut cx, &s).err().expect("the range mask needs the blurred RGB");
-        assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
+        assert_eq!(block_on(cx.read_rgb(&original, w, h)).data, src.data);
     }
 
     #[test]
@@ -3189,7 +3234,7 @@ mod tests {
                 [curves[0][usize::from(r)], curves[1][usize::from(g)], curves[2][usize::from(b)], a]
             });
             let out = gpu.upload(&proxy.data);
-            let (frame, h) = to_texture(&mut Cx::new(gpu), &out, w, 7, Some(&correction)).expect("a small profiled frame");
+            let (frame, h) = block_on(to_texture(&mut Cx::new(gpu), &out, w, 7, Some(&correction))).expect("a small profiled frame");
             let actual = crate::read_texture(&gpu.device, &gpu.queue, &frame.texture, frame.width, frame.height).unwrap();
             assert_eq!(actual.data, expected_texture.data);
             assert_eq!(h, Histogram::of_srgb8(&expected_srgb));
@@ -3207,7 +3252,7 @@ mod tests {
         // A frame over one megapixel is sampled every other row and column, skipping (1, 1).
         pixels[w + 1] = 0;
         let out = gpu.upload(&pixels);
-        assert!(to_texture(&mut Cx::new(gpu), &out, w, h, None).is_none());
+        assert!(block_on(to_texture(&mut Cx::new(gpu), &out, w, h, None)).is_none());
         assert_eq!(crate::ctx::take_failure().map(|f| f.kind), Some(FailKind::Incomplete));
     }
 
@@ -3321,14 +3366,14 @@ mod tests {
                     let mut cx = Cx::new(gpu);
                     let src = gpu.upload(&words);
                     let out = gaussian(&mut cx, &src, w, h, nc, sigma);
-                    let got: Vec<f32> = cx.read(&out, w * h * nc);
+                    let got: Vec<f32> = block_on(cx.read(&out, w * h * nc));
                     for (i, g) in got.iter().enumerate() {
                         let want = want[i % nc].data[i / nc];
                         assert!((g - want).abs() < 1e-5 * (1.0 + sigma / 10.0), "{w}×{h} nc={nc} sigma={sigma}: word {i} {g} vs {want}");
                     }
                     // blurring a buffer in place gives the same words
                     let owned = gaussian_owned(&mut cx, gpu.upload(&words), w, h, nc, sigma);
-                    assert!(cx.read::<f32>(&owned, w * h * nc) == got, "{w}×{h} nc={nc} sigma={sigma}: in place");
+                    assert!(block_on(cx.read::<f32>(&owned, w * h * nc)) == got, "{w}×{h} nc={nc} sigma={sigma}: in place");
                 }
             }
         }
@@ -3423,7 +3468,7 @@ mod tests {
             for r in 1..=local::BASE_DETAIL_MAX {
                 let mut cx = Cx::new(gpu);
                 let out = median_hv(&mut cx, &src, w, h, r);
-                let got: Vec<f32> = cx.read(&out, w * h);
+                let got: Vec<f32> = block_on(cx.read(&out, w * h));
                 let want = local::median_hv(&p, r);
                 let bad = got.iter().zip(&want.data).position(|(g, c)| g.to_bits() != c.to_bits());
                 assert!(bad.is_none(), "{w}×{h} r={r}: pixel {bad:?}");
@@ -3479,7 +3524,7 @@ mod tests {
         let mut differ = Vec::new();
         for (tx, ty, r) in [(25.6, 213.0, 19.2), (320.0, 192.0, 19.2), (100.0, 50.0, 12.0), (600.0, 400.0, 25.0), (320.0, 213.0, 6.0)] {
             let mut cx = Cx::new(gpu);
-            let g = auto_source(&mut cx, &buf, img.width, img.height, (tx, ty), r);
+            let g = block_on(auto_source(&mut cx, &buf, img.width, img.height, (tx, ty), r));
             let c = lightcraft_pipeline::spots::auto_source(&img, (tx, ty), r);
             if g != c {
                 differ.push(((tx, ty, r), g, c));

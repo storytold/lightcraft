@@ -545,13 +545,29 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 
 ## Profiles: 3D LUTs (`.cube`)
 
-`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files, folders
-or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
-take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
-(trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+`profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files,
+folders or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's)
+name and take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded
+colour (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported). A `.cube` file doesn't say which
+colour space it is for, so every one is read as sRGB: for another output space, or a display with a colour profile, it
+is resampled as a colour table is (below), and the photo keeps its look. The resampling grid has 64 cells across 0–1,
+so a LUT is looked up in sRGB for each pixel instead when the grid can't hold it: a point of the LUT inside 0–1 falls
+between the grid's (33, 17 and 65 points over 0–1 fit; 32 points, or a `DOMAIN_MIN` / `DOMAIN_MAX` bound off the grid,
+don't), its cells are narrower than the grid's, a value lies outside 0–1, or a value changes more than four times as
+fast as its input. So is any LUT at an Amount above 100 % or below a millionth. A colour outside sRGB gets what its sRGB
+render does, plus the part outside as far as the LUT keeps that colour. A library on disk keeps a copy of each file in
+its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
+
+Try [Balanced Color](examples/balanced-color.xmp) to see how a profile works without a colour table.
+Save the XMP file, choose **File → Import Profiles & Presets…**, then open the profile browser in **Edit**
+and select **Creative → Balanced Color**. Try a photo with bright colours and deep shadows.
+
+At **Amount 100%**, the profile lowers Saturation by 10 and Highlights by 8, raises Vibrance by 8 and
+Shadows by 6, and adds 4 to Contrast. It leaves white balance and your slider positions alone. Set Amount
+to 50% to halve the adjustments or 200% to double them, up to each slider's limits. At 0% you get the
+same rendering as **Color** with your edits intact. To return to a different previous profile, select it again.
 
 A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
 (single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
