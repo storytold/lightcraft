@@ -61,6 +61,20 @@ fn deleting_the_jpegs_of_pairs_asks_first() {
     assert!(gone(&h, jpg) && !gone(&h, raw));
 }
 
+/// A JPEG with edits is no part of the question, and the notice says that it stays.
+#[test]
+fn a_jpeg_with_edits_is_not_asked_about_and_said_to_stay() {
+    let (mut h, raw, jpg, _dir) = with_pair("edited");
+    h.app.run("library.select", json!({"ids": [jpg.0]})).unwrap();
+    h.app.run("develop.set", json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    h.app.run("library.select", json!({"ids": [raw.0]})).unwrap();
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    assert_eq!(h.app.ui.dialog, None);
+    assert!(!gone(&h, jpg));
+    let said = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(said.contains("1 kept") && said.contains("edits"), "{said}");
+}
+
 /// The answer is about the photos asked about: a JPEG stacked with the raw while the question is open stays.
 #[test]
 fn a_photo_stacked_while_the_question_is_open_is_not_deleted() {

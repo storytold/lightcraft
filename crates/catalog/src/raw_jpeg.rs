@@ -43,10 +43,11 @@ pub struct RawJpegPair {
 impl RawJpegPair {
     /// The pair as a stack, top first: the raw, unless the raw can only be shown from its embedded
     /// preview (`preview_only`, e.g. a Nikon High Efficiency NEF this build does not decode). Then
-    /// the camera's full-size JPEG is the better photo to look at and edit, and goes on top. A raw the user edited is
-    /// their version of the picture and stays on top either way.
+    /// the camera's full-size JPEG is the better photo to look at and edit, and goes on top. The file the user edited is
+    /// their version of the picture and goes on top either way; when they edited both, the raw does.
     pub fn stack_order(&self, cat: &Catalog) -> [PhotoId; 2] {
-        let raw_first = cat.photo(self.raw).is_some_and(|p| p.develops_raw() || p.is_edited());
+        let jpeg_edited = cat.photo(self.jpeg).is_some_and(|p| p.is_edited());
+        let raw_first = cat.photo(self.raw).is_some_and(|p| p.is_edited() || p.develops_raw() && !jpeg_edited);
         if raw_first { [self.raw, self.jpeg] } else { [self.jpeg, self.raw] }
     }
 }

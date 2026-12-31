@@ -15,7 +15,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-fn write_raw(path: &Path) {
+pub(super) fn write_raw(path: &Path) {
     write_raw_n(path, 0);
 }
 
@@ -26,7 +26,7 @@ fn write_raw_n(path: &Path, n: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-fn write_jpeg(path: &Path, seed: u8) {
+pub(super) fn write_jpeg(path: &Path, seed: u8) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, seed, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
@@ -1122,4 +1122,76 @@ fn checking_reviewed_pairs_looks_through_the_library_once_for_all() {
     let one = scans(1);
     assert!(one.iter().all(|n| *n > 0), "{one:?}");
     assert_eq!(scans(5), one);
+}
+
+/// The JPEG that holds the only edits is the picture the pair shows, so Edited finds it, also once a raw that showed only
+/// its preview decodes. With both edited the raw is on top.
+#[test]
+fn a_jpeg_with_the_only_edits_is_on_top_of_its_pair() {
+    let (mut s, dir, raw, jpg) = pair_with_preview_only_raw("jpeg-edited-top");
+    let edit = |s: &mut Session, id: PhotoId| {
+        s.selection = crate::Selection::single(id);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    };
+    edit(&mut s, jpg);
+    s.execute("library.recheckPreviewOnly", &json!({"all": true})).unwrap();
+    assert!(s.catalog.photo(raw).unwrap().develops_raw());
+    assert_eq!(s.catalog.stack_of(raw).unwrap().photos, vec![jpg, raw]);
+    s.execute("stack.ungroup", &json!({"ids": [raw.0]})).unwrap();
+    s.execute("stack.keepRawJpegPairs", &json!({"on": true})).unwrap();
+    s.filter.edited = Some(true);
+    assert_eq!(s.visible_cloned(), vec![jpg]);
+    s.filter = Default::default();
+
+    s.execute("stack.ungroup", &json!({"ids": [raw.0]})).unwrap();
+    edit(&mut s, raw);
+    s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+    assert_eq!(s.catalog.stack_of(raw).unwrap().photos, vec![raw, jpg]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Delete JPEGs, Keep Raws leaves a JPEG that holds edits or a saved version, whatever is on top and whether or not the
+/// raw is edited too, and counts it as kept. One edited while the question or the files' move is under way stays as well.
+#[test]
+fn a_jpeg_with_edits_of_its_own_is_kept() {
+    let dir = temp_dir("jpeg-edited-kept");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    let delete = |s: &mut Session| s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap();
+    let on = |s: &mut Session, id: PhotoId, command: &str, params: Value| {
+        s.selection = crate::Selection::single(id);
+        s.execute(command, &params).unwrap();
+    };
+    let exposure = json!({"control": "light.exposure", "value": 1.0});
+    // (stacked before the edit, so the raw is on top)
+    s.execute("stack.expandAll", &json!({})).unwrap();
+    on(&mut s, jpg, "develop.set", exposure.clone());
+    assert_eq!(delete(&mut s), json!({"changed": 0, "kept": 1}));
+    assert!(s.pair_jpegs_to_ask_about(&json!({"ids": [raw.0]})).unwrap().is_empty(), "the question does not count it");
+    on(&mut s, raw, "develop.set", exposure.clone());
+    assert_eq!(delete(&mut s), json!({"changed": 0, "kept": 1}), "both edited");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    on(&mut s, jpg, "version.create", json!({"name": "Mine"}));
+    assert_eq!(delete(&mut s), json!({"changed": 0, "kept": 1}), "a saved version");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let reviewed = s.pair_jpegs_to_ask_about(&json!({"ids": [jpg.0]})).unwrap();
+    assert_eq!(reviewed.len(), 1);
+    let plan = crate::trash_job::TrashPlan::new(&s, &[jpg], "photo.trashFiles").unwrap().keeping_raws(reviewed.clone());
+    let survey = plan.survey(&cancel, None);
+    let work = plan.resolve(&s, survey).unwrap().work_real(&cancel, None);
+    assert!(!dir.join("DSC_0001.JPG").exists());
+    on(&mut s, jpg, "develop.set", exposure);
+    assert!(!crate::KeptRaw::all_in_library(&s, &reviewed), "the question is out of date");
+    let said = s.finish_trash(work, "photo.trashFiles").unwrap_err().to_string();
+    assert!(said.contains("edited"), "{said}");
+    assert!(dir.join("DSC_0001.JPG").exists() && s.catalog.photo(jpg).is_some_and(|p| p.is_edited()));
+
+    // without edits it goes, and Undo brings it back
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(delete(&mut s), json!({"changed": 1, "kept": 0}));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,9 +2,10 @@
 //!
 //! A JPEG goes only while the raw paired with it, the one reviewed, is still that raw: the same
 //! photo of the library, its file holding the bytes the library recorded, and those bytes decoded
-//! by this version. [`KeptRaw`] is taken from the library when the deletion is asked for, travels
-//! with it (the questions, the Trash job, an erase retry, Redo), and is checked against the
-//! library and then against the file where the JPEG goes.
+//! by this version. A JPEG that holds edits stays: its raw does not have them. [`KeptRaw`] is taken
+//! from the library when the deletion is asked for, travels with it (the questions, the Trash job,
+//! an erase retry, Redo), and is checked against the library and then against the file where the
+//! JPEG goes.
 //!
 //! Reading a raw takes a while, so the app does it on a worker thread first ([`check_raws`]) and then runs the command
 //! with what was read ([`Session::set_checked_raws`]): the command only looks whether each file was touched since.
@@ -67,8 +68,8 @@ enum Bytes {
 
 impl KeptRaw {
     /// What the library records of `pair`'s raw. `None` when it cannot stand in for the JPEG: it
-    /// only shows its embedded preview or was not checked by this version, or the library has
-    /// nothing to compare its file with.
+    /// only shows its embedded preview or was not checked by this version, the library has
+    /// nothing to compare its file with, or the JPEG holds edits or versions somebody saved.
     fn recorded(s: &Session, pair: RawJpegPair) -> Option<KeptRaw> {
         let raw = s.catalog.photo(pair.raw)?;
         let path = raw.library_file()?;
@@ -80,6 +81,10 @@ impl KeptRaw {
 
     /// Those of `reviewed` that are still a pair and whose raw in the library is still the one reviewed, by JPEG. Finding
     /// pairs looks at every photo of the library, so ask about all of them in one call.
+        let jpeg = s.catalog.photo(pair.jpeg)?;
+        if jpeg.is_edited() || jpeg.versions.iter().any(|v| !v.auto) {
+            return None;
+        }
     pub fn still_in_library<'a>(s: &Session, reviewed: impl IntoIterator<Item = &'a KeptRaw>) -> HashMap<PhotoId, &'a KeptRaw> {
         let reviewed: Vec<&KeptRaw> = reviewed.into_iter().collect();
         let jpegs: Vec<PhotoId> = reviewed.iter().map(|k| k.jpeg).collect();

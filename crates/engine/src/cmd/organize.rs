@@ -350,7 +350,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stack RAW+JPEG Pairs",
             ["Photo", "Stack"],
             None,
-            "{ids?, all?: bool (every photo in the library), preview?: bool} → {stacks, photos} — a JPEG or HEIF next to a raw of the same name (same folder, name without the extension, letter case ignored; exactly one raw and one JPEG/HEIF with that name) is stacked with it, collapsed, so the pair shows as one photo: the raw on top, or the JPEG when the raw can only be shown from its embedded preview. Photos already in a stack, in Recently Deleted and virtual copies are left alone. Default: the selection if several photos, else the current view. One undo step; Unstack takes a pair apart. library.import's pairRawJpeg does the same on import",
+            "{ids?, all?: bool (every photo in the library), preview?: bool} → {stacks, photos} — a JPEG or HEIF next to a raw of the same name (same folder, name without the extension, letter case ignored; exactly one raw and one JPEG/HEIF with that name) is stacked with it, collapsed, so the pair shows as one photo: the raw on top, or the JPEG when only the JPEG is edited, or the raw is not and can only be shown from its embedded preview. Photos already in a stack, in Recently Deleted and virtual copies are left alone. Default: the selection if several photos, else the current view. One undo step; Unstack takes a pair apart. library.import's pairRawJpeg does the same on import",
             always,
             |s, p| {
                 let pool: Vec<PhotoId> = if bool_or(p, "all", false) {

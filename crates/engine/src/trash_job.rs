@@ -2239,7 +2239,11 @@ impl TrashWork {
             shared.remove(id);
         }
         for id in &changed {
-            let what = if raw_gone.contains(id) { "its raw left the library or was changed there" } else { "its file was changed in the library" };
+            let what = if raw_gone.contains(id) {
+                "it was edited, or its raw left the library or was changed there,"
+            } else {
+                "its file was changed in the library"
+            };
             let mut why = format!("{what} while the files were moving");
             if let Some(taken) = groups.remove(id) {
                 // a photo that left with the file takes it over; else the files go back
