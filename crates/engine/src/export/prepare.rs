@@ -306,6 +306,31 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
+/// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
+/// originals, which only a file written to disk is checked against, and never running a model to keep what it makes
+/// in the library (a denoised picture, an AI Defringe correction).
+pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
+    let prepare = |session: &mut crate::Session| prepare_guarded(session, id, o, 1, Default::default(), None, None);
+    let mut export = session.denoise_held_only(|session| session.aidefringe_held_only(prepare))?;
+    // (nothing is written, so no History step has to be kept for it)
+    export.history = None;
+    if let Work::Render(r) = &mut export.work {
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(|job| makes_nothing(session, id, job))?;
+    }
+    Ok(export)
+}
+
+/// `job` unable to make its denoised picture: whether it needs one only the file says, so a missing one is refused
+/// when it runs. (Its AI Defringe correction was set up that way already.)
+fn makes_nothing(session: &crate::Session, id: lightcraft_catalog::PhotoId, job: &mut crate::media::RenderJob) -> Result<(), String> {
+    if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
+        && spec.make.is_some()
+    {
+        spec.make = Some(session.denoise_without_making(id, &job.settings).ok_or(super::NOT_DENOISED)?);
+    }
+    Ok(())
+}
+
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1), after committing an edit in progress
 /// on one of them; a batch that can't be prepared leaves it open.
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
@@ -528,6 +553,17 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The original file this export reads; `None` when it renders from what is in memory or from a smart preview.
+    pub(super) fn original_read(&self) -> Option<&str> {
+        match &self.work {
+            Work::Render(r) => std::iter::once(&r.job).chain(&r.hdr_job).find_map(|job| match &job.source {
+                crate::media::SourceRef::File { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+            Work::File { path, .. } => Some(path),
+        }
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders. A file that can carry transparency, exported to a format that keeps it, doesn't
