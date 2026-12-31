@@ -588,6 +588,8 @@
   change Perspective Correction, the Transform sliders or a lens correction. Before, the photo moved under the spots:
   dust that was gone came back beside the healed place (#7431). Where a strong correction shows the source of a
   Remove, Heal or Clone spot nowhere, that spot changes nothing until the correction is reduced.
+  A long stroke keeps one distance to its source, so towards its end it can copy from a few pixels beside the chosen
+  place once the photo is corrected (#7579).
 - Photos healed before look the same. Their spots follow too, from the next edit on. If Upright still has to be worked out
   for a photo whose file is offline, they follow from the first edit after the file is back.
 - The library is upgraded for this (format 42), and older versions of LightCraft can't open it then. Copies of its catalog
