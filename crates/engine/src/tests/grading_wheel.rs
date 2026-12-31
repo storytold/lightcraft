@@ -347,18 +347,23 @@ fn hues_moved_off_their_rule_do_not_jump_back() {
 /// past the hue where the rule fits again, turns no other.
 #[test]
 fn a_link_that_an_edit_in_a_drag_ends_does_not_come_back_in_it() {
-    for past in [false, true] {
+    for (past, committed) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = tinted();
         s.execute("grading.setHueRule", &json!({"rule": "same", "wheel": "midtones"})).unwrap();
         let [_, start, _] = hues(&s);
         s.begin_interaction("Hue").unwrap();
-        s.execute("develop.set", &json!({"values": {"grading.shadows.hue": start, "grading.highlights.hue": start + 30.0}})).unwrap();
+        let mut edit = json!({"values": {"grading.shadows.hue": start, "grading.highlights.hue": start + 30.0}});
+        // (an edit that names its photos is a step of its own, also in a drag)
+        if committed {
+            edit["ids"] = json!([s.active().unwrap().0]);
+        }
+        s.execute("develop.set", &edit).unwrap();
         let steps = if past { vec![start, start + 10.0] } else { vec![start + 10.0] };
         for hue in steps {
             s.execute("develop.set", &json!({"control": "grading.highlights.hue", "value": hue})).unwrap();
         }
         s.end_interaction().unwrap();
-        assert_eq!(hues(&s), [start, start, start + 10.0], "past the hue where the rule fits: {past}");
+        assert_eq!(hues(&s), [start, start, start + 10.0], "past the hue where the rule fits: {past}, committed: {committed}");
     }
 }
 

@@ -771,10 +771,18 @@ impl Interaction {
     /// count as changed by the interaction.
     fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>, from_history: bool) {
         self.masks_changed = !from_history && (self.masks_changed || self.base().masks != settings.masks);
+        self.check_hue_rule(&settings);
         self.superseded = Some((settings, edited));
         // (these settings are what a cancel now comes back to: the masks shown are its masks, each in its place)
         self.replaced_masks.clear();
         self.component_slots.clear();
+    }
+}
+
+impl Interaction {
+    /// An edit previewed or committed in the interaction left `settings`: hues off their rule end the link.
+    fn check_hue_rule(&mut self, settings: &DevelopSettings) {
+        self.hue_rule = self.hue_rule.filter(|rule| rule.fits(&settings.grading));
     }
 }
 
@@ -3246,7 +3254,7 @@ impl Session {
                 let one_step = || layout_steps(&shown, &new) <= 1 && shown == mask_layout(i.base());
                 i.masks_in_place &= self.editing_masks == Some(id) && (shown == new || one_step());
                 i.masks_changed |= shown_now.masks != settings.masks;
-                i.hue_rule = i.hue_rule.filter(|rule| rule.fits(&settings.grading));
+                i.check_hue_rule(&settings);
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
             }
