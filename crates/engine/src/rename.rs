@@ -38,6 +38,8 @@ mod sidecar;
 mod tokens;
 
 #[cfg(test)]
+pub(crate) use fs::LISTINGS;
+#[cfg(test)]
 use fs::{LIST_FOLDER_AT, ListedSources, folded_path, same_contents};
 pub(crate) use fs::{MoveFs, RealFs};
 pub(crate) use moves::{

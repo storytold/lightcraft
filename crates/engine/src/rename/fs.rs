@@ -736,8 +736,16 @@ pub(super) fn two_entries(listing: std::io::Result<std::fs::ReadDir>, a: &Path, 
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread went through a folder for one name ([`read_listed`]).
+    pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `p`'s folder lists an entry spelled exactly like it; `None` when the folder can't be read.
 fn read_listed(p: &Path) -> Option<bool> {
+    #[cfg(test)]
+    LISTINGS.set(LISTINGS.get() + 1);
     let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return None };
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     Some(std::fs::read_dir(dir).ok()?.flatten().any(|e| e.file_name() == name))
