@@ -1151,3 +1151,58 @@ fn a_changed_copy_is_followed_again_when_the_presets_could_not_be_saved() {
         assert_eq!(digest_of(&s, &id), Some(crate::cmd::lut_profiles::file_digest(cube(0.4).as_bytes())));
     }
 }
+
+/// A library saved before references kept fingerprints: presets.json finds a profile only by its name. Its new name isn't
+/// saved until presets.json finds the profile without the old one, so a stop in between (or a presets.json that can't be
+/// written) loses no preset's profile.
+#[test]
+fn a_profile_gets_no_new_name_on_disk_before_its_presets_find_it_without_the_old_one() {
+    let ways: [(&str, fn(&str) -> Value); 3] = [
+        ("profile.renameImported", |id| json!({"id": id, "name": "Portra Warm"})),
+        ("profile.moveImported", |id| json!({"id": id, "group": "Pack C"})),
+        ("profile.renameGroup", |_| json!({"group": "Pack B", "name": "Pack C"})),
+    ];
+    for (command, params) in ways {
+        let src = TestDir::new("refs-order-src");
+        let lib = TestDir::new("refs-order-lib");
+        let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+        let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [folder(&a), folder(&b)]})).unwrap();
+        s.execute("preset.import", &json!({"paths": [write(&src, "Presets", "portra.xmp", PRESET)]})).unwrap();
+        let ours = id_of(&s, "Portra", "Pack B");
+        for p in s.presets.iter_mut().filter(|p| p.name == "Portra preset") {
+            p.settings.pointer_mut("/profile/look").and_then(Value::as_object_mut).unwrap().remove("fingerprint");
+        }
+        s.persist().unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        let on_disk = |file: &str| std::fs::read_to_string(lib.join(file)).unwrap();
+        assert!(!on_disk("presets.json").contains("fingerprint"), "as an earlier version saved it");
+
+        // presets.json can't be written (a folder where its new version goes first)
+        let in_the_way = lib.join("presets.json.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, false).unwrap();
+        s.persist().unwrap();
+        let before = s.lut_profiles.clone();
+        let e = s.execute(command, &params(&ours)).unwrap_err().to_string();
+        assert!(e.contains("presets"), "it says why: {e}");
+        assert_eq!(s.lut_profiles, before, "{command} changed nothing");
+        assert_eq!(s.unsaved(), None, "so nothing is unsaved");
+        let stopped = TestDir::new("refs-order-stopped");
+        for file in ["prefs.json", "presets.json"] {
+            std::fs::copy(lib.join(file), stopped.join(file)).unwrap();
+        }
+        let mut t = Session::new().with_fs();
+        t.open_library(&*stopped, false).unwrap();
+        assert!(t.lut_profiles.iter().any(|p| p.name == "Portra" && p.group == "Pack B"), "the old name after a stop");
+
+        // it can again: the same command does it, with no restart
+        std::fs::remove_dir(&in_the_way).unwrap();
+        s.execute(command, &params(&ours)).unwrap();
+        assert_eq!(applied(&reopen(s, &lib)), Some(json!(ours)), "{command}");
+    }
+}

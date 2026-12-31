@@ -323,10 +323,10 @@ pub struct Library {
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
     presets_saved: PresetsSaved,
-    /// The preset list's generation once the library was open. While it is still that, a list not saved yet holds only
-    /// what opening resolved ([`crate::profile_refs::refresh`]), and the next open resolves it again. `None` once the
-    /// imported profiles changed: it may resolve otherwise then.
-    pub(crate) presets_opened: Option<u64>,
+    /// The preset list's generation and the imported profiles once the library was open. While both are still that, a
+    /// list not saved yet holds only what opening resolved ([`crate::profile_refs::refresh`]), and the next open resolves
+    /// it again (with other profiles it may resolve otherwise).
+    presets_opened: (u64, Vec<crate::cmd::lut_profiles::LutProfile>),
     /// Writing what only opening resolved failed: not tried again until the presets change, as each try serializes the
     /// whole list (a library on a read-only drive would do that at every command).
     presets_opened_unwritable: bool,
@@ -1473,7 +1473,7 @@ impl Session {
         // (after `presets_saved`, so presets changed here count as unsaved)
         let digests_followed = self.refresh_profile_refs(saved_digests);
         let digests_changed = digests_followed.iter().any(|(_, old)| old.is_some());
-        let presets_opened = Some(self.presets.generation());
+        let presets_opened = (self.presets.generation(), self.lut_profiles.clone());
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
         if on_disk {
@@ -1724,7 +1724,19 @@ impl Session {
     /// Whether what presets.json doesn't hold yet is only what opening the library resolved ([`Library::presets_opened`]),
     /// nothing the user changed. A library on a read-only drive could never save it.
     fn only_opening_changed_presets(&self) -> bool {
-        self.library.as_ref().is_some_and(|l| l.presets_opened == Some(self.presets.generation()) && !l.presets_saved.profile_lists_differ(self))
+        self.library.as_ref().is_some_and(|l| {
+            let (generation, profiles) = &l.presets_opened;
+            *generation == self.presets.generation() && *profiles == self.lut_profiles && !l.presets_saved.profile_lists_differ(self)
+        })
+    }
+
+    /// Save the presets before the imported profiles get other names: presets.json may not hold yet what opening resolved,
+    /// and then only the old names find the profiles its presets apply.
+    pub(crate) fn save_presets_before_renaming(&mut self) -> std::result::Result<(), String> {
+        if let Some(lib) = self.library.as_mut() {
+            lib.presets_opened_unwritable = false;
+        }
+        self.save_presets_if_due()
     }
 
     /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last

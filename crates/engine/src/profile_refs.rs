@@ -414,9 +414,6 @@ pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String>
 /// when a library opens, so references resolved before they kept fingerprints get them while the names still match).
 /// Only the presets that change are touched, so an unchanged list isn't saved again.
 pub fn refresh(s: &mut Session) {
-    if let Some(lib) = s.library.as_mut() {
-        lib.presets_opened = None;
-    }
     let luts = &s.lut_profiles;
     // a preset that applies the profile whose file has the fingerprint its reference keeps resolves to it again (and
     // the same file has the same Amount rule): not resolved again, so opening a library with thousands of them stays

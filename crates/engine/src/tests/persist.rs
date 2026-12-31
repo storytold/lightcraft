@@ -1634,8 +1634,10 @@ fn a_library_whose_presets_only_opening_changed_can_be_left_without_saving() {
     drop(s);
     files.set_failing(true);
     type Change = fn(&mut Session);
-    let cases: [(&str, bool, Change); 5] = [
+    let cases: [(&str, bool, Change); 6] = [
         ("nothing", true, |_| {}),
+        // (an import that adds nothing resolves the presets too)
+        ("no profile", true, crate::profile_refs::refresh),
         ("a preset", false, |s| s.presets.iter_mut().find(|p| p.id == "mine").unwrap().favorite = true),
         ("a star", false, |s| s.profile_favorites.push("lut:portra".into())),
         ("a star taken back", true, |s| {

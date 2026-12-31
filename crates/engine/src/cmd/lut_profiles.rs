@@ -843,8 +843,15 @@ fn lists(s: &Session) -> Lists {
 /// Save the prefs after a change to the profile lists, then resolve the presets against them. When the save fails the
 /// lists go back to `before` and the presets are not touched, so an error means nothing changed (and a retry does the
 /// same thing). (Resolving them first would not do: a preset that found a profile under its new name keeps that
-/// profile's fingerprint, and would keep the profile under its old name.)
-fn save_lists_or_undo(s: &mut Session, before: Lists) -> Result<()> {
+/// profile's fingerprint, and would keep the profile under its old name.) The presets as they are must be on disk before
+/// the profiles' new names, or a stop in between could leave presets that find their profile by neither name.
+fn save_lists_or_undo(s: &mut Session, c: &str, before: Lists) -> Result<()> {
+    if s.lut_profiles != before.0
+        && let Err(e) = s.save_presets_before_renaming()
+    {
+        (s.lut_profiles, s.dcp_profiles) = before;
+        return Err(crate::EngineError::Disabled(c.into(), format!("the presets can't be saved, and could lose the profile: {e}")));
+    }
     s.save_prefs_or_undo(|s| (s.lut_profiles, s.dcp_profiles) = before)?;
     crate::profile_refs::refresh(s);
     Ok(())
@@ -929,7 +936,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, format!("no imported profile `{id}`")));
                 }
                 // presets name profiles by name: they resolve against the new one
-                save_lists_or_undo(s, before)?;
+                save_lists_or_undo(s, C, before)?;
                 Ok(json!({"renamed": id}))
             }
         ),
@@ -975,7 +982,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     x.move_to(group);
                 }
                 // presets prefer the profile of their own group
-                save_lists_or_undo(s, before)?;
+                save_lists_or_undo(s, C, before)?;
                 Ok(json!({"moved": id}))
             }
         ),
@@ -1000,7 +1007,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                save_lists_or_undo(s, before)?;
+                save_lists_or_undo(s, C, before)?;
                 Ok(json!({"renamed": renamed, "group": name}))
             }
         ),
