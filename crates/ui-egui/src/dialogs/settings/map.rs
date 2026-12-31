@@ -259,9 +259,11 @@ fn esri_key(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 .width(260.0),
         );
         apply |= matches!(shown.ending, Some(crate::text_field::Ending::Return));
-        let b = ui.add_enabled_ui(!draft.trim().is_empty(), |ui| crate::widgets::text_button(ui, "esriKeyApply", "Apply", false)).inner;
+        let b = ui.add_enabled(!draft.trim().is_empty(), egui::Button::new(crate::i18n::tr("Apply")));
+        register(ui, "button:esriKeyApply", b.rect);
         apply |= b.clicked();
-        let c = ui.add_enabled_ui(set, |ui| crate::widgets::text_button(ui, "esriKeyClear", "Remove Key", false)).inner;
+        let c = ui.add_enabled(set, egui::Button::new(crate::i18n::tr("Remove Key")));
+        register(ui, "button:esriKeyClear", c.rect);
         if c.clicked() {
             if let Err(e) = app.run("map.setEsriKey", json!({"key": ""})) {
                 app.toast(ui.ctx(), e);
