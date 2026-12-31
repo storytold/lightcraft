@@ -27,7 +27,7 @@ use rayon::prelude::*;
 
 pub use decode::decode;
 
-use crate::finish::gamut_map_to;
+use crate::finish::gamut_to;
 use crate::lut::Lut3d;
 
 /// The primaries a colour table works in.
@@ -188,8 +188,9 @@ pub struct TableParts {
 enum Values {
     /// The text they are decoded from.
     Text(Arc<str>),
-    /// A `.cube` LUT, as it is.
-    Cube(Arc<Lut3d>),
+    /// A `.cube` LUT, as it is, and whether the render's output map keeps saturation
+    /// ([`crate::finish::FinishParams::keep_saturation`]): it is part of what the bake's colours are.
+    Cube(Arc<Lut3d>, bool),
 }
 
 impl PartialEq for Values {
@@ -197,7 +198,7 @@ impl PartialEq for Values {
     fn eq(&self, other: &Values) -> bool {
         match (self, other) {
             (Values::Text(a), Values::Text(b)) => a == b,
-            (Values::Cube(a), Values::Cube(b)) => Arc::ptr_eq(a, b),
+            (Values::Cube(a, x), Values::Cube(b, y)) => x == y && Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -209,7 +210,7 @@ impl Values {
     fn bytes(&self) -> usize {
         match self {
             Values::Text(t) => t.len(),
-            Values::Cube(l) => lut_bytes(l),
+            Values::Cube(l, _) => lut_bytes(l),
         }
     }
 }
@@ -251,10 +252,10 @@ impl ColorTable {
     /// to gets, and the rest as far as the LUT keeps the colour ([`continued`]): an identity LUT leaves such a colour as
     /// it is, and a black-and-white one gives the grey it gives in sRGB, without a tint. (What a table of this kind does
     /// outside 0–1 of its space is never read from its [`Self::gamut`].)
-    pub(crate) fn of_cube(lut: Arc<Lut3d>) -> ColorTable {
+    pub(crate) fn of_cube(lut: Arc<Lut3d>, keep_saturation: bool) -> ColorTable {
         ColorTable {
             size: lut.size,
-            values: Values::Cube(lut),
+            values: Values::Cube(lut, keep_saturation),
             primaries: TablePrimaries::Srgb,
             transfer: TableTransfer::Srgb,
             gamut: Gamut::Extend,
@@ -325,7 +326,7 @@ impl ColorTable {
     /// ([`Self::decode_error`] says why; the render goes on without the table).
     pub fn lut(&self) -> Option<Arc<Lut3d>> {
         let text = match &self.values {
-            Values::Cube(l) => return Some(l.clone()),
+            Values::Cube(l, _) => return Some(l.clone()),
             Values::Text(t) => t,
         };
         let key = CacheKey::Table(self.values.clone());
@@ -366,8 +367,8 @@ impl ColorTable {
     /// What the Amount blends between, for an encoded input `c`: (at 0, at 1). A `.cube` LUT's ([`Self::of_cube`]) are
     /// both what it gives at Amount `k`: what is cut depends on it. (It looks the LUT up once, in [`continued`].)
     fn ends(&self, lut: &Lut3d, c: [f64; 3], k: f64) -> ([f64; 3], [f64; 3]) {
-        if self.is_cube() {
-            let v = continued(lut, c, k, 1.0, [0.0; 3]);
+        if let Values::Cube(_, keep) = self.values {
+            let v = continued(lut, c, k, 1.0, [0.0; 3], keep);
             return (v, v);
         }
         let cl = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
@@ -660,14 +661,14 @@ fn at_amount(data: &mut [[f32; 3]], (n, lo, hi): (usize, [f32; 3], [f32; 3]), k:
 /// the encoded `peak`, with the part above SDR white carried over. Outside it, what the colour an sRGB render maps `c`
 /// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there. `grain` is what grain added
 /// past the colour the LUT is looked up for: an sRGB render cuts the sum, so it is added before the cut.
-fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32, grain: [f64; 3]) -> [f64; 3] {
+fn continued(lut: &Lut3d, c: [f64; 3], k: f64, peak: f32, grain: [f64; 3], keep: bool) -> [f64; 3] {
     let sdr = peak <= 1.0;
     let top = if sdr { 1.0 } else { srgb_enc(f64::from(peak)) };
     let inside = c.iter().all(|v| (0.0..=top).contains(v));
     let near = if inside {
         c
     } else {
-        let (near, _) = gamut_map_to(c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), peak.max(1.0));
+        let (near, _) = gamut_to(keep, c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), peak.max(1.0));
         near.map(|v| srgb_enc(f64::from(v)).clamp(0.0, top))
     };
     let shown = near.map(|v| v.min(1.0));
@@ -744,12 +745,14 @@ pub struct ContinueSpace {
     pub space: ClipSpace,
     /// The brightest linear output of the render (1 for an SDR one).
     pub peak: f32,
+    /// The sRGB render's map is V52's ([`crate::finish::FinishParams::keep_saturation`]).
+    pub keep_saturation: bool,
 }
 
 impl ContinueSpace {
     /// For a render up to `peak` in the linear RGB `to_out` takes linear Rec. 2020 to.
-    pub fn new(to_out: &[[f32; 3]; 3], peak: f32) -> ContinueSpace {
-        ContinueSpace { space: ClipSpace::of(TablePrimaries::Srgb, to_out), peak }
+    pub fn new(to_out: &[[f32; 3]; 3], peak: f32, keep_saturation: bool) -> ContinueSpace {
+        ContinueSpace { space: ClipSpace::of(TablePrimaries::Srgb, to_out), peak, keep_saturation }
     }
 
     /// LUT `l` at Amount `k` on encoded output colour `e` (the sRGB curve, odd-symmetric), as [`continued`] has it. The
@@ -770,7 +773,7 @@ impl ContinueSpace {
             let past = srgb(e);
             std::array::from_fn(|i| (past[i] - c[i]) * carried)
         };
-        let out = continued(l, c, f64::from(k), self.peak, grain);
+        let out = continued(l, c, f64::from(k), self.peak, grain, self.keep_saturation);
         self.space.encoded(out.map(|v| srgb_dec(v) as f32))
     }
 }

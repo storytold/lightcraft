@@ -1643,9 +1643,14 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     let ev = lightcraft_pipeline::default_tone::camera_ev("Panasonic", "DC-S9");
     assert_eq!(info.default_tone, Some(ev));
     let at = |process: Process| DevelopSettings { process: process.version(), ..Default::default() };
-    let v18 = lightcraft_pipeline::finish::base_tone(&at(Process::V18), &info, 1.0);
-    assert!((v18.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01);
-    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V17), &info).is_none());
+    // (from V18: 0.23.0 had the fit there, and without either the tone would be the generic roll-off)
+    for process in [Process::V18, Process::V19, Process::V22] {
+        let tone = lightcraft_pipeline::finish::base_tone(&at(process), &info, 1.0);
+        assert!((tone.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01, "{process:?}");
+    }
+    let imported = super::load_bytes_with(&unedited, 96, Some(&dcp)).unwrap().1;
+    assert!(imported.default_tone.is_some());
+    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V19), &imported).is_none(), "its own fit, as in 0.23.0");
 
     raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
     let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
@@ -2021,8 +2026,9 @@ fn exports_never_develop_a_dngs_reduced_copy() {
     let mean = |img: &lightcraft_raster::Rgba8| img.data.iter().map(|p| p[1] as f64).sum::<f64>() / img.data.len().max(1) as f64;
 
     // the loaders: only the thumbnail's develops the copy, and only when it covers the size
-    let (copy, _, used) = load_vec_reduced(bytes.clone(), 512, Default::default()).unwrap();
+    let (copy, copy_info, used) = load_vec_reduced(bytes.clone(), 512, Default::default()).unwrap();
     assert!(used, "a thumbnail develops the copy");
+    assert_eq!(copy_info.decoded_size, Some((w as usize - 8, h as usize - 4)), "and knows the main image's size");
     assert!(!load_vec_reduced(bytes.clone(), 1024, Default::default()).unwrap().2, "no copy covers 1024 px");
     let (full, _) = load_vec(bytes.clone(), 512, Default::default()).unwrap();
     assert!(g(&copy) > 4.0 * g(&full), "the fixture's copy is much brighter: {} vs {}", g(&copy), g(&full));
@@ -2794,7 +2800,7 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V49): a photo saved on an
+/// The Sony α7CR's exposure offset came after V22's curve, so it has a process of its own (V49): a photo saved on an
 /// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
 /// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
 #[test]
@@ -3082,7 +3088,7 @@ fn copy_as_dng_keeps_the_raw_whose_a7cr_offset_would_be_lost() {
             .unwrap();
         let p = s.catalog.photo(lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
         assert_eq!(p.develop.profile.id, profile, "{name}");
-        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::V49 }, "{name}");
+        assert_eq!(p.develop.process.process(), if sidecar.is_some() { Process::V41 } else { Process::LATEST }, "{name}");
         assert_eq!(p.format, if kept { "ARW" } else { "DNG" }, "{name}: {r}");
         assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("exposure offset")), kept, "{name}: {r}");
     }
