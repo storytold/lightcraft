@@ -164,7 +164,8 @@ type Stated = fn(&DevelopSettings) -> Value;
 /// rendering process: a record without one is on the first process in every build (a missing
 /// process never means "the default one"), so there is no default of it to state.
 /// A section comes before the settings inside it: [`state`] only inserts through objects that are there.
-pub(crate) const UNWRITTEN: [(&[&str], Stated); 35] = [
+pub(crate) const UNWRITTEN: [(&[&str], Stated); 36] = [
+    (&["effects", "glow"], |s| serde_json::to_value(s.effects.glow).unwrap_or(Value::Null)),
     (&["wb", "scale"], |s| serde_json::to_value(s.wb.scale).unwrap_or(Value::Null)),
     (&["hdr"], |s| serde_json::to_value(s.hdr).unwrap_or(Value::Null)),
     (&["profile", "camera_local_tone"], |s| Value::Bool(s.profile.camera_local_tone)),
