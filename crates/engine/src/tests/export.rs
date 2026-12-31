@@ -380,7 +380,7 @@ fn original_video_buffers_use_current_size_and_streaming_preserves_the_clip() {
     assert!(s.catalog.photo(id).unwrap().file_size < streamed_len, "the catalog size is deliberately stale");
     assert_eq!(prepared.run().unwrap().bytes.len() as u64, streamed_len);
     if let Some(ram) = crate::memory::total_ram() {
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(ram as u64 + 1).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(ram + 1).unwrap();
         let error = export_photo(&mut s, id, &o, 1).err().unwrap();
         assert!(error.contains("physical RAM") && !error.contains("app.memoryBudget"), "{error}");
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(streamed_len).unwrap();

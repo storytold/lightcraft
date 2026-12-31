@@ -1051,7 +1051,7 @@ mod tests {
                 ),
             ] {
                 let packet = format!(r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">{property}</rdf:RDF>"#);
-                let parsed = parse_xmp_inventory(&packet).unwrap();
+                let parsed = crate::xmp::parse_xmp_inventory(&packet).unwrap();
                 assert!(parsed.metadata.gps.is_none());
                 assert!(parsed.properties.keys().any(|key| key.split('/').any(|part| part == canonical)));
                 for uuid in [false, true] {
@@ -1091,7 +1091,7 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:place="urn:unrelated">"#,
             r#"<rdf:Description><place:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><place:City>Rome</place:City></rdf:li></rdf:Bag></place:LocationShown></rdf:Description></rdf:RDF>"#
         );
-        assert!(!parse_xmp_inventory(unrelated).expect("valid unrelated XMP").has_location_metadata());
+        assert!(!crate::xmp::parse_xmp_inventory(unrelated).expect("valid unrelated XMP").has_location_metadata());
     }
 
     #[test]
@@ -1132,7 +1132,7 @@ mod tests {
         }
         packet.push_str(r#"exif:GPSLatitude="37,46.494N" exif:GPSLongitude="122,15.120W"/></rdf:RDF>"#);
 
-        let parsed = parse_xmp_inventory(&packet).unwrap();
+        let parsed = crate::xmp::parse_xmp_inventory(&packet).unwrap();
         assert!(parsed.properties_truncated, "the fixture really exhausts the key budget");
         assert!(parsed.metadata.gps.is_none(), "the budget hides the coordinates from the map");
         assert!(!parsed.properties.keys().any(|key| key.contains("GPS")), "no GPS property survives the budget");
