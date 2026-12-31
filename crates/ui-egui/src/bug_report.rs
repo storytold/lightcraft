@@ -490,14 +490,12 @@ pub fn dialog_body(ui: &mut egui::Ui, t: &crate::theme::Tokens, opts: &mut Repor
         .rows(4)
         .width(ui.available_width())
         .show(ui);
-    let r = ui.checkbox(&mut opts.private, tr("Hide my home folder and photo file names"));
-    crate::widgets::register(ui, "check:reportBugPrivate", r.rect);
+    crate::widgets::checkbox(ui, "check:reportBugPrivate", tr("Hide my home folder and photo file names"), None, &mut opts.private);
     if !opts.private {
         ui.label(egui::RichText::new(tr("The issue is public: it will show your home folder and photo file names.")).color(t.caution));
     }
     if logs.iter().any(|l| !l.current) {
-        let r = ui.checkbox(&mut opts.previous_logs, tr("Also attach the logs of the two previous runs"));
-        crate::widgets::register(ui, "check:reportBugPrevious", r.rect);
+        crate::widgets::checkbox(ui, "check:reportBugPrevious", tr("Also attach the logs of the two previous runs"), None, &mut opts.previous_logs);
     }
     ui.label(
         egui::RichText::new(tr("A raw file? Name the camera model, and share the file through a link (Google Drive, Dropbox…).")).color(t.text_dim),

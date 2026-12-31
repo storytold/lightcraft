@@ -1219,8 +1219,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImmichDialog) {
     let mut new_search = false;
     let mut page_request: Option<u32> = None;
     ui.horizontal(|ui| {
-        let r = ui.checkbox(&mut d.favorite, crate::i18n::tr("Favorites only"));
-        register(ui, "check:immichFavorite", r.rect);
+        crate::widgets::checkbox(ui, "check:immichFavorite", crate::i18n::tr("Favorites only"), None, &mut d.favorite);
         let cur = if d.rating == 0 { crate::i18n::tr("Any rating").to_string() } else { "★".repeat(d.rating as usize) };
         let mut rate: Option<u32> = None;
         crate::widgets::dropdown_menu(ui, "combo:immichRating", "Rating", &cur, None, |ui| {

@@ -53,12 +53,9 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 /// The AI Defringe check → whether it is on now.
 fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool) -> bool {
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
-        let r = ui.add(egui::Checkbox::new(&mut on, tr("AI Defringe"))).on_hover_text(tr(
-            "Removes colour fringes of every hue (purple, blue, green) with the installed defringe model, leaving real colours alone. \
-             The correction is made once in the background and kept; switching it off and on, or changing Amount, is instant.",
-        ));
-        register(ui, "aidefringe:enabled", r.rect);
-        if r.changed() {
+        let tip = tr("Removes colour fringes of every hue (purple, blue, green) with the installed defringe model, leaving real colours alone. \
+             The correction is made once in the background and kept; switching it off and on, or changing Amount, is instant.");
+        if crate::widgets::checkbox(ui, "aidefringe:enabled", tr("AI Defringe"), Some(tip), &mut on).changed() {
             let _ = app.run("aiDefringe.toggle", json!({"id": id.0, "enabled": on}));
             app.caches.aidefringe.next_pump = 0.0;
         }
