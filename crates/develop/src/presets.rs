@@ -227,6 +227,13 @@ pub fn drop_unstated_negative(settings: &mut Value, s: &DevelopSettings) {
 /// was: a preset made from a photo without HDR leaves an HDR photo's HDR on.
 pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let mut out = extract_groups(s, groups);
+    // Presets are always for other photos: clear Guided Upright's pixel-space transform so a
+    // recipient re-solves from the guides (same-file copy/paste/sync keeps it for `upright_transfer`).
+    if s.geometry.upright == crate::Upright::Guided
+        && let Some(geo) = out.get_mut("geometry").and_then(Value::as_object_mut)
+    {
+        geo.insert("upright_transform".into(), Value::Null);
+    }
     drop_unstated_negative(&mut out, s);
     if s.hdr.is_default()
         && let Some(o) = out.as_object_mut()
@@ -261,14 +268,23 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
     if amount.is_nan() || amount <= 0.0 {
         return s.clone();
     }
-    let patch = if (amount - 1.0).abs() < 1e-9 {
+    let exact = (amount - 1.0).abs() < 1e-9;
+    let patch = if exact {
         Cow::Borrowed(partial)
     } else {
         let base = blend_base(s);
         Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
-    s.merged(&patch).unwrap_or_else(|_| s.clone())
+    match s.merged(&patch) {
+        Ok(mut out) => {
+            if exact && let Some(g) = patch.get("geometry").and_then(Value::as_object) {
+                crate::preserve_rotated_geometry(&mut out.geometry, g);
+            }
+            out
+        }
+        Err(_) => s.clone(),
+    }
 }
 
 /// What applying a preset left out, for the caller that reports it once: applying itself stays
@@ -309,7 +325,12 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     // panel calls this for every visible row on every frame, so the scaling base is built below only
     // and nothing here logs.
     if (amount - 1.0).abs() < 1e-9 {
-        return merged_or_keep(current, &with_measurement_border(settings));
+        let patch = with_measurement_border(settings);
+        let (mut out, failed) = merged_or_keep(current, &patch);
+        if !failed && let Some(g) = patch.get("geometry").and_then(Value::as_object) {
+            crate::preserve_rotated_geometry(&mut out.geometry, g);
+        }
+        return (out, failed);
     }
     let cur = current.to_json();
     let mut base = blend_base(original);

@@ -130,13 +130,14 @@ pub fn settle(p: &Photo, before: &DevelopSettings, after: &mut DevelopSettings, 
 }
 
 /// [`settle`] with no source photo, as for a preset: a correction `patch` states is another
-/// photo's, so this one keeps its own while the mode stays.
+/// photo's, so this one keeps its own while the mode stays (unless Guided guides changed).
 pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patch: &Value) {
     if patch.pointer("/geometry/upright_transform").is_none() {
         return settle_edit(before, after);
     }
     let g = &mut after.geometry;
-    g.upright_transform = if g.upright == before.geometry.upright {
+    let guided_guides_changed = g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
+    g.upright_transform = if g.upright == before.geometry.upright && !guided_guides_changed {
         before.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)))
     } else {
         None
@@ -144,11 +145,16 @@ pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patc
 }
 
 /// A change of a photo's own settings (`before` to `after`) that doesn't state a correction: one
-/// that turns the photo turns the correction it keeps; one that changes the Upright mode drops it
-/// to be solved again.
+/// that turns the photo turns the correction it keeps; one that changes the Upright mode (or
+/// Guided guides) drops it to be solved again.
 pub fn settle_edit(before: &DevelopSettings, after: &mut DevelopSettings) {
+    settle_edit_inner(before, after, true);
+}
+
+fn settle_edit_inner(before: &DevelopSettings, after: &mut DevelopSettings, invalidate_guided_guides: bool) {
     let g = &mut after.geometry;
-    if g.upright != before.geometry.upright {
+    let guided_guides_changed = invalidate_guided_guides && g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
+    if g.upright != before.geometry.upright || guided_guides_changed {
         g.upright_transform = None;
     } else if after.orientation != before.orientation {
         g.upright_transform = g.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)));
@@ -177,9 +183,44 @@ pub fn settle_json(before: &DevelopSettings, after: &mut DevelopSettings, patch:
         if !stated.is_some_and(|h| names_own(h, before.geometry.upright_transform, frames)) {
             return;
         }
+        let keep_guides = matches!(
+            (stated, before.geometry.upright_transform),
+            (Some(Some(s)), Some(o))
+                if frames.iter().copied().any(|f| {
+                    same_correction(&s, &lightcraft_pipeline::upright::turned(&o, f))
+                        && guides_match_frame(&after.geometry.guides, &before.geometry.guides, f)
+                })
+        );
         after.geometry.upright_transform = before.geometry.upright_transform;
+        // Recognized own correction: keep mode-change and orientation handling, and keep the solve
+        // only while the guides still describe the same lines in that frame.
+        return settle_edit_inner(before, after, !keep_guides);
     }
     settle_edit(before, after);
+}
+
+const SAME_GUIDE: f64 = 1e-5;
+
+fn turn_point(p: lightcraft_geom::Point, q: Orientation) -> lightcraft_geom::Point {
+    let (x, y) = q.map(p.x, p.y, 1.0, 1.0);
+    lightcraft_geom::Point::new(x, y)
+}
+
+fn same_guide_point(a: lightcraft_geom::Point, b: lightcraft_geom::Point) -> bool {
+    (a.x - b.x).abs() <= SAME_GUIDE && (a.y - b.y).abs() <= SAME_GUIDE
+}
+
+fn same_guide_segment(a: (lightcraft_geom::Point, lightcraft_geom::Point), b: (lightcraft_geom::Point, lightcraft_geom::Point)) -> bool {
+    (same_guide_point(a.0, b.0) && same_guide_point(a.1, b.1)) || (same_guide_point(a.0, b.1) && same_guide_point(a.1, b.0))
+}
+
+fn guides_match_frame(
+    after_guides: &[(lightcraft_geom::Point, lightcraft_geom::Point)],
+    before_guides: &[(lightcraft_geom::Point, lightcraft_geom::Point)],
+    frame: Orientation,
+) -> bool {
+    after_guides.len() == before_guides.len()
+        && after_guides.iter().zip(before_guides.iter()).all(|(ag, bg)| same_guide_segment(*ag, (turn_point(bg.0, frame), turn_point(bg.1, frame))))
 }
 
 /// The eight frames a photo's correction can be read in (any Rotate Left / Right and flip).

@@ -279,13 +279,24 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
             // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
             let turn = lightcraft_geom::Orientation::Normal.rotated(cw);
             d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
+            // and so does the perspective correction (stored Upright transform, guides and Transform sliders);
+            // snapshot Guided Upright's solved transform first so rotating guides doesn't re-pick a levelling axis
+            if d.geometry.upright == lightcraft_develop::Upright::Guided
+                && d.geometry.upright_transform.is_none()
+                && !d.geometry.guides.is_empty()
+                && let Some(ph) = s.catalog.photo(id)
+            {
+                let (w, h) = (ph.width as f64, ph.height as f64);
+                let (ow, oh) = if before.orientation.swaps_axes() { (h, w) } else { (w, h) };
+                d.geometry.upright_transform = Some(lightcraft_pipeline::upright::homography(&d.geometry, ow, oh));
+            }
+            lightcraft_pipeline::transform::turn(&mut d.geometry, cw);
             // and so do the masks: on the photo first (an old one), then turned with it
             s.attach_masks(id, &before, &mut d);
             for m in &mut d.masks {
                 lightcraft_pipeline::mask_space::turn(m, turn);
             }
             d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
-            d.geometry.upright_transform = d.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn));
             ops.extend(s.develop_op(id, d, "Rotate"));
         }
     }

@@ -837,11 +837,24 @@ impl Session {
         current: &DevelopSettings,
         partial: &Value,
     ) -> (DevelopSettings, bool) {
-        let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
+        // Preserve generated rotated geometry values on successful merges, and leave
+        // `upright_transform` intact for `upright_transfer::settle` (same-file transfers turn it;
+        // different-file/preset transfers settle it against the recipient's mode and guides).
+        let apply = |patch: &Value| {
+            let mut next = match current.merged(patch) {
+                Ok(next) => next,
+                Err(_) => return current.clone(),
+            };
+            if let Some(g) = patch.get("geometry").and_then(Value::as_object) {
+                lightcraft_develop::preserve_rotated_geometry(&mut next.geometry, g);
+            }
+            next
+        };
+        let asked = apply(partial);
         if !profile_left_out(partial, source, &|id| self.profile_fits_photo(id, photo)) {
             return (asked, false);
         }
-        let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
+        let fitted = apply(&without_profile(partial));
         let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
         if kept {
             self.note_kept_own_profile(photo);
