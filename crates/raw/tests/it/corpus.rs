@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "orf-olympus-em1.orf", // Compressed Olympus sensor decoding withdrawn pending provenance resolution.
-    "orf-olympus-em10iii.orf",
     "cr3-",                       // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
     "-he.nef",                    // Nikon High Efficiency (HE / HE★) NEF, issue #193
     "sraw",                       // Canon sRAW / mRAW
@@ -67,11 +67,12 @@ fn corpus_raw_decodes() {
         let t1 = Instant::now();
         let decoded = decode(&bytes);
         let dt = t1.elapsed().as_secs_f64() * 1e3;
-        // the header-only probe agrees with the full decode, faster
+        // the header-only probe agrees with the full decode (bar a CR3's white headroom), faster
         let t2 = Instant::now();
         let info = probe_info(&bytes);
         let di = t2.elapsed().as_secs_f64() * 1e3;
         match (&decoded, &info) {
+            (Ok(img), Ok(info)) if fmt == RawFormat::Cr3 => crate::cr3_corpus::assert_probe_matches_decode(&name, info.clone(), img.info()),
             (Ok(img), Ok(info)) => assert_eq!(&img.info(), info, "{name}: probe_info differs from decode"),
             (Err(RawError::Unsupported(_)), Err(RawError::Unsupported(_))) => {}
             (d, i) => panic!("{name}: decode {:?} but probe_info {:?}", d.as_ref().err(), i.as_ref().err()),
@@ -207,6 +208,26 @@ fn corpus_cr2_as_shot_white_balance() {
         seen += 1;
     }
     eprintln!("CR2 as-shot WB checked on {seen} files");
+}
+
+/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`), which
+/// the decoder gives as its negative, the baseline exposure: the fitted X-T5 looks are scaled by it.
+#[test]
+fn corpus_raf_exposure_bias() {
+    let dir = corpus_root().join("raw");
+    let mut seen = 0;
+    for (name, bias) in
+        [("raf-fujifilm-x-t3.raf", -0.72), ("raf-fuji-xh2-6001.raf", -0.72), ("raf-fuji-xe5-8509.raf", -1.72), ("raf-fuji-xt5-6122.raf", -0.72)]
+    {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            lightcraft_testkit::skip!(Corpus, "{name} absent");
+            continue;
+        };
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert!((raw.color.baseline_exposure + bias).abs() < 1e-9, "{name}: {}", raw.color.baseline_exposure);
+        seen += 1;
+    }
+    eprintln!("RAF raw exposure biases checked on {seen} files");
 }
 
 /// raw.pixls.us has the same D5100 scene as 14-bit lossless compressed and uncompressed NEF: the Huffman decode must
@@ -626,10 +647,8 @@ fn corpus_sony_16x9_crops() {
         let c = img.crop;
         assert_eq!((c.x, c.y, c.width, c.height), (x, y, w, h), "{name}: crop");
         let jpeg = embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no preview"));
-        let mut d = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(&jpeg));
-        d.decode_headers().unwrap();
-        let info = d.info().unwrap();
-        let (aspect, preview) = (c.width as f64 / c.height as f64, info.width as f64 / info.height as f64);
+        let (jw, jh) = craft_image_codecs::probe_size(&jpeg).unwrap();
+        let (aspect, preview) = (c.width as f64 / c.height as f64, jw as f64 / jh as f64);
         assert!((aspect / preview - 1.0).abs() < 0.02, "{name}: crop aspect {aspect} vs camera JPEG {preview}");
         seen += 1;
     }
@@ -719,12 +738,9 @@ fn corpus_sony_lens_tables_become_opcodes() {
 
 /// The embedded JPEG as linear RGB, reduced to `gw × gh` cells.
 fn jpeg_cells(jpeg: &[u8], gw: usize, gh: usize) -> Vec<[f64; 3]> {
-    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), opts);
-    let px = d.decode().unwrap();
-    let info = d.info().unwrap();
-    let (w, h) = (info.width as usize, info.height as usize);
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, jpeg, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img.as_u8().unwrap();
     let (mut sum, mut n) = (vec![[0f64; 3]; gw * gh], vec![0f64; gw * gh]);
     for y in 0..h {
         for x in 0..w {

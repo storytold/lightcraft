@@ -109,9 +109,9 @@ fn hostile_dimensions_are_rejected_quickly() {
     ifd.set(t::COMPRESSION, Value::Short(vec![7]));
     ifd.set_image(ImageData::Tiles { tile_width: 60000, tile_height: 60000, tiles: vec![vec![0xff, 0xd8, 0xff, 0xd9]] });
     let bytes = TiffWriter::default().write(&[ifd]).unwrap();
-    let t0 = std::time::Instant::now();
-    assert!(lightcraft_raw::decode(&bytes).is_err());
-    assert!(t0.elapsed().as_secs_f64() < 2.0);
+    // refused by the size limit up front, not after trying to decode (or allocate) 3.6 G samples
+    let r = lightcraft_raw::decode(&bytes);
+    assert!(matches!(r, Err(lightcraft_raw::RawError::Limit(_))), "{:?}", r.err());
 }
 
 /// A Bayer DNG whose `BlackLevel` is a FLOAT holding NaN (or infinity), and a float CFA DNG with
@@ -202,7 +202,10 @@ mod cr3 {
         let mut co64 = vec![0u8; 4];
         co64.extend(1u32.to_be_bytes());
         co64.extend(offset.to_be_bytes());
-        let tables = [box_bytes(b"stsd", &stsd), box_bytes(b"stsz", &stsz), box_bytes(b"co64", &co64)].concat();
+        // One sample in chunk 1, using sample description 1. The shared parser
+        // deliberately refuses sample access without this mapping.
+        let stsc: Vec<u8> = [0u32, 1, 1, 1, 1].into_iter().flat_map(u32::to_be_bytes).collect();
+        let tables = [box_bytes(b"stsd", &stsd), box_bytes(b"stsc", &stsc), box_bytes(b"stsz", &stsz), box_bytes(b"co64", &co64)].concat();
         box_bytes(b"trak", &box_bytes(b"mdia", &box_bytes(b"minf", &box_bytes(b"stbl", &tables))))
     }
 
@@ -231,11 +234,10 @@ mod cr3 {
         let entry = box_bytes(b"CRAW", &craw);
         let ftyp = box_bytes(b"ftyp", b"crx \0\0\0\x01crx isom");
         let track_len = track(&entry, 0, sample.len() as u32).len();
-        let offset = (ftyp.len() + 8 + track_len + 7) & !7;
+        let offset = ftyp.len() + 8 + track_len + 8; // moov and mdat headers
         let mut out = ftyp;
         out.extend(box_bytes(b"moov", &track(&entry, offset as u64, sample.len() as u32)));
-        out.resize(offset, 0);
-        out.extend_from_slice(sample);
+        out.extend(box_bytes(b"mdat", sample));
         out
     }
 

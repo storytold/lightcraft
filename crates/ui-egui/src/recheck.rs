@@ -17,24 +17,43 @@ pub fn tick(app: &mut LightcraftApp) {
         return;
     }
     app.ui.rechecked_library = Some(library);
-    // a demo or browser session has no files to read
+    start(app, |s| recheck::stale(s, false));
+}
+
+/// Use the same offline preview safeguards when revisiting a Local folder.
+pub fn browsed(app: &mut LightcraftApp, files: &[String]) {
+    start(app, |s| recheck::browsed_orfs(s, files));
+}
+
+fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Session) -> Vec<recheck::Stale>) {
     let Some(probe) = recheck::file_probe(&app.session) else { return };
-    let stale = recheck::stale(&app.session.catalog, false);
+    let library = app.session.library_generation();
+    let stale = plan(&mut app.session);
     if stale.is_empty() {
         return;
     }
-    let work = move || recheck::probe(&probe, stale);
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results| {
+    let work = recheck::probe_job(&mut app.session, probe, stale);
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, checked: recheck::Checked| {
         if app.session.library_generation() != library {
             return;
         }
-        match recheck::apply(&mut app.session, results) {
+        match recheck::apply(&mut app.session, checked.results) {
             Ok(r) => {
-                let n = r.cleared.len();
-                if n == 1 {
-                    app.toast(ctx, crate::i18n::tr("1 raw can now be developed from its raw data"));
-                } else if n > 1 {
-                    app.toast(ctx, crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n));
+                let mut message = match r.cleared.len() {
+                    0 => String::new(),
+                    1 => crate::i18n::tr("1 raw can now be developed from its raw data").to_owned(),
+                    n => crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n),
+                };
+                if !checked.deferred.is_empty() {
+                    if !message.is_empty() {
+                        message.push('\n');
+                    }
+                    message.push_str(crate::i18n::tr(
+                        "Some raw photos still use their embedded previews. Check that the Smart Previews folder is connected and writable, then recheck the photos.",
+                    ));
+                    app.toast_error(ctx, message);
+                } else if !message.is_empty() {
+                    app.toast(ctx, message);
                 }
             }
             Err(e) => log::warn!("recheck of preview-only raws: {e}"),

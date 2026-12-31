@@ -1,6 +1,8 @@
-use super::files::{Seen, expand, expand_report, is_supported, probe_all, reusable_probes};
+use super::files::{
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+};
 use super::types::ImportCandidate;
-use super::{HashMap, Path, PathBuf, PhotoId, ProbeInfo, Session, Source};
+use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// What a [`scan`] needs from the session, so it can run on another thread (a folder on a network
 /// share can take minutes to read).
@@ -12,12 +14,50 @@ pub struct ScanInput {
     /// ([`library_hashes`]), on the scan's thread.
     library: std::sync::Arc<lightcraft_catalog::Catalog>,
     cache: HashMap<String, ProbeInfo>,
+    /// The folders the scan listed, for the import that follows.
+    listed: ListedFolders,
+}
+
+/// The photo that `p` is a virtual copy of, while the library has it (not in Recently Deleted, nor only browsed in
+/// Local). A file that matches both is that photo's: the lookup by path passes over the copy (even one that was itself
+/// only browsed in Local), and the lookup by content names the original in the copy's place ([`content_owner`]).
+pub(super) fn library_original<'a>(library: &'a lightcraft_catalog::Catalog, p: &Photo) -> Option<&'a Photo> {
+    p.copy_of.and_then(|id| library.photo(id)).map(|o| &**o).filter(|o| !o.deleted && !o.local)
+}
+
+/// The photo a lookup by the content of `p` names: `p`, or its original when the library has that with the same
+/// content, so that an older photo with this content cannot win over the virtual copy's original.
+pub(super) fn content_owner(library: &lightcraft_catalog::Catalog, p: &Photo) -> PhotoId {
+    library_original(library, p).filter(|o| o.content_hash == p.content_hash).map_or(p.id, |o| o.id)
+}
+
+/// Which photo a lookup names for a content that several have: one in use before one in Recently Deleted (a file whose
+/// content the library has in use brings nothing back), and before a virtual copy in use whose original is there.
+fn standing(library: &lightcraft_catalog::Catalog, id: PhotoId) -> u8 {
+    let deleted = |id: PhotoId| library.photo(id).is_some_and(|p| p.deleted);
+    match library.photo(id) {
+        Some(p) if p.deleted => 0,
+        Some(p) if p.copy_of.is_some_and(deleted) => 1,
+        _ => 2,
+    }
+}
+
+/// Whether the lookup by content names `photo` instead of `named`, which it named so far: of two that stand alike
+/// ([`standing`]) the later one.
+pub(super) fn named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) >= standing(library, named))
+}
+
+/// [`named_instead`] for a photo that was converted from a raw with this content: of two that stand alike the one named
+/// already.
+pub(super) fn conversion_named_instead(library: &lightcraft_catalog::Catalog, photo: PhotoId, named: Option<PhotoId>) -> bool {
+    named.is_none_or(|named| standing(library, photo) > standing(library, named))
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
 /// already). One pass over the library, and a record only for a file that was found: a folder of
 /// a hundred files in a library of millions costs a hundred records.
-pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[String]) -> HashMap<PathBuf, (PhotoId, ImportCandidate)> {
+pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[String]) -> HashMap<PathBuf, (PhotoId, ImportCandidate, Option<String>)> {
     let found: std::collections::HashSet<&Path> = files.iter().map(Path::new).collect();
     let mut by_path = HashMap::new();
     if found.is_empty() {
@@ -26,6 +66,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     for p in library.photos() {
         if let Source::File { path } = &p.source
             && found.contains(Path::new(path))
+            && library_original(library, p).is_none_or(|o| o.source != p.source)
         {
             let c = ImportCandidate {
                 path: path.clone(),
@@ -35,29 +76,46 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
                 height: p.height,
                 file_size: p.file_size,
                 captured: p.captured.clone(),
-                duplicate: Some("path".into()),
+                // a file that was only browsed (Local) is not in the library: importing it promotes it
+                // (a trashed browse record still counts as the path's)
+                duplicate: (!p.local || p.deleted).then(|| "path".into()),
                 existing: Some(p.id.0),
+                local: p.local && !p.deleted,
                 ..Default::default()
             };
-            by_path.insert(PathBuf::from(path), (p.id, c));
+            by_path.insert(PathBuf::from(path), (p.id, c, p.content_hash.clone()));
         }
     }
     by_path
 }
 
-/// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it). One pass over the library, and an entry only for a content that was asked about.
-pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
+/// Which photo of the library has each of the contents `hashes` (where several have it, one in use and then the later
+/// one: [`named_instead`]; a virtual copy counts as its original: [`content_owner`]). One pass over the library, and an
+/// entry only for a content that was asked about.
+pub(super) fn library_hashes<'a>(
+    library: &lightcraft_catalog::Catalog,
+    photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
+    hashes: impl Iterator<Item = &'a str>,
+) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
         return by_hash;
     }
-    for p in library.photos() {
+    for p in photos {
+        if let Some(raw) = p.imported_raw_hash()
+            && wanted.contains(raw)
+            && conversion_named_instead(library, p.id, by_hash.get(raw).copied())
+        {
+            by_hash.insert(raw.to_owned(), p.id);
+        }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
-            by_hash.insert(h.clone(), p.id);
+            let owner = content_owner(library, p);
+            if named_instead(library, owner, by_hash.get(h).copied()) {
+                by_hash.insert(h.clone(), owner);
+            }
         }
     }
     by_hash
@@ -81,8 +139,12 @@ pub struct ScanOutput {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`).
+    pub inaccessible: usize,
     /// Files inside the folders that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
+    /// The folders the scan listed (kept with the probes, for the import that follows).
+    pub listed: ListedFolders,
 }
 
 impl ScanInput {
@@ -91,11 +153,17 @@ impl ScanInput {
         // (no table of the library here: this is the session's thread, and the library may hold
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
-        let input = ScanInput { probe: s.media.file_probe.clone(), skip, library, cache: std::mem::take(&mut s.import_probes) };
+        let input = ScanInput {
+            probe: s.media.file_probe.clone(),
+            skip,
+            library,
+            cache: std::mem::take(&mut s.import_probes),
+            listed: ListedFolders::default(),
+        };
         (input, paths.to_vec())
     }
 
-    /// The folder a scan never enters (the library's own).
+    /// The library's folder, whose data folders a scan never enters ([`crate::walk::keeps_out`]).
     pub(crate) fn skip(&self) -> Option<&Path> {
         self.skip.as_deref()
     }
@@ -134,40 +202,66 @@ pub fn browse_queue_until(
     browse_order_until(&mut files, sort, cancel).then_some(files)
 }
 
-/// The files browsing `root` (Local) lists: the supported, non-hidden files in it, or below it
-/// with `subfolders`, never inside the library's own folder (as [`scan_with`] skips it).
-///
-/// A folder that can't be listed whole (gone, no access, a network share dropping out) is an
-/// error, not an empty or partial listing: the browse bookkeeping would take the files missing
-/// from it for files gone. (With `subfolders` the walk skips the folders below it that it can't
-/// read, as the import's scan does.)
+/// The supported files that [`browse_report`] found, without the listing diagnostics.
 pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<Vec<String>> {
+    browse_report(input, root, subfolders).map(|report| report.files)
+}
+
+/// List the supported, non-hidden files in `root` (Local), including descendants when `subfolders`
+/// is set. The library's managed data folders are excluded, as in [`scan_with`]. The report carries
+/// skipped links and recursive walk diagnostics. Shallow listings do not count unsupported files.
+/// Failure to open `root` is an error.
+pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<Expansion> {
     // one spelling for the folder, and so for its files: `lib/../outside` lists `outside`'s files as
     // the catalog stores them, not as new photos under another name
     let root_path = browse_path(Path::new(root))?;
     let root = root_path.to_string_lossy().to_string();
-    // the library's folder itself, or a folder inside it: nothing to browse
-    if input.skip.as_deref().is_some_and(|lib| inside(&root_path, lib)) {
-        return Ok(Vec::new());
+    // one of the library's data folders, or the library under another name: nothing to browse
+    // (the library compared in the root's spelling; a folder that is not there is an error)
+    if input.skip.as_deref().is_some_and(|lib| crate::walk::keeps_out(&root_path, &browse_path(lib).unwrap_or_else(|_| lib.to_path_buf()))) {
+        std::fs::metadata(&root_path)?;
+        return Ok(Expansion::default());
     }
     if subfolders {
         // (the root itself must be there to be walked)
         std::fs::read_dir(&root)?;
-        return Ok(expand(&[root], input.skip.as_deref()));
+        let report = expand_report(std::slice::from_ref(&root), input.skip.as_deref(), crate::walk::Limits::default());
+        // If the root vanished before expansion checked it, it was treated as an explicit file.
+        if report.files.first() == Some(&root) {
+            return Err(std::io::Error::other("folder could not be listed"));
+        }
+        return Ok(report);
     }
-    let mut v = Vec::new();
+    let mut report = Expansion::default();
+    let library = input.skip.as_deref().map(crate::walk::LibraryFolder::new);
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
         if crate::walk::is_hidden_entry(&entry) {
             continue;
         }
         let f = entry.path();
-        if f.is_file() && is_supported(&f) {
-            v.push(f.to_string_lossy().to_string());
+        let kind = entry.file_type()?;
+        let is_file = if kind.is_symlink() {
+            if library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
+                continue;
+            }
+            match std::fs::metadata(&f) {
+                Ok(target) => target.is_file(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => {
+                    report.inaccessible = report.inaccessible.saturating_add(1);
+                    false
+                }
+            }
+        } else {
+            kind.is_file()
+        };
+        if is_file && is_supported(&f) {
+            report.files.push(f.to_string_lossy().to_string());
         }
     }
-    v.sort();
-    Ok(v)
+    report.files.sort();
+    Ok(report)
 }
 
 /// The folder `path` names, as one spelling for the view, its listing and the catalog's records:
@@ -217,18 +311,6 @@ fn normalized(path: &Path, resolve_links: bool) -> std::io::Result<PathBuf> {
     Ok(out)
 }
 
-/// Whether `root` (a [`browse_path`]) is `lib` or a folder inside it: as written, or once both are
-/// resolved (a symlink to the library names the same folder), as the recursive walk tells. A root
-/// that can't be resolved (gone, or a network share that won't say) is compared as written when it
-/// is there; one that isn't there is not inside, and listing it reports why.
-fn inside(root: &Path, lib: &Path) -> bool {
-    let as_written = || root.starts_with(browse_path(lib).unwrap_or_else(|_| lib.to_path_buf()));
-    match std::fs::canonicalize(root) {
-        Ok(resolved) => as_written() || std::fs::canonicalize(lib).is_ok_and(|lib| resolved.starts_with(lib)),
-        Err(_) => root.exists() && as_written(),
-    }
-}
-
 /// Order `files` the way a view sorted by `sort` will show them, as far as the file system can
 /// tell before the files are read: by modification time for the capture date (a camera's file
 /// time is its capture time, near enough to fill the first screen first), by name, or by size.
@@ -271,17 +353,19 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
         true
     };
     match sort.key {
-        SortKey::CaptureDate => by_key(files, &|f| {
+        // files on disk have no Custom Order: like the catalog, it falls back to capture date
+        SortKey::CaptureDate | SortKey::Custom => by_key(files, &|f| {
             let t = std::fs::metadata(f).and_then(|m| m.modified()).ok()?;
             // (nanoseconds since the epoch fit a u64 until 2554; earlier times count as the epoch)
             Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
         }),
-        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::FileName => {
+        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::Flag | SortKey::FileName => {
             files.sort_by(|a, b| directed(cmp_name(&name(a), &name(b))));
             !cancel.load(Relaxed)
         }
         SortKey::FileSize => by_key(files, &|f| std::fs::metadata(f).ok().map(|m| m.len())),
-        SortKey::Random => !cancel.load(Relaxed),
+        // nothing on disk has been deleted from the library
+        SortKey::Random | SortKey::DeleteDate => !cancel.load(Relaxed),
     }
 }
 
@@ -303,22 +387,67 @@ pub fn scan_report(s: &mut Session, paths: &[String]) -> ScanOutput {
 
 /// [`scan`] without the session, so it can run on a worker thread. Stops early (returning what it
 /// has) when `progress.cancel` is set.
-pub fn scan_with(input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
-    let expansion = expand_report(paths, input.skip.as_deref(), crate::walk::Limits::default());
+pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress) -> ScanOutput {
+    let listed = &mut input.listed;
+    let expansion = expand_report_knowing(
+        paths,
+        input.skip.as_deref(),
+        crate::walk::Limits::default(),
+        // (always `true`: nothing here stops the walk. `progress.cancel` is read only once it is over, in
+        // `scan_files`, which stops the probing and returns what it has)
+        Some(&mut |dir, names, complete, modified| {
+            listed.note(dir, names, complete, modified);
+            true
+        }),
+        true,
+        &|_| false,
+    );
     let mut out = scan_files(input, expansion.files, progress);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
+    out.inaccessible = expansion.inaccessible;
     out.unsupported = expansion.unsupported;
     out
 }
 
-/// [`scan_with`] for files that were found already (`paths` expanded, [`expand`]). The walks'
+/// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
-/// them ([`expand_report`]).
+/// them ([`expand_report`](super::files::expand_report)).
 pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
     use std::sync::atomic::Ordering::Relaxed;
-    let by_path = library_files(&input.library, &files);
-    let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
+    let mut by_path = library_files(&input.library, &files);
+    // a browsed file that was replaced since is not the one its record describes: it is read again like a new file
+    // (the record's stored content, kept from the browse, would give the wrong answer against the library), and
+    // its candidate still names the record and says it was only browsed, unless the library has that content.
+    // Their sizes are looked at together; ✕ while that goes on leaves the files not reached to be read (and so
+    // reported as not probed) like the ones after them, never vouched for as the record's own.
+    let mut replaced: HashMap<PathBuf, PhotoId> = HashMap::new();
+    let browsed: Vec<(&str, u64)> =
+        files.iter().filter_map(|f| by_path.get(Path::new(f)).filter(|(_, c, _)| c.local).map(|(_, c, _)| (f.as_str(), c.file_size))).collect();
+    for ((f, _), checked) in browsed.iter().zip(browsed_files_changed(&browsed, &progress.cancel)) {
+        match checked {
+            BrowsedFile::Unchanged => {}
+            BrowsedFile::Changed => {
+                if let Some((id, ..)) = by_path.remove(Path::new(f)) {
+                    replaced.insert(PathBuf::from(f), id);
+                }
+            }
+            BrowsedFile::Unchecked => {
+                by_path.remove(Path::new(f));
+            }
+        }
+    }
+    let mut todo = Vec::new();
+    for file in &files {
+        if let Some((id, ..)) = by_path.get(Path::new(file)) {
+            if !input.library.photo(*id).is_some_and(|p| p.deleted) {
+                continue;
+            }
+            // Import as new will use the current file, not the trashed record.
+            input.cache.remove(file);
+        }
+        todo.push(file.clone());
+    }
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
@@ -336,15 +465,66 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     crate::memory::release();
     let mut probes: HashMap<String, Result<ProbeInfo, String>> = todo.into_iter().zip(probed).collect();
     // (who in the library has a content that was probed: asked once the probes are in)
-    let probed_hashes = probes.values().filter_map(|r| r.as_ref().ok()).filter_map(|info| info.content_hash.as_deref());
-    let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(&input.library, probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+    let probed_hashes = probes
+        .values()
+        .filter_map(|r| r.as_ref().ok())
+        .filter_map(|info| info.content_hash.as_deref())
+        // (and the browsed files the library has by path: they are offered unless it has the content too)
+        .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
+    let mut seen_hash: HashMap<String, Option<u64>> = library_hashes(&input.library, input.library.photos().filter(|p| !p.local), probed_hashes)
+        .into_iter()
+        .map(|(h, id)| (h, Some(id.0)))
+        .collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
+    // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
+    let mut browsed_first: HashMap<String, String> = HashMap::new();
     for f in files {
-        if let Some((_, c)) = by_path.get(Path::new(&f)) {
+        if let Some((id, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+            if let Some(photo) = input.library.photo(*id)
+                && photo.deleted
+                && !photo.local
+                && !c.local
+                && let Some(recorded) = crate::cmd::missing::stored_hash(photo)
+            {
+                c.restore_refused = match probes.get(&f) {
+                    Some(Ok(info)) if info.content_hash.as_deref() == Some(recorded) => None,
+                    Some(Ok(info)) if photo.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") => {
+                        Some("this DNG could not be verified as the deleted photo's original".into())
+                    }
+                    Some(Err(e)) => Some(e.clone()),
+                    _ => Some("the file at this deleted photo's path has changed".into()),
+                };
+                if c.restore_refused.is_some() {
+                    c.duplicate = None;
+                }
+            }
+            // A stored capture time can be the file date. Read its provenance
+            // for the layout example, without preventing a restore on error.
+            if let Some(Ok(info)) = probes.remove(&f) {
+                c.date_from_file = info.captured.is_none() && info.file_modified.is_some();
+                c.captured = info.captured.clone().or_else(|| info.file_modified.clone());
+                kept.insert(f.clone(), info);
+            }
+            // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
+            if c.local
+                && let Some(h) = hash
+            {
+                match seen_hash.get(h) {
+                    Some(existing) => {
+                        c.duplicate = Some("content".into());
+                        c.existing = *existing;
+                    }
+                    None => {
+                        // (the library doesn't have it: a browsed record isn't a library photo, and
+                        // the import looks the library up when it runs)
+                        seen_hash.insert(h.clone(), None);
+                        browsed_first.insert(h.clone(), f.clone());
+                    }
+                }
+            }
             out.push(c);
             continue;
         }
@@ -355,6 +535,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 (c.format, c.kind, c.width, c.height, c.file_size, c.captured) =
                     (info.format.clone(), info.kind, info.width, info.height, info.file_size, info.captured.clone());
                 // as the import will date it (a sidecar's date, when there is one, still wins there)
+                c.date_from_file = c.captured.is_none() && info.file_modified.is_some();
                 c.captured = c.captured.or_else(|| info.file_modified.clone());
                 c.preview_only = info.preview_only.clone();
                 if let Some(h) = &info.content_hash {
@@ -362,9 +543,25 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                         Some(existing) => {
                             c.duplicate = Some("content".into());
                             c.existing = *existing;
+                            // (the first copy of a browsed photo that is a file of its own stands in for it when
+                            // copying leaves the browsed one out: said once per content; a browsed file doesn't)
+                            if existing.is_none() && !replaced.contains_key(Path::new(&f)) {
+                                c.browsed_twin = browsed_first.remove(h);
+                            }
                         }
                         None => {
                             seen_hash.insert(h.clone(), None);
+                        }
+                    }
+                }
+                if let Some(id) = replaced.get(Path::new(&f)) {
+                    // still the browsed record's file, as for one that is as browsed: Copy and Move leave it out, and the
+                    // first twin of its own stands in for it there
+                    c.local = true;
+                    if c.duplicate.is_none() {
+                        c.existing = Some(id.0);
+                        if let Some(h) = &info.content_hash {
+                            browsed_first.insert(h.clone(), f.clone());
                         }
                     }
                 }
@@ -376,5 +573,5 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         out.push(c);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
-    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0 }
+    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
 }
