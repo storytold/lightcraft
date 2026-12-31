@@ -755,6 +755,14 @@ impl LightcraftApp {
             self.end_frame(&ctx, t0);
             return;
         }
+        if crate::visited::shield_pass(self, &ctx) {
+            (self.next_widgets, self.next_widget_hits) = widgets::take_registries(&ctx);
+            ctx.request_discard("back or forward: shield the photo from the drag it ended");
+            // (a second pass isn't run again)
+            ctx.request_repaint();
+            self.end_frame(&ctx, t0);
+            return;
+        }
         #[cfg(test)]
         self.library_passes.push(panels::library_problem::LibraryPass::Background);
         // Disable a separate background UI for About and Save Effect; their SDK dialogs mount on the enabled root.

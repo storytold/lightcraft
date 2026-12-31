@@ -41,8 +41,9 @@ impl LightcraftApp {
                 }
             }
             // A later request in this batch may return to the same folder. Observe the
-            // intermediate source so that it gets a fresh reveal visit.
+            // intermediate source so that it gets a fresh reveal visit, and a step of Back.
             crate::panels::left::observe_browse(self, ctx);
+            crate::visited::note(self);
         }
         self.control_rx = rx;
     }

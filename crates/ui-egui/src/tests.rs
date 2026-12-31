@@ -179,6 +179,7 @@ mod trash_files;
 mod unsaved;
 mod vectorscope;
 mod view_cost;
+mod visited;
 mod waveform;
 mod wb_selector;
 mod welcome;

@@ -194,7 +194,12 @@ pub fn sync_location_filter(app: &mut LightcraftApp) {
     if app.ui.view != ViewMode::Map {
         app.ui.map.hover_card = None;
     }
-    let want = if app.ui.view == ViewMode::Map { location_rules(&app.ui.map) } else { None };
+    narrow_for(app, app.ui.view);
+}
+
+/// Narrow the photos in view as `view` does, which is on show or about to be.
+pub(crate) fn narrow_for(app: &mut LightcraftApp, view: ViewMode) {
+    let want = if view == ViewMode::Map { location_rules(&app.ui.map) } else { None };
     if app.session.narrow != want {
         app.session.narrow = want;
     }

@@ -108,6 +108,24 @@ fn rename_person_from_the_card_and_the_page() {
     assert_eq!(stored(&h, ids[0]), vec![Some("Jane Doe".into()), Some("jane doe".into())]);
 }
 
+/// A page left before the rename is found under the new name.
+#[test]
+fn back_opens_the_page_of_a_renamed_person() {
+    let mut h = demo();
+    let id = h.app.session.active().unwrap();
+    name_faces(&mut h, id, vec![face(0.1, "Jane Doe")]);
+    for (command, params) in [
+        ("view.person", json!({"name": "Jane Doe"})),
+        ("view.photoGrid", json!({})),
+        ("faces.renamePerson", json!({"from": "Jane Doe", "to": "Ada Lovelace"})),
+        ("view.historyBack", json!({})),
+    ] {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+    }
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (crate::state::ViewMode::People, Some("Ada Lovelace")));
+}
+
 /// Renaming onto someone else waits for Combine, then one undo step restores both people.
 #[test]
 fn rename_person_asks_before_merging() {

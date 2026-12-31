@@ -85,10 +85,26 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
             app.toast_error(ui.ctx(), error);
         }
         ui.add_space(gap.item);
-        if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
-            let _ = app.run("view.back", json!({}));
+        // with nothing visited before (the app started in Detail), Back still leaves for the grid
+        let back = if app.visited.can_go(false) { "view.historyBack" } else { "view.back" };
+        let can_go_back = back == "view.historyBack" || !app.ui.view.is_grid();
+        let tip = |app: &LightcraftApp, label: &'static str, command: &str| {
+            let label = crate::i18n::tr(label);
+            let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+            let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command);
+            shortcut.map_or(label.to_owned(), |keys| format!("{label} ({})", crate::menubar::shortcut_text(keys, mac)))
+        };
+        let (back_tip, forward_tip) = (tip(app, "Back", back), tip(app, "Forward", "view.historyForward"));
+        if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, can_go_back, &back_tip).clicked()
+            && let Err(error) = app.run(back, json!({}))
+        {
+            app.toast_error(ui.ctx(), error);
         }
-        icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
+        if icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, app.visited.can_go(true), &forward_tip).clicked()
+            && let Err(error) = app.run("view.historyForward", json!({}))
+        {
+            app.toast_error(ui.ctx(), error);
+        }
         if !app.native_menu {
             // no native menu bar (web, Windows, Linux): menus in the top bar
             ui.add_space(gap.item);

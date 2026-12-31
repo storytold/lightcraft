@@ -638,6 +638,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+### Back and Forward
+The arrows at the top left go back to the album, folder or view you were in before, with the photo you had selected, and forward again. The keys are Alt+Left and Alt+Right.
+
 ### A virtual copy relinked to another file keeps its own Upright correction
 - Paste, Sync, Paste from Previous and Auto Sync no longer give a virtual copy that was relinked to another file the
   original's Upright correction, or the original the copy's: each was worked out for its own picture. The Upright mode

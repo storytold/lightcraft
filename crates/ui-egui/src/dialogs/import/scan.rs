@@ -19,9 +19,9 @@ pub struct ScanTask {
     sources: Vec<String>,
     /// The scan's row in the activity stack (its ✕ and `activity.cancel` set `progress.cancel`).
     guard: lightcraft_engine::activity::TaskGuard,
-    /// Browsing: the folder as the worker resolved it, once it has. The view shows it as given until then
-    /// (resolving reads the disk, which a stalled network mount can block: never on this thread).
-    resolved: Option<std::sync::mpsc::Receiver<String>>,
+    /// Browsing: the path asked for, and the folder as the worker resolved it, once it has. The view shows it as given
+    /// until then (resolving reads the disk, which a stalled network mount can block: never on this thread).
+    pub(crate) resolved: Option<(String, std::sync::mpsc::Receiver<String>)>,
 }
 
 /// What a scan's worker sends back. Every way it ends sends one, so the probes of earlier scans that
@@ -32,6 +32,8 @@ pub(crate) enum ScanEnd {
     /// Browsing stopped without a listing: the folder couldn't be listed (`failed`), or another folder was
     /// chosen. Never an empty listing, which the browse bookkeeping would take for every file gone.
     Stopped { probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo>, failed: bool },
+    /// Browsing failed because there is no such folder (one that can't be reached has only `failed`).
+    Gone { probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo> },
 }
 
 impl ScanEnd {
@@ -39,7 +41,7 @@ impl ScanEnd {
     fn into_probes(self) -> std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo> {
         match self {
             ScanEnd::Done(out) => out.probes,
-            ScanEnd::Stopped { probes, .. } => probes,
+            ScanEnd::Stopped { probes, .. } | ScanEnd::Gone { probes } => probes,
         }
     }
 }
@@ -230,9 +232,10 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     let subfolders = subfolders.unwrap_or_else(|| app.session.browse.as_ref().is_some_and(|b| b.subfolders));
     let running = app.scan.as_ref().is_some_and(|t| t.browse) || app.import.as_ref().is_some_and(|t| t.browse);
     // (a path through `..` can name another folder than its spelling, past a link: only the worker can tell, so it
-    // browses again; CodeRabbit on #3583)
-    let through_dotdot = std::path::Path::new(path).components().any(|c| c == std::path::Component::ParentDir);
-    if running && !through_dotdot && app.session.browse.as_ref().is_some_and(|b| b.path == dir_s && b.subfolders == subfolders) {
+    // browses again; CodeRabbit on #3583. The one being read, until it is resolved, can be such a path too)
+    let through_dotdot = |path: &str| std::path::Path::new(path).components().any(|c| c == std::path::Component::ParentDir);
+    let may_differ = through_dotdot(path) || app.scan.as_ref().and_then(ScanTask::unresolved).is_some_and(through_dotdot);
+    if running && !may_differ && app.session.browse.as_ref().is_some_and(|b| b.path == dir_s && b.subfolders == subfolders) {
         // already reading this folder: clicking it again must not restart the progress
         app.session.source = lightcraft_engine::LibrarySource::Folder;
         app.session.keep_active_in_view();
@@ -240,6 +243,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     }
     stop_scan(app);
     app.import = None;
+    app.visited.reading();
     app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
     app.session.source = lightcraft_engine::LibrarySource::Folder;
     // the photos the library already knows from this folder show at once: keep or pick the active one
@@ -258,7 +262,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             Ok(root) => root,
             Err(e) => {
                 log::warn!("browse: can't read {given}: {e}");
-                let _ = tx.send(ScanEnd::Stopped { probes: input.take_probes(), failed: true });
+                let probes = input.take_probes();
+                let gone = matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+                let _ = tx.send(if gone { ScanEnd::Gone { probes } } else { ScanEnd::Stopped { probes, failed: true } });
                 return;
             }
         };
@@ -322,7 +328,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         browse: true,
         sources: Vec::new(),
         guard,
-        resolved: Some(resolved),
+        resolved: Some((path.to_owned(), resolved)),
     });
     app.renderer.forget_imports();
     Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}))
@@ -330,12 +336,12 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
 
 /// The browsed folder `given` (the path as `browse` received it, not its [`lightcraft_engine::import::browse_spelling`])
 /// as [`lightcraft_engine::import::browse_path`] resolves it, checked to be a folder: on the browse worker, as it reads the disk.
-fn resolve_browse_root(given: &str) -> Result<String, String> {
+fn resolve_browse_root(given: &str) -> std::io::Result<String> {
     #[cfg(test)]
     held_resolve(given);
-    let dir = lightcraft_engine::import::browse_path(std::path::Path::new(given)).map_err(|e| e.to_string())?;
-    if !dir.is_dir() {
-        return Err(format!("{given}: not a folder"));
+    let dir = lightcraft_engine::import::browse_path(std::path::Path::new(given))?;
+    if !std::fs::metadata(&dir)?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
     }
     Ok(dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string())
 }
@@ -357,17 +363,21 @@ fn held_resolve(given: &str) {
 pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     show_pending_review(app, ctx);
     collect_stopped(app, ctx);
-    let Some(task) = app.scan.as_ref() else { return };
+    let Some(task) = app.scan.as_mut() else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    // the worker resolved the browsed folder: the view takes its spelling (before its listing, sent after it)
-    if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok())
-        && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
-    {
-        b.path = root;
-        app.session.keep_active_in_view();
+    // (asked first: with the listing here, the folder's own spelling, which the worker sends before it, is here too)
+    let end = task.rx.try_recv();
+    // the worker resolved the browsed folder: the view takes its spelling before its listing
+    if let Some(root) = task.resolved.as_ref().and_then(|(_, r)| r.try_recv().ok()) {
+        task.resolved = None;
+        app.visited.found(&root);
+        if let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root) {
+            b.path = root;
+            app.session.keep_active_in_view();
+        }
     }
     let Some(task) = app.scan.as_ref() else { return };
-    let end = match task.rx.try_recv() {
+    let end = match end {
         Ok(o) => o,
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             if task.guard.is_cancelled() {
@@ -398,6 +408,14 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         ScanEnd::Stopped { probes, failed } => {
             app.session.import_probes.extend(probes);
             if failed && !cancelled {
+                app.toast(ctx, crate::i18n::tr("Scan failed"));
+            }
+            return;
+        }
+        ScanEnd::Gone { probes } => {
+            app.session.import_probes.extend(probes);
+            // (Back and Forward pass over it)
+            if !cancelled && !crate::visited::pass_over(app) {
                 app.toast(ctx, crate::i18n::tr("Scan failed"));
             }
             return;
@@ -531,6 +549,11 @@ pub fn running(app: &LightcraftApp) -> bool {
 }
 
 impl ScanTask {
+    /// Browsing: the path asked for, while the folder is still to be resolved.
+    pub(crate) fn unresolved(&self) -> Option<&str> {
+        self.resolved.as_ref().map(|(asked, _)| asked.as_str())
+    }
+
     /// `{done, total}` for `ui.inspect` (total is 0 while the folders are still being listed).
     pub fn status(&self) -> Value {
         json!({"done": self.progress.done.load(Ordering::Relaxed), "total": self.progress.total.load(Ordering::Relaxed)})

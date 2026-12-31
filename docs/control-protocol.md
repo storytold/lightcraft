@@ -273,6 +273,15 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
+`view.historyBack` and `view.historyForward` go through the albums, folders and views shown before, whether a user or a
+script opened them, and select the photos that were selected there. Both reply `{source, view, back, forward}`, the
+last two being how many places are left each way, and fail when there is none. Going somewhere else drops the places
+ahead. The history is that of the open library and isn't saved. A place that is gone is passed over. Whether a Local
+folder is gone or out of reach (an ejected card, a share that is offline) shows only when it is read, after the reply:
+then the step goes on to the next place, or returns to the one it left when there is none (`library.state` has the
+source). As with `library.source`, the error that something is "saved in memory but not written to disk" comes after the
+place is on show.
+
 Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
 The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
 unless `show` is false. With no arguments the window toggles. The two windows share the selection,
