@@ -1348,7 +1348,8 @@ pub fn commit_batch(
         return Err(e);
     }
     if let Some(files) = &trashed_targets.files {
-        files.add(report.imported.iter().map(|id| PhotoId(*id)));
+        // (a photo browsed in Local joined where it is, which can be a link)
+        files.add(report.imported.iter().filter(|id| !report.promoted.contains(id)).map(|id| PhotoId(*id)));
     }
     cleanup.placed.extend(batch.cleanup.placed);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
