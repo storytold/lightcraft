@@ -3977,7 +3977,13 @@ impl Session {
     /// command that numbers or orders the selection goes by, and what its preview shows.
     pub fn in_shown_order(&mut self, mut ids: Vec<PhotoId>) -> Vec<PhotoId> {
         if ids.len() > 1 {
-            let rank: std::collections::HashMap<PhotoId, usize> = self.visible().iter().enumerate().map(|(i, id)| (*id, i)).collect();
+            // (only the named photos are ranked: the Print dialog asks every frame, in a library of any size)
+            let mut rank: std::collections::HashMap<PhotoId, usize> = ids.iter().map(|id| (*id, usize::MAX)).collect();
+            for (i, id) in self.visible().iter().enumerate() {
+                if let Some(r) = rank.get_mut(id) {
+                    *r = i;
+                }
+            }
             ids.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
         }
         ids
@@ -4432,6 +4438,15 @@ impl Session {
             None | Some(Value::Null) => Ok(self.selected()),
             Some(v) => v.as_u64().map(|id| vec![PhotoId(id)]).ok_or_else(|| invalid("id")),
         }
+    }
+
+    /// [`Self::targets`] for a command that lays the photos out one after another (a print, a contact sheet): the
+    /// selection comes in the order the grid shows it ([`Self::in_shown_order`]), not the order it was clicked in.
+    /// Photos the call names keep the order it gives them.
+    pub fn targets_in_shown_order(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let ids = self.targets(p)?;
+        let named = ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+        Ok(if named { ids } else { self.in_shown_order(ids) })
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.
