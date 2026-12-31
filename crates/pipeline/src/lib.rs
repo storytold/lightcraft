@@ -152,6 +152,9 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
+    /// Stops added to `default_tone` from process V49 on: the camera's offset when it was measured after V18
+    /// ([`default_tone::camera_ev_later`]; 0 for other cameras and for a DNG).
+    pub default_tone_later: f32,
     /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks
     /// ([`looks::CameraRgb`]); `None`: the photo can't render one.
     pub camera_rgb: Option<Arc<looks::CameraRgb>>,
@@ -177,11 +180,18 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// `(w, h)` (px, upright) of the picture the decoder found in the file, however small it made the source. `None`
+    /// when the source isn't a decode of a file's own picture. Unlike [`Self::native_size`] this never comes from the
+    /// catalog, whose size may be wrong. No render reads it.
+    pub decoded_size: Option<(usize, usize)>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+    /// The pixels are the JPEG a camera embedded in a raw file, used because its raw data couldn't be decoded. It stays
+    /// with a decoded source kept in memory, so an export can tell what it was made from.
+    pub embedded_preview: bool,
 }
 
 impl Default for SourceInfo {
@@ -197,6 +207,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            default_tone_later: 0.0,
             camera_rgb: None,
             mattes: None,
             local_tone: None,
@@ -204,7 +215,9 @@ impl Default for SourceInfo {
             native_long: None,
             alpha: None,
             native_size: None,
+            decoded_size: None,
             profiles: Default::default(),
+            embedded_preview: false,
         }
     }
 }
@@ -647,6 +660,7 @@ pub struct Plan<'a> {
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
+    /// The ProRAW tone chain needs this range only for Highlights in a mask.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
     /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
@@ -708,7 +722,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     let mut frame_context = None;
     let mut keep = None;
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let hs_range = hs_range::wanted(s).then(|| {
+    let hs_range = hs_range::wanted_for_source(s, lr_tone).then(|| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(&frame);
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });

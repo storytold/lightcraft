@@ -497,7 +497,7 @@ fn snapshots_update_and_before_use_both_distinct_indices_without_restore_or_reta
         assert_eq!(other_photos(&app, id), others);
         assert_eq!(app.session.selection, selection);
         assert_eq!(app.session.undo.len(), undo);
-        assert_one_command(&app, journal, "beforeAfter.setBefore", json!({"source":"version", "name": initial.versions[index].name}));
+        assert_one_command(&app, journal, "beforeAfter.setBefore", json!({"source":"version", "index":index}));
         f.assert_dismissed();
     }
     for index in [0, 2] {
@@ -600,11 +600,8 @@ fn history_actions_unforced_tab_enter_space_cancel_exit_and_real_reopen() {
                     assert_eq!(app.session.before.get(&id), Some(settings));
                     assert_eq!(photo(&app, id), initial);
                     assert_eq!(app.session.undo.len(), undo);
-                    let params = if action == "history-before" {
-                        json!({"source":"history", "index":index})
-                    } else {
-                        json!({"source":"version", "name":initial.versions[0].name})
-                    };
+                    let params =
+                        if action == "history-before" { json!({"source":"history", "index":index}) } else { json!({"source":"version", "index":0}) };
                     assert_one_command(&app, journal, "beforeAfter.setBefore", params);
                 }
             }
