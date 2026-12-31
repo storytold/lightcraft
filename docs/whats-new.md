@@ -9,6 +9,11 @@
   On a network share the scan of a large folder can take many minutes, and nothing could be confirmed before it
   ended. Wait, and the review opens as before. **Cancel**, or ✕ on the scan's row, ends both the dialog and the scan.
 
+### Convert Negative and Edit point to each other
+- With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
+  Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
+  conversion again.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move
@@ -610,6 +615,10 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Reading a folder's metadata keeps edits made meanwhile to virtual copies
+- While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
+  no longer disappears when the read ends (issue #7445).
+
 ### Find Missing Photos can be stopped
 - The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
   at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
@@ -626,6 +635,11 @@
   the files. The MCP `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as
   failed and keep its result, which names what was copied or opened. `command_batch` and `run` stop there unless told to
   go on; `snapshot` goes on and exits non-zero (issue #7405).
+
+### Reading a camera again keeps a library photo's original
+- A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
+  was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
+  link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
 
 ## 0.24.0 (2026-12-24)
 
