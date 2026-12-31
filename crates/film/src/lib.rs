@@ -38,7 +38,9 @@ pub mod film;
 pub mod frame;
 pub mod look;
 pub mod measure;
+mod power;
 pub mod preset;
+pub mod rows;
 mod strip;
 pub mod tone;
 
@@ -65,6 +67,20 @@ pub const RANGE_STOPS: f32 = 6.0;
 /// a lab scan does: measured against a lab-converted reference, 3 matches its mid-tones; 6 is
 /// the scene-linear rendition.
 pub const DISPLAY_STOPS: f32 = 3.0;
+
+/// The automatic Dynamic Range ([`Analysis::automatic_range`]) is half the stops of scene the film recorded and half
+/// this: an ordinary scene's brightness range on a print or a screen. The film's own number alone follows the
+/// measurement's errors and the film's gamma, which the preset only guesses.
+pub const SCENE_STOPS: f32 = 5.0;
+/// The automatic Dynamic Range stays within these stops: past them a flat or a very dense scan would come out with
+/// no mid-tones or with hardly any contrast.
+pub const AUTOMATIC_STOPS: [f32; 2] = [3.5, 7.0];
+
+/// The most density a picture on film is taken to span between its black and white points: a hundred to one in light, or
+/// eleven stops of scene at [`NEGATIVE_GAMMA`], more than a scene and the film's straight part give a negative. A scan
+/// measured past it has something opaque beside the film in it, the holder or a mask, and says nothing about the scene:
+/// the automatic Dynamic Range is then [`DISPLAY_STOPS`].
+pub const FILM_DENSITY: f32 = 2.0;
 
 /// Channel indices in the RGB triples.
 pub const RED: usize = 0;
@@ -196,7 +212,7 @@ pub struct Converter {
     scale: f32,
     colour: look::Colour,
     monochrome: bool,
-    /// White point as a gain on the linear positive.
+    /// White point as a gain on the linear positive, with the tone profile's own.
     white_gain: f32,
     /// Black point: lifted (positive) or crushed (negative), as a fraction of the range.
     black_point: f32,
@@ -206,6 +222,34 @@ pub struct Converter {
     knee: [f32; 3],
     curve: tone::Curve,
     toning: look::Toning,
+    headroom: Option<Headroom>,
+}
+
+/// How a converter goes on above white ([`Converter::with_headroom`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Headroom {
+    /// The stops of light out per stop above the white point.
+    slope: f32,
+    /// How much of the channels' difference above white stays: 1, or the Saturation below 0 as a chroma factor.
+    chroma: f32,
+}
+
+/// Stops above the converted white where the headroom ends. The levels keep [`LEVELS_CAP`], and no ordinary edit takes
+/// them near this; it keeps a steep curve with a steep gamma from overflowing.
+const HEADROOM_TOP: f32 = 16.0;
+
+/// Stops of light out per stop above white that the headroom tends to where the tone curve ends flatter than this.
+const HEADROOM_SLOPE: f32 = 0.5;
+
+/// The factor a level `r` times the white point multiplies the converted white by. It leaves white at the tone
+/// curve's own slope (`slope`, in stops), and a curve that ends flat steepens to [`HEADROOM_SLOPE`], so tones past
+/// white stay apart. Increasing in `r` up to [`HEADROOM_TOP`] stops; 1 up to white.
+fn past_white(r: f32, slope: f32) -> f32 {
+    if r <= 1.0 {
+        return 1.0;
+    }
+    let t = libm::log2f(r);
+    libm::exp2f((slope * t + (HEADROOM_SLOPE - slope).max(0.0) * t * t / (1.0 + t)).min(HEADROOM_TOP))
 }
 
 impl Converter {
@@ -218,11 +262,7 @@ impl Converter {
         let mut t_black = [0.0; 3];
         let mut exponent = [0.0; 3];
         for ch in 0..3 {
-            // Stops between the black and white points; the base-only default is RANGE_STOPS.
-            let black = if a.black[ch].is_finite() { a.black[ch].max(1.0) } else { 1.0 };
-            let white = if a.white[ch].is_finite() { a.white[ch] } else { 0.0 };
-            let range = libm::log2f(white) - libm::log2f(black);
-            let range = if range.is_finite() && range > 1e-3 { range } else { RANGE_STOPS };
+            let (black, range) = a.relative_range(ch);
             // 2^(u · S) = (E / black)^(S / range) = (t_black / t)^(S/(γ range)), with E = (base / t)^(1/γ)
             // and t_black = base / black^γ the scan value where E = black.
             let e = stops / (NEGATIVE_GAMMA * range);
@@ -266,13 +306,28 @@ impl Converter {
             scale,
             colour: look::Colour::new(p, neutral.map(levelled).map(unit_peak)),
             monochrome: p.monochrome,
-            white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0),
+            white_gain: libm::exp2f(finite(p.whites, 0.0).clamp(-50.0, 50.0) / 100.0) * p.tone.gain(),
             black_point: finite(p.blacks, 0.0).clamp(-50.0, 50.0) / 100.0 * 0.2,
             gamma,
             knee,
             curve: tone::Curve::new(p),
             toning: look::Toning::new(p),
+            headroom: None,
         }
+    }
+
+    /// The same conversion, with the tones above the white point kept as linear values above 1 instead of clipped
+    /// (up to [`LEVELS_CAP`] times the white point before the white balance). Values up to white are the same bit for
+    /// bit. A display-referred host ([`Encoding::Srgb`]) has no room above white and keeps the clip.
+    pub fn with_headroom(mut self) -> Self {
+        if self.enc == Encoding::Linear {
+            // One slope for the three channels, at their mean gamma: with each channel's own, the mid-tone balance
+            // would go on tinting further and further above white.
+            let [r, g, b] = self.gamma;
+            let slope = self.curve.slope_at_white() * libm::cbrtf(r * g * b);
+            self.headroom = Some(Headroom { slope, chroma: self.toning.saturation().min(1.0) });
+        }
+        self
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -291,37 +346,39 @@ impl Converter {
         levelled_positive(v, self.enc, self.t_black[ch], self.exponent[ch], self.scale)
     }
 
-    /// The white and black points on a linear positive, clamped to 0..1.
-    fn points(&self, v: f32) -> f32 {
+    /// The white and black points on a linear positive, clamped to 0..1, or with `OPEN` only floored at 0.
+    #[inline(always)]
+    fn points<const OPEN: bool>(&self, v: f32) -> f32 {
         let mut x = v * self.white_gain;
         if self.black_point > 0.0 {
             x = self.black_point + x * (1.0 - self.black_point);
         } else if self.black_point < 0.0 {
             x = (x + self.black_point) / (1.0 + self.black_point);
         }
-        x.clamp(0.0, 1.0)
+        if OPEN { x.max(0.0) } else { x.clamp(0.0, 1.0) }
     }
 
     /// The colour stage, monochrome and the points on a levelled positive.
-    fn graded(&self, mut p: [f32; 3]) -> [f32; 3] {
+    #[inline(always)]
+    fn graded<const OPEN: bool>(&self, mut p: [f32; 3]) -> [f32; 3] {
         p = self.colour.apply(p);
         if self.monochrome {
             p = self.colour.tint_grey(color::luminance(p).max(0.0));
         }
         for v in &mut p {
-            *v = self.points(*v);
+            *v = self.points::<OPEN>(*v);
         }
         p
     }
 
     /// One RGB sample of the negative, in the converter's encoding, as the linear positive before
     /// the gammas and the tone curve: levels, exposure, colour, the white and black points.
-    fn positive(&self, neg: [f32; 3]) -> [f32; 3] {
+    fn positive<const OPEN: bool>(&self, neg: [f32; 3]) -> [f32; 3] {
         let mut p = [0.0f32; 3];
         for (ch, (v, n)) in p.iter_mut().zip(neg).enumerate() {
             *v = self.levelled(n, ch);
         }
-        self.graded(p)
+        self.graded::<OPEN>(p)
     }
 
     /// Channel `ch` of a linear positive (after the points) as the sRGB-encoded sample before
@@ -335,14 +392,25 @@ impl Converter {
         out = self.toning.apply(out);
         match self.enc {
             Encoding::Srgb => out,
-            Encoding::Linear => [color::srgb_decode(out[0]), color::srgb_decode(out[1]), color::srgb_decode(out[2])],
+            Encoding::Linear => out.map(rows::decoded),
         }
     }
 
     /// One RGB sample of the negative, in the converter's encoding, as the positive in the same
-    /// encoding, 0..1: the exact path, up to three `powf` per channel.
+    /// encoding, 0..1 (above 1 past white [`Converter::with_headroom`]): the exact path, up to three
+    /// `powf` per channel.
     pub fn convert(&self, neg: [f32; 3]) -> [f32; 3] {
-        let p = self.positive(neg);
+        match self.headroom {
+            None => self.toned(self.positive::<false>(neg)),
+            Some(h) => {
+                let p = self.positive::<true>(neg);
+                lifted(p, self.toned(p.map(|v| v.min(1.0))), h)
+            }
+        }
+    }
+
+    /// The gammas, the tone curve and the toning on a linear positive in 0..1.
+    fn toned(&self, p: [f32; 3]) -> [f32; 3] {
         if self.enc == Encoding::Linear && self.curve.is_identity() && self.toning.is_identity {
             // Encoding and decoding again would cancel: a gamma on the linear value.
             return [libm::powf(p[0], self.gamma[0]), libm::powf(p[1], self.gamma[1]), libm::powf(p[2], self.gamma[2])];
@@ -407,6 +475,19 @@ impl Converter {
     /// under [`MIN_TRANSITION_ENTRIES`] entries: a narrow measured range, or a high Exposure,
     /// which reaches the cap sooner. The result is the same, only slower.
     pub fn convert_with(&self, t: &Tables, neg: [f32; 3]) -> [f32; 3] {
+        match self.headroom {
+            None => self.toned_with(t, self.graded::<false>(self.levelled_with(t, neg))),
+            Some(h) => {
+                let p = self.graded::<true>(self.levelled_with(t, neg));
+                // (`lookup` holds its last entry past 1)
+                lifted(p, self.toned_with(t, p), h)
+            }
+        }
+    }
+
+    /// The levelled linear positive of a sample through `t`.
+    #[inline(always)]
+    fn levelled_with(&self, t: &Tables, neg: [f32; 3]) -> [f32; 3] {
         let index = match self.enc {
             Encoding::Srgb => neg,
             Encoding::Linear => [libm::sqrtf(neg[0].max(0.0)), libm::sqrtf(neg[1].max(0.0)), libm::sqrtf(neg[2].max(0.0))],
@@ -423,13 +504,32 @@ impl Converter {
                 lookup(table, u).max(0.0)
             };
         }
-        p = self.graded(p);
+        p
+    }
+
+    /// [`Converter::toned`] through `t`.
+    #[inline(always)]
+    fn toned_with(&self, t: &Tables, p: [f32; 3]) -> [f32; 3] {
         let mut out = [0.0f32; 3];
         for (ch, (o, (table, v))) in out.iter_mut().zip(t.output.iter().zip(p)).enumerate() {
             *o = if v < EXACT_BELOW { self.output_entry(v, ch, t.folded) } else { lookup(table, v) };
         }
         if t.folded { out } else { self.finished(out) }
     }
+}
+
+/// `out`, the conversion of `p` clipped at white, with the part of `p` above white. The toning took the colour of the
+/// clipped sample by the Saturation; a Saturation below 0 takes the colour of the part above white alike.
+fn lifted(p: [f32; 3], out: [f32; 3], h: Headroom) -> [f32; 3] {
+    if p.iter().all(|v| *v <= 1.0) {
+        return out;
+    }
+    let mut lift = p.map(|v| past_white(v, h.slope));
+    if h.chroma < 1.0 {
+        let y = color::luminance(lift);
+        lift = lift.map(|v| y + (v - y) * h.chroma);
+    }
+    [out[0] * lift[0], out[1] * lift[1], out[2] * lift[2]]
 }
 
 /// Entries per channel in [`Tables`].
@@ -860,6 +960,127 @@ mod tests {
         let srgb = Converter::new(&Analysis::manual(BASE), &strong, Encoding::Srgb, None).convert(scan(0.05, Encoding::Srgb))[0];
         assert!((color::srgb_encode(lin) - srgb).abs() < 2e-3, "{lin} vs {srgb}");
         assert!(lin < 0.05, "a dark tone drops under a hard curve: {lin}");
+    }
+
+    #[test]
+    fn headroom_keeps_tones_past_white_apart_and_changes_nothing_below_it() {
+        let film = Analysis::from_scan_values([0.57, 0.33, 0.05], [0.5, 0.3, 0.045], [0.1, 0.05, 0.004], Encoding::Linear).unwrap();
+        let cases = [
+            Params::default(),
+            Params { tone: Tone::Linear, balance: [0.8, 1.0, 1.3], ..Params::default() },
+            // (curves that end flat)
+            Params { contrast: 50.0, soft_highs: 100.0, glow: 100.0, ..Params::default() },
+            Params { saturation: 40.0, highs_red: 20.0, ..Params::default() },
+        ];
+        for p in cases {
+            let clipped = Converter::new(&film, &p, Encoding::Linear, None);
+            let open = clipped.with_headroom();
+            let mut t = std::boxed::Box::new(Tables::blank());
+            open.tables(&mut t);
+            let mut last = [0.0f32; 3];
+            for i in 0..=600 {
+                let u = i as f32 / 400.0;
+                let neg = [0, 1, 2].map(|ch| [0.5f32, 0.3, 0.045][ch] * libm::powf([0.2f32, 0.05 / 0.3, 0.004 / 0.045][ch], u));
+                let (a, b, c) = (clipped.convert(neg), open.convert(neg), open.convert_with(&t, neg));
+                if u < 0.99 {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{p:?} at {u}");
+                }
+                for ch in 0..3 {
+                    assert!((b[ch] - c[ch]).abs() < 2e-3 * b[ch].max(1.0), "{p:?} at {u}: {b:?} {c:?}");
+                    if u > 1.01 {
+                        assert!(b[ch] > last[ch] && b[ch] > a[ch], "{p:?} at {u}: {b:?} after {last:?}");
+                    }
+                }
+                last = b;
+            }
+        }
+        let srgb = Converter::new(&film, &Params::default(), Encoding::Srgb, None);
+        assert_eq!(srgb.with_headroom(), srgb);
+    }
+
+    /// Saturation at its end leaves no colour above white either, as it leaves none below, and neither does a
+    /// monochrome conversion. In between, less Saturation leaves less.
+    #[test]
+    fn desaturated_highlights_have_no_colour_above_white() {
+        let film = Analysis::from_scan_values([0.5; 3], [0.5; 3], [0.05; 3], Encoding::Linear).unwrap();
+        let spread = |p: Params| {
+            let c = Converter::new(&film, &p, Encoding::Linear, None).with_headroom();
+            let mut t = std::boxed::Box::new(Tables::blank());
+            c.tables(&mut t);
+            let neg = [0.02, 0.03, 0.04];
+            let [a, b] = [c.convert(neg), c.convert_with(&t, neg)].map(|o| {
+                assert!(o.iter().all(|v| *v > 1.0), "above white: {o:?}");
+                (o[0].max(o[1]).max(o[2])) / o[0].min(o[1]).min(o[2])
+            });
+            assert!((a - b).abs() < 1e-2 * a, "{a} {b}");
+            a
+        };
+        let at = |saturation| spread(Params { saturation, balance: [0.9, 1.0, 1.1], ..Params::default() });
+        assert!(at(-50.0) < 1.0 + 1e-3, "{}", at(-50.0));
+        assert!(at(-25.0) > at(-50.0) && at(0.0) > at(-25.0));
+        let grey = Params { monochrome: true, balance: [0.9, 1.0, 1.1], ..Params::default() };
+        assert!(spread(grey) < 1.0 + 1e-3);
+    }
+
+    /// Whatever the settings, no sample leaves the converter as an infinity, not a number or below 0.
+    #[test]
+    fn every_corner_of_the_settings_converts_to_finite_light() {
+        let films = [([0.57, 0.33, 0.05], [0.1, 0.05, 0.004]), ([0.5, 0.45, 0.4], [0.499, 0.449, 0.399])];
+        let scans = [[0.0; 3], [1e-6, 0.1, 0.9], [0.05, 0.02, 0.001], [0.0, 1.0, 0.0], [1.0; 3]];
+        let mut t = std::boxed::Box::new(Tables::blank());
+        for corner in 0..1u32 << 9 {
+            let end = |bit: u32, lo: f32, hi: f32| if corner >> bit & 1 == 0 { lo } else { hi };
+            for (i, (tone, name)) in Tone::ALL.into_iter().enumerate() {
+                let p = Params {
+                    tone,
+                    range: end(0, 1.0, 10.0),
+                    exposure: end(1, -5.0, 5.0),
+                    brightness: end(2, -50.0, 50.0),
+                    contrast: end(3, -60.0, 65.0),
+                    lights: end(4, -50.0, 50.0),
+                    whites: end(5, -50.0, 50.0),
+                    glow: end(6, -100.0, 100.0),
+                    saturation: end(7, -50.0, 64.0),
+                    balance: [end(8, 0.4, 2.5); 3],
+                    presat: 5.0,
+                    temp: 62.0,
+                    ..Params::default()
+                };
+                for (black, white) in films {
+                    let film = Analysis::from_scan_values(black, black, white, Encoding::Linear).unwrap();
+                    let c = Converter::new(&film, &p, Encoding::Linear, Some([0.4, 0.1, 0.03])).with_headroom();
+                    let tables = (corner as usize + i).is_multiple_of(29);
+                    if tables {
+                        c.tables(&mut t);
+                    }
+                    for neg in scans {
+                        let fine = |o: [f32; 3]| o.iter().all(|v| v.is_finite() && *v >= 0.0);
+                        assert!(fine(c.convert(neg)), "{name} {p:?} {neg:?}: {:?}", c.convert(neg));
+                        assert!(!tables || fine(c.convert_with(&t, neg)), "{name} {p:?} {neg:?}: {:?}", c.convert_with(&t, neg));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Film profile is one power of the light from black to the cap: nothing marks where the clipped conversion's
+    /// range ends, and middle grey stays where it is.
+    #[test]
+    fn the_film_profile_is_one_power_through_white() {
+        let film = Analysis::from_scan_values([0.5; 3], [0.5; 3], [0.05; 3], Encoding::Linear).unwrap();
+        let of = |tone| {
+            let c = Converter::new(&film, &Params { tone, range: 5.0, ..Params::default() }, Encoding::Linear, None).with_headroom();
+            let mut t = std::boxed::Box::new(Tables::blank());
+            c.tables(&mut t);
+            (0..300).map(move |i| c.convert_with(&t, [0.4 * libm::powf(0.03 / 0.4, i as f32 / 299.0); 3])[1]).collect::<std::vec::Vec<_>>()
+        };
+        let (levels, out) = (of(Tone::Linear), of(Tone::Film));
+        // (Linear passes the levels on, but only up to white: past it the headroom has the slope 1 there)
+        assert!(levels.iter().any(|v| *v < 0.05) && levels.iter().any(|v| *v > 1.5));
+        for (v, o) in levels.iter().zip(&out) {
+            let want = 0.18 * libm::powf(v / 0.18, 1.15);
+            assert!((o / want - 1.0).abs() < 5e-3, "{v}: {o}, not {want}");
+        }
     }
 
     #[test]

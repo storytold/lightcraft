@@ -417,7 +417,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 (LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
-            let n = s.visible().len();
+            let (n, hidden) = (s.visible().len(), s.hidden_in_view());
             Ok(json!({
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
@@ -426,6 +426,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
+                "hiddenInView": hidden,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
                 "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
@@ -564,7 +565,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter(|c| sec.is_none_or(|x| x == c.section))
                     .map(|c| {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(controls::get(&d, c.id));
+                        v["value"] = json!(super::develop::shown_value(&d, c.id));
                         v
                     })
                     // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)
