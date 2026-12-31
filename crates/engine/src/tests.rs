@@ -1740,6 +1740,27 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     assert_ne!(k1, k2);
 }
 
+/// Two versions can have one name (made from two steps called "Exposure"): `index` sets the one that was picked.
+#[test]
+fn before_can_be_set_from_a_version_whose_name_another_one_has() {
+    let mut s = demo();
+    for exposure in [1.0, 2.0] {
+        s.execute("develop.set", &json!({"values": {"light.exposure": exposure}})).unwrap();
+        s.execute("version.create", &json!({"name": "Exposure"})).unwrap();
+    }
+    let before = |s: &Session| s.before_settings(s.catalog.photo(s.active().unwrap()).unwrap()).light.exposure;
+    for (index, exposure) in [(json!(1), 2.0), (json!(0), 1.0), (json!(1.0), 2.0)] {
+        s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": index})).unwrap();
+        assert_eq!(before(&s), exposure);
+    }
+    // an index that names no version is refused, whatever name comes with it
+    for index in [json!(2), json!("1")] {
+        assert!(s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": index, "name": "Exposure"})).is_err());
+    }
+    s.execute("beforeAfter.setBefore", &json!({"source": "version", "name": "Exposure"})).unwrap();
+    assert_eq!(before(&s), 1.0, "by name alone: the first one called so");
+}
+
 /// Copy Before to After and Swap give the photo what the Before side shows: the before settings in
 /// the photo's current crop and rotation, also when the Before was chosen before the photo was cropped.
 #[test]

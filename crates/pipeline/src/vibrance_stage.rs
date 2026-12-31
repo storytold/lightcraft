@@ -31,7 +31,7 @@ impl VibranceStage {
             && crate::proraw::active(s, info).is_none()
             && !crate::is_bw(s)
             && !look;
-        let ev = if crate::default_tone::for_source(s, info).is_some() { info.default_tone.unwrap_or(0.0) } else { 0.0 };
+        let ev = crate::default_tone::source_ev(s, info).unwrap_or(0.0);
         if on { Self::at(s.color.vibrance, ev) } else { None }
     }
 

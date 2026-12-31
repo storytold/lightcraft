@@ -399,10 +399,16 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
-pub(crate) fn transparency_note(files: &[Value]) -> Option<&'static str> {
-    files.iter().any(|f| f["transparencyWarning"].is_string()).then(|| {
+/// What the written files lost that the photos have: transparency, from a Smart Preview, or an exposure offset, in a DNG.
+pub(crate) fn loss_note(files: &[Value]) -> Option<String> {
+    let warned = |key: &str| files.iter().any(|f| f[key].is_string());
+    let transparency = warned("transparencyWarning").then(|| {
         crate::i18n::tr("Exports from Smart Previews may have lost transparency. Reconnect the originals and export again to preserve transparency.")
-    })
+    });
+    let exposure = warned("exposureWarning").then(|| {
+        crate::i18n::tr("DNGs can't keep the exposure offset some of these photos get with their camera profile. Opened with it, they look darker.")
+    });
+    transparency.into_iter().chain(exposure).map(str::to_string).reduce(|a, b| format!("{a} · {b}"))
 }
 
 /// What a finished export says: how many files were written, skipped or failed, the quality a size
@@ -429,9 +435,9 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
         m += " · ";
         m += &note;
     }
-    if let Some(note) = transparency_note(files) {
+    if let Some(note) = loss_note(files) {
         m += " · ";
-        m += note;
+        m += &note;
     }
     if cancelled {
         m += " · cancelled";
@@ -461,7 +467,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
             let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
-            let warned = files.as_ref().is_ok_and(|files| warning.is_some() || transparency_note(files).is_some());
+            let warned = files.as_ref().is_ok_and(|files| warning.is_some() || loss_note(files).is_some());
             let save_error = app.session.record_history_exports(history).err();
             let mut msg = match files {
                 Ok(files) => {
