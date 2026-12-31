@@ -804,7 +804,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Update to Current Process",
                 ["Photo"],
                 None,
-                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process, measureAgain?: how many of them are raws of a negative whose stored measurement was made in other channels than the new process converts in: develop.negative with measure: true reads the scan again}",
+                "{ids?}: moves the target photos (`ids`, else the selection) that are on an older rendering process to the current one, as one undo step (their look can change; the sliders keep their values; see docs/process-versions.md). Enabled while a selected photo is on an older process; named photos are checked themselves (each must exist, one must be on an older process) → {changed, process, measureAgain?: how many of them are raws of a negative (its conversion on or off) with a measurement, a film base or a gray point read in other channels than the new process converts in. They are kept: develop.negative with measure: true reads the scan again, and develop.negativePick replaces a pick}",
                 has_outdated_process,
                 |s, p| {
                     const C: &str = "develop.updateProcess";
@@ -821,10 +821,10 @@ pub fn specs() -> Vec<CommandSpec> {
                             continue;
                         }
                         let new = DevelopSettings { process: ProcessVersion::LATEST, ..(*d).clone() };
-                        // (the measurement stays: it may be a roll's)
+                        // (what was read stays: a measurement may be a roll's, and a pick is the user's)
                         let raw = s.source_info(id).raw;
-                        let stale = d.negative.measured.is_some()
-                            && lightcraft_pipeline::negative::enabled(&d)
+                        let n = &d.negative;
+                        let stale = (n.measured.is_some() || n.base.is_some() || n.gray.is_some())
                             && lightcraft_pipeline::negative::Channels::of(&d, raw) != lightcraft_pipeline::negative::Channels::of(&new, raw);
                         if let Some(op) = s.develop_op(id, new, LABEL) {
                             again += usize::from(stale);

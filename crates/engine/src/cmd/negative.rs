@@ -169,7 +169,7 @@ fn try_measure_scan(
     c: &str,
 ) -> Result<std::result::Result<lightcraft_develop::NegativeMeasurement, String>> {
     let framed = frame_scan(src, d, border, c)?;
-    Ok(lightcraft_pipeline::negative::measure(&framed, Channels::of(d, raw), border, neutral).map_err(|e| e.to_string()))
+    Ok(lightcraft_pipeline::negative::measure(&framed, d, raw, border, neutral).map_err(|e| e.to_string()))
 }
 
 /// The area of the scan `src` that photo settings `d` measure: the scan oriented and cropped as the render shows it,
@@ -884,28 +884,36 @@ impl ConvertRun {
     }
 }
 
-/// `develop.negativeRoll`: the frames of a selection measured together. Split as [`ConvertPlan`] is: [`RollPlan::new`],
-/// [`RollPlan::run`], [`RollRun::apply`].
+/// `develop.negativeRoll`: the frames of a selection measured as a roll. A photo of an earlier process gets the one
+/// measurement of all the frames, as it always did; the others keep their own levels and take the roll's color. Split as
+/// [`ConvertPlan`] is: [`RollPlan::new`], [`RollPlan::run`], [`RollRun::apply`].
 pub struct RollPlan {
     neutral: bool,
-    channels: Channels,
+    /// The settings of a photo on an earlier process, which every frame is pooled as; `None` when there is none, so no
+    /// frame takes the pooled measurement.
+    earlier: Option<std::sync::Arc<DevelopSettings>>,
     before: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
     reads: Vec<crate::media::FrameRead>,
     unchanged: Unchanged,
 }
 
-/// What [`RollPlan::run`] found: the roll's measurement, or why it has none.
+/// What [`RollPlan::run`] found.
 pub struct RollRun {
     plan: RollPlan,
-    used: Vec<crate::PhotoId>,
     skipped: Vec<(crate::PhotoId, String)>,
-    measured: Result<lightcraft_develop::NegativeMeasurement>,
+    /// The measurement of each frame that has one, with its place in the plan, or why there is none.
+    measured: Result<Vec<(usize, lightcraft_develop::NegativeMeasurement)>>,
+    /// The one measurement of the frames of earlier processes.
+    pooled: Option<lightcraft_develop::NegativeMeasurement>,
+    /// The places of the frames that keep their own color: too few of their kind to tell the roll's.
+    alone: Vec<usize>,
     learned: Vec<LearnedFacts>,
 }
 
 impl RollPlan {
     /// The plan of `develop.negativeRoll` with the photos and balance `p` names.
     pub fn new(s: &mut Session, p: &Value) -> Result<RollPlan> {
+        use lightcraft_pipeline::negative::takes_roll_color;
         let c = "develop.negativeRoll";
         // the photos the call names (`photos`, else `ids`, else `id`), else the selection
         let named = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
@@ -925,10 +933,8 @@ impl RollPlan {
         let wanted: Vec<_> = before.iter().map(|(id, d)| (*id, Some(d.clone()))).collect();
         let reads = s.frame_reads(&wanted, SCAN);
         let unchanged = Unchanged::of(s, before.clone());
-        // (one measurement serves every frame, so the frames are pooled in channels all of them convert in, or else in sRGB)
-        let wide = before.iter().all(|(id, d)| Channels::of(d, s.source_info(*id).raw) == Channels::Rec2020);
-        let channels = if wide { Channels::Rec2020 } else { Channels::Srgb };
-        Ok(RollPlan { neutral, channels, before, reads, unchanged })
+        let earlier = before.iter().find(|(_, d)| !takes_roll_color(d)).map(|(_, d)| d.clone());
+        Ok(RollPlan { neutral, earlier, before, reads, unchanged })
     }
 
     /// How many frames [`RollPlan::run`] reads.
@@ -936,68 +942,102 @@ impl RollPlan {
         self.reads.len()
     }
 
-    /// Reads each frame as its own measurement would read it and measures them together, `progress(done, total)` after
+    /// Reads each frame as its own measurement would read it and measures them as a roll, `progress(done, total)` after
     /// each. `None` when `cancel` was set: nothing is left to apply.
     pub fn run(mut self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<RollRun> {
+        use lightcraft_pipeline::negative::{RollMeasure, measure, takes_roll_color, with_roll_color};
         let c = "develop.negativeRoll";
         let reads = std::mem::take(&mut self.reads);
-        let mut roll = lightcraft_pipeline::negative::RollMeasure::new(self.channels, self.neutral);
-        let (mut used, mut skipped) = (Vec::new(), Vec::new());
-        let before = &self.before;
+        // (an earlier process converts in sRGB, whatever the scan is)
+        let mut pool = self.earlier.as_deref().map(|d| (RollMeasure::new(Channels::Srgb, self.neutral), d));
+        let (mut own, mut pooled, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        let (before, neutral, pooling) = (&self.before, self.neutral, pool.is_some());
         let learned = read_batches(
             &reads,
             cancel,
             progress,
-            |i, src, _| {
+            |i, src, raw| {
                 // each frame as its own measurement would read it
                 let d = &before[i].1;
-                frame_scan(src, d, d.negative.measure_border, c).map_err(reason)
+                let border = d.negative.measure_border;
+                let framed = frame_scan(src, d, border, c).map_err(reason)?;
+                let found = takes_roll_color(d).then(|| measure(&framed, d, raw, border, neutral).map(|m| (Channels::of(d, raw), m)));
+                Ok((found, pooling.then_some(framed)))
             },
-            |i, got| {
+            |i, got: std::result::Result<std::result::Result<_, String>, String>| {
                 let (id, d) = &before[i];
-                match got.and_then(|framed| framed).and_then(|f| roll.add(&f, d.negative.measure_border)) {
-                    Ok(()) => used.push(*id),
-                    Err(why) => skipped.push((*id, why)),
+                let taken = got.and_then(|read| read).and_then(|(found, framed)| {
+                    if let (Some((pool, earlier)), Some(framed)) = (&mut pool, framed) {
+                        pool.add_photo(&framed, earlier, d.negative.measure_border)?;
+                    }
+                    match found {
+                        Some(found) => own.push((i, found?)),
+                        None => pooled.push(i),
+                    }
+                    Ok(())
+                });
+                if let Err(why) = taken {
+                    skipped.push((*id, why));
                 }
             },
         )?;
-        let measured = if used.is_empty() {
+        let (mut one, mut alone) = (None, Vec::new());
+        let measured = if own.is_empty() && pooled.is_empty() {
             let why = skipped.first().map(|(_, w)| format!(": {w}")).unwrap_or_default();
             Err(bad(c, format!("no frame has pixels to measure{why}")))
         } else {
-            roll.finish().map_err(|e| bad(c, e))
+            let (at, frames): (Vec<usize>, Vec<_>) = own.into_iter().unzip();
+            let mut found = Vec::with_capacity(before.len());
+            for (i, (m, colored)) in at.into_iter().zip(with_roll_color(&frames)) {
+                found.push((i, m));
+                if !colored {
+                    alone.push(i);
+                }
+            }
+            match pool.filter(|_| !pooled.is_empty()).map(|(pool, _)| pool.finish()).transpose() {
+                Ok(m) => {
+                    one = m;
+                    if let Some(m) = m {
+                        found.extend(pooled.into_iter().map(|i| (i, m)));
+                    }
+                    found.sort_by_key(|(i, _)| *i);
+                    Ok(found)
+                }
+                Err(e) => Err(bad(c, e)),
+            }
         };
-        Some(RollRun { plan: self, used, skipped, measured, learned })
+        Some(RollRun { plan: self, skipped, measured, pooled: one, alone, learned })
     }
 }
 
 impl RollRun {
-    /// Writes the measurement to the frames that contributed as one undo step, or changes nothing and says so when the
+    /// Writes the measurements to the frames that have one as one undo step, or changes nothing and says so when the
     /// library, the history or a frame's settings moved since the plan.
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let c = "develop.negativeRoll";
-        let RollRun { plan, used, skipped, measured, learned } = self;
+        let RollRun { plan, skipped, measured, pooled, alone, learned } = self;
         let RollPlan { neutral, before, unchanged, .. } = plan;
         unchanged.check(s, c)?;
         s.learn_from_reads(&learned);
-        let m = measured?;
-        let ops: Vec<_> = before
+        let measured: Vec<_> = measured?.into_iter().filter_map(|(i, m)| before.get(i).map(|(id, d)| (*id, d, m))).collect();
+        let ops: Vec<_> = measured
             .iter()
-            .filter(|(id, _)| used.contains(id))
-            .filter_map(|(id, d)| {
-                let mut next = (**d).clone();
-                next.negative.measured = Some(m);
+            .filter_map(|(id, d, m)| {
+                let mut next = (***d).clone();
+                next.negative.measured = Some(*m);
                 next.negative.measure_neutral = neutral;
-                (next != **d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
+                (next != ***d).then(|| s.develop_op(*id, next, "Measure Roll")).flatten()
             })
             .collect();
         if !ops.is_empty() {
             s.commit("Measure Roll", lightcraft_catalog::Op::Batch { ops })?;
         }
         Ok(json!({
-            "measured": used.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "measured": measured.iter().map(|(id, ..)| id.0).collect::<Vec<_>>(),
             "skipped": not_measured_json(&skipped),
-            "measurement": m,
+            "measurements": measured.iter().map(|(id, _, m)| json!({"id": id.0, "measurement": m})).collect::<Vec<_>>(),
+            "measurement": pooled,
+            "ownColor": alone.iter().filter_map(|i| before.get(*i)).map(|(id, _)| id.0).collect::<Vec<_>>(),
             "balance": if neutral { "neutral" } else { "scene" },
         }))
     }
@@ -1057,7 +1097,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Measure Selection as a Roll",
                 [],
                 None,
-                "{photos?: [photo ids] (or `ids`, or one `id`; default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurement, balance} — measures the frames together, each inside its own crop, orientation and measurement border, and stores that one measurement (and the balance) on every frame that has pixels to contribute, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first); the conversion's other settings and whether it is on stay as they are. Fails when no frame can contribute or the pooled samples have no tonal range",
+                "{photos?: [photo ids] (or `ids`, or one `id`; default: the selection), balance?: \"neutral\" | \"scene\" (default: the active photo's choice when it is one of the frames, else the first frame's)} → {measured: [photo ids], skipped: [{id, reason}], measurements: [{id, measurement}], measurement, ownColor: [photo ids], balance} — measures each frame inside its own crop, orientation and measurement border, and stores its measurement (and the balance) on it, in one undo step (an error while a slider drag is in progress on one of them: end or cancel it first). From process V53 a frame keeps its own brightness and takes the color of the roll: a black or white point whose color is far from the roll's is brought near it, so the same surface is not equally bright in every frame. Raws and other files have a roll color each, from three frames on; a frame of a kind with fewer is measured alone and listed in ownColor. Photos on an earlier process share one measurement of all the frames together, which is `measurement` (null when there are none). The conversion's other settings and whether it is on stay as they are. A frame with no pixels, or from V53 no tonal range, is skipped. Fails when no frame can be measured",
                 has_selection,
                 |s, p| {
                     let c = "develop.negativeRoll";

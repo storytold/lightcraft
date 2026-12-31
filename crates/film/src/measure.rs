@@ -53,6 +53,79 @@ impl Measurement {
     }
 }
 
+/// How far a frame's own white (or black) may lie from the neutral line of its roll, in stops of light in the
+/// positive: 0.16 in natural log, the length of the difference over the three channels. A frame's light differs from
+/// the roll's by about that much, a scene of one color by more.
+const ROLL_COLOR_STOPS: f32 = 0.16 * core::f32::consts::LOG2_E;
+
+/// The fewest frames that tell a roll's color: of two that differ, neither shows which one has the odd color.
+pub const ROLL_FRAMES: usize = 3;
+
+/// The color of a roll of film: the line of scan values, over the range from the roll's black to its white, on which
+/// neutral tones lie. It goes through the medians of the frames' black and white points, so a few frames without a
+/// neutral black or white don't move it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollColor {
+    /// Stops of light through the film (base 2 logarithms of scan values).
+    black: [f32; 3],
+    white: [f32; 3],
+}
+
+impl RollColor {
+    /// The color of the roll whose frames measured `frames`; `None` for fewer than [`ROLL_FRAMES`].
+    pub fn of(frames: &[Measurement]) -> Option<Self> {
+        if frames.len() < ROLL_FRAMES {
+            return None;
+        }
+        let median = |point: fn(&Measurement) -> [f32; 3], ch: usize| {
+            let mut v: Vec<f32> = frames.iter().map(|m| stops(point(m))[ch]).collect();
+            v.sort_by(f32::total_cmp);
+            Some(0.5 * (v.get((v.len() - 1) / 2)? + v.get(v.len() / 2)?))
+        };
+        let line = |point: fn(&Measurement) -> [f32; 3]| Some([median(point, 0)?, median(point, 1)?, median(point, 2)?]);
+        Some(Self { black: line(|m| m.black)?, white: line(|m| m.white)? })
+    }
+
+    /// `m`, one frame of the roll, with the levels it measured and the roll's color: its black and white points are
+    /// brought within [`ROLL_COLOR_STOPS`] of the roll's line, at the lightness (the mean of the channels) they have.
+    /// Points that close already stay as measured.
+    pub fn on(&self, m: &Measurement) -> Measurement {
+        let range = [0, 1, 2].map(|ch| self.black[ch] - self.white[ch]);
+        let Some(a) = m.analysis(None).filter(|_| range.iter().all(|r| *r > 1e-3)) else { return *m };
+        // where a point lies on the line, per channel: 0 the roll's black, 1 its white
+        let places = |v: [f32; 3]| {
+            let v = stops(v);
+            [0, 1, 2].map(|ch| (self.black[ch] - v[ch]) / range[ch])
+        };
+        let mean = |v: [f32; 3]| (v[0] + v[1] + v[2]) / 3.0;
+        let (black, white) = (places(m.black), places(m.white));
+        let length = mean(white) - mean(black);
+        if length <= 1e-3 {
+            return *m;
+        }
+        // (the frame's Dynamic Range in the positive goes over `length` of the line)
+        let shown = a.automatic_range(crate::NEGATIVE_GAMMA) / length;
+        let near = |own: [f32; 3], place: [f32; 3]| {
+            let at = mean(place);
+            let off = place.map(|p| (p - at) * shown);
+            let far = libm::sqrtf(off.iter().map(|o| o * o).sum());
+            if far <= ROLL_COLOR_STOPS {
+                return own;
+            }
+            let kept = ROLL_COLOR_STOPS / far;
+            [0, 1, 2].map(|ch| unit(libm::exp2f(self.black[ch] - (at + (place[ch] - at) * kept) * range[ch])))
+        };
+        let (black, white) = (near(m.black, black), near(m.white, white));
+        let next = Measurement { base: [0, 1, 2].map(|ch| m.base[ch].max(black[ch])), black, white, balance: m.balance };
+        if next.analysis(None).is_some() { next } else { *m }
+    }
+}
+
+/// Scan values as stops of light through the film.
+fn stops(v: [f32; 3]) -> [f32; 3] {
+    v.map(|v| libm::log2f(unit(v).max(crate::film::MIN_TRANSMITTANCE)))
+}
+
 /// One frame of a roll: a `w × h` scan of linear samples (row-major, 0..1 per channel) and the fraction of
 /// each of its edges the measurement leaves out (0..0.45).
 #[derive(Clone, Copy, Debug)]

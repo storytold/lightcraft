@@ -92,6 +92,12 @@ pub fn carried(s: &DevelopSettings) -> bool {
     enabled(s) && carries(s)
 }
 
+/// Whether a roll gives the photo of `s` its color ([`with_roll_color`]); else one measurement of all its frames
+/// ([`RollMeasure`]).
+pub fn takes_roll_color(s: &DevelopSettings) -> bool {
+    carries(s)
+}
+
 /// Whether a render of `s` takes `info` through a raw's rendering of a scene: its tone curve and the sliders fitted to
 /// it. The positive of a negative ([`carried`]) has the film's tone and its own white, so a raw scan of one is finished
 /// as any other scan is.
@@ -411,17 +417,23 @@ pub fn scan_values(src: &Rgb32f) -> Vec<[f32; 3]> {
     src.data.iter().map(|v| m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))).collect()
 }
 
+/// Whether a measurement of a photo with settings `s` leaves out what the scan shows beside the film: since
+/// [`CARRIED_FROM`].
+pub fn leaves_out_holder(s: &DevelopSettings) -> bool {
+    carries(s)
+}
+
 /// Measures `src` (linear Rec.2020: the area to measure, which the caller has cut from the scan, as the oriented
-/// scan cropped to the photo's crop) as a negative, leaving `border` (a fraction of
+/// scan cropped to the photo's crop) as a negative for a photo with settings `s`, leaving `border` (a fraction of
 /// each edge) out. `neutral` brings each channel's median to the common one (a grey scene
-/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]). `channels`: those the photo converts
-/// in ([`Channels::of`]).
+/// average); off, the scene keeps its own colour ([`Negative::measure_neutral`]). `raw`: the photo is a raw
+/// ([`SourceInfo::raw`]).
 ///
 /// `border` is 0 to 0.45 (the film model's limit); anything else, including not a number, is an
 /// error.
-pub fn measure(src: &Rgb32f, channels: Channels, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
-    let mut roll = RollMeasure::new(channels, neutral);
-    roll.add(src, border)?;
+pub fn measure(src: &Rgb32f, s: &DevelopSettings, raw: bool, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
+    let mut roll = RollMeasure::new(Channels::of(s, raw), neutral);
+    roll.add_photo(src, s, border)?;
     roll.finish()
 }
 
@@ -445,6 +457,11 @@ impl MeasureGrid {
         let border = if border.is_finite() { (border as f32).clamp(0.0, 0.45) } else { 0.0 };
         let (bx, by) = ((w as f32 * border) as usize, (h as f32 * border) as usize);
         let (xs, ys) = (bx..w.saturating_sub(bx), by..h.saturating_sub(by));
+        Self::of(xs, ys, max_samples)
+    }
+
+    /// The grid of the scan's columns `xs` and rows `ys`, or `None` when there are none.
+    fn of(xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, max_samples: usize) -> Option<Self> {
         if xs.is_empty() || ys.is_empty() {
             return None;
         }
@@ -489,8 +506,45 @@ impl MeasureGrid {
     }
 }
 
-/// The measurement of a roll: the frames' samples pooled into one ([`lightcraft_film::Pool`]), added one
-/// frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
+/// The most blocks a scan is reduced to for [`lightcraft_film::film_window`]: about 320 on the long side.
+const WINDOW_CELLS: usize = 70_000;
+
+/// The frames of a roll, each as [`measure`] measured it and the channels it was measured in, with the roll's color:
+/// each keeps its own levels, and a black or white point whose color is far from the roll's is brought near it
+/// ([`lightcraft_film::RollColor`]). A mid-tone balance is the roll's too, the median of the frames'. Frames of
+/// different channels came from different devices, so each kind has a color of its own. `false`: too few frames of its
+/// kind to tell the roll's color, so the frame is as it was measured.
+pub fn with_roll_color(frames: &[(Channels, NegativeMeasurement)]) -> Vec<(NegativeMeasurement, bool)> {
+    let of = |channels: Channels| {
+        let roll: Vec<_> = frames.iter().filter(|(c, _)| *c == channels).map(|(_, m)| m).collect();
+        let color = lightcraft_film::RollColor::of(&roll.iter().map(|m| measurement_of(m, channels)).collect::<Vec<_>>())?;
+        let balance = [0, 1, 2].map(|ch| {
+            let mut v: Vec<f64> = roll.iter().map(|m| m.balance[ch]).collect();
+            v.sort_by(f64::total_cmp);
+            (v[(v.len() - 1) / 2] * v[v.len() / 2]).sqrt()
+        });
+        Some((color, balance))
+    };
+    let (srgb, rec2020) = (of(Channels::Srgb), of(Channels::Rec2020));
+    let on_roll = |(channels, m): &(Channels, NegativeMeasurement)| {
+        let Some((color, balance)) = (if *channels == Channels::Srgb { &srgb } else { &rec2020 }) else { return (*m, false) };
+        let own = measurement_of(m, *channels);
+        let next = color.on(&own);
+        // (levels that stay are kept as stored, not as read back from f32)
+        let store = |stored: [f64; 3], own: [f32; 3], next: [f32; 3]| if own == next { stored } else { channels.store(next.map(f64::from)) };
+        let m = NegativeMeasurement {
+            base: store(m.base, own.base, next.base),
+            black: store(m.black, own.black, next.black),
+            white: store(m.white, own.white, next.white),
+            balance: *balance,
+        };
+        (m, true)
+    };
+    frames.iter().map(on_roll).collect()
+}
+
+/// The one measurement that the frames of a roll share up to the process before [`CARRIED_FROM`]: their samples pooled
+/// ([`lightcraft_film::Pool`]), added one frame at a time, so the pool keeps their histogram and not the scans. The engine reads up to `read_batch()`
 /// scans at once and adds them in turn.
 pub struct RollMeasure {
     pool: lightcraft_film::Pool,
@@ -504,14 +558,48 @@ impl RollMeasure {
         Self { pool: lightcraft_film::Pool::new(), options: lightcraft_film::MeasureOptions { neutral, ..Default::default() }, channels }
     }
 
-    /// Adds the samples of `src` (as [`measure`] reads it) inside `border` of each of its edges: 0 to 0.45, else
-    /// an error.
-    pub fn add(&mut self, src: &Rgb32f, border: f64) -> Result<(), String> {
-        use rayon::prelude::*;
+    /// Adds the samples of `src` (as [`measure`] reads it), the scan of a photo with settings `s`, inside `border` of each of
+    /// its edges: 0 to 0.45, else an error. Since [`CARRIED_FROM`], a scan that shows the film holder or bare light inside
+    /// the border is read inside the film's window instead ([`lightcraft_film::film_window`]). A border of 0 reads all of `src`.
+    pub fn add_photo(&mut self, src: &Rgb32f, s: &DevelopSettings, border: f64) -> Result<(), String> {
+        if leaves_out_holder(s) && border > 0.0 && border <= 0.45 {
+            let (w, h) = (src.width, src.height);
+            if let Some(grid) = MeasureGrid::new(w, h, 0.0, WINDOW_CELLS)
+                && let (cw, ch) = grid.size()
+                && let Some(window) = lightcraft_film::film_window(&self.blocks(src, &grid), cw, ch, border)
+            {
+                return self.add_window(src, &grid, &window);
+            }
+        }
+        self.add(src, border)
+    }
+
+    /// Adds the samples of `src` in `window`, found in the blocks of `cells`.
+    fn add_window(&mut self, src: &Rgb32f, cells: &MeasureGrid, window: &lightcraft_film::Window) -> Result<(), String> {
+        let span =
+            |cells: std::ops::Range<usize>, block: &dyn Fn(usize) -> std::ops::Range<usize>| block(cells.start).start..block(cells.end - 1).end;
+        let (xs, ys) = (span(window.cols.clone(), &|i| cells.cols(i)), span(window.rows.clone(), &|j| cells.rows(j)));
+        let grid = MeasureGrid::of(xs, ys, self.options.max_samples).ok_or("the border leaves no pixels to measure")?;
+        let (sw, _) = grid.size();
+        let center = |r: std::ops::Range<usize>| r.start + r.len() / 2;
+        let film: Vec<[f32; 3]> = self
+            .blocks(src, &grid)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let (x, y) = (center(grid.cols(i % sw)), center(grid.rows(i / sw)));
+                !window.is_holder((x - cells.xs.start) / cells.bw, (y - cells.ys.start) / cells.bh)
+            })
+            .map(|(_, v)| v)
+            .collect();
+        self.pool.add(&lightcraft_film::measure::Frame { pixels: &film, w: film.len(), h: 1, border: 0.0 }, &self.options)
+    }
+
+    /// Adds the samples of `src` inside `border` of each of its edges, whatever they show.
+    fn add(&mut self, src: &Rgb32f, border: f64) -> Result<(), String> {
         if !border.is_finite() || !(0.0..=0.45).contains(&border) {
             return Err(format!("the border must be between 0 and 0.45 of each edge, not {border}"));
         }
-        let m = self.channels.of_rec2020().to_f32();
         let o = &self.options;
         // Each sample is the mean of a block of the scan inside the border ([`MeasureGrid`]), in linear
         // light, before the conversion and its clamp, so grain in a dense channel averages out instead of
@@ -519,10 +607,20 @@ impl RollMeasure {
         let (w, h) = (src.width, src.height);
         let grid = MeasureGrid::new(w, h, border, o.max_samples).ok_or("the border leaves no pixels to measure")?;
         let (sw, sh) = grid.size();
-        let px: Vec<[f32; 3]> = (0..sh)
+        let px = self.blocks(src, &grid);
+        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: 0.0 }, o)
+    }
+
+    /// The means of the blocks of `grid` in the channels measured in, 0 to 1.
+    fn blocks(&self, src: &Rgb32f, grid: &MeasureGrid) -> Vec<[f32; 3]> {
+        use rayon::prelude::*;
+        let m = self.channels.of_rec2020().to_f32();
+        let w = src.width;
+        let (sw, sh) = grid.size();
+        (0..sh)
             .into_par_iter()
             .flat_map_iter(|y| {
-                let (rows, grid) = (grid.rows(y), &grid);
+                let rows = grid.rows(y);
                 (0..sw).map(move |x| {
                     let cols = grid.cols(x);
                     let (mut sum, mut n) = ([0.0f64; 3], 0usize);
@@ -536,8 +634,7 @@ impl RollMeasure {
                     m.map(|r| unit(r[0] * v[0] + r[1] * v[1] + r[2] * v[2]))
                 })
             })
-            .collect();
-        self.pool.add(&lightcraft_film::measure::Frame { pixels: &px, w: sw, h: sh, border: 0.0 }, o)
+            .collect()
     }
 
     /// The one measurement of the frames added.
@@ -574,7 +671,7 @@ mod tests {
         super::pixel_converter(s, &SourceInfo::default())
     }
     fn measure(src: &Rgb32f, border: f64, neutral: bool) -> Result<NegativeMeasurement, String> {
-        super::measure(src, Channels::Srgb, border, neutral)
+        super::measure(src, &DevelopSettings::default(), false, border, neutral)
     }
     fn dynamic_range(s: &DevelopSettings) -> f64 {
         super::dynamic_range(s, false)
@@ -772,7 +869,7 @@ mod tests {
             for (i, info) in raws.iter().enumerate() {
                 let furthest = |process: Process| {
                     let mut s = DevelopSettings { process: process.version(), ..Default::default() };
-                    let measured = Some(super::measure(&src, Channels::of(&s, true), 0.0, false).unwrap());
+                    let measured = Some(super::measure(&src, &s, true, 0.0, false).unwrap());
                     s.negative = Negative { enabled: true, measured, ..Default::default() };
                     edit(&mut s);
                     let req = crate::RenderRequest { depth: crate::OutputDepth::F32Hdr, ..crate::RenderRequest::fit(64, 16) };
@@ -808,7 +905,7 @@ mod tests {
         let raw = SourceInfo { raw: true, ..Default::default() };
         let mut s = DevelopSettings::default();
         let channels = Channels::of(&s, true);
-        s.negative = Negative { enabled: true, measured: Some(super::measure(&src, channels, 0.0, false).unwrap()), ..Default::default() };
+        s.negative = Negative { enabled: true, measured: Some(super::measure(&src, &s, true, 0.0, false).unwrap()), ..Default::default() };
         let convert = |s: &DevelopSettings| super::positive(&src, &raw, s).into_owned();
         let image = convert(&s);
         for x in [4, 32, 60] {
@@ -1422,6 +1519,97 @@ mod tests {
         for ch in 0..3 {
             assert!((thin[ch] - plain[ch]).abs() < 0.5 * (wide[ch] - plain[ch]).abs(), "{ch}: {plain:?} {thin:?} {wide:?}");
         }
+    }
+
+    /// What a test scan of a picture on film shows around it.
+    #[derive(Clone, Copy, Default)]
+    struct Around {
+        /// Widths of the holder on the left, top, right and bottom, as shares of the scan's sides.
+        holder: [f32; 4],
+        /// Film base with sprocket holes along the top and bottom of the film, and a strip of bare light at its left.
+        light: bool,
+        /// Degrees the film and its holder are turned.
+        angle: f32,
+        /// A lamp in the picture, opaque on the film, at the edge of the scan.
+        lamp: bool,
+    }
+
+    /// A 480 × 320 scan of a picture with every exposure from the base to 5 stops over it everywhere, and `around` it.
+    fn scan_with(around: Around) -> Rgb32f {
+        let (w, h) = (480usize, 320usize);
+        let back = to_rec2020().to_f32();
+        let (sin, cos) = around.angle.to_radians().sin_cos();
+        let [left, top, right, bottom] = around.holder;
+        Rgb32f::from_fn(w, h, |x, y| {
+            let (dx, dy) = (x as f32 - 240.0, y as f32 - 160.0);
+            let (u, v) = ((dx * cos + dy * sin) / 480.0 + 0.5, (dy * cos - dx * sin) / 320.0 + 0.5);
+            // (the place on the film, 0 to 1 between the holder's edges)
+            let (s, t) = ((u - left) / (1.0 - left - right), (v - top) / (1.0 - top - bottom));
+            let holder = [(left, u < left), (top, v < top), (right, u > 1.0 - right), (bottom, v > 1.0 - bottom)].iter().any(|&(n, o)| n > 0.0 && o);
+            let hole = (0.05..0.11).contains(&t.min(1.0 - t)) && (s * 12.0).fract() < 0.5;
+            let srgb = if holder {
+                [0.001; 3]
+            } else if around.light && (s < 0.03 || hole) {
+                [1.0; 3]
+            } else if around.light && t.min(1.0 - t) < 0.14 {
+                BASE
+            } else if around.lamp && (u - 0.5).hypot(v) < 0.25 {
+                [0.0005; 3]
+            } else {
+                let e = (5.0 * ((x * 37 + y * 61) % 101) as f32 / 100.0).exp2();
+                BASE.map(|b| film::transmittance(e, b))
+            };
+            back.map(|r| r[0] * srgb[0] + r[1] * srgb[1] + r[2] * srgb[2])
+        })
+    }
+
+    /// The largest move of a black or white point between two measurements, in stops of light.
+    fn apart(a: &NegativeMeasurement, b: &NegativeMeasurement) -> f64 {
+        (0..3).flat_map(|c| [(a.white[c], b.white[c]), (a.black[c], b.black[c])]).map(|(p, q)| (p / q).log2().abs()).fold(0.0, f64::max)
+    }
+
+    /// The film holder, bare light and sprocket holes around the film are not measured with it, alone or in a roll. The
+    /// processes before measured them, and still do.
+    #[test]
+    fn what_is_around_the_film_is_not_measured() {
+        let border = lightcraft_develop::DEFAULT_MEASURE_BORDER;
+        let (now, before) = (DevelopSettings::default(), DevelopSettings { process: Process::V52.version(), ..Default::default() });
+        let picture = measure(&scan_with(Around::default()), border, false).unwrap();
+        for (what, around) in [
+            ("a holder on two sides", Around { holder: [0.2, 0.0, 0.15, 0.0], ..Default::default() }),
+            ("a holder on four sides", Around { holder: [0.2, 0.15, 0.12, 0.2], ..Default::default() }),
+            ("a tilted frame", Around { holder: [0.2, 0.2, 0.2, 0.2], angle: 4.0, ..Default::default() }),
+            ("a holder, bare light and holes", Around { holder: [0.15, 0.1, 0.1, 0.1], light: true, ..Default::default() }),
+        ] {
+            let img = scan_with(around);
+            let m = measure(&img, border, false).unwrap();
+            assert!(apart(&m, &picture) < 0.2, "{what}: {m:?}, the picture alone {picture:?}");
+            let mut roll = RollMeasure::new(Channels::Srgb, false);
+            roll.add_photo(&img, &now, border).unwrap();
+            roll.add_photo(&img, &now, border).unwrap();
+            assert!(apart(&roll.finish().unwrap(), &picture) < 0.2, "{what}, in a roll");
+            let old = super::measure(&img, &before, false, border, false).unwrap();
+            assert!(apart(&old, &picture) > 1.0, "{what}: the process before measures it");
+        }
+    }
+
+    /// A picture that fills the scan is measured whole, also when a lamp in it is as opaque as a holder; so is any scan
+    /// with a border of 0.
+    #[test]
+    fn a_scan_without_a_holder_is_measured_whole() {
+        let border = lightcraft_develop::DEFAULT_MEASURE_BORDER;
+        let whole = |img: &Rgb32f, border: f64| {
+            let mut roll = RollMeasure::new(Channels::Srgb, false);
+            roll.add(img, border).unwrap();
+            roll.finish().unwrap()
+        };
+        let plain = scan_with(Around::default());
+        assert_eq!(measure(&plain, border, false).unwrap(), whole(&plain, border));
+        let night = scan_with(Around { lamp: true, ..Default::default() });
+        let lamp = measure(&night, border, false).unwrap();
+        assert!(apart(&lamp, &whole(&night, border)) < 0.2, "the lamp stays white: {lamp:?}");
+        let held = scan_with(Around { holder: [0.2, 0.0, 0.2, 0.0], ..Default::default() });
+        assert_eq!(measure(&held, 0.0, false).unwrap(), whole(&held, 0.0));
     }
 
     #[test]
