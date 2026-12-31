@@ -24,7 +24,7 @@ pub fn adds_point(last: Pos2, q: Pos2, r: f32, end: bool) -> bool {
 pub fn stroke_to(last: Pos2, q: Pos2, r: f32) -> impl Iterator<Item = Pos2> {
     // far more than any screen needs: automation can send any coordinates
     const MAX_STEPS: f32 = 4096.0;
-    let steps = (last.distance(q) / (r / 2.0).max(1.0)).ceil().clamp(1.0, MAX_STEPS) as usize;
+    let steps = (last.distance(q) / (r / 2.0)).ceil().clamp(1.0, MAX_STEPS) as usize;
     (1..=steps).map(move |k| last.lerp(q, k as f32 / steps as f32))
 }
 
