@@ -3,10 +3,10 @@ name = "lightcraft-sysmem"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "LightCraft sysmem (L0): returns freed allocator memory to the OS, reads the memory the process may use (cgroup limits) and keeps Windows from asking about drives without a medium. One of the two crates allowed `unsafe` (FFI calls)."
+description = "LightCraft sysmem (L0): returns freed allocator memory to the OS, reads the memory the process may use (cgroup limits, Windows job limits) and keeps Windows from asking about drives without a medium. One of the crates allowed `unsafe` (FFI calls)."
 
 # Opts out of the workspace lints only to keep `unsafe_code = "deny"` overridable for the FFI modules
-# in src/lib.rs; every other crate root but wincolor's has `#![forbid(unsafe_code)]`. See AGENTS.md.
+# in src/lib.rs; every other crate root but wincolor's and cameras' has `#![forbid(unsafe_code)]`. See AGENTS.md.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -18,3 +18,11 @@ dbg_macro = "warn"
 todo = "warn"
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+# GlobalMemoryStatusEx and QueryInformationJobObject (`win32` module); the version wincolor uses
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# CreateJobObjectW, for the test that puts a child test process in jobs with known limits
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -306,7 +306,7 @@ pub struct Library {
     /// Why the last write of prefs.json failed; `None` once one lands. While set, what it holds
     /// (such as which photos' GPS is LightCraft's) exists only in memory: retried by
     /// [`Session::persist`], and counted as unsaved ([`Session::unsaved`]).
-    prefs_error: Option<String>,
+    pub(crate) prefs_error: Option<String>,
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
@@ -1320,6 +1320,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.boundary_unsaved = false;
         self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
@@ -1443,10 +1444,8 @@ impl Session {
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             if self.source == LibrarySource::LibraryFolder {
-                // a folder that is gone (or none): everything, not an empty grid
-                let f = lightcraft_catalog::Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-                let any = self.library_folder.is_some() && !self.catalog.query(&f, &lightcraft_catalog::Sort::default()).is_empty();
-                if !any {
+                // a folder that is no longer listed (or none): everything, not an empty grid
+                if !self.folder_is_listed() {
                     self.source = LibrarySource::All;
                     self.library_folder = None;
                 }
@@ -1647,6 +1646,7 @@ impl Session {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
+            lib.journal.omit_deferred_history_provenance(&mut self.pending_log);
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
             if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
                 // the last snapshot failed a moment ago: the ops stay queued, the retry waits
@@ -1682,6 +1682,7 @@ impl Session {
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
+            self.boundary_unsaved = false;
             lib.last_error = None;
         }
         poll_compaction(lib);
@@ -1818,6 +1819,15 @@ impl Session {
         Ok(flushed?)
     }
 
+    /// [`Session::persist`], then [`Session::flush_log`]: what the command has changed so far is on
+    /// disk when this returns, not only handed to the catalog log's thread. For a command that has
+    /// changed the disk too (a folder made) and whose library record must not be lost to a stop
+    /// right after: the folder would be there without it, and making it again is refused.
+    pub(crate) fn persist_and_flush(&mut self) -> Result<()> {
+        self.persist()?;
+        self.flush_log()
+    }
+
     /// Request a flush after persisting a command. A worker can wait before publishing files
     /// that depend on the catalog records the command saved.
     pub fn flush_log_later(&mut self) -> Result<lightcraft_catalog::store::FlushLog> {
@@ -1825,6 +1835,17 @@ impl Session {
             Some(lib) => lib.journal.flush_later().map_err(Into::into),
             None => Ok(Box::new(|| Ok(()))),
         }
+    }
+
+    /// Of [`Self::unsaved`] only the catalog's part: the queued ops that couldn't be written and the records held by the
+    /// log's own thread (`None` when the catalog is saved, whatever state presets.json, prefs.json and locations.json
+    /// are in, or when no library is open).
+    pub fn unsaved_catalog(&self) -> Option<(usize, &str)> {
+        let lib = self.library.as_ref()?;
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        let held = lib.log_held.as_ref().map(|(n, why)| (*n, why.as_str()));
+        let n = ops.map_or(0, |_| self.pending_log.len()) + held.map_or(0, |(n, _)| n);
+        ops.or(held.map(|(_, why)| why)).map(|why| (n, why))
     }
 
     /// Changes applied in memory but not yet written to disk because saving failed: the number of
@@ -1872,7 +1893,8 @@ impl Session {
     ///
     /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
+    /// thing that's broken). A snapshot wanted only to restate the library's defaults, with everything
+    /// already in the flushed log, may fail without failing the close. Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written. The save comes first: a Smart Preview write that holds the
     /// Smart Previews folder for more than a moment then fails the close only after everything is saved
     /// and the rest of the cleanup (background preparation, preview sizes) is done.
@@ -1936,7 +1958,18 @@ impl Session {
             }
         }
         let snapshot = if !saved || !flushed || lib.journal.wants_snapshot_on_close() {
-            lib.journal.snapshot_with_unlogged(&self.catalog, unlogged)
+            // a snapshot wanted only to restate the header's defaults saves nothing the log doesn't
+            // hold (whole records, all flushed): its failure doesn't fail the close or a switch. Only
+            // a failure to write the snapshot is let go: one that landed (the header is whole) and
+            // then couldn't empty the log is still an error.
+            let optional = saved && flushed && lib.journal.snapshot_on_close_only_restates_header();
+            match lib.journal.snapshot_with_unlogged(&self.catalog, unlogged) {
+                Err(e) if optional && lib.journal.snapshot_on_close_only_restates_header() => {
+                    log::warn!("library: the library's defaults weren't restated at close ({e}); everything is saved in the log");
+                    Ok(())
+                }
+                other => other,
+            }
         } else {
             // everything is in the log, which is short: the next open replays it
             Ok(())
@@ -1947,6 +1980,7 @@ impl Session {
             // the snapshot holds the queued ops: they are saved, never append them again
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
+            self.boundary_unsaved = false;
             lib.unsaved_error = None;
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
@@ -2231,38 +2265,31 @@ impl Session {
         crate::cmd::immich::save(self)
     }
 
-    /// Clean up batches from abandoned Immich imports once their commit workers answer. This runs
-    /// on the session thread so it can consult the live catalog: a copy another import has already
-    /// cataloged is that import's photo and must survive.
+    /// Clean up batches from abandoned Immich imports once their commit workers answer: the copies nothing references,
+    /// and then the downloads they were made from.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_retired_immich(&mut self) {
-        if !self.retired_immich.is_empty() {
-            let retired = std::mem::take(&mut self.retired_immich);
-            let mut keep = Vec::with_capacity(retired.len());
-            for r in retired {
-                match r.rx.try_recv() {
-                    Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => {
-                        // The batch carries the library it was prepared in. If the session has
-                        // switched away, discard queues those files and cleans them when that
-                        // library is open again rather than checking them against the new one.
-                        let _ = &r.library;
-                        batch.discard_uncommitted(self);
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
-                    Ok(crate::cmd::immich::CommitMsg::Failed(_)) => {
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(r),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
+        for r in std::mem::take(&mut self.retired_immich) {
+            match r.rx.try_recv() {
+                // (the batch knows the library it was prepared in: after a switch its files wait for that one)
+                Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => batch.discard_uncommitted(self),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.retired_immich.push(r);
+                    continue;
                 }
+                Ok(crate::cmd::immich::CommitMsg::Failed(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
-            self.retired_immich = keep;
+            self.import_leftovers.remove_folder(r.staging);
         }
-        // A cleanup blocked by a competing prepared import becomes possible when that batch is
-        // dropped or committed. Retry on this thread, where the live catalog can be consulted.
-        self.import_claims.retry_pending(self);
+        self.poll_import_cleanup();
+    }
+
+    /// When [`Session::poll_immich_import`] should be called again to go on cleaning up after dropped imports. `None`:
+    /// nothing is left to do for now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_cleanup_due(&self) -> Option<std::time::Duration> {
+        let working = !self.retired_immich.is_empty() || self.import_leftovers.busy();
+        if working { Some(std::time::Duration::from_millis(80)) } else { self.import_leftovers.asks_again_in() }
     }
 
     /// Take in what the background Immich import's workers brought back: the engine's worker
@@ -2312,7 +2339,7 @@ impl Session {
                     // The old library's catalog is not the live one: defer the files until that
                     // library is open again rather than checking them against this catalog.
                     batch.discard_uncommitted(self);
-                    let _ = std::fs::remove_dir_all(job.staging());
+                    self.import_leftovers.remove_folder(job.staging().to_path_buf());
                     job.finish(serde_json::json!({
                         "failed": job.failed.clone(),
                         "error": "the library was switched while the import ran; the downloads were dropped"
@@ -2345,7 +2372,7 @@ impl Session {
             && self.catalog.album(lightcraft_catalog::AlbumId(a)).is_none_or(|al| al.folder || al.is_smart())
         {
             batch.discard_uncommitted(self);
-            let _ = std::fs::remove_dir_all(job.staging());
+            self.import_leftovers.remove_folder(job.staging().to_path_buf());
             job.finish(serde_json::json!({
                 "failed": job.failed.clone(),
                 "error": "album must be a regular album",
@@ -2391,8 +2418,8 @@ impl Session {
     /// The app is closing: stop a running background Immich import and remove its downloads from
     /// the temp folder, which nothing else would do once the process ends. The workers get `wait`
     /// to stop (a download ends at its next chunk, the commit worker between files); what a commit
-    /// worker had copied is checked against the catalog like any abandoned batch, and what it still
-    /// holds after the wait is left to the operating system, apart from the staging folder.
+    /// worker had copied is checked against the catalog like any abandoned batch, however long that takes, and what it
+    /// still holds after the wait is left to the operating system, apart from the staging folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stop_immich_import_at_exit(&mut self, wait: std::time::Duration) {
         let deadline = std::time::Instant::now() + wait;
@@ -2410,6 +2437,8 @@ impl Session {
         for retired in std::mem::take(&mut self.retired_immich) {
             let _ = std::fs::remove_dir_all(&retired.staging);
         }
+        // (no later frame removes what is left)
+        self.finish_import_cleanup();
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
@@ -2718,7 +2747,7 @@ mod resolve_tests {
         s.open_library(&dir, false).unwrap();
         s.close_library().unwrap();
         assert!(dir.join(lightcraft_catalog::lock::OWNER).exists(), "close_library keeps the lock");
-        assert!(matches!(LibraryLock::acquire(&dir, "other"), Err(lightcraft_catalog::lock::LockError::InUse(_))));
+        assert!(matches!(LibraryLock::acquire(&dir, "other"), Err(lightcraft_catalog::lock::LockError::InThisProcess(_))));
         s.release_library_lock();
         assert!(!dir.join(lightcraft_catalog::lock::OWNER).exists());
         drop(LibraryLock::acquire(&dir, "other").unwrap());
