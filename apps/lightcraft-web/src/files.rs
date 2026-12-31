@@ -342,7 +342,8 @@ impl Store for FilesStore {
 }
 
 /// Names of the library files read at start-up.
-pub const LIBRARY_FILES: [&str; 6] = ["catalog.snap", "catalog.log", "presets.json", "view.json", "prefs.json", "ui.json"];
+pub const LIBRARY_FILES: [&str; 7] =
+    ["catalog.snap", "catalog.log", "presets.json", "view.json", "prefs.json", "ui.json", lightcraft_engine::import::templates::FILE];
 
 /// How many kept damaged logs start-up tries to read, and how many bytes it may read in total.
 /// Copies beyond either limit are held by name.

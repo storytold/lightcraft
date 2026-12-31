@@ -353,6 +353,75 @@ fn a_saved_template_fills_the_next_review() {
     r.h.app.session.close_library().unwrap();
 }
 
+/// Picking a template fills every choice it holds, as the library has it at that moment; None clears them; a
+/// template that can't be read leaves the review as it is.
+#[test]
+fn picking_a_template_takes_its_choices_from_the_library() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let library = r.dir.join("Library");
+    r.h.app.session.open_library(&library, false).unwrap();
+    r.h.settle(T);
+    let candidates = draft(&r.h).candidates.to_vec();
+    let recipe = json!({"light.exposure": 0.5});
+    let events = json!({
+        "name": "Events", "copy": true, "moveFiles": true, "destination": "/archive", "backup": "/backup", "organize": "{date:%Y}/{event}",
+        "missingDate": "unknown", "rename": "{event}-{seq}", "dng": true, "keywords": "Fair, Spring", "recipe": recipe
+    });
+    let run = |r: &mut Review, params: Value| r.h.app.session.execute("library.importTemplates", &params).unwrap();
+    run(&mut r, json!({"save": events}));
+    run(&mut r, json!({"save": {"name": "Cards", "copy": true, "destination": "/old"}}));
+    let mut review = ImportDialog::new(candidates);
+    review.load_templates(&mut r.h.app.session).unwrap();
+    r.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(review) });
+    r.h.settle(T);
+    let pick = |r: &mut Review, name: &str| {
+        click(&mut r.h, "combo:importTemplate");
+        ask(&mut r.h, "ui.clickWidget", json!({"id": format!("button:importTemplate-{name}")}));
+    };
+
+    pick(&mut r, "Events");
+    let d = draft(&r.h);
+    assert!(d.copy && d.move_files && d.dng);
+    assert_eq!((d.destination.as_str(), d.backup.as_str()), ("/archive", "/backup"));
+    assert_eq!((d.organize.as_str(), d.folder_template.as_str()), ("custom", "{date:%Y}/{event}"));
+    assert_eq!((d.rename.as_str(), d.keywords.as_str()), ("{event}-{seq}", "Fair, Spring"));
+    assert_eq!(d.missing_date, lightcraft_engine::import::MissingDate::Unknown);
+    assert_eq!(json!(d.recipe), recipe);
+
+    // saved again elsewhere while the review is open
+    run(&mut r, json!({"save": {"name": "Cards", "copy": true, "destination": "/new"}}));
+    pick(&mut r, "Cards");
+    assert_eq!((draft(&r.h).destination.as_str(), draft(&r.h).keywords.as_str()), ("/new", ""), "nothing of Events is left");
+    pick(&mut r, "Events");
+    pick(&mut r, "");
+    let d = draft(&r.h);
+    assert!(!d.copy && d.keywords.is_empty() && d.folder_template.is_empty() && d.recipe.is_empty());
+
+    pick(&mut r, "Cards");
+    std::fs::write(library.join(lightcraft_engine::import::templates::FILE), b"{damaged").unwrap();
+    pick(&mut r, "Events");
+    assert_eq!((draft(&r.h).destination.as_str(), draft(&r.h).templates.current.as_str()), ("/new", "Cards"));
+    r.h.app.session.close_library().unwrap();
+}
+
+/// The review of a camera's staged photos has the templates too, but still moves the photos out of staging.
+#[test]
+fn a_camera_review_starts_with_the_current_template() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    r.h.app.session.open_library(r.dir.join("Library"), false).unwrap();
+    let params = json!({"save": {"name": "Events", "destination": "/archive", "organize": "Events/{event}"}});
+    r.h.app.session.execute("library.importTemplates", &params).unwrap();
+    let photo = draft(&r.h).candidates[0].path.clone();
+    r.h.app.ui.dialog = None;
+    r.h.settle(T);
+    super::scan::open_staged(&mut r.h.app, vec![photo], r.dir.to_string_lossy().into(), None).unwrap();
+    assert!(r.h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))));
+    let d = draft(&r.h);
+    assert_eq!((d.templates.current.as_str(), d.destination.as_str(), d.folder_template.as_str()), ("Events", "/archive", "Events/{event}"));
+    assert!(d.copy && d.move_files);
+    r.h.app.session.close_library().unwrap();
+}
+
 #[test]
 fn import_event_field_follows_active_templates_and_the_example_matches_the_copy() {
     let mut r = Review::new([1600.0, 1500.0]);

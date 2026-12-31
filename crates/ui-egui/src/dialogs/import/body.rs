@@ -662,10 +662,10 @@ fn template_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog
         let mut options = vec![("", crate::i18n::tr("None"))];
         options.extend(d.templates.templates.iter().map(|t| (t.name.as_str(), t.name.as_str())));
         let (picked, picker) = controls::select_face(ui, "importTemplate", "Import template", &current, &options, false);
-        if let Some(name) = picked {
-            let template = d.templates.find(&name).cloned().unwrap_or_default();
-            d.apply_template(&app.session, &template);
-            changed = Some(templates_command(app, json!({"current": name})));
+        if let Some(name) = picked
+            && let Err(e) = d.pick_template(app, &name)
+        {
+            app.toast_error(ui.ctx(), e);
         }
         controls::text(ui, "field:importTemplateName", "Template name", &mut d.template_name, "name to save these settings", 200.0);
         let name = d.template_name.trim().to_string();
@@ -695,7 +695,7 @@ fn template_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog
     }
 }
 
-fn templates_command(app: &mut LightcraftApp, params: serde_json::Value) -> Result<ImportTemplates, String> {
+pub(super) fn templates_command(app: &mut LightcraftApp, params: serde_json::Value) -> Result<ImportTemplates, String> {
     serde_json::from_value(app.run("library.importTemplates", params)?).map_err(|e| e.to_string())
 }
 

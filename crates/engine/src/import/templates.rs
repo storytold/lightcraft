@@ -3,7 +3,7 @@
 //! them and a build without templates leaves them alone.
 use serde::{Deserialize, Serialize};
 
-use super::MissingDate;
+use super::{MissingDate, Organize};
 use crate::Session;
 
 /// The templates' file, inside the library's folder.
@@ -38,6 +38,39 @@ impl ImportTemplate {
             return Err(format!("unknown import template field `{field}`"));
         }
         serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+    }
+
+    /// The template as the review can use it. `organize` takes what `library.import` takes, but the review
+    /// keeps a folder template in a field of its own, so one given there moves to it. An organization or a
+    /// recipe no import would accept is an error.
+    pub fn checked(mut self) -> Result<Self, String> {
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            return Err("an import template needs a name".into());
+        }
+        if !matches!(self.organize.as_str(), "" | "custom") {
+            let known = match Organize::parse(&self.organize) {
+                Some(Organize::ByDay) => "date",
+                Some(Organize::ByMonth) => "month",
+                Some(Organize::YearMonth) => "yearMonth",
+                Some(Organize::Flat) => "flat",
+                Some(Organize::Template(t)) => {
+                    if !self.folder_template.trim().is_empty() && self.folder_template.trim() != t {
+                        return Err("organize and folderTemplate name two folder templates: give one".into());
+                    }
+                    if let Some(e) = crate::rename::folder_template_error(&t) {
+                        return Err(e);
+                    }
+                    self.folder_template = t;
+                    "custom"
+                }
+                None => return Err("organize must be date, month, yearMonth, flat, custom or a folder template".into()),
+            };
+            self.organize = known.into();
+        }
+        let recipe: Vec<(String, f64)> = self.recipe.iter().map(|(id, value)| (id.clone(), *value)).collect();
+        crate::cmd::check_recipe(&recipe)?;
+        Ok(self)
     }
 }
 
@@ -84,11 +117,8 @@ impl Session {
     }
 
     /// Save `template` under its name, replacing the one of that name, and start the next review with it.
-    pub fn save_import_template(&mut self, mut template: ImportTemplate) -> Result<ImportTemplates, String> {
-        template.name = template.name.trim().to_string();
-        if template.name.is_empty() {
-            return Err("an import template needs a name".into());
-        }
+    pub fn save_import_template(&mut self, template: ImportTemplate) -> Result<ImportTemplates, String> {
+        let template = template.checked()?;
         self.change_import_templates(|all| {
             all.current.clone_from(&template.name);
             match all.templates.iter_mut().find(|t| same(&t.name, &template.name)) {
@@ -114,8 +144,9 @@ impl Session {
     /// The template the next review starts with ("" = none).
     pub fn choose_import_template(&mut self, name: &str) -> Result<ImportTemplates, String> {
         let name = name.trim();
-        if !name.is_empty() && self.import_templates()?.find(name).is_none() {
-            return Err(format!("no import template `{name}`"));
+        if !name.is_empty() {
+            let all = self.import_templates()?;
+            all.find(name).cloned().ok_or_else(|| format!("no import template `{name}`"))?.checked()?;
         }
         self.change_import_templates(|all| all.current = name.to_string())
     }
@@ -152,6 +183,20 @@ mod tests {
         assert!(all.find("events").unwrap().move_files);
         let all = s.delete_import_template("Events").unwrap();
         assert_eq!((all.templates.len(), all.current.as_str()), (1, ""));
+
+        // a folder template given as `organize` goes where the review shows it and asks for its event
+        let raw = ImportTemplate { name: "Raw".into(), copy: true, organize: "Events/{event}".into(), ..Default::default() };
+        let all = s.save_import_template(raw).unwrap();
+        let raw = all.find("raw").unwrap().clone();
+        assert_eq!((raw.organize.as_str(), raw.folder_template.as_str()), ("custom", "Events/{event}"));
+        // what no import would accept neither replaces a template nor becomes the current one
+        for bad in [
+            ImportTemplate { recipe: [("bogus".to_string(), 1.0)].into(), ..raw.clone() },
+            ImportTemplate { organize: "sideways".into(), ..raw.clone() },
+        ] {
+            assert!(s.save_import_template(bad).is_err());
+            assert_eq!(s.import_templates().unwrap(), all);
+        }
 
         std::fs::write(dir.join(FILE), b"{damaged").unwrap();
         assert!(s.save_import_template(ImportTemplate { name: "New".into(), ..Default::default() }).is_err());

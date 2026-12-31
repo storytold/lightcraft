@@ -400,8 +400,7 @@ impl ImportDialog {
         }
     }
     /// Take the choices of `t` (a default one puts everything back as a new review has it). The photos,
-    /// their check marks, the event and the album stay; typed keywords do too when `t` has none. A preset
-    /// that is gone is left out.
+    /// their check marks, the event and the album stay. A preset that is gone is left out.
     fn apply_template(&mut self, session: &lightcraft_engine::Session, t: &ImportTemplate) {
         self.set_transfer(t.copy, t.move_files);
         self.destination.clone_from(&t.destination);
@@ -414,9 +413,7 @@ impl ImportDialog {
         self.preset = if session.presets.iter().any(|p| p.id == t.preset) { t.preset.clone() } else { String::new() };
         let metadata = session.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(&t.metadata_preset));
         self.metadata_preset = metadata.map(|m| m.name.clone()).unwrap_or_default();
-        if !t.keywords.trim().is_empty() {
-            self.keywords.clone_from(&t.keywords);
-        }
+        self.keywords.clone_from(&t.keywords);
         self.recipe.clone_from(&t.recipe);
         self.template_name.clone_from(&t.name);
     }
@@ -424,8 +421,20 @@ impl ImportDialog {
     fn load_templates(&mut self, session: &mut lightcraft_engine::Session) -> Result<(), String> {
         self.templates = session.import_templates()?;
         if let Some(t) = self.templates.find(&self.templates.current).cloned() {
-            self.apply_template(session, &t);
+            self.apply_template(session, &t.checked()?);
         }
+        Ok(())
+    }
+    /// The person picked the template `name` ("" = none): it becomes the current one and its choices, as the
+    /// library has them now, fill the review. When that fails the review stays as it is.
+    fn pick_template(&mut self, app: &mut LightcraftApp, name: &str) -> Result<(), String> {
+        let all = body::templates_command(app, serde_json::json!({"current": name}))?;
+        let template = match all.find(name) {
+            Some(t) => t.clone().checked()?,
+            None => ImportTemplate::default(),
+        };
+        self.apply_template(&app.session, &template);
+        self.templates = all;
         Ok(())
     }
 
