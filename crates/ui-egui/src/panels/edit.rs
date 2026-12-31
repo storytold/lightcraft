@@ -60,7 +60,8 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
     value_keys::guard(app, ctx);
 }
 
-use curve::curve_editor;
+pub use curve::MaskCurveDrag;
+pub(crate) use curve::{CurveTarget, curve_editor, frame_begin as curve_frame_begin};
 use grading::grading;
 pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
@@ -346,6 +347,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if let Some(why) = &preview_only {
         egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| preview_only_panel_notice(app, ui, "edit", id, why));
     }
+    super::negative::edit_link(app, ui, &d);
     let n = app.session.selection.ids.len();
     if n > 1 && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
         quick_develop(app, ui, n);
@@ -480,38 +482,39 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.toggle_flyout("curve");
         }
         if open {
-            curve_editor(app, ui, id, d);
+            curve_editor(app, ui, id, d, CurveTarget::Photo);
         }
         ui.add_space(gap.section);
     });
     let bw = crate::is_bw(&d);
     section(app, ui, &d, "color", if bw { "Black & White" } else { "Color" }, |app, ui, d| {
         // White balance row
-        egui::Frame::NONE.inner_margin(panel_row(ui)).show(ui, |ui| {
+        // the eyedropper's glyph sits inside its button, so the button starts a little left to line up with the labels
+        let mut margin = panel_row(ui);
+        margin.left -= gap.inline as i8;
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr("White Balance")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-                color_controls::preset(app, ui, d.wb.mode);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let active = app.ui.tool == "wbPicker";
-                    if crate::widgets::icon_button(
-                        ui,
-                        "wbPicker",
-                        Icon::Picker,
-                        vec2(28.0, 28.0),
-                        active,
-                        true,
-                        crate::i18n::tr("White Balance Selector (W)"),
-                    )
-                    .clicked()
-                    {
-                        if active {
-                            app.ui.tool.clear();
-                        } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
-                            // the same as W: from Compare, Survey or the grid it opens the photo in Detail
-                            app.toast(ui.ctx(), e);
-                        }
+                ui.spacing_mut().item_spacing.x = gap.inline;
+                let active = app.ui.tool == "wbPicker";
+                if crate::widgets::icon_button(
+                    ui,
+                    "wbPicker",
+                    Icon::Picker,
+                    vec2(28.0, 28.0),
+                    active,
+                    true,
+                    crate::i18n::tr("White Balance Selector (W)"),
+                )
+                .clicked()
+                {
+                    if active {
+                        app.ui.tool.clear();
+                    } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
+                        // the same as W: from Compare, Survey or the grid it opens the photo in Detail
+                        app.toast(ui.ctx(), e);
                     }
-                });
+                }
+                color_controls::preset(app, ui, d.wb.mode);
             });
         });
         if app.ui.tool == "wbPicker" {
@@ -726,17 +729,21 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         return;
     }
     let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
-    // the list changes with the photo, its camera and the lens database in use, and is asked for only then
+    // the list changes with the photo, its camera, the lens database in use and its order, and is asked for only then
+    let order = match app.ui.settings.lens_order {
+        lightcraft_engine::lens_profiles::LensOrder::Name => "name",
+        lightcraft_engine::lens_profiles::LensOrder::MakerFocal => "maker",
+    };
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
-        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation()).hash(&mut h);
+        (id.0, &p.meta.make, &p.meta.camera, lightcraft_engine::lens_profiles::generation(), order).hash(&mut h);
         h.finish()
     };
     let picked = ui
         .vertical(|ui| {
             lens_profile_picker::show(ui, key, chosen, || {
-                app.run("lens.profiles", json!({"id": id.0}))
+                app.run("lens.profiles", json!({"id": id.0, "order": order}))
                     .ok()
                     .and_then(|v| v["profiles"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).collect()))
                     .unwrap_or_default()

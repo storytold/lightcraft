@@ -3,7 +3,7 @@
 use lightcraft_color::luminance_2020;
 use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::linear_to_srgb;
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ToneCurve, VignetteStyle};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, PointCurves, Process, ToneCurve, VignetteStyle};
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgba8;
 
@@ -25,6 +25,72 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Entries per tone-curve table ([`curve_luts`], [`local_curve_luts`]; the GPU kernel reads tables of this size).
+pub const CURVE_LUT_N: usize = crate::curve::PARAM_LUT;
+
+/// A point curve as a table over `0..1`.
+fn point_lut(p: &[Point]) -> Lut1 {
+    MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()).to_lut(CURVE_LUT_N)
+}
+
+/// A mask's local Curve as tables: red, green and blue, `None` for a channel it leaves as it is.
+pub type LocalCurve = [Option<Lut1>; 3];
+
+/// A mask's local Curve as per-channel tables on encoded values (the RGB curve, then each colour
+/// channel's own, as in the Tone Curve), or `None` while every channel is linear. A linear channel has
+/// no table: one would hold its values to the table's range. The CPU stage and the GPU kernel both
+/// take their tables from here.
+pub fn local_curve_luts(c: &PointCurves) -> Option<LocalCurve> {
+    let lut = |p: &[Point]| (!ToneCurve::point_curve_is_identity(p)).then(|| point_lut(p));
+    let master = lut(&c.master);
+    let luts = [&c.red, &c.green, &c.blue].map(|p| match (lut(p), &master) {
+        (Some(ch), Some(m)) => Some(ch.compose_len(m, CURVE_LUT_N)),
+        (ch, m) => ch.or_else(|| m.clone()),
+    });
+    luts.iter().any(Option::is_some).then_some(luts)
+}
+
+/// Curve table `l` on the encoded value `v`; for HDR renders (`hdr`) a value above SDR white continues with
+/// slope 1 from the curve's end point.
+#[inline]
+fn eval_curve(l: &Lut1, v: f32, hdr: bool) -> f32 {
+    if hdr && v > 1.0 { l.eval(1.0) + (v - 1.0) } else { l.eval(v) }
+}
+
+/// Curve tables `l` on encoded values `e` ([`eval_curve`]).
+#[inline]
+fn eval_curves(l: &[Lut1; 3], e: [f32; 3], hdr: bool) -> [f32; 3] {
+    std::array::from_fn(|k| eval_curve(&l[k], e[k], hdr))
+}
+
+/// One mask's local Curve `l` on encoded values `e`, `a` of the way (above 1 it extrapolates: the mask's Amount goes to
+/// 200 %). A channel without a table keeps its value, also one an earlier mask's Curve pushed past the range. One with
+/// a table starts from the range the table covers (an SDR render's 0..1), or the extrapolation would turn back what
+/// lies past it.
+#[inline]
+fn apply_local_curve(l: &LocalCurve, e: [f32; 3], a: f32, hdr: bool) -> [f32; 3] {
+    std::array::from_fn(|k| match &l[k] {
+        Some(l) => {
+            let from = if hdr { e[k].max(0.0) } else { e[k].clamp(0.0, 1.0) };
+            from + (eval_curve(l, from, hdr) - from) * a
+        }
+        None => e[k],
+    })
+}
+
+/// The masks' local Curves (`local`: each mask with its tables, in mask order) on encoded values `e` at pixel `i`,
+/// each weighted by its mask (feather, Amount, invert and combined components are all in the alpha).
+#[inline]
+fn apply_local_curves(local: &[(&crate::masks::Evaluated, &LocalCurve)], i: usize, mut e: [f32; 3], hdr: bool) -> [f32; 3] {
+    for (m, l) in local {
+        let a = m.alpha.data[i];
+        if a > 0.0 {
+            e = apply_local_curve(l, e, a, hdr);
+        }
+    }
+    e
+}
+
 /// Parametric region curve (encoded domain) composed with the master point curve.
 pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
@@ -33,7 +99,7 @@ pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     if !parametric && !master && !chans.iter().any(|b| *b) {
         return None;
     }
-    const N: usize = 1024;
+    const N: usize = CURVE_LUT_N;
     let mut base = crate::curve::ParametricCurve::new(c).to_lut();
     let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
     if master {
@@ -150,6 +216,63 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
     })
 }
 
+/// The vignette's frame ([`Frame::vignette_frame`]) as the kernels read it, in f32, for a `w × h`
+/// render: the whole output's without a vignette (nothing reads it), or where the f32 kernels
+/// can't evaluate the crop's, as for a crop far below a pixel (#3621 review). A window decides
+/// that on the whole output's frame and size, as the whole render does, so both show the same
+/// vignette; the guard's headroom covers the window's own translated frame.
+fn vig_frame(frame: &Frame, s: &DevelopSettings, (w, h): (usize, usize), vig: Option<&Vig>) -> ([f32; 6], [f32; 2]) {
+    let f32s = |(a, (vw, vh)): (lightcraft_geom::Affine, (f64, f64))| (a.0.map(|v| v as f32), [vw as f32, vh as f32]);
+    let (offset, full) = frame.output_vignette_frame(w, h);
+    let whole = f32s((offset, full));
+    let Some(v) = vig else { return whole };
+    let Some((to_crop, size)) = frame.crop_vignette_frame(s, full) else { return whole };
+    let (fw, fh) = (full.0 as usize, full.1 as usize);
+    let (aff, size32) = f32s((to_crop, size));
+    if !vig_frame_fits_f32(aff, size32, (fw, fh), v.power) {
+        return whole;
+    }
+    let a = to_crop * offset;
+    if a.0.iter().any(|v| !v.is_finite()) {
+        return whole;
+    }
+    f32s((a, size))
+}
+
+/// Whether the vignette kernels (CPU and GPU, in f32) stay finite and place every pixel in the
+/// frame to within a small part of its size over a `w × h` render with this frame and power. A
+/// coefficient that fits f32 can still overflow at the far edge, and a position that fits can
+/// overflow when raised to the power (up to 8): WGSL leaves what overflow gives undefined. So this
+/// bounds every value the kernels compute, in f64, from the f32 parameters:
+/// - the affine's products and sums are at most `S = |a|·X + |c|·Y + |e|` over the pixel centres
+///   (X, Y: the last ones), whatever their order or cancellation, so `|u| ≤ U = S / vw · 2 + 1`,
+///   and `V` alike;
+/// - one of `sx`, `sy` is at least 1 and neither exceeds `k = max(aspect, 1 / aspect)`: so the
+///   scaled `u · max(sx, 1) ≤ U · k`, the axis `|u| · max(sx, 1) / max(sx, sy) ≤ U`, and the
+///   powered sum `≤ U^p + V^p`;
+/// - rounding the coefficients to f32, the products, the sums and the division (the GPU's to 2.5
+///   ULP) errs by about ten unit roundoffs (2^-24) of `S`, also where they cancel, as for a tiny
+///   crop far from the origin: `S / vw ≤ 2^16` keeps that within 1/25 of `vw`, and 1/12 for a
+///   window, whose own translation can bring its sums to up to twice the whole output's. An
+///   unturned crop of 2 pixels or more passes on any photo up to 65535 pixels at Roundness 0 or
+///   above (power 2); at lower Roundness (a higher power), or for a smaller crop far from the
+///   origin of a large photo, it may fall back.
+///
+/// Each overflow bound must stay 16× below `f32::MAX`, which covers the kernels' rounding, fused
+/// multiply-adds and the GPU's approximate `pow`.
+pub(crate) fn vig_frame_fits_f32(aff: [f32; 6], size: [f32; 2], (w, h): (usize, usize), power: f32) -> bool {
+    const LIMIT: f64 = f32::MAX as f64 / 16.0;
+    const PRECISE: f64 = 65536.0;
+    let [a, b, c, d, e, f] = aff.map(f64::from);
+    let [vw, vh, p] = [size[0], size[1], power].map(f64::from);
+    let (x, y) = (w.saturating_sub(1) as f64 + 0.5, h.saturating_sub(1) as f64 + 0.5);
+    let (su, sv) = (a.abs() * x + c.abs() * y + e.abs(), b.abs() * x + d.abs() * y + f.abs());
+    let (u, v) = (su / vw * 2.0 + 1.0, sv / vh * 2.0 + 1.0);
+    let k = (vw / vh).max(vh / vw);
+    // (every comparison is false for NaN)
+    vw > 0.0 && vh > 0.0 && su / vw <= PRECISE && sv / vh <= PRECISE && [su, sv, u * k, v * k, u.powf(p) + v.powf(p)].iter().all(|&m| m <= LIMIT)
+}
+
 /// A channel value split into the part a vignette darkens and the excess above SDR white it leaves alone
 /// (`keep_headroom`), or the whole value and no excess.
 #[inline]
@@ -213,6 +336,8 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V41
+            | Process::V48
+            | Process::V49
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -235,7 +360,9 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V37
-            | Process::V41 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V41
+            | Process::V48
+            | Process::V49 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -352,14 +479,16 @@ impl ChromaBound {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. Private:
-    /// the LUT a render applies is [`Self::lut`] (this one, else the profile's colour table baked
-    /// on first use), so no reader can take this field for the whole answer.
+    /// Process V48 blends the colour overlays of masks that reach the same pixel.
+    pub blend_mask_colours: bool,
+    /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
+    /// applies is [`Self::lut`] (this one, baked for an SDR output that isn't sRGB when the bake can give what it gives
+    /// in sRGB, else the profile's colour table baked), so no reader can take this field for the whole answer.
     cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
     pub table: Option<TableAt>,
-    /// [`Self::table`]'s bake, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
+    /// The bake of [`Self::table`] or of `cube`, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
     /// ([`Self::for_display`]): a bake per Amount is what an Amount drag costs, so parameters built for
     /// the output space and then turned to a display's (or never asked for their LUT: colour
     /// sampling, curve input) don't bake one they don't use.
@@ -459,7 +588,11 @@ pub struct FinishParams {
     pub w: usize,
     pub h: usize,
     pub px_per_long: f64,
-    /// The window's offset and the whole output's size (pixels): `(0, 0, w, h)` unless windowed.
+    /// The post-crop vignette's frame ([`Frame::vignette_frame`]): an affine from this render's
+    /// pixels (centres at +0.5) to that frame's pixels, and the frame's size in them.
+    pub vig_aff: [f32; 6],
+    pub vig_size: [f32; 2],
+    /// The full-output window offset and size for Dehaze and pixel-aligned dithering.
     pub view: [f32; 4],
     /// Peak linear output relative to SDR white: 1 for SDR renders; `2^max_ev` for an HDR render
     /// ([`OutputDepth::F32Hdr`] with HDR on), which keeps values above 1 instead of clipping them.
@@ -541,7 +674,20 @@ impl FinishParams {
         if vibrance.is_some() {
             ops.ops.vibrance = 0.0;
         }
+        let vig = if effects {
+            vignette(s).map(|v| {
+                // Preserve HDR headroom when the snapshot includes an SDR-only profile that
+                // contributes to this render, including the profile Amount and any curve override.
+                let keep_headroom = peak > 1.0
+                    && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(profile_look_applied, s.profile.amount));
+                Vig { keep_headroom, ..v }
+            })
+        } else {
+            None
+        };
+        let (vig_aff, vig_size) = vig_frame(frame, s, (w, h), vig.as_ref());
         FinishParams {
+            blend_mask_colours: s.process.process() >= Process::V48,
             peak,
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
                 .then(|| ChromaBound::new(&tone)),
@@ -574,17 +720,7 @@ impl FinishParams {
                     .filter(|(_, k)| !k.is_empty())
                     .collect()
             },
-            vig: if effects {
-                // (a profile made for SDR only shapes the range up to SDR white: its photo's vignette leaves the HDR
-                // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
-                // the render: at an Amount that applies none of it, or when the photo's own point curve blocks all of
-                // it, the photo's own vignette is as without it)
-                let sdr_only = peak > 1.0
-                    && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(profile_look_applied, s.profile.amount));
-                vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
-            } else {
-                None
-            },
+            vig,
             to_out,
             out_luma: space.luma(),
             out_trc: space.trc(),
@@ -620,6 +756,8 @@ impl FinishParams {
             w,
             h,
             px_per_long,
+            vig_aff,
+            vig_size,
             view: frame.view.map_or([0.0, 0.0, w as f32, h as f32], |v| [v.x as f32, v.y as f32, v.full_w as f32, v.full_h as f32]),
         }
     }
@@ -635,12 +773,28 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
-    /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output, in HDR and where
+    /// the bake couldn't give it as sRGB does ([`Self::lut_continue_space`]) and else baked for `to_out`, with its Amount in it
+    /// ([`crate::color_table::ColorTable::bake_cube`]), or the colour table's: its raw 3D LUT in its own encoding for
+    /// an HDR extending table ([`Self::lut_extends`]), else baked for `to_out`
+    /// ([`crate::color_table::ColorTable::bake`]). It is made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        self.cube.as_ref().or_else(|| {
-            self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
-        })
+        if self.cube.is_some() && !self.cube_baked() {
+            return self.cube.as_ref();
+        }
+        let make = || {
+            if let Some((l, k)) = &self.cube {
+                return crate::color_table::ColorTable::of_cube(l.clone()).bake_cube(&self.to_out, *k);
+            }
+            let t = self.table.as_ref()?;
+            if self.lut_extends() {
+                // In HDR, apply an Extend table directly in its own space and encoding so
+                // the excess above 1 (and below 0) is carried over in the table's curve.
+                return t.table.lut().map(|l| (l, t.k as f32));
+            }
+            t.table.bake(&self.to_out, t.k, t.top(self.peak)).map(|l| (l, 1.0))
+        };
+        self.baked.get_or_init(make).as_ref()
     }
 }
 
@@ -658,6 +812,39 @@ impl FinishParams {
     /// space with before the lookup ([`crate::color_table::ClipSpace::hold`]); `None` for any other LUT.
     pub fn lut_clip_space(&self) -> Option<crate::color_table::ClipSpace> {
         self.table.as_ref().filter(|_| self.lut_clips()).map(|t| t.table.clip_space(&self.to_out))
+    }
+
+    /// Whether `lut` is an extending colour table applied directly in its own space and encoding
+    /// (an HDR render with a profile that isn't SDR-only: [`crate::color_table::Gamut::Extend`]).
+    /// In SDR, or for an SDR-only profile (whose headroom above SDR white is carried over in the
+    /// output encoding), the table is baked into the output encoding instead.
+    pub fn lut_extends(&self) -> bool {
+        self.peak > 1.0 && self.table.as_ref().is_some_and(|t| !t.sdr_only && t.table.gamut == crate::color_table::Gamut::Extend)
+    }
+
+    /// For an extending colour table in HDR ([`Self::lut_extends`]): the space matrices and
+    /// transfer curve used to apply the table's raw 3D LUT directly in its own encoding;
+    /// `None` for any other LUT.
+    pub fn lut_extend_space(&self) -> Option<crate::color_table::ExtendSpace> {
+        self.table
+            .as_ref()
+            .filter(|_| self.lut_extends())
+            .map(|t| crate::color_table::ExtendSpace { space: t.table.clip_space(&self.to_out), transfer: t.table.transfer })
+    }
+
+    /// For a `.cube` LUT in a render whose output isn't sRGB and that doesn't bake it ([`Self::cube_baked`]: HDR, or
+    /// where the bake couldn't give it as sRGB does): what applies it in sRGB, as an sRGB render has it; `None` for any other LUT.
+    pub fn lut_continue_space(&self) -> Option<crate::color_table::ContinueSpace> {
+        let apart = self.cube.is_some() && self.to_out != OutputSpace::Srgb.from_working() && !self.cube_baked();
+        apart.then(|| crate::color_table::ContinueSpace::new(&self.to_out, self.peak))
+    }
+
+    /// Whether the `.cube` LUT is baked for `to_out` ([`crate::color_table::ColorTable::bake_cube`]): an SDR render
+    /// to a space other than sRGB, with a LUT and Amount the bake can give as sRGB does
+    /// ([`crate::color_table::cube_is_baked`]). Else it is looked up as it is, in sRGB.
+    fn cube_baked(&self) -> bool {
+        let srgb = self.to_out == OutputSpace::Srgb.from_working();
+        self.cube.as_ref().is_some_and(|(l, k)| self.peak <= 1.0 && !srgb && crate::color_table::cube_is_baked(l, *k))
     }
 }
 
@@ -838,7 +1025,9 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V30
         | Process::V31
         | Process::V37
-        | Process::V41 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V41
+        | Process::V48
+        | Process::V49 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -962,13 +1151,19 @@ pub(crate) enum Stop {
     Output,
     Curve,
     Color(crate::colorops::ColorInput),
+    /// The colour entering Color Grading, after the photo's other colour tools.
+    Grading,
 }
 
-/// What a colour probe ([`Stop::Color`]) reads at the photo's colour tools, for the colour `d` that enters them; `None` for
+/// What a colour probe ([`Stop::Color`] or [`Stop::Grading`]) reads at the photo's colour tools, for the colour `d` that enters them; `None` for
 /// a render, and for a mask's Point Color, read further down.
 fn color_probe(stop: Stop, ops: &ColorOps, d: [f32; 3], l_sat: f32, l_hue: f32) -> Option<[f32; 3]> {
     use crate::colorops::ColorInput;
-    let Stop::Color(input) = stop else { return None };
+    let input = match stop {
+        Stop::Color(input) => input,
+        Stop::Grading => return Some(ops.apply(d, l_sat, l_hue)),
+        Stop::Output | Stop::Curve => return None,
+    };
     match input {
         ColorInput::Mixer => Some(d),
         ColorInput::Point => Some(ops.apply(d, 0.0, 0.0)),
@@ -1009,12 +1204,15 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     // decode or bake a profile's colour table they don't use)
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
     let lut_clip = fp.lut_clip_space();
+    let lut_extend = fp.lut_extend_space();
+    let lut_continue = fp.lut_continue_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
         (k0 as u32, k1 as u32)
     });
     let FinishParams { light, curves, vig, to_out, out_luma, grain_local, grain_base, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
+    let local_curves: Vec<_> = p.masks.iter().filter_map(|m| Some((m, m.curve.as_ref()?))).collect();
     // each evaluated mask's own Point Color samples (empty slice: none), in mask order; no list at all for a photo
     // without any, which then costs the per-pixel stage nothing
     let mut mask_points: Vec<&[PointK]> =
@@ -1022,11 +1220,12 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     if mask_points.iter().all(|k| k.is_empty()) {
         mask_points.clear();
     }
-    let [vx, vy, vw, vh] = fp.view;
+    // Dithering uses the output origin, even when the vignette follows the crop.
+    let [vx, vy, _, _] = fp.view;
     let haze = p.haze.as_deref().and_then(|map| crate::haze::Render::new(map, fp.gain, fp.expo_knee));
     let (vx_u, vy_u) = (vx.round() as usize, vy.round() as usize);
-    // the vignette belongs to the whole output frame, not to the window being drawn
-    let aspect = vw / vh;
+    let [va, vb, vc, vd, ve, vf] = fp.vig_aff;
+    let [vw, vh] = fp.vig_size;
 
     let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
     let neutral_chroma = fp.tone.chroma_lut().iter().all(|&v| v == 1.0);
@@ -1044,18 +1243,24 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         None => luminance_tone(fp, c, neutral_chroma),
     };
     let mut out = vec![T::default(); w * h];
-    // the vignette splits into a column term and a row term, so each is computed once
-    let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, aspect));
+    // For axis-aligned frames, compute each vignette column and row term once.
+    let vig_fall = vig.as_ref().map(|v| VigFalloff::new(v, vw / vh));
+    let vig_separable = vb == 0.0 && vc == 0.0;
+    let vig_axes = vig_fall.as_ref().filter(|_| vig_separable);
     let vig_cols: Vec<f32> =
-        vig_fall.as_ref().map_or_else(Vec::new, |f| (0..w).map(|x| f.axis((vx + x as f32 + 0.5) / vw * 2.0 - 1.0, true)).collect());
+        vig_axes.map_or_else(Vec::new, |f| (0..w).map(|x| f.axis((va * (x as f32 + 0.5) + ve) / vw * 2.0 - 1.0, true)).collect());
     for_rows(&mut out, w, |y, row| {
-        let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
+        let vig_row = vig_axes.map_or(0.0, |f| f.axis((vd * (y as f32 + 0.5) + vf) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
         let crystal_row = if GLOBAL_ONLY { Vec::new() } else { crystal_row(fp, y, row.len()) };
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
-            let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
+            let local = if GLOBAL_ONLY {
+                PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None }
+            } else {
+                pixel_local_terms(p, &terms, i, fp.blend_mask_colours)
+            };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
             // the scene-linear edits of a pixel, up to the tone map (`signed`: channels may lie below 0)
@@ -1096,7 +1301,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 
             // --- colour
             // A colour probe uses the same resolved ops, truncated at its target.
-            // Only the B&W mix follows the mask's saturation and hue.
+            // The B&W mix and Color Grading follow the mask's saturation and hue.
             if let Some(value) = color_probe(stop, &fp.ops, d, l_sat, l_hue) {
                 *px = store(vx_u + x, vy_u + y, value);
                 continue;
@@ -1104,9 +1309,9 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             if !GLOBAL_ONLY {
                 d = fp.ops.apply(d, l_sat, l_hue);
             }
-            if let Some((dir, amt)) = local.tint {
+            if let Some(tint) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
-                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
+                d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + tint[0], lab[2] + tint[1]]);
             }
 
             // the masks' own Point Color, in mask order, each weighted by its alpha
@@ -1118,8 +1323,15 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 
             // --- vignette (display linear, post-crop)
             if let (Some(v), Some(f)) = (vig, &vig_fall) {
-                let t = f.falloff(vig_cols.get(x).copied().unwrap_or(0.0) + vig_row);
-                d = apply_vignette(d, v, t, hdr);
+                let sum = if vig_separable {
+                    vig_cols.get(x).copied().unwrap_or(0.0) + vig_row
+                } else {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let u = (va * px + vc * py + ve) / vw * 2.0 - 1.0;
+                    let vv = (vb * px + vd * py + vf) / vh * 2.0 - 1.0;
+                    f.axis(u, true) + f.axis(vv, false)
+                };
+                d = apply_vignette(d, v, f.falloff(sum), hdr);
             }
 
             // --- gamut map to the output space (desaturate towards luminance until in range);
@@ -1167,12 +1379,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             };
             if let Some(l) = curves {
                 let e0 = e;
-                e = if hdr {
-                    // above SDR white the curves continue with slope 1 from their end point
-                    std::array::from_fn(|k| if e[k] > 1.0 { l[k].eval(1.0) + (e[k] - 1.0) } else { l[k].eval(e[k]) })
-                } else {
-                    [l[0].eval(e[0]), l[1].eval(e[1]), l[2].eval(e[2])]
-                };
+                e = eval_curves(l, e, hdr);
                 if fp.refine_sat < 1.0 {
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
@@ -1183,17 +1390,26 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, e);
                 continue;
             }
+            // --- the masks' local Curves, in mask order, each weighted by its mask
+            e = apply_local_curves(&local_curves, i, e, hdr);
             if !GLOBAL_ONLY {
                 // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at 100)
                 let grain_scale = if *grain_local { (*grain_base + local.values[17]).clamp(0.0, 1.0) } else { 1.0 };
                 e = add_grain(fp, &crystal_row, (x, y), e, grain_scale, hdr);
             }
             let e = match &p_lut {
-                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
-                Some((l, k)) => {
-                    let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
-                    [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
-                }
+                Some((l, k)) if hdr => match (&lut_continue, &lut_extend) {
+                    (Some(cube), _) => cube.apply(l, *k, e),
+                    (None, Some(ext)) => ext.apply(l, *k, e),
+                    (None, None) => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
+                },
+                Some((l, k)) => match &lut_continue {
+                    Some(cube) => cube.apply(l, *k, e),
+                    None => {
+                        let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
+                        [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
+                    }
+                },
                 None => e,
             };
             *px = store(vx_u + x, vy_u + y, warn.unwrap_or(e));
@@ -1202,7 +1418,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     out
 }
 
-/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
+/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT (for sRGB output)
 /// or a table that extends its space sees SDR values and the part above SDR white is carried
 /// over. A colour table that clips to its space (`clip`: the matrices to and from its space) gives all there is: its
 /// bake covers its own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],
@@ -1469,12 +1685,13 @@ fn global_tone_deltas(
 
 struct PixelLocalTerms {
     values: [f32; MASK_SUMS],
-    tint: Option<([f32; 3], f32)>,
+    tint: Option<[f32; 2]>,
 }
 
-fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) -> PixelLocalTerms {
+fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize, blend_colours: bool) -> PixelLocalTerms {
     let mut values = [0.0; MASK_SUMS];
     let mut tint = None;
+    let mut longest = 0.0_f32;
     for (mask, terms) in p.masks.iter().zip(terms) {
         let alpha = mask.alpha.data[index];
         if alpha <= 0.0 {
@@ -1484,7 +1701,23 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
             *sum += alpha * term;
         }
         if terms[MASK_SUMS] > 0.0 {
-            tint = Some(([terms[MASK_SUMS + 1], terms[MASK_SUMS + 2], 0.0], alpha * terms[MASK_SUMS + 3]));
+            let amount = alpha * terms[MASK_SUMS + 3];
+            let shift = [terms[MASK_SUMS + 1] * 0.08 * amount, terms[MASK_SUMS + 2] * 0.08 * amount];
+            if blend_colours {
+                longest = longest.max(shift[0].hypot(shift[1]));
+                let sum = tint.get_or_insert([0.0; 2]);
+                sum[0] += shift[0];
+                sum[1] += shift[1];
+            } else {
+                tint = Some(shift);
+            }
+        }
+    }
+    if blend_colours && let Some(sum) = tint.as_mut() {
+        let length = sum[0].hypot(sum[1]);
+        if length > longest {
+            let scale = longest / length;
+            *sum = [sum[0] * scale, sum[1] * scale];
         }
     }
     PixelLocalTerms { values, tint }
