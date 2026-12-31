@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Convert Negative and Edit point to each other
+- With a conversion on, Convert Negative says that its edits are for the conversion and that further settings are in
+  Edit. On a converted photo the Edit panel says "Converted from a negative", and **Conversion Settings** opens the
+  conversion again.
+
 ### A folder made with New Folder on Disk… appears in Folders at once
 - Right-click a folder, choose New Folder on Disk…, name it and Create: the new folder now has its own row in Folders
   straight away, with 0 photos, and the sidebar scrolls to it (it is not chosen, so the photos you selected to move
@@ -255,6 +260,15 @@
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 49)
+- Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
+  as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
+  This is rendering process 49: photos already in your library keep their look until you choose Photo ▸ Update to
+  Current Process. It needs the original file: while that is offline, anything newly rendered from the photo's Smart
+  Preview has the brightness it had before. DNG files don't get it, so Convert
+  to DNG and Copy as DNG keep the raw of such a photo and say why, and a DNG export warns. See
+  [The default base curve](default-tone.md).
 
 ### Vibrance on raw photos acts much as in Lightroom (process 41)
 - To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
@@ -610,6 +624,10 @@
   export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
   unchanged (issue #7331).
 
+### Reading a folder's metadata keeps edits made meanwhile to virtual copies
+- While `folder.readMetadata` reads a folder in the background, an edit of a virtual copy whose photo's file has changed
+  no longer disappears when the read ends (issue #7445).
+
 ### Find Missing Photos can be stopped
 - The searches for missing photos, in a folder and on the other drives, have a ✕ in the activity stack. It ends the search
   at once, also when a network share doesn't answer, which used to refuse every further search until LightCraft was
@@ -619,6 +637,18 @@
 - With two photos of the same content, one of them in Recently Deleted, importing another copy of the file could offer to
   restore the deleted one and bring it back next to the photo that was there all along. The file now counts as a
   duplicate of the photo in use, in the import review and in the import (issue #7471).
+
+### A batch of commands stops when the editor doesn't open
+- For agents and scripts: when **Edit In** made its copies but the editor didn't open them, or a photo got no copy, a
+  batch counted the step as done and went on. The same went for **Open Original** when the editor didn't open some of
+  the files. The MCP `command_batch` tool, `lightcraft-cli run` and `lightcraft-cli snapshot` now count such a step as
+  failed and keep its result, which names what was copied or opened. `command_batch` and `run` stop there unless told to
+  go on; `snapshot` goes on and exits non-zero (issue #7405).
+
+### Reading a camera again keeps a library photo's original
+- A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
+  was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
+  link to that folder. Such a file is now recognised as in use and left alone (issue #7088).
 
 ## 0.24.0 (2026-12-24)
 
