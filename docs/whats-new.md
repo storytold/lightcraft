@@ -756,6 +756,9 @@
   you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
   preview without a word. A notice now says so, why, and how to try again (issue #7342).
 
+### See where you are in the photos
+The bottom bar shows which photo of the grid and filmstrip is active, such as 612 / 1807. It follows the sort order and the filter, and is left out when the window is too narrow for it.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
