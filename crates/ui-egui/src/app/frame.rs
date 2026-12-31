@@ -216,7 +216,8 @@ impl LightcraftApp {
             self.ui.auto_import_error = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(folder) = self.session.import_defaults.auto_folder.clone() {
+        if let Some(walk) = lightcraft_engine::cmd::library::AutoImportWalk::of(&self.session) {
+            use lightcraft_engine::cmd::library::{AutoImportListing, AutoImportWalk};
             const LABEL: &str = "Auto Import";
             if now - self.ui.auto_import_at >= 3.0
                 && !import::running(self)
@@ -229,20 +230,23 @@ impl LightcraftApp {
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
-                let listed = folder.clone();
-                let work = move || lightcraft_engine::cmd::library::list_auto_import_folder(&listed);
-                let done = move |app: &mut LightcraftApp, _ctx: &egui::Context, listing: Result<Vec<(String, u64)>, String>| {
-                    // the watched folder changed while this one was listed: its result is for nothing on screen
-                    if app.session.import_defaults.auto_folder.as_ref() != Some(&folder) {
+                let listed = walk.clone();
+                let work = move || listed.list();
+                let done = move |app: &mut LightcraftApp, ctx: &egui::Context, listing: Result<AutoImportListing, String>| {
+                    // the watched folder, Include subfolders or the library changed while this one was listed: its
+                    // result is for nothing on screen
+                    if AutoImportWalk::of(&app.session).as_ref() != Some(&walk) {
                         return;
                     }
+                    let folder = walk.folder;
                     let mut listing = match listing {
                         Ok(l) => {
                             if app.ui.auto_import_error.as_ref().is_some_and(|(f, _)| *f == folder) {
                                 app.ui.auto_import_error = None;
                                 log::info!("auto import: the watched folder can be read again: {folder}");
                             }
-                            l
+                            import::auto_warnings(app, ctx, l.warnings);
+                            l.files
                         }
                         // removed, renamed, unmounted or not allowed: said once, not every few seconds
                         Err(e) => {
@@ -265,6 +269,8 @@ impl LightcraftApp {
                     if import::running(app) || synchronizing || app.lightroom.is_some() || downloading {
                         return;
                     }
+                    // (a file that was tried is not tried again: a large folder's are not handed over every time)
+                    listing.retain(|(path, _)| app.session.auto_import_seen.get(path) != Some(&u64::MAX));
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
                     let p = serde_json::json!({"listing": listing, "start": false});
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };

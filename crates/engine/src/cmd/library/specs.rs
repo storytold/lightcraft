@@ -1,6 +1,6 @@
 use super::filters::{covers_other_disks, merge_rules, moved_loop_in, smart_loop_in, view_rules};
 use super::gps::parse_gps;
-use super::import::{import_batch_done, import_finished, import_params, list_auto_import_folder, missing_date, organization};
+use super::import::{AutoImportWalk, import_batch_done, import_finished, import_params, missing_date, organization};
 use super::selection::{
     album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
     in_custom_album, mark_deleted, mark_deleted_with, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion,
@@ -1816,7 +1816,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Import Settings",
             [],
             None,
-            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), organize?: date | month | yearMonth | flat | a folder template as for library.import (except {event}), missingDate?: file | unknown | zero, album?: name | null} — a watched folder whose new photos are added as they arrive. Date presets support linked calendar folders. Custom templates must stay within the resolved Originals folder (library.autoImportScan; the app scans every few seconds) → the settings",
+            "{folder?: path | null (off), copy?: bool (copy into the library's Originals, else add in place), organize?: date | month | yearMonth | flat | a folder template as for library.import (except {event}), missingDate?: file | unknown | zero, album?: name | null, subfolders?: bool (also the photos in its subfolders, 16 levels deep at most; hidden folders, links to folders and the library's own folders are left out)} — a watched folder whose new photos are added as they arrive. Date presets support linked calendar folders. Custom templates must stay within the resolved Originals folder (library.autoImportScan; the app scans every few seconds) → the settings",
             always,
             |s, p| {
                 if let crate::import::Organize::Template(t) = organization("library.autoImport", p)?
@@ -1836,6 +1836,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(c) = p.get("copy").and_then(Value::as_bool) {
                     s.import_defaults.auto_copy = c;
                 }
+                if let Some(b) = p.get("subfolders").and_then(Value::as_bool) {
+                    s.import_defaults.auto_subfolders = b;
+                }
                 if p.get("organize").is_some() {
                     s.import_defaults.auto_organize = str_param(p, "organize").map(str::to_owned);
                 }
@@ -1847,19 +1850,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 s.save_prefs_or_undo(|s| s.import_defaults = before)?;
                 let d = &s.import_defaults;
-                Ok(json!({"folder": d.auto_folder, "copy": d.auto_copy, "album": d.auto_album,
+                Ok(json!({"folder": d.auto_folder, "subfolders": d.auto_subfolders, "copy": d.auto_copy, "album": d.auto_album,
                           "organize": d.auto_organize.as_deref().unwrap_or("date"), "missingDate": d.auto_missing_date}))
             }
         ),
+        // (the app calls this every few seconds with all the folder's files: the journal keeps only the calls that find
+        // something, without that list)
         cmd!(
-            "library.autoImportScan",
+            query "library.autoImportScan",
             "Auto Import Now",
             [],
             None,
-            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return `import` to pass unchanged to `library.import` in this session, including the watchBatch reservation for copies)} — add the watched folder's new photos (partial files wait, failed copies can be retried) → {imported, folder, failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
+            "{listing?: [[path, size]] (the folder as listed by the caller, e.g. on a worker thread), start?: bool (false: return `import` to pass unchanged to `library.import` in this session, including the watchBatch reservation for copies)} — add the watched folder's new photos (partial files wait, failed copies can be retried) → {imported, folder, subfolders, listingWarnings?: [text] (what a listing with subfolders left out), failed?: [[path, error]], warnings?: [{path, code, profile?, mode?, fields?}], import?}",
             always,
             |s, p| {
-                let Some(folder) = s.import_defaults.auto_folder.clone() else { return Ok(json!({"imported": [], "folder": null})) };
+                let Some(walk) = AutoImportWalk::of(s) else { return Ok(json!({"imported": [], "folder": null})) };
+                let mut result = json!({"imported": [], "folder": walk.folder, "subfolders": walk.subfolders});
                 // only files that stopped growing: a file still being written is left for later
                 let known: std::collections::HashSet<String> = s
                     .catalog
@@ -1872,7 +1878,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 // the folder's files and sizes: listed here, or already listed on a worker thread (the app)
                 let listing: Vec<(String, u64)> = match p.get("listing").and_then(Value::as_array) {
                     Some(l) => l.iter().filter_map(|e| Some((e.get(0)?.as_str()?.to_string(), e.get(1)?.as_u64()?))).collect(),
-                    None => list_auto_import_folder(&folder).map_err(|e| bad("library.autoImportScan", e))?,
+                    None => {
+                        let listed = walk.list().map_err(|e| bad("library.autoImportScan", e))?;
+                        if !listed.warnings.is_empty() {
+                            result["listingWarnings"] = json!(listed.warnings.iter().map(ToString::to_string).collect::<Vec<_>>());
+                        }
+                        listed.files
+                    }
                 };
                 let mut fresh = Vec::new();
                 for (ps, size) in listing {
@@ -1889,8 +1901,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 }
                 if fresh.is_empty() {
-                    return Ok(json!({"imported": [], "folder": folder}));
+                    return Ok(result);
                 }
+                let mut call = p.clone();
+                if let Some(o) = call.as_object_mut() {
+                    o.remove("listing");
+                }
+                s.record_call("library.autoImportScan", call);
                 let mode = if s.import_defaults.auto_copy { "copy" } else { "add" };
                 // a photo deleted from the library doesn't come back on its own because its file
                 // is still in the watched folder (a copy's source is not a known path)
@@ -1917,14 +1934,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 if p.get("start").and_then(Value::as_bool) == Some(false) {
                     // the caller imports them (the app: on a worker thread)
-                    return Ok(json!({"imported": [], "folder": folder, "import": params}));
+                    result["import"] = params;
+                    return Ok(result);
                 }
                 let sel = s.selection.clone();
                 let r = s.execute("library.import", &params);
                 // arriving photos don't take over the selection
                 s.selection = sel;
                 let r = r?;
-                let mut result = json!({"imported": r["imported"], "folder": folder});
+                result["imported"] = r["imported"].clone();
                 if r["failed"].as_array().is_some_and(|files| !files.is_empty()) {
                     result["failed"] = r["failed"].clone();
                 }

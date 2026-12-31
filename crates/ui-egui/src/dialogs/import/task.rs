@@ -1,6 +1,7 @@
 use super::scan::{busy_importing, importing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
 use crate::{auto_import_undo_tag, strip_auto_import_undo_tag};
+use lightcraft_engine::cmd::library::AutoImportWarning;
 
 /// Most files prepared in one frame in the browser build, the size of [`lightcraft_engine::import::batch_size`] there.
 /// The build has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`] runs on the UI thread, and a
@@ -165,6 +166,41 @@ impl AutoRetries {
             true
         });
     }
+}
+
+/// `warning` in the interface's language.
+pub(crate) fn auto_warning_text(warning: &AutoImportWarning) -> String {
+    match warning {
+        AutoImportWarning::Unreadable { folder, error } => {
+            crate::i18n::tr_format!("Auto Import can't read everything in {folder}: {error}", folder = folder, error = error)
+        }
+        AutoImportWarning::Unexamined { count } => {
+            crate::i18n::tr_format!("Auto Import skipped {count} files or folders it couldn't examine", count = count)
+        }
+        AutoImportWarning::NotUnicode { count } => {
+            crate::i18n::tr_format!("Auto Import skipped {count} photos whose names aren't valid Unicode", count = count)
+        }
+        AutoImportWarning::Stopped { levels, entries } => crate::i18n::tr_format!(
+            "Auto Import didn't look through every subfolder: it goes {levels} levels deep and through {entries} files and folders at most",
+            levels = levels,
+            entries = entries
+        ),
+    }
+}
+
+/// Keep what a listing of the watched folder left out for Settings, and say it once, not every few seconds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn auto_warnings(app: &mut LightcraftApp, ctx: &egui::Context, warnings: Vec<AutoImportWarning>) {
+    if app.ui.auto_import_warnings == warnings {
+        return;
+    }
+    for warning in &warnings {
+        log::warn!("{warning}");
+    }
+    if let Some(first) = warnings.first() {
+        app.toast(ctx, auto_warning_text(first));
+    }
+    app.ui.auto_import_warnings = warnings;
 }
 
 impl ImportTask {

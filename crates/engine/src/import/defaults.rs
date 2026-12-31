@@ -47,6 +47,8 @@ pub struct ImportDefaults {
     /// copied into the library's Originals instead of added in place when `auto_copy`, and an
     /// album they go to.
     pub auto_folder: Option<String>,
+    /// Auto import also looks in the watched folder's subfolders (off: its top level only).
+    pub auto_subfolders: bool,
     pub auto_copy: bool,
     /// The same preset or folder template as manual import. Older libraries file by day.
     pub auto_organize: Option<String>,

@@ -1201,6 +1201,40 @@ fn auto_import_notes_a_watched_folder_it_cannot_read() {
     assert!(h.step_until(T, |h| photos(h) == 1), "and the photo arrives");
 }
 
+/// Include Subfolders turned off while the subfolders are being listed: what that listing found in them is not imported.
+#[test]
+fn auto_import_drops_a_listing_made_before_subfolders_were_turned_off() {
+    let dir = Scratch::new("auto-stale");
+    let mut h = app(&dir);
+    std::fs::create_dir_all(dir.path("watch/sub")).unwrap();
+    write_png(&dir.path("watch/sub/n.png"), 3);
+    h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
+    h.app.session.import_defaults.auto_subfolders = true;
+    assert!(h.step_until(T, |h| h.app.tasks.is_running("Auto Import")));
+    h.app.session.import_defaults.auto_subfolders = false;
+    assert!(h.step_until(T, |h| !h.app.tasks.is_running("Auto Import")));
+    assert!(h.app.session.auto_import_seen.is_empty(), "{:?}", h.app.session.auto_import_seen);
+    h.app.session.import_defaults.auto_subfolders = true;
+    assert!(h.step_until(T, |h| photos(h) == 1), "on again, it arrives");
+    h.app.session.import_defaults.auto_folder = None;
+}
+
+/// What a listing left out is said once, not every few seconds, and again when it changes.
+#[test]
+fn auto_import_says_once_what_it_left_out() {
+    use lightcraft_engine::cmd::library::AutoImportWarning;
+    let dir = Scratch::new("auto-warned");
+    let mut h = app(&dir);
+    let ctx = h.view.ctx.clone();
+    let mut said = |folder: &str| {
+        h.app.ui.toast = None;
+        let warning = AutoImportWarning::Unreadable { folder: folder.into(), error: "denied".into() };
+        crate::import::auto_warnings(&mut h.app, &ctx, vec![warning]);
+        h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains(folder))
+    };
+    assert_eq!([said("one"), said("one"), said("two")], [true, false, true]);
+}
+
 #[test]
 fn import_example_keeps_the_missing_capture_date_after_another_scan() {
     let dir = Scratch::new("example-date");
