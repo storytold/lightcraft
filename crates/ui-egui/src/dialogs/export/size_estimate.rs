@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{
-    ExportOptions, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob, TOO_LARGE,
-    UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
+    ExportOptions, MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob,
+    TOO_LARGE, UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 use serde_json::Value;
 
@@ -19,9 +19,6 @@ const SETTLE: f64 = 0.6;
 
 /// How long an estimate there was no memory for, or an original to download, waits before it is tried again (seconds).
 const RETRY: f64 = 5.0;
-
-/// How many times it is tried again for memory: memory that hasn't come free by then is not about to.
-const RETRIES: u32 = 6;
 
 /// The estimate's own failure to finish.
 const STOPPED: &str = "the estimate stopped";
@@ -83,13 +80,11 @@ impl Sizing {
 
     /// Take `result` at `now`, of a job that has `left` photos out: what is shown, and whether it is tried again.
     fn take(&mut self, result: Result<SizeEstimate, String>, left: Option<Box<SizeJob>>, now: f64) {
-        let refused = |why: &str| match &result {
-            Err(e) => e == why,
-            Ok(_) => left.as_ref().is_some_and(|job| job.waits_for(why)),
-        };
-        let busy = self.tries < RETRIES && refused(NO_MEMORY);
-        // (a download can happen at any time, and only the worker may ask the disk whether it has)
-        let retry = busy || refused(ONLINE_ONLY);
+        let refused = |why: &str| matches!(&result, Err(e) if e == why);
+        let busy = self.tries < MEMORY_RETRIES && refused(NO_MEMORY);
+        // (a download can happen at any time, and only the worker may ask the disk whether it has; a job that left photos
+        // out counts its own tries for memory)
+        let retry = busy || refused(ONLINE_ONLY) || (result.is_ok() && left.is_some());
         self.tries += u32::from(busy);
         self.left = left.filter(|_| retry && result.is_ok());
         (self.again, self.done, self.run) = (retry.then_some(now + RETRY), Some(result), None);

@@ -65,6 +65,10 @@ pub struct SizeJob {
     limit: Option<u64>,
     /// Whether a file is online only in a cloud folder ([`crate::media::Media::online_only`]).
     online_only: fn(&std::path::Path) -> bool,
+    /// Whether a render of so many bytes may start now ([`room`]).
+    room: fn(usize) -> Result<(), &'static str>,
+    /// How many runs left a photo out for memory.
+    short: u32,
 }
 
 /// Why there is no estimate, besides the errors the export itself would give.
@@ -127,6 +131,8 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         photos: photos.len(),
         limit: o.limit_kb.filter(|_| o.format == ExportFormat::Jpeg).map(|kb| u64::from(kb) * 1024),
         online_only: session.media.online_only,
+        room,
+        short: 0,
     };
     if o.format == ExportFormat::Original {
         if photos.iter().any(|p| p.file_size == 0) {
@@ -150,6 +156,9 @@ pub const NO_MEMORY: &str = "there is not enough free memory to work it out";
 /// Why [`SizeJob::run`] did not render, however much memory is free: it is not worth another try.
 pub const TOO_LARGE: &str = "the photo is too large to work it out";
 
+/// How many times an estimate is worth trying again for memory: memory that hasn't come free by then is not about to.
+pub const MEMORY_RETRIES: u32 = 6;
+
 /// Whether `e` is only the estimate's refusal: the export itself would write the file, so the rest can stand for it.
 /// Any other error is the export's own, and there is no file to count.
 fn unmeasured(e: &str) -> bool {
@@ -167,13 +176,18 @@ fn fits(weight: usize, available: Option<u64>, total: Option<usize>, shared: usi
     }
 }
 
+/// [`fits`], for the memory there is now.
+fn room(weight: usize) -> Result<(), &'static str> {
+    fits(weight, crate::memory::available_ram(), crate::memory::addressable_ram(), crate::memory::export_gate().usage().1)
+}
+
 impl SizeJob {
     /// Export the samples in memory, one at a time, each holding its share of the export memory limit, and project the
     /// rest from those done so far. `progress` gets each projection but the last, which is the answer. `None` when
     /// `cancel` was set before a render began (one under way finishes). An error when a render fails as the export's
     /// would, or when nothing is measured yet and the estimate may not render (nobody asked for this render); a later
     /// photo it may not render is left out. Where that can change ([`SizeJob::waits_for`]), running the job again renders
-    /// the photos left out and no other.
+    /// the photos left out and no other; those left out for memory only [`MEMORY_RETRIES`] times.
     pub fn run(&mut self, cancel: &AtomicBool, mut progress: impl FnMut(SizeEstimate)) -> Result<Option<SizeEstimate>, String> {
         if self.samples.is_empty() && self.sampled == 0 {
             return Ok(Some(SizeEstimate { bytes: self.known, photos: self.photos, sampled: 0, basis: SizeBasis::Originals }));
@@ -186,7 +200,7 @@ impl SizeJob {
                 told = self.sampled;
                 progress(self.so_far());
             }
-            let _held = match allowed(&sample, cancel, self.online_only) {
+            let _held = match allowed(&sample, cancel, self.online_only, self.room) {
                 Ok(Some(held)) => held,
                 Ok(None) => return Ok(None),
                 Err(why) if self.sampled == 0 => return Err(why.into()),
@@ -205,6 +219,13 @@ impl SizeJob {
                 }
                 Err(e) if self.sampled == 0 || !unmeasured(&e) => return Err(e),
                 Err(_) => {}
+            }
+        }
+        if self.waits_for(NO_MEMORY) {
+            self.short += 1;
+            // (dropped, or a photo that waits for its download would have them tried for as long)
+            if self.short > MEMORY_RETRIES {
+                self.waiting.retain(|(_, _, why)| *why != NO_MEMORY);
             }
         }
         Ok(Some(self.so_far()))
@@ -234,13 +255,14 @@ fn allowed(
     sample: &PreparedExport,
     cancel: &AtomicBool,
     online_only: fn(&std::path::Path) -> bool,
+    room: fn(usize) -> Result<(), &'static str>,
 ) -> Result<Option<crate::memory::Permit<'static>>, &'static str> {
     // reading it would download it, and nobody asked for that
     if sample.original_read().is_some_and(|path| online_only(std::path::Path::new(path))) {
         return Err(ONLINE_ONLY);
     }
     let Some(held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
-    fits(sample.weight, crate::memory::available_ram(), crate::memory::addressable_ram(), crate::memory::export_gate().usage().1)?;
+    room(sample.weight)?;
     Ok(Some(held))
 }
 
@@ -430,6 +452,49 @@ mod tests {
         std::fs::write(dir.join("one.jpg"), &jpeg).unwrap();
         assert_eq!((all, waits), (estimate(&mut s, &ids, &o), false));
         assert_eq!((all.sampled, all.basis), (3, SizeBasis::Measured));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A photo that waits for its download is looked at for as long as it takes; one left out for memory beside it is
+    /// not, and stays out when the download comes.
+    #[test]
+    fn a_download_waited_for_does_not_keep_trying_for_memory() {
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("lc-estimate-both-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::Session::with_demo().with_fs();
+        s.media.online_only = |file| file.with_extension("cloud").is_file();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(3).collect();
+        let jpeg = export_photo(&mut s, ids[0], &ExportOptions::default(), 1).unwrap().bytes;
+        let file = dir.join("cloud.jpg");
+        std::fs::write(&file, &jpeg).unwrap();
+        std::fs::write(dir.join("cloud.cloud"), []).unwrap();
+        let source = lightcraft_catalog::Source::File { path: file.to_string_lossy().into_owned() };
+        s.catalog.apply(lightcraft_catalog::Op::Relink { id: ids[2], file_name: "cloud.jpg".into(), source, format: None, kind: None }).unwrap();
+        let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
+        let mut job = prepare_size_estimate(&mut s, &ids, &o).unwrap();
+        // no memory for the second photo, told by its weight
+        job.samples[1].0.weight = 7;
+        job.room = |weight| {
+            if weight != 7 {
+                return Ok(());
+            }
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            Err(NO_MEMORY)
+        };
+        let mut run = || {
+            let size = job.run(&AtomicBool::new(false), |_| ()).unwrap().unwrap();
+            (size.sampled, job.waits_for(NO_MEMORY), job.waits_for(ONLINE_ONLY))
+        };
+        assert_eq!(run(), (1, true, true));
+        for _ in 0..MEMORY_RETRIES + 3 {
+            run();
+        }
+        let asked = ASKED.load(Ordering::Relaxed);
+        assert_eq!(run(), (1, false, true));
+        std::fs::remove_file(dir.join("cloud.cloud")).unwrap();
+        assert_eq!(run(), (2, false, false), "the downloaded one alone");
+        assert_eq!(ASKED.load(Ordering::Relaxed), asked, "not asked for again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
