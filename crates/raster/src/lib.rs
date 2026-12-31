@@ -2,7 +2,8 @@
 //!
 //! - [`Image<T>`]: interleaved, row-major pixels (`Rgb32f = Image<[f32; 3]>`, `Rgba8 = Image<[u8; 4]>`,
 //!   `Plane = Image<f32>`).
-//! - Resampling ([`resample`]): separable Lanczos-3 / Mitchell / box, rayon-parallel.
+//! - Resampling ([`resample`]): separable Lanczos-3 / Mitchell / box, rayon-parallel; point sampling for warps
+//!   ([`sample`]: Lanczos-3 held to its neighbours' range).
 //! - Blur ([`blur`]): separable Gaussian via repeated box filters (O(1) per pixel in the radius).
 //! - Morphology ([`morph`]): square min / max filters (van Herk / Gil-Werman, O(1) per pixel in the radius).
 //! - [`Histogram`] of display-encoded RGB + luminance.
@@ -13,6 +14,8 @@ pub mod blur;
 pub mod histogram;
 pub mod morph;
 pub mod resample;
+pub mod sample;
+pub mod scope;
 
 pub use histogram::{HdrBins, Histogram};
 
@@ -200,22 +203,59 @@ impl<T: Copy + Default> Image<T> {
         }
         out
     }
-    /// Apply an EXIF orientation (stored → displayed).
-    /// [`Self::oriented`] without a copy when `o` is the identity.
-    pub fn into_oriented(self, o: lightcraft_geom::Orientation) -> Self {
+    /// Apply an EXIF orientation, keeping the existing buffer for the identity.
+    pub fn into_oriented(self, o: lightcraft_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
         if o == lightcraft_geom::Orientation::Normal { self } else { self.oriented(o) }
     }
 
-    pub fn oriented(&self, o: lightcraft_geom::Orientation) -> Self {
-        let (flip, turns) = o.to_parts();
-        let mut img = if flip { self.flip_h() } else { self.clone() };
-        match turns {
-            1 => img = img.rotate_cw(),
-            2 => img = img.rotate_180(),
-            3 => img = img.rotate_180().rotate_cw(),
-            _ => {}
+    /// Map display pixels back to the stored image, writing each output pixel once.
+    pub fn oriented(&self, o: lightcraft_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
+        use lightcraft_geom::Orientation::*;
+        if o == Normal {
+            return self.clone();
         }
-        img
+        let (w, h) = (self.width, self.height);
+        let swaps_axes = matches!(o, Transpose | Rotate90 | Transverse | Rotate270);
+        let (ow, oh) = if swaps_axes { (h, w) } else { (w, h) };
+        let mut out = Self::new(ow, oh);
+        const TILE: usize = 32;
+        // A worker owns a band of rows; visit a tile at a time to reuse source cache lines.
+        par_rows(&mut out.data, ow.saturating_mul(TILE), |band, pixels| {
+            for x0 in (0..ow).step_by(TILE) {
+                for (dy, row) in pixels.chunks_mut(ow).enumerate() {
+                    let y = band * TILE + dy;
+                    for (dx, pixel) in row[x0..ow.min(x0 + TILE)].iter_mut().enumerate() {
+                        let x = x0 + dx;
+                        let (sx, sy) = oriented_source(o, w, h, x, y);
+                        *pixel = self.get(sx, sy);
+                    }
+                }
+            }
+        });
+        out
+    }
+}
+
+/// The pixel of a stored `w` × `h` image that [`Image::oriented`] shows at `(x, y)` of its output, for
+/// reading a few oriented pixels without making the whole picture. `(x, y)` must be inside the output.
+#[inline]
+pub fn oriented_source(o: lightcraft_geom::Orientation, w: usize, h: usize, x: usize, y: usize) -> (usize, usize) {
+    use lightcraft_geom::Orientation::*;
+    match o {
+        Normal => (x, y),
+        FlipH => (w - 1 - x, y),
+        Rotate180 => (w - 1 - x, h - 1 - y),
+        FlipV => (x, h - 1 - y),
+        Transpose => (y, x),
+        Rotate90 => (y, h - 1 - x),
+        Transverse => (w - 1 - y, h - 1 - x),
+        Rotate270 => (w - 1 - y, x),
     }
 }
 
@@ -265,6 +305,27 @@ impl Rgba8 {
             return None;
         }
         Some(Self { width, height, data: bytes.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect() })
+    }
+
+    /// Build an image from exactly `width * height` RGBA pixels.
+    ///
+    /// This copies each pixel once, straight into the image's own buffer, so a caller that already
+    /// holds a pixel array (an egui `ColorImage`, say) does not need a second full byte vector.
+    /// `None` for a zero or overflowing size, or a pixel count that is not exactly `width * height`.
+    pub fn from_pixels(width: usize, height: usize, pixels: impl IntoIterator<Item = [u8; 4]>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = width.checked_mul(height)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(expected).ok()?;
+        for (i, pixel) in pixels.into_iter().enumerate() {
+            if i == expected {
+                return None;
+            }
+            data.push(pixel);
+        }
+        (data.len() == expected).then_some(Self { width, height, data })
     }
     /// Linear Rec.709/sRGB primaries float image from 8-bit sRGB.
     pub fn to_linear(&self) -> Rgb32f {
@@ -329,12 +390,12 @@ mod tests {
 
     #[test]
     fn orientation_matches_geom_mapping() {
-        let img = Image::<u32>::from_fn(5, 3, |x, y| (y * 10 + x) as u32);
+        let img = Image::<u32>::from_fn(65, 37, |x, y| (y * 65 + x) as u32);
         for v in 1..=8 {
             let o = Orientation::from_exif(v);
             let out = img.oriented(o);
-            for (sx, sy) in [(0usize, 0usize), (4, 0), (2, 1), (0, 2)] {
-                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 5.0, 3.0);
+            for (sx, sy) in (0..37).flat_map(|y| (0..65).map(move |x| (x, y))) {
+                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 65.0, 37.0);
                 assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v}");
             }
         }
@@ -353,5 +414,16 @@ mod tests {
         let img = Rgba8::from_fn(16, 16, |x, y| [(x * 16) as u8, (y * 16) as u8, 7, 255]);
         assert_eq!(img.to_linear().to_srgb8(), img);
         assert_eq!(Rgba8::from_bytes(16, 16, &img.as_bytes()).unwrap(), img);
+    }
+
+    #[test]
+    fn from_pixels_requires_exactly_the_stated_pixels() {
+        let img = Rgba8::from_fn(4, 3, |x, y| [x as u8, y as u8, 9, 255]);
+        let rebuilt = Rgba8::from_pixels(4, 3, img.as_bytes().as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2], p[3]])).unwrap();
+        assert_eq!(rebuilt, img);
+        assert!(Rgba8::from_pixels(4, 3, vec![[0, 0, 0, 0]; 11]).is_none(), "too few pixels");
+        assert!(Rgba8::from_pixels(4, 3, vec![[0, 0, 0, 0]; 13]).is_none(), "too many pixels");
+        assert!(Rgba8::from_pixels(0, 3, std::iter::empty()).is_none());
+        assert!(Rgba8::from_pixels(usize::MAX, 2, std::iter::empty()).is_none());
     }
 }

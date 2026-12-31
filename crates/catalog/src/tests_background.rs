@@ -168,7 +168,7 @@ fn background_snapshot_keeps_edits_made_while_it_runs() {
 fn failed_background_snapshot_loses_nothing_and_retries_later() {
     let g = Gated::new();
     let (mut j, mut live, _) = Journal::open(Box::new(g.clone())).unwrap();
-    j.policy = SnapshotPolicy { max_records: 10, max_bytes: u64::MAX };
+    j.policy = SnapshotPolicy { max_records: 10, max_bytes: u64::MAX, snapshot_share: 0, ..Default::default() };
     for k in 0..12 {
         edit(&mut j, &mut live, k);
     }
@@ -269,9 +269,10 @@ fn fs_store_background_snapshot() {
     }
     // a previous crash mid-snapshot left a partial temp file
     std::fs::write(dir.join(format!("{SNAPSHOT}.tmp")), b"{\"format\":\"lightcraft-catal").unwrap();
+    // (closed first: its log thread writes what was handed over)
+    drop(j);
     let (mut j2, c2, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
     assert_eq!((c2.to_snapshot(), r.snapshot_seq), (live.to_snapshot(), 0));
-    drop(j);
     let n = j2.seq();
     j2.snapshot_in_background(&live).unwrap();
     for k in 200..260 {

@@ -16,7 +16,6 @@ use std::time::Duration;
 use bytemuck::{Pod, Zeroable};
 use lightcraft_faces::net::program::{Arg, Binary, INPUT, Op, Program, Unary};
 use lightcraft_faces::net::{Accelerator, ConvJob};
-use wgpu::util::DeviceExt;
 
 /// Longest wait for one convolution before the device is given up on.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,6 +54,8 @@ struct Ops {
 }
 
 static DEV: OnceLock<Result<Dev, String>> = OnceLock::new();
+/// Makes the callers of [`DEV`] take turns creating it.
+static DEV_TURN: Mutex<()> = Mutex::new(());
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static BROKEN_WHY: Mutex<Option<String>> = Mutex::new(None);
 
@@ -63,12 +64,25 @@ fn mark_broken(why: &str) {
     if w.is_none() {
         *w = Some(why.to_string());
     }
+    drop(w);
     BROKEN.store(true, Ordering::Relaxed);
+    // A waiter checks the flag and starts waiting while it holds PACE, so taking PACE here (after the store)
+    // means it has either seen the flag or is already waiting when the notification goes out.
+    drop(PACE.lock().unwrap_or_else(PoisonError::into_inner));
+    // wake the workers queued for a turn so they see it now
+    PACE_FREED.notify_all();
 }
 
 /// Why the GPU stopped being used for faces (a device error), if it did.
 pub fn broken_reason() -> Option<String> {
     BROKEN.load(Ordering::Relaxed).then(|| BROKEN_WHY.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(|| "device error".into()))
+}
+
+fn check_device() -> Result<(), String> {
+    match broken_reason() {
+        Some(why) => Err(format!("the GPU is not used any more: {why}")),
+        None => Ok(()),
+    }
 }
 
 fn dev() -> Result<&'static Dev, String> {
@@ -82,14 +96,16 @@ fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or("the app is closing")?),
     };
-    DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
+    // (a creation refused because another one given up on is still in the driver is returned as it
+    // is and not remembered: `init::once`)
+    crate::init::once(&DEV, &DEV_TURN, create_device)?.as_ref().map_err(|e| e.clone())
 }
 
-fn create_device() -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
-    crate::backend::with_init_marker(backends, || {
-        std::panic::catch_unwind(|| make_device(backends)).unwrap_or_else(|_| Err("device creation panicked".into()))
-    })
+/// The device, or why a creation was refused (not tried: nothing to remember).
+fn create_device() -> Result<Result<Dev, String>, String> {
+    let Some(backends) = crate::backend::compute_backends() else { return Ok(Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into())) };
+    // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
+    crate::init::try_create(backends, move || make_device(backends))
 }
 
 fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -102,25 +118,7 @@ fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntr
 }
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends;
-    desc.backend_options = crate::backend::backend_options();
-    desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-    let instance = wgpu::Instance::new(desc);
-    let wanted = std::env::var("LIGHTCRAFT_GPU_ADAPTER").ok().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    let adapter = match &wanted {
-        Some(w) => pollster::block_on(instance.enumerate_adapters(backends))
-            .into_iter()
-            .find(|a| {
-                let i = a.get_info();
-                i.device_type != wgpu::DeviceType::Cpu && i.name.to_lowercase().contains(w.as_str())
-            })
-            .ok_or_else(|| format!("no GPU adapter named like `{w}`"))?,
-        None => pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
-        )
-        .map_err(|e| format!("no GPU adapter among {backends:?} ({e})"))?,
-    };
+    let (_instance, adapter) = crate::backend::compute_adapter(backends)?;
     let info = adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
         return Err(format!("software adapter ({}) skipped: the CPU is faster", info.name));
@@ -283,13 +281,16 @@ struct Turn {
 }
 
 impl Turn {
-    fn take() -> Turn {
+    fn take() -> Result<Self, String> {
         let mut p = PACE.lock().unwrap_or_else(PoisonError::into_inner);
+        // a waiter gives up as soon as the device is marked broken, not only once a slot frees up
+        check_device()?;
         while p.running >= p.concurrent {
             p = PACE_FREED.wait_timeout(p, Duration::from_millis(200)).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
+            check_device()?;
         }
         p.running += 1;
-        Turn { share: p.share, started: std::time::Instant::now() }
+        Ok(Self { share: p.share, started: std::time::Instant::now() })
     }
 }
 
@@ -332,19 +333,36 @@ fn params24(values: &[u32]) -> Vec<u8> {
     bytemuck::cast_slice(&all).to_vec()
 }
 
+// All uploads are f32 values or aligned uniforms. On device loss create_buffer_init
+// panics while mapping the invalid buffer. Return the error so the model retries on the CPU.
+fn upload_mapped(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+    let data = if data.is_empty() { &[0; 16] } else { data };
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: data.len() as u64, usage, mapped_at_creation: true });
+    buffer.get_mapped_range_mut(..).map_err(|e| format!("could not map {label}: {e:?}"))?.copy_from_slice(data);
+    buffer.unmap();
+    Ok(buffer)
+}
+
+/// What an upload gives, with the error `oom` its allocation raised, if any. Too little memory leaves a working
+/// device: only this upload fails, as in [`FaceGpu::finish`]. Any other failure to map the buffer is the device's.
+fn uploaded<T>(mapped: Result<T, String>, oom: Option<wgpu::Error>) -> Result<T, String> {
+    match oom {
+        Some(e) => Err(format!("the GPU ran out of memory: {e}")),
+        None => mapped.inspect_err(|why| mark_broken(why)),
+    }
+}
+
 impl FaceGpu {
     /// Bytes of weights this model keeps on the device.
     pub fn resident_bytes(&self) -> u64 {
         self.resident.load(Ordering::Relaxed)
     }
 
-    fn upload(&self, label: &str, data: &[f32]) -> wgpu::Buffer {
-        let zero = [0f32; 4];
-        self.dev.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(if data.is_empty() { &zero } else { data }),
-            usage: wgpu::BufferUsages::STORAGE,
-        })
+    fn upload(&self, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+        check_device()?;
+        let scope = self.dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mapped = upload_mapped(&self.dev.device, label, data, usage);
+        uploaded(mapped, pollster::block_on(scope.pop()))
     }
 
     /// Whether `bytes` more may stay on the device; counts them if so.
@@ -357,29 +375,31 @@ impl FaceGpu {
     }
 
     /// A convolution's weights and bias: kept on the device while the budget lasts, uploaded for this run past it.
-    fn resident(&self, job: &ConvJob) -> Arc<Resident> {
+    fn resident(&self, job: &ConvJob) -> Result<Arc<Resident>, String> {
         let mut layers = self.layers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(r) = layers.get(&job.layer) {
-            return r.clone();
+            return Ok(r.clone());
         }
-        let r = Arc::new(Resident { weights: self.upload("faces weights", job.weights), bias: self.upload("faces bias", job.bias.unwrap_or(&[])) });
+        let weights = self.upload("faces weights", bytemuck::cast_slice(job.weights), wgpu::BufferUsages::STORAGE)?;
+        let bias = self.upload("faces bias", bytemuck::cast_slice(job.bias.unwrap_or(&[])), wgpu::BufferUsages::STORAGE)?;
+        let r = Arc::new(Resident { weights, bias });
         if self.keep((job.weights.len() as u64 + job.cout as u64) * 4) {
             layers.insert(job.layer, r.clone());
         }
-        r
+        Ok(r)
     }
 
     /// A program's constant, kept on the device like the weights.
-    fn constant(&self, id: usize, data: &[f32]) -> wgpu::Buffer {
+    fn constant(&self, id: usize, data: &[f32]) -> Result<wgpu::Buffer, String> {
         let mut consts = self.consts.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(b) = consts.get(&id) {
-            return b.clone();
+            return Ok(b.clone());
         }
-        let b = self.upload("faces constant", data);
+        let b = self.upload("faces constant", bytemuck::cast_slice(data), wgpu::BufferUsages::STORAGE)?;
         if self.keep(data.len() as u64 * 4) {
             consts.insert(id, b.clone());
         }
-        b
+        Ok(b)
     }
 
     fn largest_binding(&self) -> u64 {
@@ -410,7 +430,7 @@ impl FaceGpu {
         if largest > self.largest_binding() || [wx, wy, wz].into_iter().any(|v| v > limit) {
             return Ok(None);
         }
-        let res = self.resident(job);
+        let res = self.resident(job)?;
         let params = Params {
             m: u32_of(m)?,
             n: u32_of(n)?,
@@ -471,11 +491,7 @@ impl FaceGpu {
         for (i, x) in list.iter().enumerate() {
             blob.get_mut(i * align..i * align + x.params.len()).ok_or("parameters too large")?.copy_from_slice(&x.params);
         }
-        let uniform = d.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("faces params"),
-            contents: &blob,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = self.upload("faces params", &blob, wgpu::BufferUsages::UNIFORM)?;
         let binds = list
             .iter()
             .enumerate()
@@ -514,14 +530,18 @@ impl FaceGpu {
     /// Submit `enc`, which ends by copying into `staging` (`bytes` long), wait for it and read `staging` back.
     fn finish(&self, enc: wgpu::CommandEncoder, staging: &wgpu::Buffer, scopes: [wgpu::ErrorScopeGuard; 2]) -> Result<Vec<f32>, String> {
         let d = self.dev;
-        let index = d.queue.submit([enc.finish()]);
+        let commands = enc.finish();
+        check_device()?;
+        // No check between the submit and the wait: an accepted submission is always waited for (bounded by
+        // TIMEOUT) before the caller lets go of its shutdown guard; the device is checked again right after.
+        let index = d.queue.submit([commands]);
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         let waited = d.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(TIMEOUT) });
-        let [oom, validation] = scopes;
+        let [validation, oom] = scopes;
         let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
         if let Some(e) = oom {
             return Err(format!("the GPU ran out of memory: {e}"));
@@ -534,6 +554,7 @@ impl FaceGpu {
             mark_broken(&format!("the GPU did not finish a face model: {e}"));
             return Err(format!("the GPU did not finish: {e}"));
         }
+        check_device()?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("reading the result back failed: {e}")),
@@ -548,7 +569,9 @@ impl FaceGpu {
     }
 
     fn scopes(&self) -> [wgpu::ErrorScopeGuard; 2] {
-        [self.dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation)]
+        let oom = self.dev.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        // Array elements drop in order, so store the inner scope first for early returns.
+        [self.dev.device.push_error_scope(wgpu::ErrorFilter::Validation), oom]
     }
 
     fn staging(&self, bytes: u64) -> wgpu::Buffer {
@@ -577,19 +600,12 @@ impl FaceGpu {
             return Ok(None);
         }
         let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
-        let _turn = Turn::take();
+        let _turn = Turn::take()?;
         let d = self.dev;
         let scopes = self.scopes();
-        let input = d.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("faces input"),
-            contents: bytemuck::cast_slice(job.input),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let input = self.upload("faces input", bytemuck::cast_slice(job.input), wgpu::BufferUsages::STORAGE)?;
         let output = self.scratch(bytes);
         let Some(list) = self.conv_dispatches(job, &input, &output)? else {
-            // leave the scopes balanced
-            let [oom, validation] = scopes;
-            let _ = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
             return Ok(None);
         };
         let staging = self.staging(bytes);
@@ -674,7 +690,7 @@ impl FaceGpu {
             return Ok(None);
         }
         let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
-        let _turn = Turn::take();
+        let _turn = Turn::take()?;
         let scopes = self.scopes();
         let staging = self.staging(total_bytes);
         let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("faces program") });
@@ -697,11 +713,7 @@ impl FaceGpu {
         for input in inputs {
             let mut values: Vec<Option<(u64, wgpu::Buffer)>> = vec![None; prog.lens.len()];
             // a fresh buffer: queued writes land before any of the encoder's work, so a pooled one could still be in use
-            let first = d.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("faces input"),
-                contents: bytemuck::cast_slice(input),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            });
+            let first = self.upload("faces input", bytemuck::cast_slice(input), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)?;
             if let Some(v) = values.get_mut(INPUT) {
                 *v = Some((input.len() as u64 * 4, first));
             }
@@ -715,7 +727,7 @@ impl FaceGpu {
                         Arg::Value(v) => {
                             values.get(*v).and_then(|v| v.as_ref()).map(|(_, b)| b.clone()).ok_or("a step reads a value before it is made")?
                         }
-                        Arg::Const { id, data } => self.constant(*id, data),
+                        Arg::Const { id, data } => self.constant(*id, data)?,
                     });
                 }
                 let dispatches = match &step.op {
@@ -755,8 +767,6 @@ impl FaceGpu {
             pool.extend(values.into_iter().flatten());
         }
         if !fits {
-            let [oom, validation] = scopes;
-            let _ = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
             return Ok(None);
         }
         let flat_out = self.finish(enc, &staging, scopes)?;
@@ -776,12 +786,14 @@ impl FaceGpu {
     }
 }
 
-/// Run `f`, turning a panic into a broken device.
+/// Run `f`, turning a panic into a broken device and rejecting results after a reported failure.
 fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
         mark_broken("a face model on the GPU panicked");
         Err("the GPU runner gave up".into())
-    })
+    })?;
+    check_device()?;
+    Ok(out)
 }
 
 impl Accelerator for FaceGpu {
@@ -790,9 +802,7 @@ impl Accelerator for FaceGpu {
     }
 
     fn conv(&self, job: &ConvJob) -> Result<Option<Vec<f32>>, String> {
-        if let Some(why) = broken_reason() {
-            return Err(format!("the GPU is not used any more: {why}"));
-        }
+        check_device()?;
         if crate::switched_off().is_some() || job.macs() < MIN_MACS {
             return Ok(None);
         }
@@ -800,9 +810,7 @@ impl Accelerator for FaceGpu {
     }
 
     fn run_program(&self, program: &Program, inputs: &[&[f32]]) -> Result<Option<Vec<Vec<Vec<f32>>>>, String> {
-        if let Some(why) = broken_reason() {
-            return Err(format!("the GPU is not used any more: {why}"));
-        }
+        check_device()?;
         if crate::switched_off().is_some() || PER_CONV.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -817,14 +825,41 @@ static PER_CONV: AtomicBool = AtomicBool::new(false);
 mod tests {
     use super::*;
 
+    /// The face detector's kernels validate without a GPU.
+    #[test]
+    fn the_face_kernels_validate_without_a_gpu() {
+        assert_eq!(crate::validate_wgsl("faces_conv", include_str!("wgsl/faces_conv.wgsl")), Ok(()));
+        assert_eq!(crate::validate_wgsl("faces_ops", include_str!("wgsl/faces_ops.wgsl")), Ok(()));
+    }
+
+    /// The face kernels' device; without one the skip is recorded and the test ends.
     fn gpu() -> Option<Arc<FaceGpu>> {
         match accelerator() {
             Ok(a) => Some(a),
             Err(e) => {
-                eprintln!("no GPU for the face kernels, skipping: {e}");
+                lightcraft_testkit::skip!(Gpu, "no GPU for the face kernels ({e})");
                 None
             }
         }
+    }
+
+    #[test]
+    fn a_failed_mapped_upload_can_return_through_error_scopes() {
+        let Some(gpu) = gpu() else { return };
+        let scopes = gpu.scopes();
+        let result = upload_mapped(&gpu.dev.device, "invalid face upload", &[0; 4], wgpu::BufferUsages::empty());
+        drop(scopes);
+        assert!(result.is_err());
+    }
+
+    /// Issue #6600: one upload that found no memory turned the GPU off for every face model.
+    #[test]
+    fn an_upload_out_of_memory_leaves_the_device_in_use() {
+        let why = "could not map the upload without memory";
+        let oom = wgpu::Error::OutOfMemory { source: "not enough memory left".into() };
+        let failed = uploaded::<()>(Err(why.into()), Some(oom)).unwrap_err();
+        assert!(failed.contains("out of memory"), "{failed}");
+        assert!(!broken_reason().is_some_and(|broken| broken.contains(why) || broken.contains("out of memory")));
     }
 
     /// The plain definition of a convolution, to check the kernels against.
@@ -928,7 +963,7 @@ mod tests {
     #[test]
     fn real_face_models_on_the_gpu_agree_with_the_cpu() {
         let Some(dir) = std::env::var_os("LC_FACE_MODELS").map(std::path::PathBuf::from) else {
-            eprintln!("LC_FACE_MODELS is not set: skipping");
+            lightcraft_testkit::skip!(Model, "set LC_FACE_MODELS to the folder of the face models");
             return;
         };
         if gpu().is_none() {
