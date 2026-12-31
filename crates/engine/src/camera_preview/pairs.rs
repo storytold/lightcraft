@@ -810,12 +810,30 @@ pub(super) fn fit_partial_with(
     compare: bool,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
+    partial_ladder(sensor, reference, highlights, compare, measured, ToneFit::Quantile)
+}
+
+/// [`fit_partial`] with the tone curve of a nearly uniform scene ([`ToneFit::Narrow`]): the last attempt of a
+/// photo's look, so no photo that gets one otherwise changes.
+pub(super) fn fit_partial_narrow(sensor: &Rgb32f, reference: &Rgb32f, highlights: &FitContext, measured: Option<Mat3>) -> Option<CameraLook> {
+    partial_ladder(sensor, reference, highlights, true, measured, ToneFit::Narrow)
+}
+
+/// The attempts of [`fit_partial`] with the tone curve of `fit`.
+fn partial_ladder(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    highlights: &FitContext,
+    compare: bool,
+    measured: Option<Mat3>,
+    fit: ToneFit,
+) -> Option<CameraLook> {
     const EDGE_LIMITS: [Option<f32>; 2] = [None, Some(EDGE_CONTRAST)];
     // the evidence of each attempt without the bright pairs and with them, at each edge limit
     let cache: [[OnceCell<Option<PartialPairs>>; 2]; 2] = Default::default();
     let attempt = |bright_tone: bool, measured: Option<Mat3>| {
         EDGE_LIMITS.into_iter().zip(&cache[usize::from(bright_tone)]).find_map(|(edge_limit, cell)| {
-            let evidence = cell.get_or_init(|| partial_pairs(sensor, reference, edge_limit, highlights, bright_tone)).as_ref()?;
+            let evidence = cell.get_or_init(|| partial_pairs(sensor, reference, edge_limit, highlights, bright_tone, fit)).as_ref()?;
             fit_partial_on_pairs(sensor, reference, evidence, edge_limit, highlights, compare, measured)
         })
     };
@@ -875,7 +893,7 @@ pub(super) fn fit_partial_on(
     bright_tone: bool,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
-    let evidence = partial_pairs(sensor, reference, edge_limit, highlights, bright_tone)?;
+    let evidence = partial_pairs(sensor, reference, edge_limit, highlights, bright_tone, ToneFit::Quantile)?;
     fit_partial_on_pairs(sensor, reference, &evidence, edge_limit, highlights, compare, measured)
 }
 
@@ -890,11 +908,27 @@ struct PartialPairs {
     bright_tone: bool,
     /// Whether the scene has enough colour to learn a matrix from.
     colourful: bool,
+    /// How the tone curve is fitted.
+    fit: ToneFit,
+}
+
+/// Whether at least half of the `sensor` proxy's pixels are in `bright`, the wider set of [`collect_pairs`]: only then is
+/// a scene with a narrow range nearly uniform. An even patch in a near-black frame says little about the rest, and that
+/// frame has a tone fit of its own, tried after the look ([`fit_dark_tone`](super::mono::fit_dark_tone)).
+pub(super) fn mostly_shown(bright: &[Pair], sensor: &Rgb32f) -> bool {
+    bright.len() >= sensor.data.len().div_ceil(2)
 }
 
 /// The preview pairs of a [`fit_partial`] look within `edge_limit`, or `None` when there are too few or the JPEG
 /// doesn't show the same picture.
-fn partial_pairs(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &FitContext, bright_tone: bool) -> Option<PartialPairs> {
+fn partial_pairs(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    highlights: &FitContext,
+    bright_tone: bool,
+    fit: ToneFit,
+) -> Option<PartialPairs> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let (extra, chroma_holdouts) = if bright_tone { bright_tone_pairs(&bright, highlights.jpeg_space) } else { (Vec::new(), Vec::new()) };
@@ -909,9 +943,13 @@ fn partial_pairs(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, h
         }
         return None;
     }
+    // a nearly uniform scene's JPEG may be flat too, which only shared tie ranks tell apart from related
+    if fit == ToneFit::Narrow && (!mostly_shown(&bright, sensor) || rank_correlation_ties(&pairs) < PARTIAL_MIN_RANK_CORRELATION) {
+        return None;
+    }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
-    Some(PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, colourful })
+    Some(PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, colourful, fit })
 }
 
 fn fit_partial_on_pairs(
@@ -923,7 +961,7 @@ fn fit_partial_on_pairs(
     compare: bool,
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
-    let PartialPairs { pairs, bright, extra, colourful, .. } = evidence;
+    let PartialPairs { pairs, bright, extra, colourful, fit, .. } = evidence;
     let damped = |own: Mat3| {
         Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
@@ -934,7 +972,7 @@ fn fit_partial_on_pairs(
         None => colourful.then(|| fit_matrix(pairs, highlights.policy)).flatten().map_or(Mat3::IDENTITY, damped),
     };
     let extras = ToneExtras { tone_only: extra, dark_midtones: false };
-    let (selected, original) = fit_tone_choices(ToneFit::Quantile, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let (selected, original) = fit_tone_choices(*fit, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
     let finish = |tone| finish_partial(matrix, tone, evidence, edge_limit, highlights, measured.is_some());
     let selected = finish(selected);
     if !compare {
@@ -988,14 +1026,14 @@ fn finish_partial(
     highlights: &FitContext,
     measured: bool,
 ) -> Option<CameraLook> {
-    let PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, .. } = evidence;
+    let PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, fit, .. } = evidence;
     let bright_tone = *bright_tone;
     let mut look = CameraLook { matrix, tone, hue_sat: None };
     if let Some(tone) = fit_chroma_excluding(bright, &look, chroma_holdouts) {
         look.tone = tone;
     }
     let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
-    let kept = if bright_tone {
+    let kept = if bright_tone || *fit == ToneFit::Narrow {
         let colour = |x: [f64; 3]| matrix.apply(x);
         keeps_highlights(&look.tone, highlights, colour) && keeps(&look.tone, highlights, &highlights.clipped, colour)
     } else {

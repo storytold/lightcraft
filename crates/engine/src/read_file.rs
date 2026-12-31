@@ -101,19 +101,10 @@ fn memory_len(len: u64) -> io::Result<usize> {
     usize::try_from(len).map_err(|_| too_big(len))
 }
 
-/// `len` zero bytes, or an error when memory can't hold them. `vec![0; len]` leaves the pages nobody writes
-/// untouched, which a reserve-then-fill would not (it writes every page), but it aborts when the allocation fails, and
-/// std has no stable fallible zeroed allocation. So the same length is reserved first and released: a length the
-/// allocator can't give (a 32-bit address space, a huge length) fails here. Memory taken by another thread between
-/// the two can still abort below; the check catches the size that can never fit, not a race. The compiler may drop an
-/// allocation nothing uses and take it as having succeeded, which would skip the check. `black_box` asks it to keep the
-/// reservation, but it is only a hint: no compiler promises to honour it, so the abort this guards against can return.
-/// On a 64-bit target, a build that drops it makes `a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort` fail
-/// (the `vec!` below panics on that length). On a 32-bit target that length is refused before the reservation, so the
-/// test can't tell.
+/// `len` zero bytes, or an error when memory can't hold them. The allocator hands them over zeroed, so the pages nobody
+/// writes stay untouched, which a reserve-then-fill would not leave (it writes every page).
 pub(crate) fn zeroed(len: u64) -> io::Result<Vec<u8>> {
-    drop(std::hint::black_box(buffer_for(len)?));
-    Ok(vec![0u8; memory_len(len)?])
+    bytemuck::allocation::try_zeroed_vec(memory_len(len)?).map_err(|()| too_big(len))
 }
 
 /// Exactly `len` bytes of `reader`, read into a buffer reserved fallibly ([`buffer_for`]) and never zero-filled
@@ -159,8 +150,11 @@ mod tests {
     /// The preview planner's zeroed buffer of a file's length fails like [`buffer_for`] does, not by aborting (#5535).
     #[test]
     fn a_zeroed_buffer_memory_cannot_hold_is_an_error_not_an_abort() {
-        let err = zeroed(u64::MAX).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        // (the second is a length an allocator can be asked for, and refuses)
+        for len in [u64::MAX, u64::MAX / 2] {
+            let err = zeroed(len).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err}");
+        }
         assert_eq!(zeroed(3).unwrap(), [0, 0, 0]);
     }
 

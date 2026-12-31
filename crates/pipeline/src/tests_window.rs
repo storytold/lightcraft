@@ -158,19 +158,19 @@ fn spatial_adjustments_agree_inside_the_halo() {
     }
 }
 
-// Given process V18's Highlights (relative to the frame's tonal range), a window takes the range of the whole frame,
+// Given process V22's Highlights (relative to the frame's tonal range), a window takes the range of the whole frame,
 // not of its own pixels: a window over the bright or the dark part renders as the full render does there
 #[test]
 fn highlights_take_the_frames_range_not_the_windows() {
     let mut s = DevelopSettings::default();
-    assert!(s.process.process() >= lightcraft_develop::Process::V18);
+    assert!(s.process.process() >= lightcraft_develop::Process::V22);
     controls::set(&mut s, "light.highlights", -100.0);
     for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
         check("highlights", &s, PixelWindow { x, y, w: 400, h: 300 }, 6, 0.8);
     }
 }
 
-// Given process V18's Highlights, a thumbnail and a large render measure the same frame range
+// Given process V22's Highlights, a thumbnail and a large render measure the same frame range
 #[test]
 fn highlights_range_is_the_same_for_small_and_large_renders() {
     let mut s = DevelopSettings::default();

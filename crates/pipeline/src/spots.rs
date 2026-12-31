@@ -182,6 +182,28 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
     ranked_sources(img, target, r).first().copied().unwrap_or_else(|| fallback_source(r))
 }
 
+pub(crate) fn uses_auto_source(spot: &Spot) -> bool {
+    spot.mode != SpotMode::Fill && spot.source_offset.is_none() && !spot.points.is_empty() && spot.opacity.is_finite() && spot.opacity > 0.0
+}
+
+/// Save the offsets the spots would use on this untouched scene in normalized coordinates so
+/// a render at another size can read the same patches. The original edit stays unchanged.
+pub(crate) fn resolve_auto_sources(img: &Rgb32f, spots: &mut [Spot], frame: &Frame, ppl: f64, method: HealMethod) {
+    let (w, h) = (img.width, img.height);
+    let to_norm = frame.out_to_norm(w, h);
+    for spot in spots.iter_mut().filter(|spot| uses_auto_source(spot)) {
+        if let Some(l) = layout(spot, frame, w, h, ppl)
+            && let Some(&first) = l.pts.first()
+        {
+            let (x, y) = read_offset(auto_source(img, first, l.r), method);
+            let offset = to_norm.apply_vec(Vec2::new(f64::from(x), f64::from(y)));
+            // (the offset is one on the corrected frame, so the spot goes there with it)
+            let placed = crate::mask_space::spot_on_frame(spot, frame).into_owned();
+            *spot = Spot { source_offset: Some(Point::new(offset.x, offset.y)), ..placed };
+        }
+    }
+}
+
 /// A source offset (normalized, on the corrected frame, as `avoid`) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). Unlike the render of a saved spot without a source (which keeps
@@ -586,7 +608,6 @@ pub fn window_for_reads_checked(
     ppl: f64,
     win: crate::PixelWindow,
 ) -> Option<crate::PixelWindow> {
-    let spots = &s.spots;
     // (with whether its mask's coordinates are on the photo before the warp)
     let autos: Vec<(bool, &lightcraft_develop::BrushStroke)> = s
         .masks
@@ -600,6 +621,31 @@ pub fn window_for_reads_checked(
         .flatten()
         .filter(|(_, st)| st.auto_mask)
         .collect();
+    window_for_reads_with_auto_mask(s, frame, full_w, full_h, ppl, win, autos)
+}
+
+/// Enlarge a window for spot removal only, before masks with Auto Mask strokes are drawn.
+pub(crate) fn window_for_spot_reads(
+    s: &lightcraft_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+) -> Option<crate::PixelWindow> {
+    window_for_reads_with_auto_mask(s, frame, full_w, full_h, ppl, win, Vec::new())
+}
+
+fn window_for_reads_with_auto_mask(
+    s: &lightcraft_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    autos: Vec<(bool, &lightcraft_develop::BrushStroke)>,
+) -> Option<crate::PixelWindow> {
+    let spots = &s.spots;
     if spots.is_empty() && autos.is_empty() {
         return Some(win);
     }
@@ -1288,6 +1334,24 @@ mod tests {
             let c = img.get(60, 40);
             assert!((c[0] - 0.26).abs() < 0.03, "{method:?}: {c:?}");
         }
+    }
+
+    /// The source picked on the corrected picture is the one read afterwards, also by a spot kept on the photo (#7431).
+    #[test]
+    fn a_spot_on_the_photo_keeps_the_source_picked_on_the_frame() {
+        let mut s = DevelopSettings::default();
+        (s.geometry.vertical, s.geometry.horizontal, s.geometry.rotate, s.optics.distortion) = (40.0, -25.0, 8.0, 60.0);
+        let frame = Frame::new(300, 200, &s, false);
+        let ppl = frame.px_per_long(300);
+        let img = Rgb32f::from_fn(300, 200, |x, y| [0.2 + x as f32 * 0.001, 0.3 + y as f32 * 0.001, 0.4]);
+        let mut spot = Spot { points: vec![Point::new(0.3, 0.4)], size: 0.05, ..Default::default() };
+        crate::mask_space::attach_spot(&mut spot, &frame);
+        assert!(spot.on_photo);
+        let before = layout(&spot, &frame, 300, 200, ppl).unwrap();
+        let picked = auto_source(&img, before.pts[0], before.r);
+        resolve_auto_sources(&img, std::slice::from_mut(&mut spot), &frame, ppl, HealMethod::Averaged);
+        let read = layout(&spot, &frame, 300, 200, ppl).unwrap().offset.unwrap();
+        assert!((read.0 - picked.0).hypot(read.1 - picked.1) < 0.01, "picked {picked:?}, read {read:?}");
     }
 
     #[test]
