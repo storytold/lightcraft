@@ -3,11 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lightcraft_faces::matching::cosine;
+use lightcraft_faces::matching::{cosine, person_score};
 use lightcraft_geom::Rect;
 use rayon::prelude::*;
 
 pub(crate) type Key = (u64, usize);
+
+/// Most scored faces kept in order: a page lists up to 1000, and some of the best are someone else's.
+const PUBLISHED: usize = 2000;
+/// How many times the page's size in faces is checked against everyone else already named, best first: each check is a
+/// pass over every named face in the library, so a person whose look-alikes are mostly someone else's gets a shorter
+/// page. While none is kept, further ones are checked, so a page is not left empty while faces further down would do.
+pub(crate) const RIVAL_CHECKS: usize = 4;
 
 pub(crate) struct Face {
     pub key: Key,
@@ -76,6 +83,8 @@ pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
     pub top: usize,
+    /// Whether the odd faces of the person and of everyone else are left out.
+    pub skip_odd: bool,
     pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
     gallery: Vec<Face>,
@@ -85,6 +94,10 @@ pub(crate) struct Suggestions {
     published: Vec<(Key, f32)>,
     published_next: usize,
     deferred: bool,
+    /// Everyone else's named faces, by person.
+    others: Vec<Vec<Arc<[f32]>>>,
+    /// How alike a face and the person closest to it among `others` are, worked out once for a face as embedded then.
+    rivals: HashMap<Key, (Arc<[f32]>, Option<f32>)>,
 }
 
 impl Suggestions {
@@ -93,6 +106,7 @@ impl Suggestions {
             name,
             tag,
             top: lightcraft_faces::matching::TOP_FACES,
+            skip_odd: false,
             index_edits: 0,
             stamp: None,
             gallery: Vec::new(),
@@ -101,12 +115,77 @@ impl Suggestions {
             published: Vec::new(),
             published_next: 0,
             deferred: false,
+            others: Vec::new(),
+            rivals: HashMap::new(),
         }
     }
 
     pub fn with_top(mut self, top: usize) -> Self {
         self.top = top.clamp(1, lightcraft_faces::matching::MAX_TOP_FACES);
         self
+    }
+
+    pub fn with_skip_odd(mut self, skip_odd: bool) -> Self {
+        self.skip_odd = skip_odd;
+        self
+    }
+
+    /// Everyone else's named faces. What was worked out against the old ones is forgotten when they changed; naming a
+    /// face as this person does not change them.
+    pub fn set_others(&mut self, others: Vec<Vec<Arc<[f32]>>>) {
+        let same = |a: &[Arc<[f32]>], b: &[Arc<[f32]>]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b));
+        if others.len() != self.others.len() || !others.iter().zip(&self.others).all(|(a, b)| same(a, b)) {
+            self.rivals.clear();
+            self.others = others;
+        }
+    }
+
+    /// The scored faces at or above `threshold`, best first, without the ones that do not look more like the person than
+    /// like anyone else by `margin`. With a budget the answer stops at the first face not checked yet; the second value
+    /// says whether every face it needed was checked.
+    pub fn screened(&mut self, threshold: f32, margin: f32, limit: usize, budget: Option<Duration>) -> (Vec<(&Face, f32)>, bool) {
+        let start = Instant::now();
+        let top = self.top;
+        let others: Vec<Vec<&[f32]>> = self.others.iter().map(|faces| faces.iter().map(|e| &e[..]).collect()).collect();
+        let ranked: Vec<(usize, Key, f32)> = self
+            .published
+            .iter()
+            .take_while(|(_, score)| *score >= threshold)
+            .filter_map(|(key, score)| Some((self.candidates.binary_search_by_key(key, |c| c.face.key).ok()?, *key, *score)))
+            .collect();
+        let window = limit.saturating_mul(RIVAL_CHECKS);
+        let (mut kept, mut looked_at, mut whole, mut worked) = (Vec::new(), 0, true, false);
+        for batch in ranked.chunks(if budget.is_some() { 16 } else { 128 }) {
+            if kept.len() >= limit || (looked_at >= window && !kept.is_empty()) {
+                break;
+            }
+            let missing: Vec<(Key, Arc<[f32]>)> = batch
+                .iter()
+                .filter_map(|(index, key, _)| Some((*key, &self.candidates.get(*index)?.face.embedding)))
+                .filter(|(key, e)| self.rivals.get(key).is_none_or(|(checked, _)| !Arc::ptr_eq(checked, e)))
+                .map(|(key, e)| (key, e.clone()))
+                .collect();
+            if !missing.is_empty() {
+                // (after one batch at least: a call that found the time gone would never get further)
+                if worked && budget.is_some_and(|b| start.elapsed() >= b) {
+                    whole = false;
+                    break;
+                }
+                worked = true;
+                self.rivals.par_extend(missing.into_par_iter().map(|(key, e)| {
+                    let rival = others.iter().filter_map(|faces| person_score(&e, faces, top)).max_by(f32::total_cmp);
+                    (key, (e, rival))
+                }));
+            }
+            looked_at += batch.len();
+            kept.extend(
+                batch
+                    .iter()
+                    .filter(|(_, key, score)| !self.rivals.get(key).and_then(|(_, rival)| *rival).is_some_and(|rival| rival > *score - margin)),
+            );
+        }
+        kept.truncate(limit);
+        (kept.into_iter().filter_map(|(index, _, score)| Some((&self.candidates.get(index)?.face, score))).collect(), whole)
     }
 
     /// Removing an example only invalidates candidates whose shortlist no longer proves their best two.
@@ -244,10 +323,9 @@ impl Suggestions {
         }
         self.published = scores.into_iter().collect();
         let order = |a: &(Key, f32), b: &(Key, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-        // faces.person accepts at most 1000 suggestions, including for synchronous callers.
-        if self.published.len() > 1000 {
-            self.published.select_nth_unstable_by(1000, order);
-            self.published.truncate(1000);
+        if self.published.len() > PUBLISHED {
+            self.published.select_nth_unstable_by(PUBLISHED, order);
+            self.published.truncate(PUBLISHED);
         }
         self.published.sort_by(order);
         self.published_next = self.next;
@@ -265,6 +343,7 @@ impl Suggestions {
         (self.next, self.candidates.len())
     }
 
+    #[cfg(test)]
     pub fn results(&self, threshold: f32, limit: usize) -> Vec<(&Face, f32)> {
         self.published
             .iter()
@@ -402,6 +481,54 @@ mod tests {
         job.refresh(vec![face(1, a)], vec![face(3, Arc::from([0.0, 1.0]))], (4, 2));
         assert!(job.results(-1.0, 100).is_empty());
         assert_eq!(job.candidates[0].compared, 0);
+    }
+
+    /// A page made a slice at a time is the one made at once, also after faces are named in between.
+    #[test]
+    fn slices_end_with_the_same_page_as_one_call() {
+        let mut seed = 7u32;
+        let mut random = |near: usize| -> Arc<[f32]> {
+            let v: Vec<f32> = (0..8)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 16) as f32 / 65536.0 + if i == near { 1.2 } else { 0.0 }
+                })
+                .collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.iter().map(|x| x / n).collect()
+        };
+        let theirs: Vec<_> = (0..40).map(|_| random(0)).collect();
+        let found: Vec<_> = (0..600).map(|i| random(i % 4)).collect();
+        let others: Vec<Vec<_>> = (1..3).map(|p| (0..30).map(|_| random(p)).collect()).collect();
+        let job = || Suggestions::new("person".into(), "model".into()).with_top(8);
+        let gallery = |n: usize| theirs.iter().take(n).enumerate().map(|(i, e)| face(i as u64, e.clone())).collect::<Vec<_>>();
+        let candidates = |from: usize| found.iter().enumerate().skip(from).map(|(i, e)| face(1000 + i as u64, e.clone())).collect::<Vec<_>>();
+        let list = |v: &[(&Face, f32)]| v.iter().map(|(f, s)| (f.key, s.to_bits())).collect::<Vec<_>>();
+        let mut sliced = job();
+        for (step, (n, from, named)) in [(30, 0, 1), (40, 5, 1), (40, 5, 2), (25, 0, 0)].into_iter().enumerate() {
+            let stamp = (step as u64, 1);
+            let mut whole = job();
+            whole.set_others(others[..named].to_vec());
+            whole.refresh(gallery(n), candidates(from), stamp);
+            whole.step(None);
+            let (expected, done) = whole.screened(0.5, 0.02, 100, None);
+            assert!(done && !expected.is_empty());
+            let expected = list(&expected);
+            sliced.set_others(others[..named].to_vec());
+            sliced.refresh(gallery(n), candidates(from), stamp);
+            let mut calls = 0;
+            loop {
+                calls += 1;
+                assert!(calls < 100_000, "it ends");
+                sliced.step(Some(Duration::from_micros(20)));
+                let ready = sliced.complete();
+                let (now, done) = sliced.screened(0.5, 0.02, 100, Some(Duration::from_micros(20)));
+                if ready && done {
+                    assert_eq!(list(&now), expected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
