@@ -81,6 +81,9 @@ render, the panel, Auto, the eyedropper and the as-shot white the catalog keeps.
 - Update to Current Process keeps the numbers of a custom white balance, so an X-T4 photo that has one changes: the same Temp and
   Tint are then measured from another as-shot white.
 - Photos of every other camera, and DNGs with their own matrices, render the same on V49 and V55.
+- A DNG holds one reading. Convert to DNG and Copy as DNG at import write the one of the photo's process. Convert to DNG skips a
+  photo, with the reason, when a look of it or of a virtual copy on the same file (the edit, Before, a version, a History step)
+  has a custom white balance saved on the other side of V55.
 - A smart preview built before V55 has the earlier reading only. An offline X-T4 photo on V55 uses that until its original is back.
 
 ### V28 — camera chroma along a colour ray

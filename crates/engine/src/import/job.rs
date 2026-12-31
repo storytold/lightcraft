@@ -260,6 +260,7 @@ struct RestoreSource {
     path: String,
     hash: String,
     format: String,
+    process: lightcraft_develop::ProcessVersion,
 }
 
 impl RestoreSource {
@@ -996,7 +997,7 @@ fn verify_restore(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<RestoreResult, RestoreError> {
     let work = move || {
-        let RestoreSource { path, hash, format } = source;
+        let RestoreSource { path, hash, format, .. } = source;
         let mut original =
             previous.filter(|c| c.stamp.is_some() && c.stamp == restore_stamp(&path)).unwrap_or_else(|| check_file(path.clone(), hash.clone()));
         let mut replacement = None;
@@ -1355,7 +1356,8 @@ impl ImportJob {
                     && let Some(hash) = crate::cmd::missing::stored_hash(p)
                 {
                     // (the file's own hash: a Duplicate's stored hash carries a `:dup<id>` suffix its file doesn't)
-                    self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone() });
+                    let source = RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone(), process: p.develop.process };
+                    self.restore_sources.insert(p.id, source);
                 }
             }
         }
@@ -1754,12 +1756,15 @@ impl ImportJob {
                     let asked = opts.convert_dng && mode == ImportMode::Copy;
                     // (Before shows the import look, which a preset or sidecar can leave out of the settings; a raw that
                     // brings a deleted DNG back is converted anyway: that photo keeps its own settings)
-                    let restores = info.content_hash.as_ref().is_some_and(|hash| out.regenerate.contains_key(hash));
+                    let restored = info.content_hash.as_ref().and_then(|hash| out.regenerate.get(hash));
+                    let restores = restored.is_some();
+                    let old_process = restored.and_then(|id| self.restore_sources.get(id)).map(|old| old.process);
                     let dng = AsDng::of(
                         asked,
                         &info,
                         || !restores && self.scan_reader.uses_infrared(&path, &info, sidecar.as_ref()),
                         || !restores && self.scan_reader.uses_camera_offset(&path, &info, sidecar.as_ref()),
+                        || old_process.unwrap_or_else(|| self.scan_reader.process(&path, &info, sidecar.as_ref())),
                     );
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)

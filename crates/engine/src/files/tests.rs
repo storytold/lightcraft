@@ -3149,6 +3149,267 @@ fn a_smart_preview_shows_no_a7cr_offset() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An uncompressed Fujifilm X-T4 RAF of 32 × 24 photosites, laid out as `crates/raw/tests/it/vendor_robust.rs` does; the
+/// camera's name is in the Exif of its JPEG. The bytes of `serial` after it make it another file.
+fn x_t4_raf(serial: u16) -> Vec<u8> {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+    let (w, h) = (32u32, 24u32);
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, Value::Ascii("FUJIFILM".into()));
+    ifd0.set(t::MODEL, Value::Ascii("X-T4".into()));
+    let exif = [b"Exif\0\0".to_vec(), TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()].concat();
+    let jpeg = [&b"\xff\xd8\xff\xe1"[..], &(exif.len() as u16 + 2).to_be_bytes(), &exif, b"\xff\xd9"].concat();
+    // the raw block: a little-endian TIFF whose first IFD names the raw IFD, then the as-shot levels (green, red, blue) and the samples
+    let entry =
+        |tag: u16, kind: u16, count: u32, v: u32| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &count.to_le_bytes(), &v.to_le_bytes()].concat();
+    let samples: Vec<u8> = (0..w * h).flat_map(|i| (1000 + (i * 5) as u16).to_le_bytes()).collect();
+    let levels = 26 + 2 + 12 * 7 + 4;
+    let block = [
+        b"II*\0\x08\0\0\0\x01\0".to_vec(),
+        entry(0xf000, 13, 1, 26),
+        vec![0; 4],
+        vec![7, 0],
+        entry(0xf001, 4, 1, w),
+        entry(0xf002, 4, 1, h),
+        entry(0xf003, 4, 1, 16),
+        entry(0xf007, 4, 1, levels + 12),
+        entry(0xf008, 4, 1, samples.len() as u32),
+        entry(0xf00a, 4, 1, 64),
+        entry(0xf00e, 4, 3, levels),
+        vec![0; 4],
+        [302u32, 632, 506].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        samples,
+    ]
+    .concat();
+    let record = |tag: u16, d: &[u8]| [&tag.to_be_bytes()[..], &(d.len() as u16).to_be_bytes(), d].concat();
+    let layout: [u8; 36] = std::array::from_fn(|i| (i % 3) as u8);
+    let records =
+        [3u32.to_be_bytes().to_vec(), record(0x0100, &[0, h as u8, 0, w as u8]), record(0x0110, &[0, 0, 0, 0]), record(0x0131, &layout)].concat();
+    let mut out = b"FUJIFILMCCD-RAW 0201FF000000TEST".to_vec();
+    out.resize(160, 0);
+    let mut at = 160u32;
+    for (i, part) in [&jpeg, &records, &block].into_iter().enumerate() {
+        let len = part.len() as u32;
+        out[84 + i * 8..92 + i * 8].copy_from_slice(&[at.to_be_bytes(), len.to_be_bytes()].concat());
+        out.extend_from_slice(part);
+        at += len;
+    }
+    out.extend_from_slice(&serial.to_le_bytes());
+    out
+}
+
+/// A library in a fresh folder with the X-T4 raw `a.raf` and a virtual copy of it, both as imported.
+fn x_t4_pair(name: &str) -> (std::path::PathBuf, crate::Session, [lightcraft_catalog::PhotoId; 2]) {
+    use lightcraft_catalog::PhotoId;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("lc-x-t4-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.raf"), x_t4_raf(0)).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("a.raf").to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    (dir, s, [id, copy])
+}
+
+/// The settings `d` on `process`, with a white balance of their own.
+fn typed_white(d: &lightcraft_develop::DevelopSettings, process: lightcraft_develop::Process) -> Arc<lightcraft_develop::DevelopSettings> {
+    let mut d = (*on_process(d, process)).clone();
+    (d.wb.mode, d.wb.temp, d.wb.tint) = (lightcraft_develop::WbMode::Custom, 6000.0, 5.0);
+    Arc::new(d)
+}
+
+/// The as-shot white the photo's settings are worked out from, read from its file.
+fn white_of(s: &mut crate::Session, id: lightcraft_catalog::PhotoId) -> (f64, f64) {
+    s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    s.source_info(id).as_shot(&s.develop_of(id).unwrap())
+}
+
+/// Convert to DNG relinks a photo and its virtual copies to one DNG, which says one as-shot white: an X-T4 raw's is read
+/// another way from V55. When any look of one of them (the edit, Before, a version, a History step) has a white balance
+/// of its own on the other side of V55 than the photo, the group is skipped with the reason and keeps its file.
+#[test]
+fn convert_to_dng_skips_a_photo_whose_x_t4_white_would_be_read_another_way() {
+    use lightcraft_catalog::{HistoryStep, Photo, Version};
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    type Change<'a> = &'a dyn Fn(&mut Photo, Process);
+    let step = |p: &Photo, on| HistoryStep {
+        settings: typed_white(&p.develop, on),
+        ..serde_json::from_value(json!({"label": "x", "settings": {}})).unwrap()
+    };
+    let changes: [(&str, Change); 3] = [
+        ("current edit", &|p, on| p.develop = typed_white(&p.develop, on)),
+        ("version “kept”", &|p, on| {
+            p.versions.push(Version { name: "kept".into(), created: String::new(), settings: typed_white(&p.develop, on), auto: false })
+        }),
+        ("History", &|p, on| p.history.push(step(p, on))),
+    ];
+    // (the photo's process, the other look's)
+    let sides = [(Process::V55, Process::V49), (Process::V49, Process::V55)];
+    let pair = |own: Process| {
+        let (dir, mut s, ids) = x_t4_pair("convert");
+        for id in ids {
+            change(&mut s, id, |p| (p.develop, p.history, p.versions) = (on_process(&p.develop, own), Default::default(), Default::default()));
+        }
+        (dir, s, ids)
+    };
+    let refused = |s: &mut crate::Session, dir: &std::path::Path, ids: [lightcraft_catalog::PhotoId; 2], look: &str, named: usize| {
+        let before = ids.map(|p| white_of(s, p));
+        let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
+        assert_eq!(r["converted"], json!([]), "{look}: {r}");
+        let reason = r["skipped"][0][1].as_str().unwrap();
+        assert!(reason.contains("white balance") && reason.contains(&format!("the {look} of")), "{look}: {reason}");
+        assert!(reason.contains(&format!("(photo {})", ids[named].0)), "{look}: {reason}");
+        assert_eq!(ids.map(|p| (s.catalog.photo(p).unwrap().format.clone(), white_of(s, p))), before.map(|white| ("RAF".to_string(), white)));
+        assert!(!dir.join("a.dng").exists(), "{look}: nothing is written");
+    };
+    for (own, other) in sides {
+        for (look, make) in changes {
+            for changed in [0, 1] {
+                if (look, changed) == ("current edit", 0) {
+                    continue; // (that is the photo's own process)
+                }
+                let (dir, mut s, ids) = pair(own);
+                change(&mut s, ids[changed], |p| make(p, other));
+                refused(&mut s, &dir, ids, look, changed);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        let (dir, mut s, ids) = pair(own);
+        // a Before chosen by hand
+        let chosen = typed_white(&s.catalog.photo(ids[0]).unwrap().develop, other);
+        s.before.insert(ids[0], chosen);
+        refused(&mut s, &dir, ids, "Before image", 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Without such a look the photo converts, and every white balance typed on it is worked out from the same as-shot white
+/// as before. As Shot looks the same from both readings, so a copy on it can be on either side of V55.
+#[test]
+fn convert_to_dng_keeps_the_white_of_an_x_t4_photo_and_its_copies() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    for (own, other, typed) in [(Process::V55, Process::V55, true), (Process::V49, Process::V41, true), (Process::V55, Process::V49, false)] {
+        let (dir, mut s, ids) = x_t4_pair("converts");
+        for (id, on) in ids.into_iter().zip([own, other]) {
+            change(&mut s, id, |p| {
+                p.develop = if typed || id == ids[0] { typed_white(&p.develop, on) } else { on_process(&p.develop, on) };
+                (p.history, p.versions) = Default::default();
+            });
+        }
+        let kept = if typed { &ids[..] } else { &ids[..1] };
+        let before: Vec<_> = kept.iter().map(|id| white_of(&mut s, *id)).collect();
+        let r = s.execute("photo.convertToDng", &json!({"ids": [ids[0].0]})).unwrap();
+        assert_eq!((r["converted"].as_array().unwrap().len(), &r["skipped"]), (1, &json!([])), "{own:?} {other:?}: {r}");
+        assert_eq!(ids.map(|p| s.catalog.photo(p).unwrap().format.clone()), ["DNG", "DNG"]);
+        assert_eq!(kept.iter().map(|id| white_of(&mut s, *id)).collect::<Vec<_>>(), before, "{own:?} {other:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Copy as DNG writes the DNG for the process the photo's sidecar puts it on, and for the photo's own when it brings a
+/// deleted photo's lost DNG back.
+#[test]
+fn copy_as_dng_keeps_the_white_of_an_x_t4_sidecar_from_before_v55() {
+    use lightcraft_develop::Process;
+    use serde_json::json;
+    let (dir, mut s, [id, _]) = x_t4_pair("copy");
+    let [earlier, now] = [Process::V49, Process::V55].map(|on| {
+        change(&mut s, id, |p| p.develop = typed_white(&p.develop, on));
+        (white_of(&mut s, id), s.sidecar_packet_of(&s.catalog.photo(id).unwrap().clone()))
+    });
+    assert_ne!(earlier.0, now.0, "the two readings differ");
+    for (serial, name, (white, packet)) in [(1, "v49", earlier), (2, "v55", now)] {
+        let card = dir.join(name);
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::write(card.join("b.raf"), x_t4_raf(serial)).unwrap();
+        std::fs::write(card.join("b.xmp"), packet).unwrap();
+        let dest = dir.join(format!("{name}-dest"));
+        let import = |s: &mut crate::Session| {
+            let raf = card.join("b.raf");
+            let p = json!({"paths": [raf.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true});
+            s.execute("library.import", &p).unwrap()
+        };
+        let r = import(&mut s);
+        let new = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let dng = |s: &crate::Session| {
+            let p = s.catalog.photo(new).unwrap();
+            let lightcraft_catalog::Source::File { path } = &p.source else { panic!("a file") };
+            (p.format.clone(), p.deleted, path.clone())
+        };
+        assert_eq!((dng(&s).0.as_str(), white_of(&mut s, new)), ("DNG", white), "{name}: {r}");
+        s.execute("photo.delete", &json!({"ids": [new.0]})).unwrap();
+        std::fs::remove_file(dng(&s).2).unwrap();
+        let r = import(&mut s);
+        assert_eq!((r["restored"][0].as_u64(), dng(&s).1), (Some(new.0), false), "{name}: {r}");
+        assert_eq!(white_of(&mut s, new), white, "{name}: the DNG made again");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Imports an X-T4 photo with the preset `wb`, once with a sidecar on V49 and once without (V55), and checks that it gets the
+/// white balance that applying the preset to such a photo in the library gives.
+fn import_applies_as_the_library_does(name: &str, presets: &[serde_json::Value]) {
+    use lightcraft_develop::{Preset, Process};
+    use serde_json::json;
+    let (dir, mut s, [id, _]) = x_t4_pair(name);
+    change(&mut s, id, |p| p.develop = on_process(&p.develop, Process::V49));
+    white_of(&mut s, id); // (the photo's own reading, for its sidecar)
+    let packet = s.sidecar_packet_of(&s.catalog.photo(id).unwrap().clone());
+    let mut serial = 0;
+    let (mut imported, mut applied) = (Vec::new(), Vec::new());
+    for wb in presets {
+        let preset: Preset = serde_json::from_value(json!({"id": wb.to_string(), "name": "p", "group": "Mine", "settings": {"wb": wb}})).unwrap();
+        s.presets.push(preset.clone());
+        for on in [Process::V49, Process::V55] {
+            let [by_import, by_hand] = [Some(preset.clone()), None].map(|preset| {
+                serial += 1;
+                let card = dir.join(format!("card-{serial}"));
+                std::fs::create_dir_all(&card).unwrap();
+                std::fs::write(card.join("b.raf"), x_t4_raf(serial)).unwrap();
+                if on == Process::V49 {
+                    std::fs::write(card.join("b.xmp"), &packet).unwrap();
+                }
+                let opts = crate::import::ImportOptions { preset, ..Default::default() };
+                let r = crate::import::import_with(&mut s, &[card.join("b.raf").to_string_lossy().into_owned()], &opts).unwrap();
+                lightcraft_catalog::PhotoId(r.imported[0])
+            });
+            white_of(&mut s, by_hand);
+            s.execute("library.select", &json!({"ids": [by_hand.0]})).unwrap();
+            s.execute("preset.apply", &json!({"id": preset.id})).unwrap();
+            for (id, list) in [(by_import, &mut imported), (by_hand, &mut applied)] {
+                let d = s.develop_of(id).unwrap();
+                assert_eq!(d.process.process(), on, "{wb}");
+                list.push((wb.to_string(), on, d.wb.mode, d.wb.temp, d.wb.tint));
+            }
+        }
+    }
+    assert_eq!(imported, applied);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import's preset with only a temperature or only a tint takes the other number from the as-shot white of the process
+/// the photo's sidecar puts it on.
+#[test]
+fn an_import_preset_with_one_number_uses_the_x_t4_white_of_the_sidecars_process() {
+    use serde_json::json;
+    let one = [json!({"temp": 6000.0, "scale": "kelvin"}), json!({"tint": 30.0, "scale": "kelvin"})];
+    import_applies_as_the_library_does("one-number", &one);
+}
+
+/// An import's preset on Auto gives a photo the Auto worked out from the as-shot white of the process its sidecar puts it on.
+#[test]
+fn an_import_preset_on_auto_uses_the_x_t4_white_of_the_sidecars_process() {
+    use serde_json::json;
+    import_applies_as_the_library_does("auto", &[json!({"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"})]);
+}
+
 /// RW2 and DNG keep their default: the correction is on when the file carries one (RW2 distortion, a DNG's
 /// opcodes), off when it doesn't.
 #[test]

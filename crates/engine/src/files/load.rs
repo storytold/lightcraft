@@ -499,6 +499,12 @@ impl WbScaleOf {
     }
 }
 
+/// Whether settings on a process before V55 read the as-shot white of `raw` another way than later ones
+/// ([`WbScaleOf::earlier_as_shot`]).
+pub(crate) fn reads_white_two_ways(raw: &lightcraft_raw::RawImage) -> bool {
+    WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata).earlier_white.is_some()
+}
+
 /// The as-shot white `xy` (read from the file's tags or its multipliers) unless the samples were balanced before
 /// they reached us ([`lightcraft_raw::ColorData::balanced_with`], Sony M / S ARWs): then the white they were balanced
 /// to, through `color`'s matrices, explicit as-shot tags first. [`WbScaleOf`] does this through the camera's measured
