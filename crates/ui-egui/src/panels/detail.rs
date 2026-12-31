@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, ClippingEnd, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
@@ -26,6 +26,7 @@ mod info;
 mod lens_blur;
 mod look_ahead;
 mod masks;
+mod pins;
 mod point_pick;
 pub(crate) use masks::{forget_color_area_press, gradient_press, gradient_tool, gradient_wait_release};
 mod retouch;
@@ -96,10 +97,14 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source).
+    /// Remove tool: dragging spot `spot`'s target (or its source), from normalized pointer position `last`.
     SpotMove {
         spot: usize,
         source: bool,
+        last: Point,
+        /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
+        /// of the drag moves nothing.
+        held: Option<retouch::HeldSpot>,
     },
     CropHandle {
         handle: u8,
@@ -209,7 +214,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
     let Some(id) = app.session.active() else {
-        look_ahead::clear(app);
         show_no_photo(app, ui, canvas);
         return;
     };
@@ -457,8 +461,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !selecting_area && (!own_cursor || (right == RightPanel::Masking && app.ui.tool == "maskPointColor")) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
+    let busy = navigating || selecting_area || !app.ui.tool.is_empty() || app.space_hand.is_some();
+    pins::show(app, ui, id, img_rect, busy);
     if !navigating && !selecting_area {
-        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
+        let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect, painted_at: &painted_at };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
@@ -673,7 +679,12 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
     let key = egui::Id::unique("loupe-menu-background");
     if resp.secondary_clicked() {
         let around = resp.interact_pointer_pos().is_some_and(|p| !on_photo(photos, p));
-        resp.ctx.data_mut(|d| d.insert_temp(key, around));
+        // (the pointer is on the menu by the time a row runs)
+        let place = super::scopes::hovered_point(app, &resp.ctx);
+        resp.ctx.data_mut(|d| {
+            d.insert_temp(key, around);
+            d.insert_temp(key.with("place"), place);
+        });
     }
     let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let mut open = false;
@@ -690,11 +701,35 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
                 }
             }
         });
+        if let Some(place) = resp.ctx.data(|d| d.get_temp::<Option<[f32; 2]>>(key.with("place"))).flatten() {
+            pin_here(app, ui, id, place);
+        }
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
     if !open && !resp.secondary_clicked() {
-        resp.ctx.data_mut(|d| d.remove::<bool>(key));
+        resp.ctx.data_mut(|d| {
+            d.remove::<bool>(key);
+            d.remove::<Option<[f32; 2]>>(key.with("place"));
+        });
+    }
+}
+
+/// The photo menu's row that pins the pixel values of the point right-clicked, while the values have a place to show.
+fn pin_here(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, place: [f32; 2]) {
+    use craft::ui::contract::{Props as _, Show as _};
+    if !crate::pixel_pins::on_photo(app) {
+        return;
+    }
+    let room = crate::pixel_pins::of(app, id).len() < crate::pixel_pins::MAX;
+    let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Pin Pixel Values Here")).enabled(room).show(ui);
+    if host::live(ui) {
+        crate::widgets::register_response("loupeMenu:pinPixelValues", row.response.rect, &row.response);
+    }
+    if row.ran
+        && let Err(e) = app.run("view.pixelPins", json!({"add": place}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
 }
 
@@ -1360,6 +1395,8 @@ struct ToolView<'a> {
     split: bool,
     native: [usize; 2],
     aspect: f32,
+    /// where the photo is seen
+    painted_at: &'a [Outline],
 }
 
 /// Whether `tool_interaction` hands the photo to `general_interaction` (and so to the point pickers)
@@ -1376,6 +1413,10 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if app.ui.cancel_stale_grading_pick(&app.session) {
+        point_pick::forget_focus(ui);
+        return;
+    }
     if !general_route(tv.right, &app.ui.tool) {
         // the Masking panel's eyedropper has ended: its button gets the focus back
         if tv.right == RightPanel::Masking {
@@ -1401,13 +1442,22 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
             // balance, colour samples, targeted adjustment) means the same point of the photo.
             // Zoomed in, a view's image reaches past its pane: what counts is the pane clicked.
             // A click-zoom there centres both views on the point clicked (#1742).
-            let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+            // A targeted drag stays with the view it was pressed in.
+            let pressed = if app.ui.tool.starts_with("tat:") { ui.input(|i| i.pointer.press_origin()) } else { None };
+            let pointer = pressed.or(resp.interact_pointer_pos()).or(resp.hover_pos());
             let (map, img, pane) = match (tv.split, v.areas.first(), pointer) {
                 (true, Some(before), Some(q)) if before.contains(q) => (CanvasMap::new(tv.frame, v.before_img), v.before_img, *before),
                 _ => (CanvasMap::new(tv.frame, v.img_rect), v.img_rect, v.main_area),
             };
             let keys_view = (CanvasMap::new(tv.frame, v.img_rect), v.img_rect.intersect(v.main_area), v.main_area);
-            general_interaction(app, ui, resp, &map, &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect }, &keys_view)
+            general_interaction(
+                app,
+                ui,
+                resp,
+                &map,
+                &PhotoPlacement { img, canvas: pane, native: tv.native, aspect: tv.aspect, painted_at: tv.painted_at },
+                &keys_view,
+            )
         }
     }
 }
@@ -1913,6 +1963,10 @@ fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
 
 /// No photo is active: the empty-library message if the library is empty, else "No photo selected".
 fn show_no_photo(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
+    if app.ui.cancel_stale_grading_pick(&app.session) {
+        point_pick::forget_focus(ui);
+    }
+    look_ahead::clear(app);
     // on the chosen Loupe Background, in text that reads on it
     let t = background_text(app, &Tokens::get(ui.ctx()));
     if super::empty_library::shown(&app.session) {
@@ -2016,9 +2070,17 @@ pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
 /// Targeted adjustment tool: dragging up/down on the photo raises/lowers the tone-curve region or
 /// the colour-mixer bands under the press point (`develop.targeted`, one call per whole step, all
 /// in one interaction = one undo step).
-fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, target: &str) {
+fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap, placement: &PhotoPlacement, target: &str) {
+    // A drag whose tool was put away under it (Back, Esc) never saw its release: it is finished before another begins,
+    // so a press beside the photo doesn't go on with it.
+    if resp.drag_started() && matches!(app.gesture, Some(Gesture::Targeted { .. })) {
+        app.gesture = None;
+        app.end_drag();
+    }
+    // (where the button went down: the pointer can have crossed the photo's edge by the time a drag is recognized)
     if resp.drag_started()
-        && let Some(q) = resp.interact_pointer_pos()
+        && let Some(q) = resp.ctx.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
+        && placement.holds(q)
     {
         let _ = app.run("develop.beginInteraction", json!({"label": "Targeted Adjustment"}));
         app.gesture = Some(Gesture::Targeted { at: map.norm(q), acc: 0.0 });
@@ -2044,13 +2106,16 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
-/// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
-/// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
-/// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
-/// Smoothness, Feather, a range's edges) keep them.
+/// Whether a slider (or a point of a mask's Curve, [`MASK_CURVE_DRAG`]) is adjusting the photo right
+/// now. Then the mask overlay, its lines, handles and pins hide so the effect itself can be judged,
+/// even an overlay switched on with O; they come back as they were when the slider is let go. Sliders
+/// that shape the mask itself (Refine, Smoothness, Feather, a range's edges) keep them.
 pub(crate) fn adjusting(app: &LightcraftApp) -> bool {
     app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c))
 }
+
+/// [`crate::state::UiState::dragging_control`] while a point of a mask's Curve is dragged.
+pub(crate) const MASK_CURVE_DRAG: &str = "maskCurve";
 
 /// Slider ids that change what the mask graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
@@ -2092,10 +2157,10 @@ pub(crate) fn overlay_shown(app: &LightcraftApp, m: &lightcraft_develop::Mask) -
     app.ui.mask_overlay || !mask_has_settings(m)
 }
 
-/// Whether mask `m` changes the photo by itself: any adjustment off its default, or a Point Color sample of its own. (Its shape, Refine
-/// Edges included, is not a setting: it is what the overlay is for.)
+/// Whether mask `m` changes the photo by itself: any adjustment off its default, a local Curve that isn't linear, or a
+/// Point Color sample of its own. (Its shape, Refine Edges included, is not a setting: it is what the overlay is for.)
 pub(crate) fn mask_has_settings(m: &lightcraft_develop::Mask) -> bool {
-    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.point_colors.is_empty()
+    m.adjust != lightcraft_develop::LocalAdjustments::default() || !m.curve.is_identity() || !m.point_colors.is_empty()
 }
 
 /// Whether a mask is being shaped on the photo right now: a handle or the gradient dragged, a brush
@@ -2119,6 +2184,15 @@ fn ai_unfinished(m: &lightcraft_develop::Mask) -> bool {
 /// selection still being computed (`busy`), whose stand-in would look like the result.
 pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
     d.masks.iter().any(|m| m.visible && !m.components.is_empty()) && !(busy && d.masks.iter().any(|m| m.visible && ai_unfinished(m)))
+}
+
+/// A temporary range preview belongs only to the original sample and slider interaction.
+fn preview_point_color(app: &LightcraftApp) -> bool {
+    let Some((index, drag)) = &app.ui.point_color_drag else { return false };
+    app.ui.alt_held
+        && *index == app.ui.point_color
+        && super::edit::captured_slider_is_live(app, drag)
+        && app.session.interaction.as_ref().is_some_and(|edit| Some(edit.photo) == app.session.active())
 }
 
 /// The diagnostic overlay the loupe shows (an Alt-drag preview, the selected mask, Point Color's
@@ -2167,11 +2241,11 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     let edit = app.ui.right == RightPanel::Edit;
     // (a B&W photo's mixer shows its B&W mix, not Point Color)
     if edit
-        && app.ui.point_color_visualize
         && app.ui.flyout_open("mixer")
         && app.ui.mixer_tab == "point"
         && !crate::is_bw(d)
         && app.ui.point_color < d.point_colors.len()
+        && (app.ui.point_color_visualize || preview_point_color(app))
     {
         return Overlay::PointColorRange(app.ui.point_color as u8);
     }
@@ -2179,8 +2253,9 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
         return Overlay::HdrRange;
     }
     // Clipping warnings (J): clipped highlights red, clipped shadows blue, on the photo itself
-    if app.ui.show_clipping {
-        return Overlay::ClipWarnings;
+    let warnings = app.ui.show_clipping;
+    if warnings.any() {
+        return Overlay::ClipWarnings { shadows: warnings.shows(ClippingEnd::Shadows), highlights: warnings.shows(ClippingEnd::Highlights) };
     }
     Overlay::None
 }
@@ -2191,7 +2266,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "maskPointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
+        tool if point_pick::is_picker(tool) || tool == "colorRange" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
@@ -2206,7 +2281,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
 }
 
 /// Where the photo is on the canvas.
-struct PhotoPlacement {
+struct PhotoPlacement<'a> {
     /// the photo's rectangle
     img: Rect,
     /// the canvas it is shown on
@@ -2214,6 +2289,15 @@ struct PhotoPlacement {
     /// the photo's size in pixels
     native: [usize; 2],
     aspect: f32,
+    /// where it is seen: what is drawn can be a little off `img`, or an earlier render of another shape inside it
+    painted_at: &'a [Outline],
+}
+
+impl PhotoPlacement<'_> {
+    /// Whether `p` is on the photo as it is drawn, or where it will be while nothing of it is drawn yet.
+    fn holds(&self, p: Pos2) -> bool {
+        if self.painted_at.is_empty() { self.img.contains(p) && self.canvas.contains(p) } else { on_photo(self.painted_at, p) }
+    }
 }
 
 fn general_interaction(
@@ -2224,7 +2308,7 @@ fn general_interaction(
     placement: &PhotoPlacement,
     keys_view: &(CanvasMap, Rect, Rect),
 ) {
-    let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    let PhotoPlacement { img, canvas, native, aspect, .. } = *placement;
     if app.ui.tool != "wbPicker" {
         app.wb_loupe = Default::default();
     }
@@ -2248,8 +2332,9 @@ fn general_interaction(
         // in the view clicked
         let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
+        // (on the photo only: the pixel read for a point beside it would be one at the edge)
         if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
+            && let Some(q) = resp.interact_pointer_pos().filter(|q| placement.holds(*q))
         {
             point_pick::pick_at(app, ui, map, q);
         }
@@ -2259,7 +2344,7 @@ fn general_interaction(
         return;
     }
     if let Some(target) = app.ui.tool.strip_prefix("tat:").map(str::to_string) {
-        targeted_drag(app, resp, map, &target);
+        targeted_drag(app, resp, map, placement, &target);
         return;
     }
     if app.ui.tool == "colorRange" {
