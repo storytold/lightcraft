@@ -143,6 +143,16 @@ fn tone_apply(y: f32) -> f32 {
     return tone_at(0u, y);
 }
 
+// `finish::roll_off`: `d`, whose largest channel is `top`, brought under white from `knee` on with its channel ratios kept.
+fn roll_off(d: vec3<f32>, top: f32, knee: f32) -> vec3<f32> {
+    if (top <= knee) {
+        return d;
+    }
+    let over = top - knee;
+    let room = 1.0 - knee;
+    return d * ((knee + room * over / (over + room)) / top);
+}
+
 // The camera chroma curve follows the tone LUT in `aux` (`ToneMap::chroma_scale`).
 fn chroma_scale(o: f32) -> f32 {
     let f = clamp(o, 0.0, 1.0) * f32(CHROMA_N - 1u);
@@ -1719,7 +1729,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
             }
             let mx = max(d.x, max(d.y, d.z));
-            if (mx > peak) {
+            if (pf(F_ROLLOFF) > 0.0) {
+                d = roll_off(d, mx, pf(F_ROLLOFF));
+            } else if (mx > peak) {
                 if (pu(F_KEEP_SAT) != 0u) {
                     d = fit_peak_hue(d, o, peak, keep_sat(d));
                 } else {

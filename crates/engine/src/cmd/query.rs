@@ -564,7 +564,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .filter(|c| sec.is_none_or(|x| x == c.section))
                     .map(|c| {
                         let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(controls::get(&d, c.id));
+                        v["value"] = json!(super::develop::shown_value(&d, c.id));
                         v
                     })
                     // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)
