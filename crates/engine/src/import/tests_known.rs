@@ -332,17 +332,25 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
 }
 
 /// Given a raw that was reviewed by its headers and not imported, when it is written again and then browsed in Local, or
-/// imported without that review, then it is read again and taken as it is now.
+/// imported without that review (dropped on the window, or handed out by an Auto Import that adds in place), then it
+/// is read again and taken as it is now.
 #[test]
 fn a_raw_changed_after_a_review_left_aside_is_read_again() {
     let now = "2026-01-01T10:00:09\nother";
-    for local in [true, false] {
-        let mut card = Card::new(&format!("left-{local}"), &[("a.cr2", "2026-01-01T10:00:00\nfirst")]);
+    for how in ["local", "dropped", "auto-add"] {
+        let local = how == "local";
+        let mut card = Card::new(&format!("left-{how}"), &[("a.cr2", "2026-01-01T10:00:00\nfirst")]);
         let path = card.dir.join("a.cr2");
         card.review();
         assert_eq!(card.read(), Vec::<String>::new());
         std::fs::write(&path, now).unwrap();
-        if local {
+        if how == "auto-add" {
+            let params = serde_json::json!({"paths": [path.to_string_lossy()], "mode": "add", "onDeleted": "skip", "unreviewed": true});
+            let req = crate::cmd::library::import_params(&card.s, &params).unwrap();
+            let mut job = ImportJob::new(&mut card.s, req.opts).unwrap();
+            let out = job.prepare_files(vec![path.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+            assert!(matches!(out.items.as_slice(), [PreparedItem::Ready(_)]), "{out:?}");
+        } else if local {
             let report = card.s.execute("library.browse", &serde_json::json!({"path": card.dir.to_string_lossy()})).unwrap();
             assert_eq!((report["new"].as_u64(), report["failed"].as_u64()), (Some(1), Some(0)), "{report}");
             let hashes: Vec<_> = card.s.catalog.photos().map(|p| p.content_hash.clone()).collect();
@@ -352,7 +360,7 @@ fn a_raw_changed_after_a_review_left_aside_is_read_again() {
             let out = job.prepare_files(vec![path.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
             assert!(matches!(out.items.as_slice(), [PreparedItem::Ready(_)]), "{out:?}");
         }
-        assert_eq!(card.read(), ["a.cr2"], "local: {local}");
+        assert_eq!(card.read(), ["a.cr2"], "{how}");
     }
 }
 

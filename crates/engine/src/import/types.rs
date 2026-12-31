@@ -99,6 +99,9 @@ pub struct ImportOptions {
     /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
+    /// The import does not follow a review (an Auto Import, which adds in place or copies): a raw an earlier review
+    /// showed from its headers is taken as it is now, not refused for having changed since ([`ImportJob::without_review`]).
+    pub unreviewed: bool,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing

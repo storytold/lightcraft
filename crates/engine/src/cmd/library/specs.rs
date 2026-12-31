@@ -1878,7 +1878,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode = if s.import_defaults.auto_copy { "copy" } else { "add" };
                 // a photo deleted from the library doesn't come back on its own because its file
                 // is still in the watched folder (a copy's source is not a known path)
-                let mut params = json!({"paths": fresh, "mode": mode, "onDeleted": "skip"});
+                // (no review came before it: a raw an earlier review left in the session is taken as it is now)
+                let mut params = json!({"paths": fresh, "mode": mode, "onDeleted": "skip", "unreviewed": true});
                 if s.import_defaults.auto_copy {
                     params["watchBatch"] = json!(s.watched_copies.reserve(&fresh));
                     if let Some(organize) = &s.import_defaults.auto_organize {
