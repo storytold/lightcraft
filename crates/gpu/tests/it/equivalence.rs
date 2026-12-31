@@ -3248,6 +3248,29 @@ fn device_histogram_is_exact() {
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
 }
 
+/// Glow has no GPU kernel (it runs on the CPU in both renderers): this guards the readback and upload
+/// around it, so a Glow edit still renders through the device and matches.
+#[test]
+fn glow_survives_the_gpu_readback() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::GlowStyle;
+    let src = Arc::new(Rgb32f::from_fn(192, 128, |x, y| if (80..100).contains(&x) && (50..70).contains(&y) { [3.0, 2.0, 1.0] } else { [0.02; 3] }));
+    let info = SourceInfo::default();
+    for style in [GlowStyle::Bloom, GlowStyle::Diffusion, GlowStyle::Halation, GlowStyle::Motion, GlowStyle::Streak] {
+        let mut s = DevelopSettings::default();
+        s.effects.glow.style = style;
+        s.effects.glow.amount = 70.0;
+        s.effects.glow.spread = 80.0;
+        let req = RenderRequest::fit(192, 128);
+        let cpu = render(&src, &info, &s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("Glow must render through the GPU path").image;
+        let (mean, max, _) = diff(&cpu, &gpu);
+        assert!(mean < MEAN_LSB && max <= MAX_LSB, "{style:?}: mean {mean}, max {max}");
+    }
+}
+
 /// A flat image exposes a shifted Bayer pattern even with the vignette disabled.
 #[test]
 fn dithering_window_keeps_the_full_output_phase_without_a_vignette() {
