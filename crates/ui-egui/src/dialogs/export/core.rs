@@ -221,7 +221,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     }
     ui.add_space(gap.row);
     export_naming_rows(ui, opts);
-    export_destination_rows(app, ui, t, opts, dir);
+    export_destination_rows(app, ui, t, opts, dir, held);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
 }
 
@@ -718,7 +718,14 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
 }
 
 /// Export dialog: where the files go and what happens when one exists.
-fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, dir: &mut String) {
+fn export_destination_rows(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    opts: &mut ExportOptions,
+    dir: &mut String,
+    held: Option<&[lightcraft_catalog::PhotoId]>,
+) {
     // like Lightroom Classic's Export To: one folder, or each photo's own folder (not on
     // the web, where originals live in the browser's storage, not in folders)
     use lightcraft_engine::export::DestinationMode as D;
@@ -753,15 +760,30 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
                 Entry::new("{album}", "{album}").stepped(false).description(crate::i18n::tr("Album name (empty outside an album view)")),
                 Entry::new("{date}", "{date}").stepped(false).description(crate::i18n::tr("Export date (YYYYMMDD)")),
                 Entry::new("{hour}", "{hour}").stepped(false).description(crate::i18n::tr("Export time (HHMM)")),
+                Entry::new("{date:%Y}", "{date:%Y}").stepped(false).description(crate::i18n::tr("Capture year (YYYY)")),
+                Entry::new("{date:%Y-%m}", "{date:%Y-%m}").stepped(false).description(crate::i18n::tr("Capture year and month (YYYY-MM)")),
+                Entry::new("{date:%Y-%m-%d}", "{date:%Y-%m-%d}").stepped(false).description(crate::i18n::tr("Capture date (YYYY-MM-DD)")),
+                Entry::new("{date:%Y}/{date:%Y-%m}", "{date:%Y}/{date:%Y-%m}")
+                    .stepped(false)
+                    .description(crate::i18n::tr("Capture year / year-month (YYYY/YYYY-MM)")),
+                Entry::new("{camera}", "{camera}").stepped(false).description(crate::i18n::tr("Camera model")),
+                Entry::new("{lens}", "{lens}").stepped(false).description(crate::i18n::tr("Lens name")),
+                Entry::new("{title}", "{title}").stepped(false).description(crate::i18n::tr("Photo title")),
+                Entry::new("{creator}", "{creator}").stepped(false).description(crate::i18n::tr("Creator / photographer")),
+                Entry::new("{rating}", "{rating}").stepped(false).description(crate::i18n::tr("Star rating (0–5)")),
+                Entry::new("{folder}", "{folder}").stepped(false).description(crate::i18n::tr("Original folder name")),
             ];
-            let mut chosen = "";
             let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 24.0), egui::Sense::hover());
-            let shown = Select::new(crate::i18n::tr("Insert variable"), Bind::bound(&mut chosen), &entries)
+            let shown = Select::new(crate::i18n::tr("Insert variable"), Bind::given(""), &entries)
                 .id_salt("exportSubfolderTags")
                 .placeholder(crate::i18n::tr("Insert…"))
                 .show_at(ui, rect);
             register("combo:exportSubfolderTags", &shown.response);
-            if !craft::ui::runtime::measure::active(ui.ctx()) && ui.is_enabled() && !chosen.is_empty() {
+            if !craft::ui::runtime::measure::active(ui.ctx())
+                && ui.is_enabled()
+                && let Some(chosen) = shown.events.committed()
+                && !chosen.is_empty()
+            {
                 crate::import::insert_at_cursor(ui.ctx(), subfolder_id, &mut opts.subfolder, chosen);
             }
             crate::import::template_field(
@@ -770,15 +792,45 @@ fn export_destination_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Token
                 crate::i18n::tr("Subfolder"),
                 &mut opts.subfolder,
                 subfolder_id,
-                crate::i18n::tr("none  ({album}, {date}, {hour})"),
+                crate::i18n::tr("none  ({album}, {date:%Y}/{date:%Y-%m}, {camera}…)"),
                 ui.available_width(),
             );
         });
     });
+    export_subfolder_preview_row(app, ui, t, opts, held);
     export_subfolder_warning_row(app, ui, t, opts);
     use lightcraft_engine::export::Conflict as K;
     choices(ui, "If file exists", "exportConflict", &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")], &mut opts.conflict);
     export_apple_photos_rows(ui, t, opts);
+}
+
+/// Export dialog: preview what the Subfolder template expands to for the first exported photo.
+/// Shown on a single fixed-height line while a subfolder is entered so typing or completing tokens
+/// (including `{album}` expanding to empty) never shifts the rows below.
+fn export_subfolder_preview_row(
+    app: &LightcraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    opts: &ExportOptions,
+    held: Option<&[lightcraft_catalog::PhotoId]>,
+) {
+    if opts.subfolder.trim().is_empty() {
+        return;
+    }
+    let preview = lightcraft_engine::export::preview_subfolder(&app.session, opts, held);
+    let text = if preview.is_empty() { String::new() } else { crate::i18n::tr_format!("Example: {example}", example = preview) };
+    let font = Tokens::role(ui, craft::theme::TypeRole::Caption);
+    let row_height = ui.painter().layout_no_wrap("Xg".to_string(), font.clone(), t.text_dim).size().y;
+    let width = ui.available_width();
+    ui.allocate_ui(egui::vec2(width, row_height), |ui| {
+        ui.set_min_height(row_height);
+        let label = egui::Label::new(egui::RichText::new(&text).font(font).color(t.text_dim)).truncate().selectable(!text.is_empty());
+        let shown = ui.add(label);
+        if !text.is_empty() {
+            register("label:exportSubfolderPreview", &shown);
+            shown.on_hover_text(text);
+        }
+    });
 }
 
 /// Export dialog: `{album}` outside an album view expands to nothing, so say so rather than write there silently.

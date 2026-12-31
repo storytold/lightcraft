@@ -268,6 +268,31 @@ fn export_subfolder_variable_dropdown() {
 }
 
 #[test]
+fn export_subfolder_capture_date_entry_and_preview() {
+    let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
+    h.app.run("dialog.export", json!({})).unwrap();
+    h.step();
+    h.step();
+    let has = |h: &crate::headless::Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(!has(&h, "label:exportSubfolderPreview"), "no preview when subfolder is empty");
+
+    // Open the Insert… picker and arrow down past {album}, {date}, {hour} to {date:%Y}.
+    // ArrowDown must only move the highlight without inserting intermediate variables.
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "combo:exportSubfolderTags"}), T)["ok"], true);
+    h.step();
+    for _ in 0..3 {
+        assert_eq!(h.request("ui.key", json!({"key": "ArrowDown"}), T)["ok"], true);
+        h.step();
+    }
+    assert_eq!(h.request("ui.key", json!({"key": "Enter"}), T)["ok"], true);
+    h.step();
+    h.step();
+    let Some(crate::state::Dialog::Export { opts, .. }) = &h.app.ui.dialog else { panic!("export dialog remains open") };
+    assert_eq!(opts.subfolder, "{date:%Y}");
+    assert!(has(&h, "label:exportSubfolderPreview"), "preview appears when subfolder has a token");
+}
+
+#[test]
 fn modal_dialogs_close_background_menus() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
     let r = h.request("ui.clickWidget", json!({"id": "menu:Photo"}), T);

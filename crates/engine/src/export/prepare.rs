@@ -292,6 +292,23 @@ fn album_warning(
     Some(w.to_string())
 }
 
+/// The subfolder `o.subfolder` expands to for the first photo to be exported (from `ids`, else the
+/// session's selection, else [`crate::rename::sample_photo`]), using the current album and local
+/// clock — what the Export dialog previews under the Subfolder field.
+pub fn preview_subfolder(session: &crate::Session, o: &ExportOptions, ids: Option<&[lightcraft_catalog::PhotoId]>) -> String {
+    if o.subfolder.trim().is_empty() {
+        return String::new();
+    }
+    let album = export_album_name(session);
+    let selected = ids.unwrap_or_else(|| if session.selection.ids.is_empty() { session.selection.active.as_slice() } else { &session.selection.ids });
+    if let Some(photo) = selected.iter().find_map(|id| session.catalog.photo(*id)) {
+        o.subfolder_for(photo, 1, album.as_deref(), None)
+    } else {
+        let sample = crate::rename::sample_photo();
+        o.subfolder_for(&sample, 1, album.as_deref(), None)
+    }
+}
+
 /// Set up the export of photo `id` at 1-based position `seq` of a batch, as the catalog holds it. An edit in progress
 /// on it stays open: files to be published are prepared with [`prepare_batch`], which commits it and looks at the
 /// library's originals once.

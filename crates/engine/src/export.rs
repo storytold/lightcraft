@@ -46,8 +46,8 @@ pub use place::{Disk, PublishNew, clean_album_name, clean_subfolder, expand_subf
 pub use prepare::{
     AfterExport, Destination, DngCompression, Exported, PreparedExport, SUBFOLDER_ALBUM_NAME_EMPTY_PART, SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
     SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS, SUBFOLDER_ALBUM_WARNINGS, SUBFOLDER_NO_ALBUM_PART, SUBFOLDER_NO_ALBUM_TO_FOLDER,
-    SUBFOLDER_NO_ALBUM_TO_ORIGINALS, export_batch, export_photo, output_size, prepare_batch, prepare_export, refresh_guards, subfolder_album_warning,
-    subfolder_album_warning_for,
+    SUBFOLDER_NO_ALBUM_TO_ORIGINALS, export_batch, export_photo, output_size, prepare_batch, prepare_export, preview_subfolder, refresh_guards,
+    subfolder_album_warning, subfolder_album_warning_for,
 };
 #[cfg(test)]
 use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
