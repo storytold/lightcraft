@@ -102,9 +102,10 @@ fn carries(s: &DevelopSettings) -> bool {
     s.process.process() >= CARRIED_FROM
 }
 
-/// What the positive of a scan depends on in `s`, for cache keys: `None` while it converts no negative.
-pub fn cache_key(s: &DevelopSettings) -> Option<String> {
-    enabled(s).then(|| format!("{:?} {}", s.negative, carried(s)))
+/// What the positive of a scan depends on besides its pixels, for cache keys: the settings, and the channels a source
+/// `info` converts in. `None` while `s` converts no negative.
+pub fn cache_key(s: &DevelopSettings, info: &SourceInfo) -> Option<String> {
+    enabled(s).then(|| format!("{:?} {} {:?}", s.negative, carried(s), Channels::of(s, info.raw)))
 }
 
 /// The film preset `n` names (Standard for a name no preset has).
@@ -759,16 +760,21 @@ mod tests {
         }
     }
 
+    /// A scan with each layer's own ramp, whose orange has a blue below 0 in sRGB: down the frame blue gets denser, across
+    /// it red and green.
+    fn orange_ramp() -> Rgb32f {
+        let base = [0.6, 0.2, 0.012];
+        Rgb32f::from_fn(64, 64, |x, y| {
+            let (across, down) = (x as f32 / 63.0, y as f32 / 63.0);
+            [base[0] * (-across).exp2(), base[1] * (-across).exp2(), base[2] * (-3.0 * down).exp2()]
+        })
+    }
+
     /// The orange of a raw scan whose blue is below 0 in sRGB: the blue layer still has its tones, measured, picked and
     /// converted in the same channels.
     #[test]
     fn a_raw_scans_orange_outside_srgb_keeps_its_blue_layer() {
-        // each layer's own ramp: down the frame blue gets denser, across it red and green
-        let base = [0.6, 0.2, 0.012];
-        let src = Rgb32f::from_fn(64, 64, |x, y| {
-            let (across, down) = (x as f32 / 63.0, y as f32 / 63.0);
-            [base[0] * (-across).exp2(), base[1] * (-across).exp2(), base[2] * (-3.0 * down).exp2()]
-        });
+        let src = orange_ramp();
         assert!(scan_values(&src).iter().all(|v| v[2] == 0.0), "no blue in sRGB");
         assert!(measure(&src, 0.0, false).is_err(), "so nothing to measure there");
         let raw = SourceInfo { raw: true, ..Default::default() };
@@ -790,6 +796,37 @@ mod tests {
         assert!(image.get(0, 0).iter().all(|v| v.abs() < 1e-3), "{:?}", image.get(0, 0));
         let [r, g, b] = image.get(32, 24);
         assert!(r > 0.01 && (r - g).abs() < 0.02 * r && (r - b).abs() < 0.02 * r, "{:?}", [r, g, b]);
+    }
+
+    /// When the same pixels are rendered as another kind of source, a cached render is the fresh one, whichever came first.
+    #[test]
+    fn a_cached_positive_is_not_reused_in_other_channels() {
+        use crate::{RenderRequest, StageCache, render, render_cached};
+        // (Dehaze and Highlights measure the whole positive, which caches outside the `StageCache` keep by the pixels:
+        // each render that has to be fresh gets a source of its own, one value of it changed out of sight)
+        let mut nudge = 0.0;
+        let mut scan = || {
+            nudge += 1e-5;
+            let mut src = orange_ramp();
+            src.data[0][0] *= 1.0 + nudge;
+            std::sync::Arc::new(src)
+        };
+        let edits: [(&str, &dyn Fn(&mut DevelopSettings)); 3] =
+            [("no edit", &|_| ()), ("Dehaze", &|s| s.effects.dehaze = 40.0), ("Highlights", &|s| s.light.highlights = -60.0)];
+        let req = RenderRequest::fit(64, 64);
+        for (name, edit) in edits {
+            let mut s = DevelopSettings::default();
+            s.negative.enabled = true;
+            edit(&mut s);
+            for raw in [false, true] {
+                let [before, info] = [!raw, raw].map(|raw| SourceInfo { raw, ..Default::default() });
+                let (src, cache) = (scan(), StageCache::default());
+                let first = render_cached(&src, &before, &s, &req, &cache).image;
+                let cached = render_cached(&src, &info, &s, &req, &cache).image;
+                assert!(cached != first, "{name}, raw {raw}: the channels show");
+                assert!(cached == render(&scan(), &info, &s, &req).image, "{name}, raw {raw}");
+            }
+        }
     }
 
     /// The range is worked out from the measurement until one is set, and the number the panel then shows renders the
@@ -896,14 +933,15 @@ mod tests {
     /// Update to Current Process changes the positive, so nothing cached of the old one is reused.
     #[test]
     fn a_process_that_converts_another_way_has_another_cache_key() {
+        let info = SourceInfo::default();
         let on = |process: Process| {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
             s.negative.enabled = true;
-            s
+            cache_key(&s, &info)
         };
-        assert_ne!(cache_key(&on(Process::V48)), cache_key(&on(CARRIED_FROM)));
-        assert_eq!(cache_key(&on(Process::V41)), cache_key(&on(Process::V48)));
-        assert_eq!(cache_key(&DevelopSettings::default()), None);
+        assert_ne!(on(Process::V48), on(CARRIED_FROM));
+        assert_eq!(on(Process::V41), on(Process::V48));
+        assert_eq!(cache_key(&DevelopSettings::default(), &info), None);
     }
 
     #[test]

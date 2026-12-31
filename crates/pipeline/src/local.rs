@@ -622,7 +622,7 @@ pub(crate) fn frame_range(
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         local_tone,
-        crate::negative::cache_key(s),
+        crate::negative::cache_key(s, info),
     );
     if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
         return e.1;
