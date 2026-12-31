@@ -325,3 +325,46 @@ fn ending_a_pair_asks_its_other_photo_again() {
         assert_eq!(followed, c.query(&unrated, &sort));
     }
 }
+
+/// Delete takes both files of a collapsed pair: of one LightCraft stacked, also once the capture time of one file is
+/// corrected and the library reopened; of a raw and a JPEG grouped by hand only while they are found to be a pair.
+#[test]
+fn only_a_stack_that_is_surely_a_pair_goes_whole() {
+    let date = |c: &mut Catalog, id: PhotoId, hour: u8| {
+        c.apply(Op::SetCaptured { id, captured: Some(format!("2026-11-05T{hour}:00:00")) }).unwrap();
+    };
+    let whole = |c: &Catalog, id: PhotoId| c.raw_jpeg_pairs_going_whole(&[id]).contains_key(&id);
+    let by_hand = |c: &mut Catalog, raw: PhotoId, jpg: PhotoId| {
+        let op = c.group_ops(raw, &[jpg], true).unwrap();
+        c.apply(op).unwrap()
+    };
+    let mut c = Catalog::new();
+    let (raw, jpg) = (add(&mut c, "/s/A.NEF", true), add(&mut c, "/s/A.JPG", false));
+    date(&mut c, raw, 10);
+    date(&mut c, jpg, 10);
+    collapse(&mut c, raw);
+    date(&mut c, raw, 11);
+    let reopened = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    for c in [&c, &reopened] {
+        assert!(whole(c, raw) && whole(c, jpg));
+        assert!(!c.raw_jpeg_pairs_stacked_or_not(&[jpg]).is_empty(), "Delete JPEGs, Keep Raws finds it too");
+    }
+
+    // the note goes with the stack: grouped again by hand, they are two photos dated an hour apart
+    let ungroup = c.ungroup_ops(&[raw]);
+    let undo = c.apply(Op::Batch { ops: ungroup }).unwrap();
+    let regroup = by_hand(&mut c, raw, jpg);
+    assert!(!whole(&c, raw) && c.raw_jpeg_unstack_ops().is_empty());
+    c.apply(regroup).unwrap();
+    c.apply(undo).unwrap();
+    assert!(whole(&c, raw), "undo brings the pair back");
+
+    let (raw, jpg) = (add(&mut c, "/s/B.NEF", true), add(&mut c, "/s/B.JPG", false));
+    by_hand(&mut c, raw, jpg);
+    date(&mut c, raw, 10);
+    assert!(!whole(&c, raw), "the JPEG is not dated");
+    date(&mut c, jpg, 10);
+    assert!(whole(&c, raw));
+    add(&mut c, "/s/B.jpeg", false);
+    assert!(!whole(&c, raw), "which of the two JPEGs is the raw's?");
+}

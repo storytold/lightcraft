@@ -32,7 +32,7 @@ fn sound() -> (Catalog, Vec<PhotoId>) {
         ids.push(id);
     }
     let sid = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: sid, photos: vec![ids[0], ids[1]], collapsed: true } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: sid, photos: vec![ids[0], ids[1]], collapsed: true, pair: None } }).unwrap();
     let (f, a) = (c.alloc_album_id(), c.alloc_album_id());
     c.apply(Op::AddAlbum { album: album(f.0, None, true, vec![]) }).unwrap();
     c.apply(Op::AddAlbum { album: album(a.0, Some(f.0), false, vec![ids[2]]) }).unwrap();

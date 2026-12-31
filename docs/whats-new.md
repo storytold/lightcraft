@@ -10,7 +10,8 @@
   embedded preview, the JPEG goes on top, unless you edited the raw. When both files are dated (by their capture time,
   or else the file's own date), they must also be within two seconds of each other, so two cards' files of one name
   copied into one folder stay two photos. Deleting the stacked photo deletes both, in a view
-  that lists both (in Missing Photos only the missing one goes). Ratings
+  that lists both (in Missing Photos only the missing one goes). A raw and a JPEG you stacked by hand go together only
+  if they are such a pair; otherwise only the photo shown goes. Ratings
   and flags still apply to each file on its own. Filters and smart albums go by the photo on top, so an edited raw
   isn't listed as unedited because of its JPEG. A collapsed stack now counts as one photo in the sidebar's numbers, as
   in the grid. Keyword and people counts still count each file.

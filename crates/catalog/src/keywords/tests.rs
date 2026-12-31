@@ -972,7 +972,7 @@ fn suggestions_read_the_library_as_it_is_now() {
     // the batch made it: the photo the rollback put back is counted, and finishing the rollback
     // is what the next ask sees
     let stack = c.alloc_stack_id();
-    c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[0], ids[1]], collapsed: false } }).unwrap();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![ids[0], ids[1]], collapsed: false, pair: None } }).unwrap();
     let torn =
         Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9_999), rating: 1 }] };
     let Err(CatalogError::PartlyApplied { remaining, .. }) = c.apply(torn) else { panic!("expected a partly applied batch") };

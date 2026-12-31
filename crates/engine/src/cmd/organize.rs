@@ -195,7 +195,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
         } else {
             let id = s.catalog.alloc_stack_id();
             let photos = std::iter::once(src).chain(copies[&src].iter().rev().copied()).collect();
-            ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false } });
+            ops.push(Op::AddStack { stack: Stack { id, photos, collapsed: false, pair: None } });
         }
     }
     let result = s.commit("Create Virtual Copy", Op::Batch { ops });

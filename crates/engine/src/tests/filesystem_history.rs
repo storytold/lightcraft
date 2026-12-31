@@ -570,7 +570,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             .collect();
         s.commit("Photos", Op::Batch { ops }).unwrap();
         let stack = s.catalog.alloc_stack_id();
-        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: vec![PhotoId(1), PhotoId(2)], collapsed: false } }).unwrap();
+        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: vec![PhotoId(1), PhotoId(2)], collapsed: false, pair: None } }).unwrap();
         s.persist().unwrap();
         s.undo.clear();
         // the file is renamed, the photo and its stack go, and an op fails: the stack cannot be put back before its photo

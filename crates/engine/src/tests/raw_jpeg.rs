@@ -989,3 +989,37 @@ fn a_raw_written_after_it_was_read_keeps_its_jpeg() {
     assert!(!s.catalog.photo(jpg).unwrap().deleted);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A raw and an unrelated JPEG of its name, grouped by hand: the hidden JPEG is not in what Delete and Move Files to Trash
+/// take, also where files are erased for good.
+#[test]
+fn deleting_a_raw_grouped_by_hand_leaves_the_unrelated_jpeg() {
+    let root = temp_dir("by-hand");
+    // (the test Trash has no place for files under `nas`)
+    let dir = root.join("nas");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (raw_file, jpg_file) = (dir.join("DSC_0001.DNG"), dir.join("DSC_0001.JPG"));
+    write_raw(&raw_file);
+    write_jpeg(&jpg_file, 60);
+    let hour = std::time::Duration::from_secs(3600);
+    for (path, at) in [(&raw_file, 500_000 * hour), (&jpg_file, 500_003 * hour)] {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH + at).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.trash = super::trash::folder_trash(&root.join("bin"));
+    s.execute("library.import", &json!({"paths": [raw_file, jpg_file]})).unwrap();
+    let (raw, jpg) = (id_named(&s, &dir, "DSC_0001.DNG"), id_named(&s, &dir, "DSC_0001.JPG"));
+    s.execute("stack.group", &json!({"ids": [raw.0, jpg.0]})).unwrap();
+    s.execute("stack.collapseAll", &json!({})).unwrap();
+    assert_eq!(s.visible_cloned(), vec![raw]);
+    s.selection = crate::Selection::single(raw);
+
+    s.execute("photo.delete", &json!({})).unwrap();
+    assert!(s.catalog.photo(raw).unwrap().deleted && !s.catalog.photo(jpg).unwrap().deleted);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.selection = crate::Selection::single(raw);
+    let r = s.execute("photo.trashFiles", &json!({"noTrash": "delete"})).unwrap();
+    assert_eq!((r["erased"].as_u64(), raw_file.exists()), (Some(1), false), "{r}");
+    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some_and(|p| !p.deleted), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}

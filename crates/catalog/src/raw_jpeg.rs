@@ -5,7 +5,10 @@
 //! and [`Catalog::raw_jpeg_stack_ops`] puts each into a collapsed stack of exactly the two files,
 //! the raw on top, so the grid shows one photo and the JPEG is one click away (expand the stack).
 //! Stacks are ordinary catalog data, so pairing is undoable, journaled and survives a crash like
-//! any other edit, needs no new op and no catalog format change, and Ungroup Stack takes it apart again.
+//! any other edit, needs no new op, and Ungroup Stack takes it apart again. Such a stack notes the pair it was made for
+//! ([`crate::Stack::pair`]), so it stays that pair when the capture time of one file is corrected. A stack without the
+//! note (grouped by hand) is a pair only while the two are dated as one shot, and Delete takes both of its files only
+//! where the whole rule below finds the pair ([`Catalog::raw_jpeg_pairs_going_whole`]).
 //!
 //! The pair rule: both files are in the same folder, have the same file name without the
 //! extension (letter case ignored: `dsc_0001.nef` pairs with `DSC_0001.JPG`), and the group of
@@ -24,13 +27,14 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
 
 use crate::local::folder_of;
-use crate::{Catalog, MediaKind, Op, Photo, PhotoId};
+use crate::{Catalog, MediaKind, Op, Photo, PhotoId, Stack};
 
 /// One RAW+JPEG pair. `jpeg` may also be a HEIF (`.heic`, `.heif`, `.hif`) the camera wrote
 /// instead of a JPEG.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RawJpegPair {
     pub raw: PhotoId,
     pub jpeg: PhotoId,
@@ -82,13 +86,10 @@ fn may_pair(p: &Photo) -> bool {
 const SAME_SHOT_SECONDS: i64 = 2;
 
 /// Whether `a` and `b` can be two files of one shot: two cameras' or two cards' `DSC_0001`, copied into one folder, were
-/// not taken at one moment. A file that is not dated says nothing against it.
-fn same_shot(a: &Photo, b: &Photo) -> bool {
+/// not taken at one moment. `None` when one is not dated, which says nothing against it.
+fn same_shot(a: &Photo, b: &Photo) -> Option<bool> {
     let at = |p: &Photo| p.captured.as_deref().and_then(|c| c.get(..19)).and_then(|c| NaiveDateTime::parse_from_str(c, "%Y-%m-%dT%H:%M:%S").ok());
-    match (at(a), at(b)) {
-        (Some(a), Some(b)) => (a - b).num_seconds().abs() <= SAME_SHOT_SECONDS,
-        _ => true,
-    }
+    Some((at(a)? - at(b)?).num_seconds().abs() <= SAME_SHOT_SECONDS)
 }
 
 /// The key two photos must share to pair: the photo's folder and its file name's stem (lower
@@ -158,13 +159,23 @@ impl Catalog {
             let Some(key) = self.photos.get(id).and_then(|p| pair_key(p)) else { continue };
             let Some((raws, jpegs)) = groups.get(&key) else { continue };
             if let ([raw], [jpeg]) = (raws.as_slice(), jpegs.as_slice())
-                && self.photos.get(raw).zip(self.photos.get(jpeg)).is_some_and(|(raw, jpeg)| same_shot(raw, jpeg))
+                && self.one_shot(RawJpegPair { raw: *raw, jpeg: *jpeg })
                 && seen.insert(*raw)
             {
                 out.push(RawJpegPair { raw: *raw, jpeg: *jpeg });
             }
         }
         out
+    }
+
+    /// Whether the two are dated as one shot, or were when LightCraft stacked them: a capture time corrected since on one of
+    /// them doesn't part them.
+    fn one_shot(&self, pair: RawJpegPair) -> bool {
+        self.stack_of(pair.raw).is_some_and(|s| s.pair == Some(pair)) || self.dated_as_one_shot(pair).unwrap_or(true)
+    }
+
+    fn dated_as_one_shot(&self, pair: RawJpegPair) -> Option<bool> {
+        same_shot(self.photos.get(&pair.raw)?, self.photos.get(&pair.jpeg)?)
     }
 
     /// Ops that stack each pair (collapsed, top as [`RawJpegPair::stack_order`] says). Pairs whose
@@ -175,14 +186,15 @@ impl Catalog {
             if self.stack_of(pair.raw).is_some() || self.stack_of(pair.jpeg).is_some() {
                 continue;
             }
-            let [top, other] = pair.stack_order(self);
-            ops.extend(self.group_ops(top, &[other], true));
+            let photos = pair.stack_order(self).to_vec();
+            ops.push(Op::AddStack { stack: Stack { id: self.alloc_stack_id(), photos, collapsed: true, pair: Some(*pair) } });
         }
         ops
     }
 
     /// The RAW+JPEG pair a stack of exactly two photos is: one raw and one companion with the same
-    /// folder and stem (`None` for any other stack).
+    /// folder and stem, stacked as a pair by LightCraft or dated as one shot (`None` for any other stack). Before a file
+    /// goes because of the other one, ask [`Catalog::raw_jpeg_pairs_going_whole`].
     pub fn raw_jpeg_pair_stack(&self, photo: PhotoId) -> Option<RawJpegPair> {
         let st = self.stack_of(photo)?;
         let [a, b] = st.photos.as_slice() else { return None };
@@ -190,11 +202,26 @@ impl Catalog {
         if pair_key(pa)? != pair_key(pb)? {
             return None;
         }
-        match (pa.kind == MediaKind::Raw, pb.kind == MediaKind::Raw) {
-            (true, false) => Some(RawJpegPair { raw: *a, jpeg: *b }),
-            (false, true) => Some(RawJpegPair { raw: *b, jpeg: *a }),
-            _ => None,
-        }
+        let pair = match (pa.kind == MediaKind::Raw, pb.kind == MediaKind::Raw) {
+            (true, false) => RawJpegPair { raw: *a, jpeg: *b },
+            (false, true) => RawJpegPair { raw: *b, jpeg: *a },
+            _ => return None,
+        };
+        self.one_shot(pair).then_some(pair)
+    }
+
+    /// The pairs that go whole when a photo of `ids` is deleted, as the grid shows only one of the two: those in a
+    /// collapsed stack of just them. One that LightCraft did not stack must also be a pair by the whole rule, as another raw
+    /// or JPEG of the name leaves open which two belong together, and both files must be dated. By each of their photos.
+    pub fn raw_jpeg_pairs_going_whole(&self, ids: &[PhotoId]) -> HashMap<PhotoId, RawJpegPair> {
+        let collapsed = ids.iter().filter_map(|id| self.stack_of(*id)).filter(|s| s.collapsed);
+        let (noted, other): (Vec<_>, Vec<_>) =
+            collapsed.filter_map(|s| Some((s.pair, self.raw_jpeg_pair_stack(s.top())?))).partition(|(noted, pair)| *noted == Some(*pair));
+        let other: HashSet<RawJpegPair> = other.into_iter().map(|(_, pair)| pair).collect();
+        let raws: Vec<PhotoId> = other.iter().map(|pair| pair.raw).collect();
+        let found =
+            self.raw_jpeg_pairs_stacked_or_not(&raws).into_iter().filter(|pair| other.contains(pair) && self.dated_as_one_shot(*pair) == Some(true));
+        noted.into_iter().map(|(_, pair)| pair).chain(found).flat_map(|pair| [(pair.raw, pair), (pair.jpeg, pair)]).collect()
     }
 
     /// The photo the grid shows for `p`: the other one of its RAW+JPEG pair, when that is on top of their collapsed stack.

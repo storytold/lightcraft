@@ -26,6 +26,11 @@ pub struct Stack {
     /// Collapsed stacks show only their top photo in the grid.
     #[serde(default)]
     pub collapsed: bool,
+    /// The RAW+JPEG pair LightCraft found two of its photos to be when it made the stack, `None` for a stack made any
+    /// other way. It says how the stack came about and stays as it is when the members change:
+    /// [`Catalog::raw_jpeg_pair_stack`](crate::Catalog::raw_jpeg_pair_stack) says whether the stack is that pair now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<crate::raw_jpeg::RawJpegPair>,
 }
 
 impl Stack {

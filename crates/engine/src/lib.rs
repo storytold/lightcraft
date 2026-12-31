@@ -4425,20 +4425,21 @@ impl Session {
 
     /// [`Self::targets`] as deleting takes them: a RAW+JPEG pair in a collapsed stack shows as one photo and is one
     /// picture, so both files go with it. Only a partner the view holds too goes: not one its source or filter leaves out
-    /// (the healthy JPEG of a raw listed in Missing Photos). Of any other collapsed stack (a burst) only the photo shown
-    /// goes, ids named outright stay as they are, and Local and Recently Deleted show no stacks.
+    /// (the healthy JPEG of a raw listed in Missing Photos). Of any other collapsed stack (a burst, a raw and an unrelated
+    /// JPEG of its name grouped by hand) only the photo shown goes, ids named outright stay as they are, and Local and
+    /// Recently Deleted show no stacks.
     pub fn delete_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
         let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
         let targets = self.targets(p)?;
         if named || matches!(self.source, LibrarySource::Folder | LibrarySource::RecentlyDeleted) {
             return Ok(targets);
         }
+        let pairs = self.catalog.raw_jpeg_pairs_going_whole(&targets);
         let mut seen: std::collections::HashSet<PhotoId> = targets.iter().copied().collect();
         let mut out = Vec::with_capacity(targets.len());
         for id in targets {
             out.push(id);
-            let collapsed = self.catalog.stack_of(id).is_some_and(|st| st.collapsed);
-            let Some(pair) = self.catalog.raw_jpeg_pair_stack(id).filter(|_| collapsed) else { continue };
+            let Some(pair) = pairs.get(&id) else { continue };
             for other in [pair.raw, pair.jpeg] {
                 if !seen.contains(&other) && self.in_view_before_stacking(other) {
                     seen.insert(other);
