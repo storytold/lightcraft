@@ -239,7 +239,8 @@ pub fn prepare_copy(session: &mut crate::Session, id: PhotoId, o: &ExportOptions
 /// [`super::prepare_batch`] on the window's thread, for an export that runs on a worker. As in [`prepare_copy`], which file a
 /// raw without a hash has now is only noted, and the worker reads it if its embedded JPEG is needed. A file whose [`stamp`]
 /// doesn't tell a later change is still read whole here: read by the worker, one replaced meanwhile would pass for the one
-/// allowed.
+/// allowed. That is any file last changed by a write to its content, however long ago (a plain `cp` on Linux leaves it so),
+/// besides every file on a drive that keeps no time of other changes.
 pub fn prepare_background(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<Vec<super::PreparedExport>, String> {
     let o = noting_files(&session.catalog, ids, o, |path| stamp(&crate::read_file::open_regular(path).ok()?));
     super::prepare_batch(session, ids, &o)

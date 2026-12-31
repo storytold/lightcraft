@@ -69,6 +69,29 @@ fn an_estimate_there_is_never_memory_for_stops_being_tried() {
     assert!(!h.app.export_size.retries_pending());
 }
 
+/// A raw that has only its embedded JPEG is exported once the dialog's checkbox allows it, and has a size from then on.
+#[test]
+fn a_preview_only_raw_has_a_size_once_its_export_is_allowed() {
+    let mut h = dialog();
+    bytes(&mut h);
+    let id = h.app.session.active().unwrap();
+    let p = h.app.session.catalog.photo(id).unwrap().clone();
+    let only_preview = lightcraft_catalog::Op::SetContent {
+        id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: Some("a".into()),
+        preview_only: Some("Nikon High Efficiency NEF".into()),
+        preview_checked: lightcraft_catalog::APP_VERSION.into(),
+    };
+    h.app.session.catalog.apply(only_preview).unwrap();
+    h.step();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_err)), "nothing would be written");
+    set(&mut h, |o| o.allow_preview_only = true);
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "no size: {:?}", h.app.export_size.shown());
+}
+
 /// Changes to other photos, such as background work makes all the time, leave the size alone.
 #[test]
 fn only_a_change_to_the_exported_photos_starts_over() {

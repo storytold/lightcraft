@@ -413,8 +413,10 @@ can turn out to have only its preview while it is exported: it fails on its own,
 allowed too. With `--connect`, a desktop app older than this option exports the preview without asking.
 The permission is for the file the library read: one put in its place since isn't exported from its preview. A raw imported
 from its headers alone (a Lightroom import) is read in full for that when the export is set up, also with `true`, so name
-only the photos that need it in a large export (a `background` export of the desktop app reads it later, and only if its
-preview is needed, when the drive tells whether the file was changed since); another file of the same size and
+only the photos that need it in a large export. (A `background` export of the desktop app reads it later, and only if its
+preview is needed, when the drive tells whether the file was changed since. It doesn't on FAT and exFAT, nor for a file whose
+last change was a write to its content, such as one copied with a plain `cp` on Linux: that one is read when the export is
+set up, and the window waits for it.) Another file of the same size and
 modification time put there before that passes for it. It holds for that one call: no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
 `format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
 others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,

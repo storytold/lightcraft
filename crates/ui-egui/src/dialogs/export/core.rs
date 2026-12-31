@@ -233,7 +233,14 @@ fn settings_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &m
     // (photos of a library that is no longer open: their ids name others now, or none)
     let here = app.session.library_generation();
     let sized: Option<&[PhotoId]> = photos.as_ref().map(|(library, ids)| if *library == here { ids.as_slice() } else { &[] });
-    super::size_estimate::show(app, ui, t, count, &export_dialog_params(opts, *full_size, resize, *limit_kb), sized);
+    let mut params = export_dialog_params(opts, *full_size, resize, *limit_kb);
+    // (as for the export itself; while the files are still checked the permission can't be given)
+    if let Ok(approved) = super::preview_only_approved(app, opts, held)
+        && !approved.is_empty()
+    {
+        params[lightcraft_engine::export::ALLOW_PREVIEW_ONLY] = json!(approved);
+    }
+    super::size_estimate::show(app, ui, t, count, &params, sized);
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
     export_format_rows(app, ui, t, opts, held);

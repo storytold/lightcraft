@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{
-    ExportOptions, MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, SizeBasis, SizeEstimate, SizeJob,
-    TOO_LARGE, UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
+    ExportOptions, MEMORY_RETRIES, NO_MEMORY, NO_PHOTOS, NO_SUCH_PHOTO, NOT_DEFRINGED, NOT_DENOISED, ONLINE_ONLY, PREVIEW_NOT_ALLOWED, SizeBasis,
+    SizeEstimate, SizeJob, TOO_LARGE, UNKNOWN_ORIGINAL_SIZE, prepare_size_estimate, sampled_photos, size_inputs,
 };
 use serde_json::Value;
 
@@ -271,6 +271,9 @@ fn reason(e: &str) -> String {
         NO_PHOTOS => tr("no photos to export"),
         NO_SUCH_PHOTO => tr("no such photo"),
         UNKNOWN_ORIGINAL_SIZE => tr("the size of an original is not known"),
+        PREVIEW_NOT_ALLOWED => {
+            return crate::i18n::tr_format!("turn on “{option}” to see the size", option = tr(super::ALLOW_PREVIEW_ONLY_LABEL));
+        }
         STOPPED => tr("the estimate stopped"),
         other => other,
     }

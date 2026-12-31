@@ -75,6 +75,8 @@ pub struct SizeJob {
 pub const NO_PHOTOS: &str = "no photos to export";
 pub const NO_SUCH_PHOTO: &str = "no such photo";
 pub const UNKNOWN_ORIGINAL_SIZE: &str = "the size of an original is not known";
+/// A photo has only the camera's embedded JPEG to export from, and the options don't allow that: no file is written.
+pub const PREVIEW_NOT_ALLOWED: &str = "only an embedded JPEG preview can be exported, and that is not allowed";
 pub const NOT_DENOISED: &str = "AI Denoise has not run on the first photo yet: open that photo to run it";
 pub const ONLINE_ONLY: &str = "the first photo's original is online only: download it to see the size";
 pub const NOT_DEFRINGED: &str = "AI Defringe has not run on the first photo yet: open that photo to run it";
@@ -119,6 +121,9 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
     let photos = ids.iter().map(|id| session.catalog.photo(*id).map(|p| &**p)).collect::<Option<Vec<&Photo>>>().ok_or(NO_SUCH_PHOTO)?;
     if photos.is_empty() {
         return Err(NO_PHOTOS.into());
+    }
+    if super::PreviewOnlyPhotos::refused(&session.catalog, ids, o).is_some() {
+        return Err(PREVIEW_NOT_ALLOWED.into());
     }
     let picked: Vec<(PhotoId, f64)> = sample_indices(photos.len()).filter_map(|i| photos.get(i)).map(|p| (p.id, pixels(p, o))).collect();
     let mut job = SizeJob {
