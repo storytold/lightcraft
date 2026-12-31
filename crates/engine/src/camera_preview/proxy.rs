@@ -731,7 +731,7 @@ pub(crate) fn fit_profile_tone(samples: &[([f64; 3], f64)], matrix: &Mat3) -> Op
     // scarce. Use the two-thirds fit only to decide, then return `full_extended` or `full`.
     let training: Vec<(f64, f64)> = pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, &p)| p).collect();
     let Some(raw) = fit_tone(training) else {
-        return Some(full_extended);
+        return Some(full);
     };
     let extended = extend_toe(&raw);
     if extended == raw {
