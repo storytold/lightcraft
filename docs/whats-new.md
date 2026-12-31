@@ -671,6 +671,9 @@
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
 
+- On Windows, choosing photos on a camera or phone in the Import Photos dialog says that they have no path there, and
+  that **File ▸ Import from Device** imports them. Nothing happened before (#4155).
+
 ### Hide photos until you restart
 - **Photo ▸ Hide Until Restart** (also in the grid's right-click menu) takes the selected photos out of the grid, the
   filmstrip and the map while you cull, without rejecting, rating or removing them. A collapsed stack goes whole. A
