@@ -34,12 +34,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDia
     let near =
         [Some(i), at.and_then(|a| order.get(a.saturating_add(1)).copied()), at.and_then(|a| a.checked_sub(1)).and_then(|a| order.get(a).copied())];
     let near: Vec<usize> = near.into_iter().flatten().collect();
-    let edge = fit_edge(main, ui.ctx().pixels_per_point());
+    // (never larger than the graphics card takes: a bigger texture stops the program)
+    let limit = ui.ctx().input(|i| i.max_texture_side);
+    let edge = fit_edge(main, ui.ctx().pixels_per_point()).min(limit);
+    let zoom = ZOOM_EDGE.min(limit);
     for (first, k) in near.iter().copied().enumerate().map(|(n, k)| (n == 0, k)) {
         let Ok(slot) = u32::try_from(k) else { continue };
         visible.insert(slot);
         if let Some(c) = d.candidates.get(k) {
-            app.renderer.import_preview(&mut app.session, c, slot, if first && d.zoomed { ZOOM_EDGE } else { edge });
+            app.renderer.import_preview(&mut app.session, c, slot, if first && d.zoomed { zoom } else { edge });
         }
     }
     photo(app, ui, d, i, main);

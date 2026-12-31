@@ -163,12 +163,7 @@ fn destination(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog)
 fn created(app: &LightcraftApp, ui: &mut egui::Ui, d: &ImportDialog, root: &str) {
     const SHOWN: usize = 12;
     let folders = grid::folders(app, ui, d);
-    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
-    for (i, folder) in folders.iter().enumerate() {
-        if d.importable(i) && d.checked.get(i).copied().unwrap_or(false) {
-            *counts.entry(folder).or_default() += 1;
-        }
-    }
+    let counts = filled(d, &folders);
     if counts.is_empty() || (counts.len() == 1 && counts.contains_key("")) {
         return;
     }
@@ -188,4 +183,16 @@ fn created(app: &LightcraftApp, ui: &mut egui::Ui, d: &ImportDialog, root: &str)
         let more = counts.len().saturating_sub(SHOWN);
         ui.label(egui::RichText::new(crate::i18n::tr_format!("and {n} more folders", n = more)).color(t.text_dim).small());
     }
+}
+
+/// How many of the photos to import each of `folders` (the destination folder of each candidate) receives. A photo
+/// restored from Recently Deleted keeps its file where it is: it fills none.
+pub(super) fn filled<'a>(d: &ImportDialog, folders: &'a [String]) -> std::collections::BTreeMap<&'a str, usize> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (i, folder) in folders.iter().enumerate() {
+        if d.importable(i) && d.checked.get(i).copied().unwrap_or(false) && !d.restores(i) {
+            *counts.entry(folder.as_str()).or_default() += 1;
+        }
+    }
+    counts
 }

@@ -204,12 +204,19 @@ pub(crate) fn load(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec<S
     }
     stop_review_scan(app);
     // Staged files are moved unless asked otherwise. That was not the person's choice, so it ends with them: the next
-    // source is copied until Move is chosen for it.
+    // source is copied until Move is chosen for it, and so is one that has other folders beside them (Move would take
+    // those folders' originals away too).
     let was_staged = std::mem::replace(&mut d.staged, holds_staged(&sources));
-    if d.staged && !was_staged {
+    let only_staged = only_staged(&sources);
+    if only_staged && !was_staged {
         d.set_transfer(true, true);
-    } else if was_staged && !d.staged && d.move_files {
+    } else if was_staged && !only_staged && d.move_files {
         d.set_transfer(true, false);
+    }
+    // (a scan stopped before it listed anything leaves the marks it was keeping)
+    if !d.candidates.is_empty() {
+        d.kept_checks =
+            d.candidates.iter().zip(&d.checked).enumerate().filter(|(i, _)| d.importable(*i)).map(|(_, (c, on))| (c.path.clone(), *on)).collect();
     }
     d.sources.clone_from(&sources);
     d.candidates = Default::default();
@@ -229,6 +236,11 @@ pub(crate) fn load(app: &mut LightcraftApp, d: &mut ImportDialog, sources: Vec<S
 /// Whether any of `sources` is in the folder cameras' photos are staged in.
 fn holds_staged(sources: &[String]) -> bool {
     sources.iter().any(|s| lightcraft_engine::camera_import::holds_staged(std::path::Path::new(s)))
+}
+
+/// Whether there are `sources` and all of them are in the folder cameras' photos are staged in.
+fn only_staged(sources: &[String]) -> bool {
+    !sources.is_empty() && sources.iter().all(|s| lightcraft_engine::camera_import::holds_staged(std::path::Path::new(s)))
 }
 
 /// Stop the scan the full-window screen started, if it is still running (another source was chosen, or it was closed).
@@ -564,8 +576,8 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     d.staged = holds_staged(&task.sources);
     d.sources = task.sources;
     d.library = Some(app.session.library_generation());
-    // staged files can't be added in place: a review opened on them by hand starts on Move
-    d.set_transfer(task.copy || d.staged, task.move_files || (d.staged && !task.copy));
+    // staged files can't be added in place: a review opened on them alone by hand starts on Move
+    d.set_transfer(task.copy || d.staged, task.move_files || (only_staged(&d.sources) && !task.copy));
     if task.into_review {
         super::workspace::arrived(app, d, out.listed);
         return;

@@ -479,3 +479,146 @@ fn an_unreadable_folder_is_not_an_empty_one() {
     assert!(!a.unreadable && a.folders.len() == 1);
     assert!(super::source::folders_in(&s.dir.join("gone").to_string_lossy()).unreadable);
 }
+
+/// Given a graphics card that takes textures of at most 2048 pixels a side (egui_glow stops the program on a bigger
+/// one), when a 3000 × 2000 photo is shown in a large view wider than that, fitted and zoomed, then no preview is
+/// larger than the card takes, and the zoom still shows it at that size.
+#[test]
+fn the_large_view_asks_for_no_more_than_the_graphics_card_takes() {
+    let mut s = Screen::sized([2600.0, 1500.0]);
+    s.h.max_texture_side = 2048;
+    let image = lightcraft_raster::Rgba8 { width: 3000, height: 2000, data: vec![[90, 81, 19, 255]; 3000 * 2000] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+    let dir = s.dir.join("large");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("large.png"), bytes).unwrap();
+    s.h.app.run("file.addFolder", json!({"path": dir.to_string_lossy()})).unwrap();
+    s.wait_for_scan();
+    s.key("E");
+    for zoom in [false, true] {
+        if zoom {
+            s.key("Z");
+        }
+        assert_eq!(s.d().zoomed, zoom);
+        assert!(s.h.settle(T));
+        let largest = |s: &Screen| s.h.app.renderer.textures.get(&crate::render::Slot::Import(0)).map(|t| t.size);
+        let start = std::time::Instant::now();
+        while largest(&s).is_none_or(|[w, _]| w < 2048) && start.elapsed() < T {
+            s.h.settle(Duration::from_millis(100));
+        }
+        for (slot, t) in &s.h.app.renderer.textures {
+            assert!(t.size[0] <= 2048 && t.size[1] <= 2048, "zoomed {zoom}, {slot:?}: {:?}", t.size);
+        }
+        assert_eq!(largest(&s).map(|[w, _]| w), Some(2048), "zoomed {zoom}: the largest the card takes");
+    }
+}
+
+/// Given a camera's staged photos, moved as they come, when a folder of the computer is chosen beside them, then
+/// everything is copied: Move would take that folder's originals away too.
+#[test]
+fn staged_photos_beside_another_folder_are_copied() {
+    let mut s = Screen::new();
+    let camera = format!("test-{}-{}", std::process::id(), lightcraft_preview::next_tick());
+    let staging = lightcraft_engine::camera_import::staging_dir(&camera).unwrap();
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::copy(s.dir.join("card/DCIM/A/one.png"), staging.join("one.png")).unwrap();
+    let staged = staging.to_string_lossy().into_owned();
+    let choose = |s: &mut Screen, sources: Vec<String>| {
+        let mut d = s.d().clone();
+        super::choose(&mut s.h.app, &mut d, sources).unwrap();
+        s.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(d) });
+        s.wait_for_scan();
+    };
+    choose(&mut s, vec![staged.clone()]);
+    let moved = (s.d().copy, s.d().move_files, s.d().staged);
+    let local = s.dir.join("card/DCIM/A/deep").to_string_lossy().into_owned();
+    choose(&mut s, vec![staged, local]);
+    let mixed = (s.d().copy, s.d().move_files, s.d().candidates.len());
+    let _ = std::fs::remove_dir_all(&staging);
+    assert_eq!(moved, (true, true, true), "the staged photos alone are moved");
+    assert_eq!(mixed, (true, false, 2), "with a folder of the computer beside them, copied");
+}
+
+/// A photo left out stays out when the sources are read again: with "Include subfolders" switched, and with another
+/// folder added beside them.
+#[test]
+fn a_photo_left_out_stays_out_when_the_sources_are_read_again() {
+    let mut s = Screen::new();
+    s.scan();
+    let two = s.d().candidates.iter().position(|c| c.name == "two.png").unwrap();
+    if let Some(Dialog::Import { opts }) = &mut s.h.app.ui.dialog {
+        opts.checked[two] = false;
+    }
+    assert_eq!(s.picked(), ["four.png", "one.png", "three.png"]);
+    s.click("check:importSubfolders");
+    s.wait_for_scan();
+    assert_eq!(s.picked(), ["one.png", "three.png"], "only the folder itself, and two.png still out");
+    let other = s.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let image = lightcraft_raster::Rgba8 { width: 48, height: 32, data: vec![[7, 200, 140, 255]; 48 * 32] };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &Default::default()).unwrap();
+    std::fs::write(other.join("five.png"), bytes).unwrap();
+    let (mut d, sources) = (s.d().clone(), vec![s.source(), other.to_string_lossy().into_owned()]);
+    super::choose(&mut s.h.app, &mut d, sources).unwrap();
+    s.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(d) });
+    s.wait_for_scan();
+    assert_eq!(s.d().candidates.len(), 4);
+    assert_eq!(s.picked(), ["five.png", "one.png", "three.png"], "the new photo is in, two.png still out");
+}
+
+/// A photo restored from Recently Deleted keeps its file where it is: the folders the import fills don't count it.
+#[test]
+fn photos_restored_from_recently_deleted_fill_no_folder() {
+    let candidates = vec![
+        ImportCandidate { path: "/a.png".into(), duplicate: Some("content".into()), existing: Some(1), ..Default::default() },
+        ImportCandidate { path: "/b.png".into(), ..Default::default() },
+    ];
+    let mut d = ImportDialog::new(candidates);
+    d.set_trashed(vec![true, false]);
+    let folders = ["2026/12".to_owned(), "2026/12".to_owned()];
+    for (choice, n) in [("restore", 1), ("fresh", 2)] {
+        d.set_on_deleted(choice);
+        d.checked = vec![true, true];
+        assert!(d.importable(0), "{choice}");
+        assert_eq!(super::options::filled(&d, &folders).get("2026/12").copied(), Some(n), "{choice}");
+    }
+}
+
+/// A card in the computer running the tests is not theirs: the screen opens on the one a test connects.
+#[test]
+fn the_screen_opens_on_a_connected_card() {
+    let s = Screen::new();
+    let card = s.dir.join("card").to_string_lossy().into_owned();
+    super::TEST_DEVICES.with(|d| {
+        *d.borrow_mut() = vec![lightcraft_engine::devices::Device { name: "Card".into(), path: card.clone(), root: card.clone(), camera: None }];
+    });
+    let mut h = s;
+    h.h.app.ui.dialog = None;
+    h.h.settle(T);
+    let opened = super::open(&mut h.h.app, None);
+    super::TEST_DEVICES.with(|d| d.borrow_mut().clear());
+    opened.unwrap();
+    assert_eq!(h.d().sources, [card]);
+}
+
+/// A folder of the tree opens and closes from the keyboard: its arrow is a Tab stop of its own, and Space on it opens
+/// the folder and closes it again.
+#[test]
+fn a_folder_opens_and_closes_from_the_keyboard() {
+    let Some(home) = lightcraft_engine::library::home_folder().map(|h| h.to_string_lossy().into_owned()) else { return };
+    let mut s = Screen::new();
+    let arrow = egui::Id::unique(("import-source-arrow", format!("importFolder:{home}").as_str()));
+    let open = |s: &Screen| {
+        s.h.view
+            .ctx
+            .data(|m| m.get_temp::<std::collections::BTreeSet<String>>(egui::Id::unique(("importFolder", "open-folders"))))
+            .unwrap_or_default()
+    };
+    assert!(craft::ui::runtime::focus::request(&s.h.view.ctx, craft::ui::runtime::focus::FocusTarget::Id(arrow)));
+    assert!(s.h.settle(T));
+    assert_eq!(s.h.view.ctx.memory(|m| m.focused()), Some(arrow));
+    s.key("Space");
+    assert!(open(&s).contains(&home), "Space opens it");
+    s.key("Space");
+    assert!(!open(&s).contains(&home), "and closes it");
+}

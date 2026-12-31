@@ -201,6 +201,10 @@ pub struct ImportDialog {
     /// The source is a camera's staging folder: copy or move only.
     #[serde(skip)]
     pub staged: bool,
+    /// While the full-window screen reads its sources again: the check marks of the photos it listed before, by path.
+    /// A photo listed again keeps its mark ([`workspace::arrived`]).
+    #[serde(skip)]
+    pub kept_checks: std::collections::HashMap<String, bool>,
 }
 
 /// A candidate's file type, as the review groups them: its format, or its extension when the
@@ -386,9 +390,12 @@ impl ImportDialog {
     /// How many of the checked files come back as the photo Recently Deleted holds: the import restores
     /// those without copying or moving their files (only "Import as new" imports them like any other file).
     pub fn restored_count(&self) -> usize {
-        let restoring = self.on_deleted != "fresh";
         let checked = self.checked.iter().enumerate().filter(|(i, on)| **on && self.importable(*i));
-        checked.filter(|(i, _)| restoring && self.is_trashed(*i)).count()
+        checked.filter(|(i, _)| self.restores(*i)).count()
+    }
+    /// Whether candidate `i` comes back as the photo Recently Deleted holds, its file staying where it is, if imported.
+    pub fn restores(&self, i: usize) -> bool {
+        self.on_deleted != "fresh" && self.is_trashed(i)
     }
     /// How many files the import would take: [`ImportDialog::selected_paths`]'s length, without copying a path.
     pub fn selected_count(&self) -> usize {
@@ -422,9 +429,14 @@ impl ImportDialog {
 
     /// The subfolder asked for, in `root` (the destination or the backup folder).
     fn under_subfolder(&self, root: std::path::PathBuf) -> String {
-        // only names go under it: no way out
+        // only names go under it: no way out (on Windows `D:x` is one component, but joined it would take the place of
+        // `root`; read on its own it is not a plain name)
+        let plain = |name: &std::ffi::OsStr| {
+            let mut parts = std::path::Path::new(name).components();
+            matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
+        };
         let names = std::path::Path::new(self.subfolder.trim()).components().filter_map(|c| match c {
-            std::path::Component::Normal(name) => Some(name.to_owned()),
+            std::path::Component::Normal(name) if plain(name) => Some(name.to_owned()),
             _ => None,
         });
         names.fold(root, |path, name| path.join(name)).to_string_lossy().into_owned()

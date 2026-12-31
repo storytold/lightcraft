@@ -45,6 +45,25 @@ pub(crate) fn size(width: f32, height: f32) -> Vec2 {
     vec2(width.floor().max(1.0), height.floor().max(1.0))
 }
 
+/// The cards and cameras connected. In tests, the ones the test put in [`TEST_DEVICES`]: a card in the computer running
+/// them is not theirs.
+pub(super) fn devices() -> Vec<lightcraft_engine::devices::Device> {
+    #[cfg(test)]
+    {
+        TEST_DEVICES.with(|d| d.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        lightcraft_engine::devices::devices()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the devices [`devices`] lists on this thread.
+    pub(super) static TEST_DEVICES: std::cell::RefCell<Vec<lightcraft_engine::devices::Device>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Open the screen: on a connected card (copying from it), else with no source chosen yet.
 pub(crate) fn open(app: &mut LightcraftApp, album: Option<u64>) -> Result<Value, String> {
     if app.ui.dialog.is_some() {
@@ -67,7 +86,7 @@ fn show_card(app: &mut LightcraftApp, d: &mut ImportDialog) {
         return;
     }
     // (a camera that isn't a disk is read only when it is clicked: fetching its photos can take minutes)
-    if let Some(card) = lightcraft_engine::devices::devices().into_iter().find(|device| device.camera.is_none())
+    if let Some(card) = devices().into_iter().find(|device| device.camera.is_none())
         && let Err(e) = choose(app, d, vec![card.path])
     {
         log::warn!("import from {}: {e}", card.name);
@@ -151,7 +170,7 @@ fn offered_album(app: &LightcraftApp, id: u64) -> bool {
 /// Whether any of `sources` is on a camera or memory card: such photos are copied unless asked otherwise, because the
 /// card is emptied sooner or later.
 fn on_card(sources: &[String]) -> bool {
-    let devices = lightcraft_engine::devices::devices();
+    let devices = devices();
     sources.iter().map(std::path::Path::new).any(|p| {
         devices.iter().any(|d| source::on_device(p, d)) || p.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("DCIM"))
     })
@@ -186,6 +205,15 @@ pub(super) fn arrived(app: &mut LightcraftApp, mut found: ImportDialog, listed: 
     found.sort_desc = old.sort_desc;
     if old.on_deleted != found.on_deleted {
         found.set_on_deleted(&old.on_deleted);
+    }
+    // a photo that was listed before keeps the mark it had, if it can still be imported
+    for i in 0..found.candidates.len() {
+        if let Some(on) = found.candidates.get(i).and_then(|c| old.kept_checks.get(&c.path)).copied()
+            && found.importable(i)
+            && let Some(c) = found.checked.get_mut(i)
+        {
+            *c = on;
+        }
     }
     app.renderer.forget_imports();
     app.review_listed = Some(listed);
