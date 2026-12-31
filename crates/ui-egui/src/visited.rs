@@ -5,6 +5,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::{Browse, LibrarySource, Selection};
 use serde_json::{Value, json};
 
+use crate::panels::compare::live;
 use crate::state::ViewMode;
 use crate::{ErrorKind, LightcraftApp};
 
@@ -356,17 +357,19 @@ fn open_source(app: &mut LightcraftApp, visit: &Visit) -> Result<Option<String>,
             let ids: Vec<PhotoId> = from.ids.iter().copied().filter(|id| shown.contains(id)).collect();
             Selection { active: from.active.filter(|id| shown.contains(id)).or(ids.last().copied()), ids }
         };
+        // (the active photo can be on show when none of the selected ones is)
+        let nothing = |chosen: &Selection| chosen.ids.is_empty() && chosen.active.is_none();
         let mut chosen = on_show(&visit.selection);
         // (the rating keys must not act on a photo that isn't on show; Compare makes its pair of what is selected)
         let replace = hidden || place.view == ViewMode::Compare;
-        if replace && chosen.ids.is_empty() && !visit.unselected {
+        if replace && nothing(&chosen) && !visit.unselected {
             // (what was selected there is hidden since, by a filter or a change of the photo)
             chosen = on_show(&app.session.selection);
-            if chosen.ids.is_empty() {
+            if nothing(&chosen) {
                 chosen = app.session.visible().first().copied().map(Selection::single).unwrap_or_default();
             }
         }
-        if !chosen.ids.is_empty() || visit.unselected || replace {
+        if !nothing(&chosen) || visit.unselected || replace {
             let ids: Vec<u64> = chosen.ids.iter().map(|id| id.0).collect();
             run(app, "library.select", json!({"ids": ids, "active": chosen.active.map(|id| id.0)}), &mut unsaved)?;
         }
@@ -386,6 +389,8 @@ fn open_view(app: &mut LightcraftApp, visit: &Visit) {
             });
             if crate::panels::compare::compare_pair(app).is_some() { ViewMode::Compare } else { ViewMode::Detail }
         }
+        // (the command steps off the reference photo, which can have been the active one)
+        ViewMode::Reference if app.session.active().is_some() && app.ui.reference.is_some_and(|id| live(app, PhotoId(id))) => ViewMode::Reference,
         ViewMode::Reference if app.run("view.reference", json!({})).is_err() => ViewMode::Detail,
         view => view,
     };

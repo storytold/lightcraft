@@ -251,8 +251,8 @@ fn forward_to_the_map_does_not_keep_a_hidden_photo_active() {
 /// A filter set since Compare was left can hide its photos: the rating keys act on a photo on show, not on one beside it.
 #[test]
 fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
-    // (selected after the filter, of all photos: one it shows, that one and a hidden one, or still the hidden pair)
-    let selections: [&[usize]; 3] = [&[2], &[0, 2], &[]];
+    // (selected after the filter, of all photos: one it shows, that one and a hidden one, only a hidden one, or still the hidden pair)
+    let selections: [&[usize]; 4] = [&[2], &[0, 2], &[0], &[]];
     let cases = [(1, ViewMode::Detail), (2, ViewMode::Compare)];
     for ((kept, view), selected) in cases.into_iter().flat_map(|case| selections.map(|selected| (case, selected))) {
         let mut h = demo();
@@ -264,13 +264,15 @@ fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
         run(&mut h, "view.compare", json!({}));
         run(&mut h, "view.map", json!({}));
         run(&mut h, "library.filter", json!({"keyword": "zzkept"}));
+        // (another than the first on show, where there is one: that is the fallback)
+        let expected = others[if selected.is_empty() { 0 } else { kept - 1 }];
         if !selected.is_empty() {
             let ids: Vec<u64> = selected.iter().map(|&at| all[at]).collect();
-            run(&mut h, "library.select", json!({"ids": ids, "active": others[0]}));
+            run(&mut h, "library.select", json!({"ids": ids, "active": expected}));
         }
 
         press(&mut h, "back");
-        assert_eq!((h.app.ui.view, active(&h)), (view, others[0]));
+        assert_eq!((h.app.ui.view, active(&h)), (view, expected), "{selected:?}");
         if view == ViewMode::Compare {
             let (a, b) = h.app.ui.compare.unwrap();
             assert!(a != b && others.contains(&a) && others.contains(&b), "{a} and {b} of {others:?}");
@@ -279,8 +281,20 @@ fn back_to_compare_compares_the_active_photo_when_a_filter_hides_the_pair() {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         let rated: Vec<u64> = h.app.session.catalog.photos().filter(|p| all[..4].contains(&p.id.0) && p.rating == 3).map(|p| p.id.0).collect();
-        assert_eq!(rated, [others[0]]);
+        assert_eq!(rated, [expected]);
     }
+}
+
+/// The reference photo itself can be the one compared with it: coming back doesn't step to the next one.
+#[test]
+fn back_to_reference_keeps_the_reference_photo_active() {
+    let mut h = demo();
+    let photo = active(&h);
+    run(&mut h, "view.reference", json!({}));
+    run(&mut h, "library.select", json!({"ids": [photo]}));
+    run(&mut h, "view.map", json!({}));
+    press(&mut h, "back");
+    assert_eq!((h.app.ui.view, h.app.ui.reference, active(&h)), (ViewMode::Reference, Some(photo), photo));
 }
 
 /// Back or Forward with nowhere to go leaves an edit in progress open, so that Cancel still takes it back.
